@@ -143,6 +143,13 @@ impl<'m, 'a> Pipeline<'m, 'a> {
 
     /// Run three single-token steps (plain, capture, replay) and reset: the CUDA graphs of every stage exist before any prefill runs (a capture started after
     /// stage threads have written the shared buffers is invalidated by CUDA; a replay is not).
+    /// NautiBurn scrape: record every layer's chosen experts (decode and prefill) into `sink`.
+    pub fn set_route_sink(&self, sink: std::sync::Arc<crate::device::RouteSink>) {
+        for s in &self.stages {
+            s.dev.set_sink(sink.clone(), s.first);
+        }
+    }
+
     pub fn warm_decode(&self, tok: u32) -> Result<()> {
         for i in 0..3 {
             self.step(tok, i, true)?;
@@ -274,6 +281,7 @@ impl<'m, 'a> Pipeline<'m, 'a> {
             let t0 = std::time::Instant::now();
             let (out, aux) = self.run_stage(si, &xh, pos)?;
             let s = &self.stages[si];
+            s.dev.record_decode_routes(&s.gpu, pos)?;
             if self.timing {
                 s.gpu.flush_queue();
                 eprintln!("stage {si} issue {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);

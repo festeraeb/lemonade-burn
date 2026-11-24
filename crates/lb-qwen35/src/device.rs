@@ -178,9 +178,50 @@ pub struct DevModel {
     pub layers: Vec<DevLayer>,
     theta_scale: f32,
     pos_h: Handle,
+    /// NautiBurn routing scrape: where routes go (and this block's first layer index), when scraping is on.
+    sink: std::sync::Mutex<Option<(std::sync::Arc<RouteSink>, usize)>>,
+    /// Router handles of the last single-token build (the captured CUDA graph rewrites these on every replay).
+    route_h: std::cell::RefCell<Vec<Handle>>,
+    /// First position of the prefill chunk in flight (set by `set_chunk`).
+    chunk_p0: std::sync::atomic::AtomicUsize,
+}
+
+/// Collects the experts chosen per layer and token, for the NautiBurn scrape (`NAUTIBURN_SCRAPE_DIR`).
+/// Rows are `(layer, token position, expert ids)`.
+#[derive(Default)]
+pub struct RouteSink {
+    rows: std::sync::Mutex<Vec<(u32, u32, Vec<u32>)>>,
+}
+
+impl RouteSink {
+    pub fn push(&self, layer: usize, pos: usize, ids: Vec<u32>) {
+        self.rows.lock().unwrap().push((layer as u32, pos as u32, ids));
+    }
+    pub fn take(&self) -> Vec<(u32, u32, Vec<u32>)> {
+        std::mem::take(&mut *self.rows.lock().unwrap())
+    }
 }
 
 impl DevModel {
+    pub fn set_sink(&self, sink: std::sync::Arc<RouteSink>, first_layer: usize) {
+        *self.sink.lock().unwrap() = Some((sink, first_layer));
+    }
+
+    /// Decode scrape: read back the router handles of the last single-token step and record them at `pos`.
+    pub fn record_decode_routes(&self, gpu: &Gpu, pos: usize) -> Result<()> {
+        let g = self.sink.lock().unwrap().clone();
+        let Some((sink, first)) = g else { return Ok(()) };
+        let hs: Vec<(Handle, usize)> = self.route_h.borrow().iter().map(|h| (h.clone(), 2 * self.cfg.n_used)).collect();
+        if hs.is_empty() {
+            return Ok(());
+        }
+        let r = gpu.read_all(hs).map_err(|e| anyhow!(e))?;
+        for (i, v) in r.iter().enumerate() {
+            sink.push(first + i, pos, (0..self.cfg.n_used).map(|k| v[2 * k].to_bits()).collect());
+        }
+        Ok(())
+    }
+
     /// Upload layers `range` of `m` to `gpu`; attention caches hold `cap` positions.
     pub fn upload(gpu: &Gpu, m: &Model<'_>, range: std::ops::Range<usize>, cap: usize, spec_m: usize) -> Result<Self> {
         let ls: Vec<&Layer<'_>> = range.map(|il| &m.layers[il]).collect();
@@ -209,7 +250,7 @@ impl DevModel {
         }
         let theta_scale = c.rope_base.powf(-2.0 / c.n_rot as f32);
         let zeros = gpu.upload_f32(&vec![0.0f32; 16384]);
-        Ok(DevModel { spec, pp2: gpu.upload_u32(vec![0, 0]), pp1: gpu.upload_u32(vec![0]), zeros, cfg: c, cap, layers, theta_scale, pos_h: gpu.upload_u32(vec![0]) })
+        Ok(DevModel { spec, pp2: gpu.upload_u32(vec![0, 0]), pp1: gpu.upload_u32(vec![0]), zeros, cfg: c, cap, layers, theta_scale, pos_h: gpu.upload_u32(vec![0]), sink: std::sync::Mutex::new(None), route_h: std::cell::RefCell::new(Vec::new()), chunk_p0: std::sync::atomic::AtomicUsize::new(0) })
     }
 
     fn upload_layer(gpu: &Gpu, c: &Config, l: &Layer<'_>, cap: usize) -> Result<DevLayer> {
@@ -332,6 +373,7 @@ impl DevModel {
 
     /// Set the chunk the prefill kernels see: positions `p0 .. p0 + m`.
     pub fn set_chunk(&self, gpu: &Gpu, p0: usize, m: usize) {
+        self.chunk_p0.store(p0, std::sync::atomic::Ordering::Relaxed);
         gpu.qw_write_u32(&self.pp2, &[p0 as u32, m as u32]);
         gpu.qw_write_u32(&self.pp1, &[p0 as u32]);
     }
@@ -388,6 +430,12 @@ impl DevModel {
         let rbits = gpu.read_all(vec![(routes, 2 * m * c.n_used)]).map_err(|e| anyhow!(e))?.remove(0);
         t0.set(std::time::Instant::now());
         let rv: Vec<(u32, u32)> = rbits.chunks_exact(2).map(|p| (p[0].to_bits(), p[1].to_bits())).collect();
+        if let Some((sink, first)) = self.sink.lock().unwrap().clone() {
+            let p0 = self.chunk_p0.load(std::sync::atomic::Ordering::Relaxed);
+            for t in 0..m {
+                sink.push(first + i, p0 + t, rv[t * c.n_used..(t + 1) * c.n_used].iter().map(|r| r.0).collect());
+            }
+        }
         let down = l.experts.gemm(gpu, &h2, m, &rv);
         ph("experts gemm", &down);
         let gg = l.sh_gate.gemm(gpu, &h2, m);
@@ -607,6 +655,13 @@ impl DevModel {
         let (x1, h2, h2p) = gpu.qw_add_rms(x, &y, &l.post_norm, c.n_embd, c.eps);
         let logits = gpu.qw_f32_matvec(&l.router_sg, &h2, c.n_expert + 1, c.n_embd);
         let (routes, weights) = gpu.qw_route(&logits, c.n_expert, c.n_used);
+        {
+            let mut rh = self.route_h.borrow_mut();
+            if i == 0 {
+                rh.clear();
+            }
+            rh.push(routes.clone());
+        }
         let down = if skip("experts") { self.zeros.clone() } else { l.experts.launch_permuted(gpu, h2p, &routes, c.n_used) };
         let shout = if skip("shared") {
             self.zeros.clone()
