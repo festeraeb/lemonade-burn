@@ -1,11 +1,13 @@
 //! Inkling-2-Mini (`inkling2_loop`) engine.
 
 pub mod attn;
+pub mod chat;
 pub mod config;
 pub mod math;
 pub mod model;
 pub mod moe;
 pub mod tap;
+pub mod tokenizer;
 pub mod weights;
 
 pub use attn::{attend, AttnInputs, SlotKv};

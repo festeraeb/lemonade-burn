@@ -3965,10 +3965,14 @@ dependencies = [
 name = "lb-inkling2"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "anyhow",
  "half",
  "lb-gguf",
  "rayon",
+ "serde",
+ "serde_json",
+ "tokenizers",
 ]
 
 [[package]]

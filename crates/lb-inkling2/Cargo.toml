@@ -11,3 +11,7 @@ lb-gguf.workspace = true
 rayon.workspace = true
 half = "2"
 anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokenizers.workspace = true
+ahash = "0.8"
