@@ -3962,6 +3962,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lb-inkling2"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "lb-gguf",
+]
+
+[[package]]
 name = "lb-lfm2"
 version = "0.1.0"
 dependencies = [

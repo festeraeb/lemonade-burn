@@ -1,0 +1,11 @@
+[package]
+name = "lb-inkling2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "inkling2_loop (Inkling-2-Mini: 24-layer MoE transformer whose layers 6-17 run 3 loop passes with shared weights) CPU reference decoder"
+
+[dependencies]
+lb-gguf.workspace = true
+anyhow.workspace = true
