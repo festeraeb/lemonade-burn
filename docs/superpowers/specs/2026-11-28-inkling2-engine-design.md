@@ -99,7 +99,9 @@ Engine (read at 8e62e8a and on `origin/fable/engine-mimo-deepseek-2026-11-21`, "
 Hardware and references
 - M2200 laptop: Windows 11, i7-7820HQ (4c/8t, AVX2, no AVX-512), 48 GB DDR4-2400 in 3 sticks (part of RAM is
   single-channel), driver 573.22 (CUDA 12.8). No CUDA toolkit or NVRTC installed; Vulkan works.
-- c2: Quadro P1000 (sm_61, 4 GB), Linux. Reached through `fleet-power` on the T440 (it may wake the node).
+- c2: Quadro P1000 (sm_61, 4 GB), 64 GB RAM, Linux. Reached through `fleet-power` on the T440, which wakes
+  the node. Operator rule (2026-11-28): wake and use it when needed, but post the claim on Buzz `#ops` and
+  check for objections first; the same goes for any other fleet node.
 - References: T440 has mainline llama.cpp b12715 (`/mnt/raid0/engines/llama.cpp/20261124-mainline-scrape-*`)
   and the scrape builds; its Inkling copy is root-layout UD-Q3_K_XL, so the Mainline_Support file must be
   fetched there too. The laptop is downloading Mainline_Support UD-Q4_K_XL to `C:\AI\models\Inkling-2-Mini`.
