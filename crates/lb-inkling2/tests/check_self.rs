@@ -52,7 +52,8 @@ fn check_agrees_with_its_own_dump() {
     assert_eq!(experts.len(), 48);
     for v in &experts {
         assert_eq!(v["agree_frac"].as_f64(), Some(1.0), "{v}");
-        assert_eq!(v["agree_frac_margin"].as_f64(), Some(1.0), "{v}");
+        // null only when no token of the slot clears the margin.
+        assert!(v["agree_frac_margin"].as_f64() == Some(1.0) || (v["agree_frac_margin"].is_null() && v["n_margin"] == 0), "{v}");
     }
     let iso: Vec<&Value> = kind("iso").collect();
     let ops: std::collections::BTreeSet<&str> = iso.iter().map(|v| v["op"].as_str().unwrap()).collect();
@@ -84,5 +85,47 @@ fn check_agrees_with_its_own_dump() {
     }
     assert_eq!(gate["iso_max_rel_l2"].as_f64(), Some(0.0));
     assert_eq!(gate["top1_agree"].as_f64(), Some(1.0));
+    assert_eq!(gate["n_iso_missing"].as_u64(), Some(0));
+    assert!(gate["n_iso_compared"].as_u64().unwrap() > 48 * 5, "{gate}");
+    assert!(gate["experts_n_margin"].as_u64().unwrap() > 0, "{gate}");
+
+    // Negative controls on slot 7 (isolated ops only, no forward pass): the gate must not pass.
+    let iso7 = |extra: &[&str]| -> Value {
+        let st = Command::new(bin)
+            .args(["--model", &model, "--ids", ids.to_str().unwrap(), "--line", "2", "--ref-dir", refd_s, "--isolate", "7", "--skip-chain", "--out", out_s])
+            .args(extra)
+            .status()
+            .unwrap();
+        assert!(st.success(), "isolate run failed");
+        let s = std::fs::read_to_string(&out).unwrap();
+        serde_json::from_str(s.lines().last().unwrap()).unwrap()
+    };
+    let dump = refd.join("2").join("dump");
+    let edit = |name: &str, f: &dyn Fn(&mut [f32])| -> Vec<u8> {
+        let p = dump.join(name);
+        let orig = std::fs::read(&p).unwrap();
+        let mut v: Vec<f32> = orig.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+        f(&mut v);
+        std::fs::write(&p, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        orig
+    };
+    // Clean baseline on slot 7.
+    let g = iso7(&[]);
+    assert_eq!(g["iso_ok"], true, "baseline: {g}");
+    // (a) attention output 1% off.
+    let orig = edit("attn_out-7.bin", &|v| v.iter_mut().for_each(|x| *x *= 1.01));
+    let g = iso7(&[]);
+    assert_eq!(g["iso_ok"], false, "scaled attn_out: {g}");
+    std::fs::write(dump.join("attn_out-7.bin"), orig).unwrap();
+    // (b) one NaN in the expert output.
+    let orig = edit("ffn_moe_out-7.bin", &|v| v[5] = f32::NAN);
+    let g = iso7(&[]);
+    assert_eq!((&g["iso_ok"], &g["iso_max_rel_l2"]), (&Value::Bool(false), &Value::from("inf")), "NaN ffn_moe_out: {g}");
+    std::fs::write(dump.join("ffn_moe_out-7.bin"), orig).unwrap();
+    // (c) a reference name disabled: the ops that need it cannot run, so no pass (null).
+    let names = dir.join("names.txt");
+    std::fs::write(&names, "layer_inp=\n").unwrap();
+    let g = iso7(&["--ref-names", names.to_str().unwrap()]);
+    assert!(g["iso_ok"].is_null() && g["n_iso_missing"].as_u64().unwrap() > 0, "disabled layer_inp: {g}");
     let _ = std::fs::remove_dir_all(&dir);
 }

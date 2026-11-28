@@ -95,32 +95,51 @@ struct Args {
 
 // ---------------------------------------------------------------- metrics
 
-/// `|a - r| / |r|` over one row (f64; a zero reference row with a zero difference gives 0).
+/// A non-finite value on either side, or a non-finite result, is an infinite error: no metric
+/// may report a NaN or inf as agreement.
+fn finite_or_inf(a: &[f32], r: &[f32], f: impl FnOnce() -> f64) -> f64 {
+    if a.iter().chain(r).any(|v| !v.is_finite()) {
+        return f64::INFINITY;
+    }
+    let v = f();
+    if v.is_finite() {
+        v
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// `|a - r| / |r|` over one row (f64; a zero reference row with a zero difference gives 0;
+/// any NaN or inf gives inf).
 fn rel_l2(a: &[f32], r: &[f32]) -> f64 {
-    let num: f64 = a.iter().zip(r).map(|(x, y)| ((*x as f64) - (*y as f64)).powi(2)).sum::<f64>().sqrt();
-    let den: f64 = r.iter().map(|y| (*y as f64).powi(2)).sum::<f64>().sqrt();
-    if num == 0.0 {
-        0.0
-    } else {
-        num / den.max(1e-30)
-    }
+    finite_or_inf(a, r, || {
+        let num: f64 = a.iter().zip(r).map(|(x, y)| ((*x as f64) - (*y as f64)).powi(2)).sum::<f64>().sqrt();
+        let den: f64 = r.iter().map(|y| (*y as f64).powi(2)).sum::<f64>().sqrt();
+        if num == 0.0 {
+            0.0
+        } else {
+            num / den.max(1e-30)
+        }
+    })
 }
 
-/// `max|a - r| / max|r|` over one row.
+/// `max|a - r| / max|r|` over one row (any NaN or inf gives inf).
 fn max_rel(a: &[f32], r: &[f32]) -> f64 {
-    let ma = a.iter().zip(r).map(|(x, y)| ((*x as f64) - (*y as f64)).abs()).fold(0.0, f64::max);
-    let mr = r.iter().map(|y| (*y as f64).abs()).fold(0.0, f64::max);
-    if ma == 0.0 {
-        0.0
-    } else {
-        ma / mr.max(1e-30)
-    }
+    finite_or_inf(a, r, || {
+        let ma = a.iter().zip(r).map(|(x, y)| ((*x as f64) - (*y as f64)).abs()).fold(0.0, pmax);
+        let mr = r.iter().map(|y| (*y as f64).abs()).fold(0.0, pmax);
+        if ma == 0.0 {
+            0.0
+        } else {
+            ma / mr.max(1e-30)
+        }
+    })
 }
 
-/// Max over rows of width `w` of (`rel_l2`, `max_rel`).
+/// Max over rows of width `w` of (`rel_l2`, `max_rel`), NaN-propagating.
 fn errs(a: &[f32], r: &[f32], w: usize) -> (f64, f64) {
     assert_eq!(a.len(), r.len());
-    a.chunks_exact(w).zip(r.chunks_exact(w)).fold((0.0, 0.0), |(x, y), (ar, rr)| (x.max(rel_l2(ar, rr)), y.max(max_rel(ar, rr))))
+    a.chunks_exact(w).zip(r.chunks_exact(w)).fold((0.0, 0.0), |(x, y), (ar, rr)| (pmax(x, rel_l2(ar, rr)), pmax(y, max_rel(ar, rr))))
 }
 
 fn log_softmax(x: &[f32]) -> Vec<f64> {
@@ -129,10 +148,12 @@ fn log_softmax(x: &[f32]) -> Vec<f64> {
     x.iter().map(|&v| v as f64 - lse).collect()
 }
 
-/// KL(softmax(r) || softmax(a)) for logit rows `r` (reference) and `a` (ours).
+/// KL(softmax(r) || softmax(a)) for logit rows `r` (reference) and `a` (ours); inf on any NaN/inf.
 fn kl(r: &[f32], a: &[f32]) -> f64 {
-    let (lr, la) = (log_softmax(r), log_softmax(a));
-    lr.iter().zip(&la).map(|(p, q)| if p.is_finite() { p.exp() * (p - q) } else { 0.0 }).sum()
+    finite_or_inf(a, r, || {
+        let (lr, la) = (log_softmax(r), log_softmax(a));
+        lr.iter().zip(&la).map(|(p, q)| p.exp() * (p - q)).sum()
+    })
 }
 
 /// `k`-th minus `(k+1)`-th largest value.
@@ -284,9 +305,41 @@ enum Got {
 struct RefDir {
     dir: PathBuf,
     table: Table,
+    /// Prompt length: every reference must hold this many tokens, except the cropped taps.
+    m: usize,
+    /// The slot llama.cpp crops to the output tokens after attention (the last one executed).
+    crop_slot: usize,
 }
 
-fn read_meta(p: &Path) -> Result<Option<Vec<[usize; 4]>>> {
+/// Layer taps llama.cpp may hold for the last tokens only on the crop slot (`inp_out_ids` is
+/// applied after attention on the last layer); model-level `result_*` taps may be cropped too.
+const CROPPED_LAYER_TAPS: [&str; 12] = [
+    tap::ATTN_OUT,
+    tap::FFN_INP,
+    tap::FFN_MIX,
+    tap::FFN_CTRL,
+    tap::FFN_NORM,
+    tap::FFN_MOE_LOGITS,
+    tap::FFN_MOE_PROBS,
+    tap::FFN_MOE_TOPK,
+    tap::FFN_MOE_WEIGHTS,
+    tap::FFN_MOE_OUT,
+    tap::FFN_OUT,
+    tap::L_OUT,
+];
+
+fn may_crop(ours: &str, slot: Option<usize>, crop_slot: usize) -> bool {
+    match slot {
+        None => [tap::RESULT_MIX, tap::RESULT_NORM, tap::RESULT_OUTPUT].contains(&ours),
+        Some(s) => s == crop_slot && CROPPED_LAYER_TAPS.contains(&ours),
+    }
+}
+
+/// One `.meta` line: dtype and the 4 ggml dims.
+type MetaChunk = (String, [usize; 4]);
+
+/// `.meta` chunks, one per line (None if there is no `.meta`).
+fn read_meta(p: &Path) -> Result<Option<Vec<MetaChunk>>> {
     let Ok(s) = std::fs::read_to_string(p) else { return Ok(None) };
     let mut v = Vec::new();
     for l in s.lines().filter(|l| !l.trim().is_empty()) {
@@ -296,16 +349,18 @@ fn read_meta(p: &Path) -> Result<Option<Vec<[usize; 4]>>> {
         for (i, x) in ne.iter().take(4).enumerate() {
             d[i] = x.as_u64().ok_or_else(|| anyhow!("{}: non-integer ne", p.display()))? as usize;
         }
-        v.push(d);
+        v.push((j["dtype"].as_str().unwrap_or("").to_string(), d));
     }
     Ok(Some(v))
 }
 
 impl RefDir {
     /// Reference rows of our tap `ours` (layer tap for `Some(slot)`, model-level for `None`),
-    /// `w` values per token. Chunks are concatenated in order; the token count is `len / w`. If
-    /// the reference rows are wider (the padded vocab row of `result_output`, from the meta `ne[0]`),
-    /// the first `w` columns of each row are kept.
+    /// `w` values per token. With a `.meta`, each chunk's row width is the prefix product of its
+    /// `ne` equal to `w` (`ne[0]`, `ne[0]*ne[1]`, ...); a chunk whose `ne[0]` is wider than `w`
+    /// (the padded vocab row of `result_output`) keeps the first `w` columns of each row; any
+    /// other shape is refused. Without a `.meta` the token count is `len / w`. The file
+    /// extension must match the table kind and the meta dtype.
     fn load(&self, ours: &str, slot: Option<usize>, w: usize) -> Got {
         let Some(e) = self.table.get(ours) else { return Got::NoEntry };
         let Some(theirs) = &e.theirs else { return Got::NoEntry };
@@ -317,6 +372,9 @@ impl RefDir {
             for (ext, int) in [("bin", false), ("i32", true)] {
                 let p = self.dir.join(format!("{stem}.{ext}"));
                 let Ok(bytes) = std::fs::read(&p) else { continue };
+                if int != (e.kind == Kind::I32) {
+                    return Got::Bad(format!("{}: tap {ours} is {:?} in the table", p.display(), e.kind));
+                }
                 return match self.decode(&bytes, int, &self.dir.join(format!("{stem}.meta")), w) {
                     Ok(r) => Got::Rows(r),
                     Err(err) => Got::Bad(format!("{}: {err}", p.display())),
@@ -327,77 +385,201 @@ impl RefDir {
     }
 
     fn decode(&self, bytes: &[u8], int: bool, meta: &Path, w: usize) -> Result<Rows> {
+        if bytes.is_empty() || w == 0 {
+            bail!("empty file");
+        }
         if !bytes.len().is_multiple_of(4) {
             bail!("size {} not a multiple of 4", bytes.len());
         }
         let data: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|&b| if int { i32::from_le_bytes(b) as f32 } else { f32::from_le_bytes(b) }).collect();
-        let chunks = read_meta(meta)?;
-        if let Some(ch) = &chunks {
-            let total: usize = ch.iter().map(|d| d.iter().product::<usize>()).sum();
-            if total != data.len() {
-                bail!("meta says {total} elements, file has {}", data.len());
+        let Some(chunks) = read_meta(meta)? else {
+            if !data.len().is_multiple_of(w) {
+                bail!("{} values do not split into rows of {w} (no .meta)", data.len());
             }
-        }
-        if w > 0 && data.len().is_multiple_of(w) {
             let n = data.len() / w;
             return Ok(Rows { data, w, n });
+        };
+        let want = if int { "i32" } else { "f32" };
+        let total: usize = chunks.iter().map(|(_, d)| d.iter().product::<usize>()).sum();
+        if total != data.len() {
+            bail!("meta says {total} elements, file has {}", data.len());
         }
-        // Wider reference rows (padded vocab): ne[0] of every chunk, keep the first w columns.
-        if let Some(ch) = &chunks {
-            let ne0 = ch.first().map_or(0, |d| d[0]);
-            if ne0 > w && ch.iter().all(|d| d[0] == ne0) && data.len().is_multiple_of(ne0) {
-                let n = data.len() / ne0;
-                let cut = data.chunks_exact(ne0).flat_map(|r| r[..w].iter().copied()).collect();
-                return Ok(Rows { data: cut, w, n });
+        let (mut out, mut n, mut off) = (Vec::with_capacity(data.len()), 0usize, 0usize);
+        for (dt, ne) in &chunks {
+            if dt != want {
+                bail!("meta dtype {dt:?}, file is {want}");
             }
+            let elems: usize = ne.iter().product();
+            let part = &data[off..off + elems];
+            let prefix = [ne[0], ne[0] * ne[1], ne[0] * ne[1] * ne[2], elems];
+            if prefix.contains(&w) {
+                out.extend_from_slice(part);
+                n += elems / w;
+            } else if ne[0] > w {
+                part.chunks_exact(ne[0]).for_each(|r| out.extend_from_slice(&r[..w]));
+                n += elems / ne[0];
+            } else {
+                bail!("chunk ne {ne:?} has no row width {w}");
+            }
+            off += elems;
         }
-        bail!("{} values do not split into rows of {w}", data.len())
+        Ok(Rows { data: out, w, n })
     }
 }
 
 // ---------------------------------------------------------------- report
 
-#[derive(Default)]
+/// What the gate is computed from; filled while the checks run.
+#[derive(Default, Clone, Debug)]
 struct Gate {
+    iso_requested: bool,
+    /// Max rel L2 over the compared (non-diag) isolated ops.
     iso_max: Option<f64>,
-    experts_any: bool,
+    /// Non-diag isolated ops compared on at least one token.
+    iso_compared: usize,
+    /// Isolated (slot, op) pairs that could not run: an input or output missing, unusable, or skipped.
+    iso_missing: usize,
+    /// Non-diag isolated comparisons over zero tokens.
+    iso_zero: usize,
+    /// Slots whose expert sets were compared.
+    experts_slots: usize,
+    /// Some slot disagreed on a token with a reference margin above `EXPERT_MARGIN`.
     experts_false: bool,
+    /// Some slot's expert comparison could not be made or margin-restricted (files missing).
     experts_null: bool,
+    /// Tokens (over all slots) with a reference margin above `EXPERT_MARGIN`.
+    experts_elig: usize,
     pos_n: usize,
     pos_agree: usize,
     self_n: usize,
     self_agree: usize,
+    greedy_ok: Option<bool>,
+    greedy: Value,
+}
+
+/// The final gate line. An item that was not evaluated, or was evaluated on incomplete inputs
+/// without failing, is null; only a complete evaluation can be true.
+fn gate_line(g: &Gate) -> Value {
+    let iso_ok = if !g.iso_requested {
+        None
+    } else if g.iso_max.is_some_and(|v| v.is_nan() || v > ISO_MAX_REL_L2) {
+        Some(false)
+    } else if g.iso_compared == 0 || g.iso_missing > 0 || g.iso_zero > 0 {
+        None
+    } else {
+        Some(true)
+    };
+    let experts_ok = if g.experts_false {
+        Some(false)
+    } else if g.experts_slots == 0 || g.experts_null || g.experts_elig == 0 {
+        None
+    } else {
+        Some(true)
+    };
+    let top1_agree = (g.pos_n > 0).then(|| g.pos_agree as f64 / g.pos_n as f64);
+    let ref_self = (g.self_n > 0).then(|| g.self_agree as f64 / g.self_n as f64);
+    let top1_ok = match (top1_agree, ref_self) {
+        (Some(x), Some(y)) => Some(x >= y),
+        _ => None,
+    };
+    json!({
+        "kind": "gate",
+        "iso_max_rel_l2": g.iso_max.map(num),
+        "iso_ok": iso_ok,
+        "n_iso_compared": g.iso_compared,
+        "n_iso_missing": g.iso_missing,
+        "n_iso_zero_tokens": g.iso_zero,
+        "experts_ok": experts_ok,
+        "experts_slots": g.experts_slots,
+        "experts_n_margin": g.experts_elig,
+        "top1_agree": top1_agree,
+        "ref_self_agree": ref_self,
+        "top1_ok": top1_ok,
+        "greedy_ok": g.greedy_ok,
+        "greedy": g.greedy,
+    })
+}
+
+/// A metric as JSON: a number, or the string "inf" / "nan" (serde_json would write `null`, which
+/// reads as "not evaluated").
+fn num(x: f64) -> Value {
+    if x.is_finite() {
+        json!(x)
+    } else if x.is_nan() {
+        json!("nan")
+    } else {
+        json!(if x > 0.0 { "inf" } else { "-inf" })
+    }
+}
+
+/// Max that propagates NaN (as +inf), so a bad value can never lower an error.
+fn pmax(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::INFINITY
+    } else {
+        a.max(b)
+    }
 }
 
 struct Report {
     w: Box<dyn Write>,
     gate: Gate,
+    /// (name, slot) already reported as missing / unusable.
+    missing_seen: std::collections::HashSet<(String, Option<usize>)>,
+    /// Isolated (slot, op) pairs that could not run.
+    iso_failed: std::collections::HashSet<(Option<usize>, String)>,
 }
 
 impl Report {
+    fn new(w: Box<dyn Write>) -> Self {
+        Report { w, gate: Gate::default(), missing_seen: Default::default(), iso_failed: Default::default() }
+    }
+
     fn emit(&mut self, v: Value) -> Result<()> {
         writeln!(self.w, "{v}")?;
         self.w.flush()?;
         Ok(())
     }
 
-    /// Load a reference input/output; reports `missing` / `shape` lines and returns None for them.
-    fn need(&mut self, rd: &RefDir, op: Option<&str>, ours: &str, slot: Option<usize>, w: usize) -> Result<Option<Rows>> {
-        match rd.load(ours, slot, w) {
-            Got::Rows(r) => Ok(Some(r)),
-            Got::NoEntry => {
-                self.emit(json!({"kind": "missing", "name": ours, "slot": slot, "op": op, "ref": null}))?;
-                Ok(None)
-            }
-            Got::Missing(stem) => {
-                self.emit(json!({"kind": "missing", "name": ours, "slot": slot, "op": op, "ref": stem}))?;
-                Ok(None)
-            }
-            Got::Bad(msg) => {
-                self.emit(json!({"kind": "shape", "name": ours, "slot": slot, "op": op, "error": msg}))?;
-                Ok(None)
-            }
+    /// Record that isolated op `op` (None = not an isolated op) on `slot` could not run.
+    fn fail_op(&mut self, slot: Option<usize>, op: Option<&str>) {
+        if let Some(op) = op {
+            self.iso_failed.insert((slot, op.to_string()));
+            self.gate.iso_missing = self.iso_failed.len();
         }
+    }
+
+    /// Emit a missing / shape line once per (name, slot) per run.
+    fn report_once(&mut self, ours: &str, slot: Option<usize>, v: Value) -> Result<()> {
+        if self.missing_seen.insert((ours.to_string(), slot)) {
+            self.emit(v)?;
+        }
+        Ok(())
+    }
+
+    /// Load a reference input/output for `op`; a missing or unusable reference (including one
+    /// with a token count other than the prompt's, except a cropped tap with fewer) is reported
+    /// once, counts `op` as not run, and gives None.
+    fn need(&mut self, rd: &RefDir, op: Option<&str>, ours: &str, slot: Option<usize>, w: usize) -> Result<Option<Rows>> {
+        let got = match rd.load(ours, slot, w) {
+            Got::Rows(r) if r.n == rd.m || (r.n > 0 && r.n < rd.m && may_crop(ours, slot, rd.crop_slot)) => return Ok(Some(r)),
+            Got::Rows(r) => Got::Bad(format!("reference has {} tokens, the prompt {}", r.n, rd.m)),
+            g => g,
+        };
+        self.fail_op(slot, op);
+        match got {
+            Got::NoEntry => self.report_once(ours, slot, json!({"kind": "missing", "name": ours, "slot": slot, "op": op, "ref": null}))?,
+            Got::Missing(stem) => self.report_once(ours, slot, json!({"kind": "missing", "name": ours, "slot": slot, "op": op, "ref": stem}))?,
+            Got::Bad(msg) => self.report_once(ours, slot, json!({"kind": "shape", "name": ours, "slot": slot, "op": op, "error": msg}))?,
+            Got::Rows(_) => unreachable!(),
+        }
+        Ok(None)
+    }
+
+    /// A stateful op that cannot run on the references it got.
+    fn skip(&mut self, slot: usize, op: &str, reason: &str) -> Result<()> {
+        self.fail_op(Some(slot), Some(op));
+        self.emit(json!({"kind": "skip", "slot": slot, "op": op, "reason": reason}))
     }
 
     /// Compare `ours` (rows of `r.w`) with the reference, end-aligned (a reference cropped to
@@ -405,10 +587,16 @@ impl Report {
     fn iso(&mut self, slot: Option<usize>, op: &str, ours: &[f32], r: &Rows, diag: bool) -> Result<()> {
         let n_ours = ours.len() / r.w;
         let n = n_ours.min(r.n);
-        let (rel, mx) = errs(&ours[(n_ours - n) * r.w..], r.last(n), r.w);
+        let (rel, mx) = if n == 0 { (f64::NAN, f64::NAN) } else { errs(&ours[(n_ours - n) * r.w..], r.last(n), r.w) };
         if !diag {
-            self.gate.iso_max = Some(self.gate.iso_max.map_or(rel, |g| g.max(rel)));
+            if n == 0 {
+                self.gate.iso_zero += 1;
+            } else {
+                self.gate.iso_compared += 1;
+                self.gate.iso_max = Some(self.gate.iso_max.map_or(rel, |g| pmax(g, rel)));
+            }
         }
+        let (rel, mx) = if n == 0 { (Value::Null, Value::Null) } else { (num(rel), num(mx)) };
         let mut v = json!({"kind": "iso", "slot": slot, "op": op, "rel_l2": rel, "max_rel": mx, "tokens": n});
         if diag {
             v["diag"] = json!(true);
@@ -446,15 +634,17 @@ struct LogitsFile {
 }
 
 impl LogitsFile {
-    fn open(p: &Path, total_tokens: usize, min_vocab: usize) -> Result<Self> {
+    /// `n_vocab = size / (4 * total_tokens)`, which must be one of `vocabs` (the model's padded
+    /// or unpadded vocab), so a file of another prompt set cannot be read with shifted rows.
+    fn open(p: &Path, total_tokens: usize, vocabs: &[usize]) -> Result<Self> {
         let f = std::fs::File::open(p).with_context(|| format!("open {}", p.display()))?;
         let len = f.metadata()?.len() as usize;
         if total_tokens == 0 || !len.is_multiple_of(4 * total_tokens) {
             bail!("{}: {len} bytes is not 4 * {total_tokens} tokens * n_vocab", p.display());
         }
         let nv = len / (4 * total_tokens);
-        if nv < min_vocab {
-            bail!("{}: n_vocab {nv} < {min_vocab}", p.display());
+        if !vocabs.contains(&nv) {
+            bail!("{}: {len} bytes over {total_tokens} tokens gives n_vocab {nv}, expected one of {vocabs:?}", p.display());
         }
         Ok(LogitsFile { f, nv })
     }
@@ -647,7 +837,7 @@ fn isolate(model: &Model, rd: &RefDir, rep: &mut Report, slots: &[usize], prompt
                         }
                     }
                 } else {
-                    rep.emit(json!({"kind": "skip", "slot": s, "op": "attention", "reason": "reference inputs do not cover every prompt token"}))?;
+                    rep.skip(s, "attention", "reference inputs do not cover every prompt token")?;
                 }
             }
         }
@@ -740,6 +930,7 @@ fn isolate(model: &Model, rd: &RefDir, rep: &mut Report, slots: &[usize], prompt
                 let n = common_n(&[xn, tk, wt]);
                 let sel: Vec<Vec<usize>> = tk.last(n).chunks_exact(k).map(|r| r.iter().map(|&v| v as usize).collect()).collect();
                 if sel.iter().flatten().any(|&x| x >= nx) {
+                    rep.fail_op(sl, Some("experts"));
                     rep.emit(json!({"kind": "shape", "name": tap::FFN_MOE_TOPK, "slot": s, "op": "experts", "error": "expert id out of range"}))?;
                 } else {
                     let wts: Vec<Vec<f32>> = wt.last(n).chunks_exact(k).map(|r| r.to_vec()).collect();
@@ -762,7 +953,7 @@ fn isolate(model: &Model, rd: &RefDir, rep: &mut Report, slots: &[usize], prompt
                     }
                     rep.iso(sl, "ffn_post_conv", &y, &out, false)?;
                 } else {
-                    rep.emit(json!({"kind": "skip", "slot": s, "op": "ffn_post_conv", "reason": "reference input does not cover every prompt token"}))?;
+                    rep.skip(s, "ffn_post_conv", "reference input does not cover every prompt token")?;
                 }
             }
         }
@@ -821,7 +1012,7 @@ fn chain(model: &Model, rd: &RefDir, rep: &mut Report, taps: &Taps, m: usize) ->
         if let Some(r) = rep.need(rd, None, e.ours, slot, w)? {
             let n = m.min(r.n);
             let (rel, mx) = errs(&mine[(m - n) * w..], r.last(n), w);
-            rep.emit(json!({"kind": "slot", "slot": slot, "name": e.ours, "rel_l2": rel, "max_rel": mx, "tokens": n}))?;
+            rep.emit(json!({"kind": "slot", "slot": slot, "name": e.ours, "rel_l2": num(rel), "max_rel": num(mx), "tokens": n}))?;
         }
         Ok(())
     };
@@ -862,15 +1053,18 @@ fn chain(model: &Model, rd: &RefDir, rep: &mut Report, taps: &Taps, m: usize) ->
                 }
             }
         }
-        let frac = |a: usize, b: usize| if b == 0 { 1.0 } else { a as f64 / b as f64 };
-        let afm = lg.as_ref().map(|_| frac(agree_elig, elig));
-        rep.gate.experts_any = true;
-        match afm {
-            Some(v) if v < 1.0 => rep.gate.experts_false = true,
-            Some(_) => {}
-            None => rep.gate.experts_null = true,
+        // agree_frac_margin is null when the router logits are missing or no token is eligible.
+        let afm = (lg.is_some() && elig > 0).then(|| agree_elig as f64 / elig as f64);
+        let af = (n > 0).then(|| agree as f64 / n as f64);
+        rep.gate.experts_slots += 1;
+        rep.gate.experts_elig += elig;
+        if lg.is_none() || n == 0 {
+            rep.gate.experts_null = true;
         }
-        rep.emit(json!({"kind": "experts", "slot": s, "agree_frac": frac(agree, n), "agree_frac_margin": afm, "n_margin": elig, "tokens": n, "diff_tokens": diff}))?;
+        if afm.is_some_and(|v| v < 1.0) {
+            rep.gate.experts_false = true;
+        }
+        rep.emit(json!({"kind": "experts", "slot": s, "agree_frac": af, "agree_frac_margin": afm, "n_margin": elig, "tokens": n, "diff_tokens": diff}))?;
     }
     for e in rd.table.0.iter().filter(|e| e.bare && (e.ours == tap::RESULT_MIX || e.ours == tap::RESULT_NORM || e.ours == tap::RESULT_OUTPUT)) {
         compare(rep, e, None)?;
@@ -993,7 +1187,7 @@ fn main() -> Result<()> {
 
     let rd = a.ref_dir.as_ref().map(|d| {
         let sub = d.join(a.line.to_string()).join("dump");
-        RefDir { dir: if sub.is_dir() { sub } else { d.clone() }, table: table.clone() }
+        RefDir { dir: if sub.is_dir() { sub } else { d.clone() }, table: table.clone(), m, crop_slot: *c.exec_order().last().expect("slots") }
     });
     if let Some(rd) = &rd {
         eprintln!("reference dumps: {}", rd.dir.display());
@@ -1002,10 +1196,10 @@ fn main() -> Result<()> {
         (Some(p), None) => Box::new(BufWriter::new(std::fs::File::create(p).with_context(|| format!("create {}", p.display()))?)),
         _ => Box::new(std::io::stdout()),
     };
-    let mut rep = Report { w, gate: Gate::default() };
+    let mut rep = Report::new(w);
 
     // Isolated ops (no forward pass needed).
-    let iso_requested = a.isolate.is_some();
+    rep.gate.iso_requested = a.isolate.is_some();
     if let Some(sl) = &a.isolate {
         let rd = rd.as_ref().ok_or_else(|| anyhow!("--isolate needs --ref-dir"))?;
         let slots = parse_slots(sl, c)?;
@@ -1016,8 +1210,8 @@ fn main() -> Result<()> {
 
     let do_chain = rd.is_some() && !a.skip_chain && a.self_dump.is_none();
     let need_fwd = do_chain || a.ref_logits.is_some() || a.gen > 0 || a.self_dump.is_some();
-    let mut gen_ok: Option<bool> = None;
-    let mut gen_info = json!(null);
+    // Reference top-1 minus top-2 at the last prompt position (greedy step 0), from --ref-logits.
+    let mut ref_last_margin: Option<f32> = None;
     if need_fwd {
         let mut cache = Cache::new(c);
         let mut taps = Taps::new();
@@ -1031,17 +1225,21 @@ fn main() -> Result<()> {
         }
 
         if let Some(lp) = &a.ref_logits {
-            let mut lf = LogitsFile::open(lp, total, nu)?;
-            let mut lf1 = a.ref_logits1.as_ref().map(|p| LogitsFile::open(p, total, nu)).transpose()?;
+            let vocabs = [c.n_vocab, nu];
+            let mut lf = LogitsFile::open(lp, total, &vocabs)?;
+            let mut lf1 = a.ref_logits1.as_ref().map(|p| LogitsFile::open(p, total, &vocabs)).transpose()?;
             eprintln!("reference logits: n_vocab {} in file, comparing the first {nu}", lf.nv);
             for t in 0..m {
                 let r = lf.row(offset + t, nu)?;
                 let ours = &logits[t * nu..(t + 1) * nu];
                 let (to, _) = top1(ours);
                 let (tr, rm) = top1(&r);
+                if t + 1 == m {
+                    ref_last_margin = Some(rm);
+                }
                 rep.gate.pos_n += 1;
                 rep.gate.pos_agree += (to == tr) as usize;
-                let mut v = json!({"kind": "pos", "pos": t, "top1_ours": to, "top1_ref": tr, "agree": to == tr, "kl": kl(&r, ours), "ref_margin": rm});
+                let mut v = json!({"kind": "pos", "pos": t, "top1_ours": to, "top1_ref": tr, "agree": to == tr, "kl": num(kl(&r, ours)), "ref_margin": rm});
                 if let Some(f1) = lf1.as_mut() {
                     let (t1, _) = top1(&f1.row(offset + t, nu)?);
                     rep.gate.self_n += 1;
@@ -1060,16 +1258,23 @@ fn main() -> Result<()> {
             let mut matched = 0usize;
             let mut diverged = false;
             for i in 0..a.gen {
-                let (ours, margin) = top1(&lg);
+                let (ours, our_margin) = top1(&lg);
                 gen_ids.push(ours as u32);
                 let rf = expect.as_ref().and_then(|e| e.get(i).copied());
                 let mut v = json!({"kind": "gen", "i": i, "ours": ours, "ref": rf});
                 if let Some(rf) = rf {
                     if rf as usize != ours {
+                        // Near-tie test: the reference's own margin where its logits cover the
+                        // step (step 0 = the last prompt position), else ours.
+                        let (margin, source) = match (i, ref_last_margin) {
+                            (0, Some(rm)) => (rm, "ref"),
+                            _ => (our_margin, "ours"),
+                        };
                         v["margin"] = json!(margin);
+                        v["margin_source"] = json!(source);
                         rep.emit(v)?;
-                        gen_ok = Some(margin < GREEDY_MARGIN);
-                        gen_info = json!({"matched": matched, "diverged_at": i, "margin": margin});
+                        rep.gate.greedy_ok = Some(margin < GREEDY_MARGIN);
+                        rep.gate.greedy = json!({"matched": matched, "diverged_at": i, "margin": margin, "margin_source": source});
                         diverged = true;
                         break;
                     }
@@ -1082,8 +1287,8 @@ fn main() -> Result<()> {
             }
             if let (Some(e), false) = (&expect, diverged) {
                 let full = matched == a.gen && e.len() >= a.gen;
-                gen_ok = Some(full);
-                gen_info = json!({"matched": matched, "diverged_at": null, "expected": e.len()});
+                rep.gate.greedy_ok = Some(full);
+                rep.gate.greedy = json!({"matched": matched, "diverged_at": null, "expected": e.len()});
             }
         }
 
@@ -1093,35 +1298,7 @@ fn main() -> Result<()> {
         }
     }
 
-    // Gate.
-    let gt = &rep.gate;
-    let iso_ok = if iso_requested { gt.iso_max.map(|v| v <= ISO_MAX_REL_L2) } else { None };
-    let experts_ok = if !gt.experts_any {
-        None
-    } else if gt.experts_false {
-        Some(false)
-    } else if gt.experts_null {
-        None
-    } else {
-        Some(true)
-    };
-    let top1_agree = (gt.pos_n > 0).then(|| gt.pos_agree as f64 / gt.pos_n as f64);
-    let ref_self = (gt.self_n > 0).then(|| gt.self_agree as f64 / gt.self_n as f64);
-    let top1_ok = match (top1_agree, ref_self) {
-        (Some(x), Some(y)) => Some(x >= y),
-        _ => None,
-    };
-    let gate = json!({
-        "kind": "gate",
-        "iso_max_rel_l2": gt.iso_max,
-        "iso_ok": iso_ok,
-        "experts_ok": experts_ok,
-        "top1_agree": top1_agree,
-        "ref_self_agree": ref_self,
-        "top1_ok": top1_ok,
-        "greedy_ok": gen_ok,
-        "greedy": gen_info,
-    });
+    let gate = gate_line(&rep.gate);
     eprintln!("{gate}");
     rep.emit(gate)?;
     Ok(())
@@ -1169,6 +1346,141 @@ mod tests {
     }
 
     #[test]
+    fn metrics_never_hide_nan_or_inf() {
+        let inf = f64::INFINITY;
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(rel_l2(&[bad, 0.], &[1., 0.]), inf, "ours {bad}");
+            assert_eq!(rel_l2(&[1., 0.], &[bad, 0.]), inf, "ref {bad}");
+            assert_eq!(max_rel(&[bad, 0.], &[1., 0.]), inf, "ours {bad}");
+            assert_eq!(max_rel(&[1., 0.], &[bad, 0.]), inf, "ref {bad}");
+            // A bad row after a good one, and before one, both dominate the max over rows.
+            assert_eq!(errs(&[1., 0., bad, 0.], &[1., 0., 1., 0.], 2), (inf, inf), "second row {bad}");
+            assert_eq!(errs(&[1., 0., 1., 0.], &[bad, 0., 1., 0.], 2), (inf, inf), "first row ref {bad}");
+            assert_eq!(kl(&[0., 1.], &[bad, 1.]), inf, "kl ours {bad}");
+            assert_eq!(kl(&[bad, 1.], &[0., 1.]), inf, "kl ref {bad}");
+        }
+        // A full NaN row.
+        assert_eq!(errs(&[f32::NAN; 4], &[1.; 4], 2), (inf, inf));
+    }
+
+    fn complete_iso() -> Gate {
+        Gate { iso_requested: true, iso_max: Some(0.0), iso_compared: 10, ..Gate::default() }
+    }
+
+    #[test]
+    fn gate_is_null_when_nothing_was_evaluated() {
+        let g = gate_line(&Gate::default());
+        for k in ["iso_ok", "experts_ok", "top1_agree", "ref_self_agree", "top1_ok", "greedy_ok", "iso_max_rel_l2"] {
+            assert!(g[k].is_null(), "{k}: {g}");
+        }
+        assert_eq!(g["kind"], "gate");
+    }
+
+    #[test]
+    fn gate_iso_cases() {
+        assert_eq!(gate_line(&complete_iso())["iso_ok"], true);
+        // Missing, skipped or zero-token ops, or nothing compared: not a pass.
+        assert!(gate_line(&Gate { iso_missing: 1, ..complete_iso() })["iso_ok"].is_null());
+        assert!(gate_line(&Gate { iso_zero: 1, ..complete_iso() })["iso_ok"].is_null());
+        assert!(gate_line(&Gate { iso_compared: 0, iso_max: None, ..complete_iso() })["iso_ok"].is_null());
+        // A failing op is a failure even when others are missing.
+        assert_eq!(gate_line(&Gate { iso_max: Some(2e-3), iso_missing: 3, ..complete_iso() })["iso_ok"], false);
+        let g = gate_line(&Gate { iso_max: Some(f64::INFINITY), ..complete_iso() });
+        assert_eq!((&g["iso_ok"], &g["iso_max_rel_l2"]), (&json!(false), &json!("inf")));
+        let g = gate_line(&Gate { iso_missing: 2, iso_zero: 1, ..complete_iso() });
+        assert_eq!((g["n_iso_compared"].as_u64(), g["n_iso_missing"].as_u64(), g["n_iso_zero_tokens"].as_u64()), (Some(10), Some(2), Some(1)));
+        // Not requested: null whatever else is set.
+        assert!(gate_line(&Gate { iso_requested: false, ..complete_iso() })["iso_ok"].is_null());
+    }
+
+    #[test]
+    fn gate_experts_cases() {
+        let ok = Gate { experts_slots: 48, experts_elig: 200, ..Gate::default() };
+        assert_eq!(gate_line(&ok)["experts_ok"], true);
+        assert_eq!(gate_line(&ok)["experts_n_margin"].as_u64(), Some(200));
+        assert_eq!(gate_line(&Gate { experts_false: true, ..ok.clone() })["experts_ok"], false);
+        assert!(gate_line(&Gate { experts_null: true, ..ok.clone() })["experts_ok"].is_null());
+        assert!(gate_line(&Gate { experts_elig: 0, ..ok.clone() })["experts_ok"].is_null());
+        assert!(gate_line(&Gate { experts_slots: 0, ..ok })["experts_ok"].is_null());
+    }
+
+    #[test]
+    fn gate_top1_and_greedy_cases() {
+        let g = Gate { pos_n: 10, pos_agree: 9, self_n: 10, self_agree: 9, ..Gate::default() };
+        assert_eq!(gate_line(&g)["top1_ok"], true);
+        assert_eq!(gate_line(&Gate { pos_agree: 8, ..g.clone() })["top1_ok"], false);
+        assert!(gate_line(&Gate { self_n: 0, self_agree: 0, ..g })["top1_ok"].is_null());
+        assert_eq!(gate_line(&Gate { greedy_ok: Some(false), ..Gate::default() })["greedy_ok"], false);
+    }
+
+    #[test]
+    fn logits_vocab_must_be_known() {
+        let d = tmpdir("logits");
+        let p = d.join("l.f32");
+        write_f32(&p, (0..16).map(|x| x as f32)).unwrap(); // 2 tokens x 8
+        let lf = LogitsFile::open(&p, 2, &[8, 6]).unwrap();
+        assert_eq!(lf.nv, 8);
+        assert!(LogitsFile::open(&p, 1, &[8, 6]).is_err(), "half the rows must not double n_vocab");
+        assert!(LogitsFile::open(&p, 4, &[8, 6]).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn decode_uses_meta_shape_and_dtype() {
+        let d = tmpdir("meta");
+        let rd = RefDir { dir: d.clone(), table: Table::default_table(), m: 2, crop_slot: 23 };
+        // attn_mix-5 as [E=2, 3, T=2]: rows of 6.
+        write_f32(&d.join("attn_mix-5.bin"), (0..12).map(|x| x as f32)).unwrap();
+        std::fs::write(d.join("attn_mix-5.meta"), "{\"dtype\":\"f32\",\"ne\":[2,3,2,1]}\n").unwrap();
+        assert!(matches!(rd.load(tap::ATTN_MIX, Some(5), 6), Got::Rows(r) if r.n == 2));
+        // 12 values divide into rows of 6, but the meta says rows of 4: refuse.
+        write_f32(&d.join("ffn_mix-5.bin"), (0..12).map(|x| x as f32)).unwrap();
+        std::fs::write(d.join("ffn_mix-5.meta"), "{\"dtype\":\"f32\",\"ne\":[4,3,1,1]}\n").unwrap();
+        assert!(matches!(rd.load(tap::FFN_MIX, Some(5), 6), Got::Bad(_)));
+        // dtype disagrees with the extension.
+        write_f32(&d.join("l_out-5.bin"), (0..4).map(|x| x as f32)).unwrap();
+        std::fs::write(d.join("l_out-5.meta"), "{\"dtype\":\"i32\",\"ne\":[2,2,1,1]}\n").unwrap();
+        assert!(matches!(rd.load(tap::L_OUT, Some(5), 2), Got::Bad(_)));
+        // An f32 tap stored as .i32 disagrees with the table kind.
+        std::fs::write(d.join("ffn_out-5.i32"), [0u8; 16]).unwrap();
+        assert!(matches!(rd.load(tap::FFN_OUT, Some(5), 2), Got::Bad(_)));
+        // Empty file.
+        std::fs::write(d.join("ffn_inp-5.bin"), []).unwrap();
+        assert!(matches!(rd.load(tap::FFN_INP, Some(5), 2), Got::Bad(_)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn need_allows_short_references_only_for_cropped_taps_and_reports_missing_once() {
+        let d = tmpdir("need");
+        let rd = RefDir { dir: d.clone(), table: Table::default_table(), m: 3, crop_slot: 23 };
+        let buf = Shared::default();
+        let mut rep = Report::new(Box::new(buf.clone()));
+        write_f32(&d.join("l_out-23.bin"), [1.0f32, 2.0].into_iter()).unwrap(); // last token only
+        write_f32(&d.join("l_out-5.bin"), [1.0f32, 2.0].into_iter()).unwrap(); // cropped where it must not be
+        write_f32(&d.join("l_out-6.bin"), (0..6).map(|x| x as f32)).unwrap();
+        write_f32(&d.join("l_out-7.bin"), (0..8).map(|x| x as f32)).unwrap(); // more tokens than the prompt
+        assert!(rep.need(&rd, Some("a"), tap::L_OUT, Some(23), 2).unwrap().is_some());
+        assert!(rep.need(&rd, Some("a"), tap::L_OUT, Some(5), 2).unwrap().is_none());
+        assert!(rep.need(&rd, Some("a"), tap::L_OUT, Some(6), 2).unwrap().is_some());
+        assert!(rep.need(&rd, Some("a"), tap::L_OUT, Some(7), 2).unwrap().is_none());
+        assert!(rep.need(&rd, Some("b"), tap::L_OUT, Some(9), 2).unwrap().is_none());
+        assert!(rep.need(&rd, Some("c"), tap::L_OUT, Some(9), 2).unwrap().is_none());
+        let out = String::from_utf8(buf.0.borrow().clone()).unwrap();
+        let lines: Vec<Value> = out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let n9 = lines.iter().filter(|v| v["kind"] == "missing" && v["slot"] == 9).count();
+        assert_eq!(n9, 1, "l_out-9 reported once: {out}");
+        let shapes: Vec<u64> = lines.iter().filter(|v| v["kind"] == "shape").map(|v| v["slot"].as_u64().unwrap()).collect();
+        assert_eq!(shapes, vec![5, 7], "{out}");
+        // Failed ops: (5, a), (7, a), (9, b), (9, c).
+        assert_eq!(rep.gate.iso_missing, 4);
+        // Chain lookups (no op) do not count against the isolated ops.
+        assert!(rep.need(&rd, None, tap::L_OUT, Some(10), 2).unwrap().is_none());
+        assert_eq!(rep.gate.iso_missing, 4);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn overrides_rename_and_disable() {
         let mut t = Table::default_table();
         t.apply_overrides("# comment\nlayer_inp = inpSA\n\nffn_mix=\n").unwrap();
@@ -1176,6 +1488,20 @@ mod tests {
         assert!(t.get("ffn_mix").unwrap().theirs.is_none());
         assert!(t.apply_overrides("no_such_tap=x").is_err());
         assert!(t.apply_overrides("missing_equals").is_err());
+    }
+
+    /// A `Write` whose bytes the test can read back.
+    #[derive(Clone, Default)]
+    struct Shared(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+    impl Write for Shared {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     fn tmpdir(tag: &str) -> PathBuf {
@@ -1202,7 +1528,7 @@ mod tests {
         write_f32(&d.join("ffn_out-1.bin"), [1.0f32, 2.0].into_iter()).unwrap();
         std::fs::write(d.join("ffn_out-1.meta"), "{\"dtype\":\"f32\",\"ne\":[4,1,1,1]}\n").unwrap();
 
-        let rd = RefDir { dir: d.clone(), table: Table::default_table() };
+        let rd = RefDir { dir: d.clone(), table: Table::default_table(), m: 3, crop_slot: 23 };
         match rd.load(tap::L_OUT, Some(3), 2) {
             Got::Rows(r) => {
                 assert_eq!((r.w, r.n), (2, 3));
@@ -1222,7 +1548,7 @@ mod tests {
         assert!(matches!(rd.load(tap::L_OUT, Some(4), 2), Got::Missing(s) if s == "l_out-4"));
         let mut t = Table::default_table();
         t.apply_overrides("l_out=").unwrap();
-        let rd2 = RefDir { dir: d.clone(), table: t };
+        let rd2 = RefDir { dir: d.clone(), table: t, m: 3, crop_slot: 23 };
         assert!(matches!(rd2.load(tap::L_OUT, Some(3), 2), Got::NoEntry));
         let _ = std::fs::remove_dir_all(&d);
     }
