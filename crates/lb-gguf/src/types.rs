@@ -33,6 +33,9 @@ pub enum GgmlType {
     /// 16 nibble bytes of E2M1 codes (low nibble = value j, high = value j + 16). Value =
     /// `MXFP4_LEVELS[code] * 2^(e - 128)` (the levels are E2M1 doubled, the scale halved).
     MXFP4,
+    /// NVIDIA FP4 (GGML type id 40): 64 values in 36 bytes, four UE4M3 scale bytes `d[4]` (one per
+    /// 16 values) then `qs[32]` of E2M1 nibbles. Value = `NVFP4_LEVELS[code] * ue4m3_half(d[s])`.
+    NVFP4,
     /// Any other type id: readable as raw bytes, not dequantizable here.
     Other(u32),
 }
@@ -60,6 +63,7 @@ impl GgmlType {
             29 => GgmlType::IQ1M,
             30 => GgmlType::BF16,
             39 => GgmlType::MXFP4,
+            40 => GgmlType::NVFP4,
             other => GgmlType::Other(other),
         }
     }
@@ -86,6 +90,7 @@ impl GgmlType {
             GgmlType::IQ1S => "IQ1_S".into(),
             GgmlType::IQ1M => "IQ1_M".into(),
             GgmlType::MXFP4 => "MXFP4".into(),
+            GgmlType::NVFP4 => "NVFP4".into(),
             GgmlType::Other(id) => format!("type#{id}"),
         }
     }
@@ -122,6 +127,7 @@ impl GgmlType {
             // qs[32] | qh[16] | scales[8] (the f16 scale is spread over the top nibbles of `scales`)
             GgmlType::IQ1M => (256, 56),
             GgmlType::MXFP4 => (32, 17),
+            GgmlType::NVFP4 => (64, 36),
             GgmlType::Other(_) => return None,
         })
     }
@@ -218,6 +224,11 @@ impl GgmlType {
             GgmlType::MXFP4 => {
                 for (o, b) in dst.chunks_exact_mut(32).zip(src.chunks_exact(17)) {
                     dequant_mxfp4_block(b, o);
+                }
+            }
+            GgmlType::NVFP4 => {
+                for (o, b) in dst.chunks_exact_mut(64).zip(src.chunks_exact(36)) {
+                    dequant_nvfp4_block(b, o);
                 }
             }
             GgmlType::Other(id) => panic!("cannot dequantize ggml type {id}"),
@@ -656,6 +667,34 @@ mod kquant_tests {
         assert_eq!(GgmlType::from_id(39), GgmlType::MXFP4);
         assert_eq!(GgmlType::MXFP4.row_bytes(4096), Some(4096 / 32 * 17));
     }
+
+    #[test]
+    fn ue4m3_half_values() {
+        assert_eq!(ue4m3_half(0x00), 0.0);
+        assert_eq!(ue4m3_half(0x7F), 0.0); // NaN code decodes to 0 in ggml
+        assert_eq!(ue4m3_half(0x38), 0.5); // e=7, m=0 -> 1.0, times 0.5
+        assert_eq!(ue4m3_half(0xB8), 0.5); // sign bit ignored
+        assert_eq!(ue4m3_half(0x01), 2f32.powi(-9) * 0.5); // subnormal m * 2^-9
+        assert_eq!(ue4m3_half(0x3C), 1.5 * 0.5); // e=7, m=4
+    }
+
+    #[test]
+    fn nvfp4_block_layout() {
+        // block: d[4] then qs[32]; sub-block s, byte j: low nibble -> elem 16s+j, high -> 16s+j+8
+        let mut b = [0u8; 36];
+        b[0..4].copy_from_slice(&[0x38, 0x40, 0x38, 0x38]); // scales 0.5, 1.0, 0.5, 0.5
+        b[4 + 0] = 0x91; // s=0 j=0: low=1 (level 1), high=9 (level -1)
+        b[4 + 8 + 7] = 0x7F; // s=1 j=7: low=0xF (-12), high=7 (12)
+        let mut out = [0f32; 64];
+        dequant_nvfp4_block(&b, &mut out);
+        assert_eq!(out[0], 1.0 * 0.5);
+        assert_eq!(out[8], -1.0 * 0.5);
+        assert_eq!(out[16 + 7], -12.0 * 1.0);
+        assert_eq!(out[16 + 15], 12.0 * 1.0);
+        assert_eq!(out.iter().filter(|v| **v != 0.0).count(), 4);
+        assert_eq!(GgmlType::from_id(40), GgmlType::NVFP4);
+        assert_eq!(GgmlType::NVFP4.block(), Some((64, 36)));
+    }
 }
 
 /// The 16 levels of the IQ4 formats (IQ4_NL, IQ4_XS), part of the GGUF format definition: a
@@ -718,6 +757,40 @@ pub fn dequant_mxfp4_block(b: &[u8], out: &mut [f32]) {
     for j in 0..16 {
         out[j] = MXFP4_LEVELS[(b[1 + j] & 15) as usize] as f32 * d;
         out[j + 16] = MXFP4_LEVELS[(b[1 + j] >> 4) as usize] as f32 * d;
+    }
+}
+
+// ---- NVFP4 (NVIDIA: E2M1 elements, one UE4M3 scale per 16) ----
+//
+// Same doubled-level trick as MXFP4 (`NVFP4_LEVELS` is `MXFP4_LEVELS`), so the scale carries the
+// factor 1/2: `ue4m3_half` is ggml's `ue4m3_to_fp32`, which includes it.
+
+/// E2M1 code -> 2 x value (identical to `MXFP4_LEVELS`).
+pub const NVFP4_LEVELS: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// UE4M3 scale byte -> f32 times 0.5, as ggml's `ue4m3_to_fp32`: the sign bit is ignored, 0 and the
+/// NaN code 0x7F decode to 0, subnormals are `m * 2^-9`. All results are exact in f32.
+#[inline]
+pub fn ue4m3_half(x: u8) -> f32 {
+    if x & 0x7F == 0 || x & 0x7F == 0x7F {
+        return 0.0;
+    }
+    let e = ((x >> 3) & 15) as i32;
+    let m = (x & 7) as f32;
+    let v = if e > 0 { (1.0 + m / 8.0) * 2f32.powi(e - 7) } else { m * 2f32.powi(-9) };
+    v * 0.5
+}
+
+/// NVFP4 block (36 bytes, 64 values): `d[4]` UE4M3 scales (one per 16 values) then `qs[32]`.
+/// Sub-block s, byte j (0..8) is `qs[8s + j]`: low nibble is value `16s + j`, high nibble `16s + j + 8`.
+pub fn dequant_nvfp4_block(b: &[u8], out: &mut [f32]) {
+    for s in 0..4 {
+        let d = ue4m3_half(b[s]);
+        for j in 0..8 {
+            let q = b[4 + 8 * s + j];
+            out[16 * s + j] = NVFP4_LEVELS[(q & 15) as usize] as f32 * d;
+            out[16 * s + j + 8] = NVFP4_LEVELS[(q >> 4) as usize] as f32 * d;
+        }
     }
 }
 
