@@ -8,4 +8,6 @@ description = "inkling2_loop (Inkling-2-Mini: 24-layer MoE transformer whose lay
 
 [dependencies]
 lb-gguf.workspace = true
+rayon.workspace = true
+half = "2"
 anyhow.workspace = true

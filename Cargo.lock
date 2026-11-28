@@ -3966,7 +3966,9 @@ name = "lb-inkling2"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "half",
  "lb-gguf",
+ "rayon",
 ]
 
 [[package]]

@@ -117,7 +117,7 @@ fn control_hand_computed() {
     let forget = [0.02f32, 0.1];
     let out = control(&cur, &msg, &down, &gain, &forget, 1, 1e-6);
     let e0 = 1.0 - 0.12f32.tanh() * 1.0 + 0.6f32.tanh() * 2.0;
-    let e1 = -1.0 - 0.6f32.tanh() * -1.0 + (-0.3f32).tanh() * 2.0;
+    let e1 = -1.0 + 0.6f32.tanh() + (-0.3f32).tanh() * 2.0; // cur1 = -1: -tanh(f)*cur1 = +tanh(0.6)
     assert!((out[0] - e0).abs() < 1e-5, "{} vs {e0}", out[0]);
     assert!((out[1] - e1).abs() < 1e-5, "{} vs {e1}", out[1]);
 }
