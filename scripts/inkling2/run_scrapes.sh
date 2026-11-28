@@ -19,7 +19,8 @@
 # split_scrapes.py uses to pair files with requests and to stratify the split.
 # Requests use cache_prompt=false (and the server starts with --no-cache-prompt --cache-ram 0) so every prompt is
 # prefilled in full from position 0, and a per-request seed (20261128 + index) with temperature 1.0.
-# Reasoning effort "low" is set on the server (--reasoning-effort low, passed to the chat template).
+# Launch flags kept deliberately: --no-cache-prompt and --cache-ram 0 (a cached prefix would skip prefill and so skip scraping those
+# tokens). No --reasoning-effort: the scrape measures the model's default behaviour.
 #
 # The server is started under `nice -n 10`; it is the only process this script ever signals (by the PID it started,
 # re-checked against /proc/<pid>/cmdline), on every exit path.
@@ -51,11 +52,10 @@ if [ "$DEV" = "cpu" ]; then
 else
     case "$DEV" in GPU-*|MIG-*) ;; *) die "device must be a GPU-/MIG- uuid or 'cpu': $DEV";; esac
     CVD="$DEV"; NGL=99
-    if command -v nvidia-smi >/dev/null; then
-        nvidia-smi -L | grep -q -- "$DEV" || die "no such GPU: $DEV"
-        if [ "${FORCE_BUSY_GPU:-0}" != 1 ] && nvidia-smi --query-compute-apps=gpu_uuid --format=csv,noheader 2>/dev/null | grep -q -- "$DEV"; then
-            die "GPU $DEV already has a compute process (FORCE_BUSY_GPU=1 to override)"
-        fi
+    command -v nvidia-smi >/dev/null || die "nvidia-smi not found: cannot check that $DEV exists and is idle"
+    nvidia-smi -L | grep -q -- "$DEV" || die "no such GPU: $DEV"
+    if [ "${FORCE_BUSY_GPU:-0}" != 1 ] && nvidia-smi --query-compute-apps=gpu_uuid --format=csv,noheader 2>/dev/null | grep -q -- "$DEV"; then
+        die "GPU $DEV already has a compute process (FORCE_BUSY_GPU=1 to override)"
     fi
 fi
 
@@ -91,9 +91,25 @@ stop_server() {
     wait "$pid" 2>/dev/null
     return 0
 }
-trap 'rc=$?; stop_server; exit $rc' EXIT
+CLIENT_PID=""
+stop_client() {
+    local pid="$CLIENT_PID"
+    [ -n "$pid" ] || return 0
+    CLIENT_PID=""
+    if kill -0 "$pid" 2>/dev/null && tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q -- "$OUT/client.py"; then
+        kill -TERM "$pid" 2>/dev/null
+        for _ in $(seq 1 10); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+        if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null; fi
+    fi
+    wait "$pid" 2>/dev/null
+    return 0
+}
+# The client runs in the background and is waited for: `wait` is interrupted by a trapped signal, a foreground
+# command is not. TERM, INT and HUP (a dropped ssh/tmux session) all end in the EXIT trap: client, then server.
+trap 'rc=$?; stop_client; stop_server; exit $rc' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 echo "run_scrapes: build=$BUILD"
 echo "run_scrapes: model=$MODEL device=$DEV port=$PORT out=$OUT"
@@ -103,7 +119,7 @@ nice -n 10 env \
     NAUTIBURN_SCRAPE_DIR="$RAW" NAUTIBURN_MODEL_ID="$MODEL_ID" NAUTIBURN_CLASS_ID="$CLASS_ID" NAUTIBURN_DTYPE=gguf \
     "$BUILD/bin/llama-server" -m "$MODEL" \
         -ngl "$NGL" --cpu-moe -fa on --no-op-offload -c 16384 --jinja -np 1 -t 8 \
-        --reasoning-effort low --no-cache-prompt --cache-ram 0 -to 7200 \
+        --no-cache-prompt --cache-ram 0 -to 1800 \
         --host 127.0.0.1 --port "$PORT" \
     >>"$OUT/server.log" 2>&1 &
 SERVER_PID=$!
@@ -237,7 +253,7 @@ for idx, p in enumerate(prompts):
     t0 = time.time()
     try:
         req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=7200) as r:
+        with urllib.request.urlopen(req, timeout=1800) as r:
             resp = json.loads(r.read().decode())
         ch = resp["choices"][0]
         ent.update(status="ok", http=200, finish_reason=ch.get("finish_reason"),
@@ -252,6 +268,7 @@ for idx, p in enumerate(prompts):
     if ent["status"] == "ok" and not any(phase_of(n) == "decode" for n in ent["files"]):
         ent["warning"] = "no decode file seen for this request"
     man["requests"].append(ent)
+    move_leading_decode(man["requests"])
     write_manifest(man)
     fails_in_row = 0 if ent["status"] == "ok" else fails_in_row + 1
     print("[%3d/%d] %s %-5s %s tok in %.0fs, %d files%s" % (
@@ -275,11 +292,14 @@ PY
 CLIENT_ARGS=(--port "$PORT" --prompts "$PROMPTS" --raw "$RAW" --manifest "$OUT/manifest.json"
     --max-tokens "$MAX_TOKENS" --pid "$SERVER_PID"
     --meta "model_id=$MODEL_ID" --meta "class_id=$CLASS_ID" --meta "model=$MODEL" --meta "build=$BUILD"
-    --meta "device=$DEV" --meta "host=$(hostname)" --meta "flags=-ngl $NGL --cpu-moe -fa on --no-op-offload -c 16384 --jinja -np 1 -t 8 --reasoning-effort low")
+    --meta "device=$DEV" --meta "host=$(hostname)" --meta "flags=-ngl $NGL --cpu-moe -fa on --no-op-offload -c 16384 --jinja -np 1 -t 8 --no-cache-prompt --cache-ram 0")
 [ -n "${SCRAPE_LIMIT:-}" ] && CLIENT_ARGS+=(--limit "$SCRAPE_LIMIT")
 [ "${RESUME:-0}" = 1 ] && CLIENT_ARGS+=(--resume)
 
-python3 "$OUT/client.py" "${CLIENT_ARGS[@]}"
+python3 "$OUT/client.py" "${CLIENT_ARGS[@]}" &
+CLIENT_PID=$!
+wait "$CLIENT_PID"
 rc=$?
+CLIENT_PID=""
 echo "run_scrapes: client finished with status $rc; files in $RAW: $(ls "$RAW" | grep -c '^run-')"
 exit "$rc"

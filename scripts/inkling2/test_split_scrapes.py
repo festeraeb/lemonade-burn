@@ -13,6 +13,8 @@ So every slot spreads its picks uniformly over 64 experts, passes share exactly 
 Known answers: n50/80/90/95 = 32/52/58/61, effective experts 64; pass overlaps 5, distinct over 3 passes 14,
 pass-2/3 weight share on pass-1 experts 0.625; temporal reuse W=1,4 -> 0 and W=16,32,64 -> 1; static placement
 coverage(N) = (min(N,480)*0.375 + max(N-480,0)*0.125) / 384, identical on heldout.
+Also: hand-checked slot mapping, an asymmetric loop pattern (5/4/3), temporal reuse at d == W and pos < W, and a train->heldout
+leakage check (heldout requests use shifted experts, so heldout coverage must be below the heldout oracle).
 """
 import json
 import math
@@ -26,51 +28,61 @@ import split_scrapes as S  # noqa: E402
 P, D, CHUNK = 96, 32, 48
 
 
-def routing(slot, t):
+def routing(slot, t, variant="sym", shift=0):
+    """variant "sym": pass 2 and 3 each share exactly 5 of 8 with pass 1 (and with each other).
+    variant "asym": pass 2 shares 5 with pass 1, pass 3 shares 3 with pass 1 and 4 with pass 2.
+    shift: every expert id is moved by this much (mod 128), to make a request group with a different hot set."""
     p = S.phys_of(slot)
     b = (8 * (p % 8) + 8 * (t % 8)) % 64
     base = list(range(b, b + 5))
-    if slot < 24:
-        return list(range(b, b + 8)), [0.125] * 8
     blk = 64 + 8 * (t % 8)
-    if slot < 36:
-        return base + [blk, blk + 1, blk + 2], [0.15] * 5 + [0.25 / 3] * 3
-    return base + [blk + 3, blk + 4, blk + 5], [0.10] * 5 + [0.5 / 3] * 3
+    if slot < 24:
+        ids, w = list(range(b, b + 8)), [0.125] * 8
+    elif slot < 36:
+        ids, w = base + [blk, blk + 1, blk + 2], [0.15] * 5 + [0.25 / 3] * 3
+    elif variant == "sym":
+        ids, w = base + [blk + 3, blk + 4, blk + 5], [0.10] * 5 + [0.5 / 3] * 3
+    else:   # asym pass 3: 3 shared with pass 1, 1 shared with pass 2 (blk), 4 new
+        ids = [b, b + 1, b + 2, blk, blk + 3, blk + 4, blk + 5, blk + 6]
+        w = [0.1] * 3 + [0.2] + [0.125] * 4
+    return [(e + shift) % 128 for e in ids], w
 
 
-def rows_for(t0, n):
+def rows_for(t0, n, variant="sym", shift=0):
     rows = []
     for i in range(n):
         for slot in range(48):
-            ids, w = routing(slot, t0 + i)
+            ids, w = routing(slot, t0 + i, variant, shift)
             rows.append({"layer": slot, "token_pos": i, "expert_ids": ids, "weights": w})
     return rows
 
 
-def write_file(d, epoch, seq, phase, pos0, n, suffix="", with_pos=True):
+def write_file(d, epoch, seq, phase, pos0, n, suffix="", with_pos=True, variant="sym", shift=0):
     rid = "nb-server-%d-%d" % (epoch, seq) + ("-p%d" % pos0 if with_pos else "")
     doc = {"schema_version": 2, "model_id": "synthetic", "request_id": rid, "class_id": "test", "source": "scrape",
-           "phase": phase, "n_tokens": n, "dtype": "gguf", "token_ids": list(range(n)), "activations": rows_for(pos0, n)}
+           "phase": phase, "n_tokens": n, "dtype": "gguf", "token_ids": list(range(n)),
+           "activations": rows_for(pos0, n, variant, shift)}
     name = "run-%d-%d%s.json" % (epoch, seq, suffix)
     with open(os.path.join(d, name), "w") as f:
         json.dump(doc, f)
     return name
 
 
-def make_world(root, n_requests=10):
+def make_world(root, n_requests=10, variant="sym", shifts=None, one_class=False):
     raw = os.path.join(root, "raw")
     os.makedirs(raw)
     seq = 0
     reqs = []
     for i in range(n_requests):
+        sh = shifts[i] if shifts else 0
         files = []
         for pos0 in range(0, P, CHUNK):
             seq += 1
-            files.append(write_file(raw, 1794000000 + i, seq, "prefill", pos0, CHUNK))
+            files.append(write_file(raw, 1794000000 + i, seq, "prefill", pos0, CHUNK, variant=variant, shift=sh))
         seq += 1
-        files.append(write_file(raw, 1794000000 + i, seq, "decode", P, D))
-        reqs.append({"index": i, "id": "r-%02d" % i, "class": "chat" if i < n_requests // 2 else "code",
-                     "status": "ok", "files": files})
+        files.append(write_file(raw, 1794000000 + i, seq, "decode", P, D, variant=variant, shift=sh))
+        cls = "chat" if one_class or i < n_requests // 2 else "code"
+        reqs.append({"index": i, "id": "r-%02d" % i, "class": cls, "status": "ok", "files": files})
     with open(os.path.join(root, "manifest.json"), "w") as f:
         json.dump({"requests": reqs}, f)
     return raw, reqs
@@ -201,6 +213,73 @@ def test_incomplete_manifest_entries_excluded():
         k = keys(out)
         assert "r-00" not in k["train"] + k["heldout"] and len(k["train"] + k["heldout"]) == 5
         assert k["excluded"] and k["excluded"][0]["key"] == "r-00"
+
+
+def test_slot_mapping_is_fixed_by_hand():
+    # direct, not via the generator: llama.cpp slot -> physical layer / loop pass
+    for slot, p, ps in ((0, 0, 0), (5, 5, 0), (23, 23, 0), (24, 6, 1), (35, 17, 1), (36, 6, 2), (47, 17, 2)):
+        assert S.phys_of(slot) == p and S.pass_of(slot) == ps, (slot, S.phys_of(slot), S.pass_of(slot))
+
+
+def test_asymmetric_loop_overlaps():
+    with tempfile.TemporaryDirectory() as root:
+        raw, _ = make_world(root, variant="asym")
+        out = os.path.join(root, "o")
+        run_split(raw, out, manifest=os.path.join(root, "manifest.json"))
+        with open(os.path.join(out, "summary.json")) as f:
+            summ = json.load(f)
+        for ph in S.PHASES:
+            for lr in summ[ph]["loop_reuse"]:
+                assert near(lr["overlap_pass1_pass2"], 5.0), lr
+                assert near(lr["overlap_pass2_pass3"], 4.0), lr
+                assert near(lr["overlap_pass1_pass3"], 3.0), lr
+                assert near(lr["distinct_experts_over_3_passes"], 15.0), lr
+                assert near(lr["pass23_weight_share_on_pass1_experts"], 0.525, 1e-6), lr
+
+
+def test_temporal_boundaries():
+    # one slot, positions 0..6; set A at pos 0 and 4 (distance exactly 4), B at pos 1 and 6 (distance 5)
+    A, B = tuple(range(0, 8)), tuple(range(8, 16))
+    seq = [A, B, tuple(range(16, 24)), tuple(range(24, 32)), A, tuple(range(32, 40)), B]
+    by_slot = {0: {i: ("decode", ids, None) for i, ids in enumerate(seq)}}
+    acc = S.TrainAcc()
+    acc.add_request(by_slot)
+    hit, tot = acc.win_hit["decode"][0], acc.win_tot["decode"][0]
+    w = {W: (hit[i], tot[i]) for i, W in enumerate(S.WINDOWS)}
+    assert w[1] == (0, 6 * 8), w          # pos 1..6 count; nothing is used at distance 1
+    assert w[4] == (8, 3 * 8), w          # pos 4,5,6 count (pos < 4 do not); A at d == 4 hits, B at d == 5 misses
+    assert w[16] == (0, 0), w             # no token has 16 predecessors
+    summ_t = S.summarise(acc, S.Counts(), {})
+    assert summ_t["decode"]["temporal_reuse"]["W16"]["overall"] is None
+    assert near(summ_t["decode"]["temporal_reuse"]["W4"]["overall"], 8 / 24)
+
+
+def test_heldout_transfer_is_not_leaked():
+    # train = shift-0 requests, heldout = the same pattern with every expert moved by 64: the train ranking must
+    # transfer badly, and the heldout oracle (ranking on heldout itself) must be better.
+    with tempfile.TemporaryDirectory() as root:
+        shifts = [0] * 8 + [64] * 2
+        raw, reqs = make_world(root, shifts=shifts, one_class=True)
+        lst = [{"key": r["id"], "class": r["class"]} for r in reqs]
+        seed = next(s for s in range(100000) if S.split_requests(lst, s, 0.2)[1] == ["r-08", "r-09"])
+        out = os.path.join(root, "o")
+        run_split(raw, out, seed=seed, manifest=os.path.join(root, "manifest.json"))
+        assert keys(out)["heldout"] == ["r-08", "r-09"]
+        with open(os.path.join(out, "summary.json")) as f:
+            summ = json.load(f)
+        for ph in S.PHASES:
+            for row in summ[ph]["static_placement"]:
+                n = row["n_experts"]
+                full = (min(n, 480) * 0.375 + max(n - 480, 0) * 0.125) / 384
+                assert near(row["train_coverage"], full), row
+                assert near(row["heldout_oracle_coverage"], full), row
+                assert row["heldout_coverage"] < row["heldout_oracle_coverage"] - 0.05, (ph, row)
+                # hand computed: the train top-480 are the shift-0 hot experts, which the shifted requests use at
+                # 0.125 each; the entries after them (layers 0-5 first) are not used by the shifted requests at all
+                by_hand = {128: 128, 256: 256, 450: 450, 512: 480, 768: 480}
+                if n in by_hand:
+                    assert near(row["heldout_coverage"], by_hand[n] * 0.125 / 384), (ph, row)
+                assert row["heldout_coverage"] >= 480 * 0.125 / 384 - 1e-9 or n < 480
 
 
 if __name__ == "__main__":

@@ -316,10 +316,10 @@ CAUSES = ["a certificate that expired over the weekend", "a clock skew of nearly
           "a disk that filled with rotated logs", "a dependency upgrade that changed a default timeout", "a cron job that overlapped with itself",
           "a firewall rule applied to the wrong subnet", "an unbounded in-memory map", "a partner API that began paginating",
           "a locale setting that changed the decimal separator"]
-FIXES = ["rolled back the change", "rotated the certificate and added an expiry alert", "pinned the dependency and added a regression test",
-         "raised the limit and capped the map", "serialised the job with a lock file", "moved the rule to the correct subnet",
-         "added a migration and a startup check", "switched to explicit pagination handling", "forced a locale in the service unit",
-         "freed the disk and added a retention policy"]
+FIXES = ["roll back the change", "rotate the certificate and add an expiry alert", "pin the dependency and add a regression test",
+         "raise the limit and cap the map", "serialise the job with a lock file", "move the rule to the correct subnet",
+         "add a migration and a startup check", "switch to explicit pagination handling", "force a locale in the service unit",
+         "free the disk and add a retention policy"]
 ADJ = ["quiet", "stubborn", "cheerful", "tentative", "meticulous", "sceptical", "restless", "generous", "careful", "weathered",
        "unhurried", "wry", "earnest", "brisk", "patient", "thoughtful"]
 FOODS = ["barley", "smoked trout", "pickled beetroot", "fennel", "lentils", "brown butter", "sour cherries", "rye crumbs", "leeks",
@@ -353,7 +353,7 @@ def g_incident(r, i):
             "For about %d minutes %d users saw errors; the on-call notes record a %s mood on the bridge call. "
             "The immediate step was to %s, after which the error rate fell from %d percent to under %d percent. "
             "The follow-up actions are an alert on the %s, a written runbook entry, and a review in %d weeks. "
-            "Open question: whether the %s should also be covered by the same check." % (
+            "Open question: whether %s should also be covered by the same check." % (
                 r.randrange(10, 99), i, r.randrange(1, 28), r.choice(MONTHS), r.randrange(0, 24), r.randrange(0, 60),
                 sysn, place, VERBS_FAIL[k], who, r.choice(CAUSES), r.randrange(8, 190), r.randrange(40, 9000),
                 r.choice(ADJ), r.choice(FIXES), r.randrange(12, 80), r.randrange(1, 4),
@@ -366,7 +366,7 @@ def g_minutes(r, i):
     return ("Meeting %d. Present: %s, %s and %s. %s opened with the budget line for %s, now %d thousand against a plan of %d thousand. "
             "%s was %s about the schedule and asked for the %s decision to be moved by %d days; %s agreed provided the %s review "
             "stays on its date. The group spent a while on %s and concluded that nothing should change before the next quarter. "
-            "Action: %s to draft a one-page summary by %s; %s to check the figures with the %s team." % (
+            "Action: %s to draft a one-page summary by %s; %s to check the figures with the team at %s." % (
                 i, a, b, c, a, r.choice(PLACES), r.randrange(40, 900), r.randrange(40, 900), b, r.choice(ADJ),
                 r.choice(CLAUSES), r.randrange(2, 21), c, r.choice(CLAUSES), r.choice(SYSTEMS), c,
                 "%d %s" % (r.randrange(1, 28), r.choice(MONTHS)), a, r.choice(PLACES)))
@@ -410,7 +410,7 @@ def g_abstract(r, i):
 def g_contract(r, i):
     return ("Section %d.%d (%s). The Supplier shall comply with the %s requirements set out in Schedule %d. Where the Customer "
             "gives notice of a defect within %d days, the Supplier shall respond within %d working days and, if the defect is "
-            "confirmed, correct it at its own cost. The parties acknowledge that the %s at %s is the reference site for any dispute "
+            "confirmed, correct it at its own cost. The parties acknowledge that %s at %s is the reference site for any dispute "
             "about measurement. Payment is due %d days after the invoice date, indexed to the reference rate published in %s. "
             "Nothing in this section limits liability for the matters listed in section %d." % (
                 r.randrange(2, 19), i, r.choice(CLAUSES), r.choice(CLAUSES), r.randrange(1, 9), r.randrange(5, 60),
@@ -429,7 +429,7 @@ def g_diary(r, i):
 
 def g_changelog(r, i):
     p = r.choice(PRODUCTS)
-    return ("%s %d.%d.%d (%d %s). Fixed: %s no longer %s when %s. Changed: the default for '%s.%s' is now %d (was %d); existing "
+    return ("%s %d.%d.%d (%d %s). Fixed: a bug where %s %s, triggered by %s. Changed: the default for '%s.%s' is now %d (was %d); existing "
             "configurations keep their value. Added: a %s report and an environment variable to turn it off. Security: updated "
             "%s after a review by %s. Known issue: on %s the first start can take up to %d seconds longer than usual." % (
                 p, r.randrange(1, 9), r.randrange(0, 30), r.randrange(0, 12), r.randrange(1, 28), r.choice(MONTHS), r.choice(SYSTEMS),
@@ -461,43 +461,43 @@ def g_ticket(r, i):
 
 
 GENRES = [
-    ("incident log", g_incident, ["What was the most common cause listed across the incidents, and name two incidents that involved the {sys}?",
+    ("an incident log", g_incident, ["What was the most common cause listed across the incidents, and name two incidents that involved {sys}?",
                                   "List every incident where more than 5000 users saw errors, with its number and the system affected.",
                                   "Summarise the pattern in the follow-up actions, and say which monitoring gap recurs most.",
                                   "Which incident had the longest user-visible duration, and what fixed it?"]),
-    ("meeting minutes", g_minutes, ["Who was asked to draft summaries most often, and by when in the earliest meeting?",
+    ("a set of meeting minutes", g_minutes, ["Who was asked to draft summaries most often, and by when in the earliest meeting?",
                                     "Which clause or decision was most often asked to be moved, and how many days were requested in the first and last mention?",
                                     "Write a five-line digest of the action items across all meetings.",
                                     "Which meeting had the largest gap between the current budget figure and the plan, and what was it?"]),
-    ("requirements document", g_spec, ["Which requirement has the highest per-tenant request limit, and how does the service degrade in that case?",
+    ("a requirements document", g_spec, ["Which requirement has the highest per-tenant request limit, and how does the service degrade in that case?",
                                        "Summarise the verification approach used across the requirements.",
                                        "List the configuration keys that appear and say which have the smallest defaults.",
                                        "Identify two requirements whose rationale refers to the same operating site and describe the shared concern."]),
-    ("cookbook extract", g_recipe, ["Which recipe serves the most people, and what are its main ingredients?",
+    ("a cookbook extract", g_recipe, ["Which recipe serves the most people, and what are its main ingredients?",
                                     "Which ingredient shows up most often, and in which recipes?",
                                     "Create a menu of three courses using only recipes from this text, and explain the ordering.",
                                     "Which cook's notes mention keeping time in days, and what are the longest and shortest?"]),
-    ("research abstracts", g_abstract, ["Which study followed the most sites, and how long did it run?",
+    ("a collection of research abstracts", g_abstract, ["Which study followed the most sites, and how long did it run?",
                                         "Group the studies by whether the exploratory re-analysis contradicted the pre-registered one, and give two examples.",
                                         "Summarise the recurring caveats the authors raise.",
                                         "List the fields studied and which one has the earliest publication year."]),
-    ("contract extract", g_contract, ["Which sections refer to a notice period, and what are the shortest and longest?",
+    ("a contract extract", g_contract, ["Which sections refer to a notice period, and what are the shortest and longest?",
                                       "What are the payment terms in the first and last sections?",
                                       "Summarise what is said about the reference site for disputes.",
                                       "Which sections limit liability or point to another section, and which ones do they point to?"]),
-    ("travel diary", g_diary, ["Where did the traveller stay on the first and last days?",
+    ("a travel diary", g_diary, ["Where did the traveller stay on the first and last days?",
                                "Who offered lifts, and who was described as restless?",
                                "Summarise the traveller's mood across the diary in one paragraph.",
                                "Which meals are mentioned and how often do the same foods recur?"]),
-    ("release notes", g_changelog, ["Which product versions changed a default, and what were the old and new values in the first and last such note?",
+    ("a set of release notes", g_changelog, ["Which product versions changed a default, and what were the old and new values in the first and last such note?",
                                     "Summarise the security items and who reviewed them.",
                                     "List all known issues mentioning start times and the longest delay.",
                                     "Which products appear and how many releases does each have?"]),
-    ("interview transcripts", g_interview, ["Which projects are mentioned and what reasons did interviewees give for the change of course?",
+    ("a set of interview transcripts", g_interview, ["Which projects are mentioned and what reasons did interviewees give for the change of course?",
                                             "What advice do interviewees give newcomers? List by interview number.",
                                             "Who was interviewed most often and what did they emphasise?",
                                             "Summarise the shared lessons in five bullet points."]),
-    ("support ticket log", g_ticket, ["How many tickets had priority urgent, and which sites reported them?",
+    ("a support ticket log", g_ticket, ["How many tickets had priority urgent, and which sites reported them?",
                                       "Which suspected causes occur more than once?",
                                       "Summarise the workarounds recommended and group them by type.",
                                       "Which ticket describes customer impact of delayed invoices, and what was done?"]),
@@ -520,10 +520,10 @@ def make_long(idx, r_master):
         i += 1
     doc = "\n\n".join(entries)
     q = questions[variant % len(questions)].format(sys=r.choice(SYSTEMS))
-    intro = ["Below is a %s. Read it carefully and answer the question at the end using only the text." % gname,
-             "I am pasting a %s. Please answer the question after it, quoting entry numbers where you can." % gname,
-             "The following %s was supplied by a colleague; I need a precise answer based only on it." % gname,
-             "Here is a %s (all names are fictional). Answer concisely and say if the text does not contain the answer." % gname][variant % 4]
+    intro = ["Below is %s. Read it carefully and answer the question at the end using only the text." % gname,
+             "I am pasting %s. Please answer the question after it, quoting entry numbers where you can." % gname,
+             "The following text, %s, was supplied by a colleague; I need a precise answer based only on it." % gname,
+             "Here is %s (all names are fictional). Answer concisely and say if the text does not contain the answer." % gname][variant % 4]
     return "%s\n\n%s\n\nQuestion: %s" % (intro, doc, q), words
 
 

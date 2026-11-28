@@ -437,17 +437,27 @@ def main(argv=None):
             link_or_copy(os.path.join(rawdir, name), os.path.join(out, sub, name), args.copy)
 
     train, held = TrainAcc(), Counts()
+    no_decode = []
+
+    def load(key):
+        rows = read_request(rawdir, by_key[key]["files"])
+        if not any(ph == "decode" for r in rows.values() for (ph, _i, _w) in r.values()):
+            no_decode.append(key)
+            print("warning: request %s has no decode file; its prefill rows are used, it adds nothing to decode "
+                  "statistics (a late decode file may have been attributed to the next request)" % key, file=sys.stderr)
+        return rows
+
     for key in train_keys:
-        train.add_request(read_request(rawdir, by_key[key]["files"]))
+        train.add_request(load(key))
     for key in held_keys:
-        held.add(read_request(rawdir, by_key[key]["files"]))
+        held.add(load(key))
 
     classes = defaultdict(lambda: {"train": 0, "heldout": 0})
     for r in reqs:
         classes[r["class"]]["heldout" if r["key"] in held_set else "train"] += 1
     meta = {"seed": args.seed, "heldout_fraction": args.heldout, "manifest": have_manifest,
             "requests": len(reqs), "train_requests": len(train_keys), "heldout_requests": len(held_keys),
-            "per_class": dict(classes), "excluded": excluded, "expert_mb": EXPERT_MB,
+            "per_class": dict(classes), "excluded": excluded, "requests_without_decode": no_decode, "expert_mb": EXPERT_MB,
             "windows": list(WINDOWS), "note": "statistics computed on train only; heldout used for placement transfer"}
     with open(os.path.join(out, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summarise(train, held, meta), f, indent=1)
