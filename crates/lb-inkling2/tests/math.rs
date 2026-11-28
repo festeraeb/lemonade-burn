@@ -105,6 +105,67 @@ fn convolve_with_dyn() {
     assert!((out[3] - (x[3] + 2.0 * x[3]) / d).abs() < 1e-6);
 }
 
+/// E=2, rank=1. cur=[1,-1] and msg=[2,2] have rms rows [1,-1] and [1,1] (up to eps), so
+/// concat(rms(cur), rms(msg)) = [1,-1,1,1] and g = down . cat = 1-2+3+4 = 6 (msg-first order
+/// would give 2). gain/forget rows i at [i*rank..]: gain = [0.1,-0.05]*6, forget = [0.02,0.1]*6.
+#[test]
+fn control_hand_computed() {
+    let cur = [1.0f32, -1.0];
+    let msg = [2.0f32, 2.0];
+    let down = [1.0f32, 2.0, 3.0, 4.0];
+    let gain = [0.1f32, -0.05];
+    let forget = [0.02f32, 0.1];
+    let out = control(&cur, &msg, &down, &gain, &forget, 1, 1e-6);
+    let e0 = 1.0 - 0.12f32.tanh() * 1.0 + 0.6f32.tanh() * 2.0;
+    let e1 = -1.0 - 0.6f32.tanh() * -1.0 + (-0.3f32).tanh() * 2.0;
+    assert!((out[0] - e0).abs() < 1e-5, "{} vs {e0}", out[0]);
+    assert!((out[1] - e1).abs() < 1e-5, "{} vs {e1}", out[1]);
+}
+
+/// Two states whose rms rows are themselves, two query columns; scores divided by sqrt(e) = 2.
+#[test]
+fn mix_two_states_two_columns() {
+    let s0 = [1.0f32, 1.0, 1.0, 1.0];
+    let s1 = [1.0f32, -1.0, 1.0, -1.0];
+    // column 0 = [1,1,1,1]: dots 4, 0 -> scores 2, 0; column 1 = [0,0,0,2]: dots 2, -2 -> 1, -1.
+    let query = [1.0f32, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 2.0];
+    let out = mix(&[&s0, &s1], &query, 2, 4, 1e-6);
+    let softmax2 = |a: f32, b: f32| (a.exp() / (a.exp() + b.exp()), b.exp() / (a.exp() + b.exp()));
+    for (q, (a, b)) in [(2.0f32, 0.0f32), (1.0, -1.0)].into_iter().enumerate() {
+        let (w0, w1) = softmax2(a, b);
+        for i in 0..4 {
+            let want = w0 * s0[i] + w1 * s1[i];
+            assert!((out[q * 4 + i] - want).abs() < 1e-5, "q{q} i{i}: {} vs {want}", out[q * 4 + i]);
+        }
+    }
+}
+
+/// Three steps on 2 channels with distinct taps: window = [3 past (oldest first), current], tap
+/// k of channel c at w[k + 4c]; state holds the last 3 inputs, oldest first.
+#[test]
+fn convolve_window_order_and_shift() {
+    let ch = 2;
+    let w = [0.1f32, 0.2, 0.3, 0.4, 1.0, 2.0, 3.0, 4.0];
+    let wt = |k: usize, c: usize| w[k + 4 * c];
+    let (x1, x2, x3) = ([1.0f32, 2.0], [3.0f32, 5.0], [-1.0f32, 0.5]);
+    let mut state = vec![0.0f32; 3 * ch];
+    let d = 5f32.sqrt();
+    let o1 = convolve_step(&x1, &w, None, 2, &mut state);
+    assert_eq!(state, vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0]);
+    let o2 = convolve_step(&x2, &w, None, 2, &mut state);
+    assert_eq!(state, vec![0.0, 0.0, 1.0, 2.0, 3.0, 5.0]);
+    let o3 = convolve_step(&x3, &w, None, 2, &mut state);
+    assert_eq!(state, vec![1.0, 2.0, 3.0, 5.0, -1.0, 0.5]);
+    for c in 0..ch {
+        let e1 = (x1[c] + wt(3, c) * x1[c]) / d;
+        let e2 = (x2[c] + wt(2, c) * x1[c] + wt(3, c) * x2[c]) / d;
+        let e3 = (x3[c] + wt(1, c) * x1[c] + wt(2, c) * x2[c] + wt(3, c) * x3[c]) / d;
+        assert!((o1[c] - e1).abs() < 1e-6, "step1 c{c}");
+        assert!((o2[c] - e2).abs() < 1e-6, "step2 c{c}");
+        assert!((o3[c] - e3).abs() < 1e-6, "step3 c{c}");
+    }
+}
+
 #[test]
 fn softcap_values() {
     let mut l = [60.0f32, -60.0, 0.0];

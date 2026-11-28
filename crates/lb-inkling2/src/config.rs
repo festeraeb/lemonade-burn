@@ -49,11 +49,15 @@ impl Config {
         let u = |k: &str| g.meta_u64(&format!("inkling2_loop.{k}")).map(|v| v as usize).ok_or_else(|| anyhow!("missing inkling2_loop.{k}"));
         let f = |k: &str| g.meta_f64(&format!("inkling2_loop.{k}")).map(|v| v as f32).ok_or_else(|| anyhow!("missing inkling2_loop.{k}"));
         let n_layer = u("block_count")?;
-        // Per-layer arrays: the first element (all layers share one value in this model).
+        // Per-layer arrays: all layers must share one value (this decoder has one head layout).
         let first = |k: &str| -> Result<usize> {
             let key = format!("inkling2_loop.{k}");
             let a = g.meta_u64_array(&key).ok_or_else(|| anyhow!("missing or non-integer array {key}"))?;
-            a.first().map(|&v| v as usize).ok_or_else(|| anyhow!("empty array {key}"))
+            let v = *a.first().ok_or_else(|| anyhow!("empty array {key}"))?;
+            if a.iter().any(|&x| x != v) {
+                bail!("{key} is not uniform across layers: {a:?}");
+            }
+            Ok(v as usize)
         };
         let pat_key = "inkling2_loop.attention.sliding_window_pattern";
         let swa: Vec<bool> = match g.meta().get(pat_key) {

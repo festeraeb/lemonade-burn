@@ -10,9 +10,11 @@ fn tap(k: usize) -> usize {
     if CUR_TOKEN_IS_LAST_TAP { k } else { 3 - k }
 }
 
-/// x / sqrt(mean(x^2) + eps), in place.
+/// x / sqrt(mean(x^2) + eps), in place. Accumulates as ggml's `rms_norm` does: f32 squares,
+/// f64 sum, mean rounded to f32.
 pub fn rms_row(x: &mut [f32], eps: f32) {
-    let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let ss: f64 = x.iter().map(|&v| (v * v) as f64).sum();
+    let ms = (ss / x.len() as f64) as f32;
     let s = 1.0 / (ms + eps).sqrt();
     for v in x.iter_mut() {
         *v *= s;
