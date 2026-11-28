@@ -3,7 +3,8 @@
 //! Faithful to the template: `add_generation_prompt` is ignored (there is no generation prompt and no BOS); the effort line
 //! `Thinking effort level: X` precedes the first non-system message (or ends the prompt when there is none); tool declarations
 //! come first with every object key sorted; tool-call top-level argument keys are sorted, nested ones keep their order.
-//! Not ported: the template's `raise_exception` checks (assistant name vs tool-call name), content-part lists (images),
+//! `raise_exception` branches reachable through these types (assistant name vs tool-call name) are `Err`; the others
+//! (unknown role, non-object or non-empty-string arguments) fail at deserialization. Not ported: content-part lists (images),
 //! and Python's float repr for exotic exponents in tool arguments.
 
 use serde::de::{MapAccess, SeqAccess, Visitor};
@@ -202,7 +203,12 @@ impl<'de> Deserialize<'de> for ArgMap {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Json::deserialize(d)? {
             Json::Obj(o) => Ok(ArgMap(o)),
-            Json::Null => Ok(ArgMap(Vec::new())),
+            // jinja line 106: falsy arguments become {}
+            Json::Null | Json::Bool(false) => Ok(ArgMap(Vec::new())),
+            Json::Str(s) if s.is_empty() => Ok(ArgMap(Vec::new())),
+            Json::Arr(a) if a.is_empty() => Ok(ArgMap(Vec::new())),
+            Json::Num(n) if n.as_f64() == Some(0.0) => Ok(ArgMap(Vec::new())),
+            Json::Str(_) => Err(serde::de::Error::custom("tool call arguments must be a parsed object, not a JSON string")),
             _ => Err(serde::de::Error::custom("tool call arguments must be an object")),
         }
     }
@@ -219,9 +225,10 @@ pub struct ToolCall {
 pub struct Msg {
     pub role: Role,
     #[serde(default)]
-    pub content: String,
+    /// `null` renders no text block (like the template); content-part lists fail to deserialize.
+    pub content: Option<String>,
     /// `reasoning_content` in the template.
-    #[serde(default, alias = "reasoning_content")]
+    #[serde(default, rename = "reasoning_content")]
     pub thinking: Option<String>,
     #[serde(default)]
     pub tool_calls: Vec<ToolCall>,
@@ -234,7 +241,7 @@ pub struct Msg {
 
 impl Msg {
     fn plain(role: Role, content: &str) -> Self {
-        Msg { role, content: content.to_string(), thinking: None, tool_calls: Vec::new(), name: None, tool_call_id: None }
+        Msg { role, content: Some(content.to_string()), thinking: None, tool_calls: Vec::new(), name: None, tool_call_id: None }
     }
     pub fn system(content: &str) -> Self {
         Self::plain(Role::System, content)
@@ -246,6 +253,18 @@ impl Msg {
         Self::plain(Role::Assistant, content)
     }
 }
+
+/// A template `raise_exception`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatError(pub String);
+
+impl std::fmt::Display for ChatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ChatError {}
 
 /// What the server appends to make the model start an assistant turn (not part of the jinja render; still to be confirmed
 /// against llama.cpp).
@@ -261,11 +280,18 @@ fn effort_line(out: &mut String, e: Effort) {
 
 /// Jinja truthiness for an optional JSON value.
 fn truthy(v: Option<&serde_json::Value>) -> Option<&serde_json::Value> {
-    v.filter(|v| !v.is_null() && v.as_str().map_or(true, |s| !s.is_empty()) && v.as_object().map_or(true, |o| !o.is_empty()))
+    v.filter(|v| match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_f64() != Some(0.0),
+        serde_json::Value::String(s) => !s.is_empty(),
+        serde_json::Value::Array(a) => !a.is_empty(),
+        serde_json::Value::Object(o) => !o.is_empty(),
+    })
 }
 
 /// Renders the conversation exactly as the jinja template does. `add_generation_prompt` has no effect (the template ignores it).
-pub fn render(msgs: &[Msg], tools: Option<&serde_json::Value>, effort: Effort, _add_generation_prompt: bool) -> String {
+pub fn render(msgs: &[Msg], tools: Option<&serde_json::Value>, effort: Effort, _add_generation_prompt: bool) -> Result<String, ChatError> {
     let mut out = String::new();
     if let Some(list) = tools.and_then(|t| t.as_array()).filter(|a| !a.is_empty()) {
         out.push_str("<|message_system|>tool_declare<|content_xml|>[");
@@ -319,11 +345,16 @@ pub fn render(msgs: &[Msg], tools: Option<&serde_json::Value>, effort: Effort, _
                 let _ = write!(out, "{rtok}<|content_thinking|>{t}<|end_message|>");
             }
         }
-        if !m.content.is_empty() || !(is_asst && (!m.tool_calls.is_empty() || thinking.is_some())) {
-            let _ = write!(out, "{rtok}<|content_text|>{}<|end_message|>", m.content);
+        if let Some(c) = m.content.as_deref() {
+            if !c.is_empty() || !(is_asst && (!m.tool_calls.is_empty() || thinking.is_some())) {
+                let _ = write!(out, "{rtok}<|content_text|>{c}<|end_message|>");
+            }
         }
         if is_asst {
             for tc in &m.tool_calls {
+                if let Some(n) = m.name.as_deref().filter(|n| !n.is_empty() && *n != tc.function.name) {
+                    return Err(ChatError(format!("assistant name {n} does not match its tool call {}", tc.function.name)));
+                }
                 out.push_str("<|message_model|>");
                 out.push_str(&tc.function.name);
                 out.push_str("<|content_invoke_tool_json|>{\"name\":");
@@ -339,5 +370,5 @@ pub fn render(msgs: &[Msg], tools: Option<&serde_json::Value>, effort: Effort, _
     if !effort_done {
         effort_line(&mut out, effort);
     }
-    out
+    Ok(out)
 }

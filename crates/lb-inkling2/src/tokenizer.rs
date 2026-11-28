@@ -18,7 +18,8 @@ pub const VOCAB_SIZE: usize = 200058;
 /// `<|content_model_end_sampling|>`.
 pub const EOS_ID: u32 = 200006;
 
-/// o200k / GPT-4o pre-tokenizer regex (from llama.cpp's `llama-vocab.cpp`; checked against `tok.jsonl` when present).
+/// The original o200k expression as recalled, NOT yet verified against llama.cpp's adapted GPT-4o regex; verify against
+/// `tok.jsonl` once it exists.
 pub const INKLING2_PRE: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 pub fn from_gguf(g: &GgufSet) -> Result<Tokenizer> {
@@ -29,20 +30,26 @@ pub fn from_gguf(g: &GgufSet) -> Result<Tokenizer> {
     let meta = g.meta();
     let toks = meta.get("tokenizer.ggml.tokens").and_then(|v| v.as_array()).ok_or_else(|| anyhow!("no tokens"))?;
     let merges = meta.get("tokenizer.ggml.merges").and_then(|v| v.as_array()).ok_or_else(|| anyhow!("no merges"))?;
-    let types = meta.get("tokenizer.ggml.token_type").and_then(|v| v.as_array());
-    if toks.len() < VOCAB_SIZE {
-        return Err(anyhow!("token list has {} entries, need at least {VOCAB_SIZE}", toks.len()));
+    let types = meta.get("tokenizer.ggml.token_type").and_then(|v| v.as_array()).ok_or_else(|| anyhow!("no token_type"))?;
+    if toks.len() < VOCAB_SIZE || types.len() < VOCAB_SIZE {
+        return Err(anyhow!("token list has {} entries / token_type {}, need at least {VOCAB_SIZE}", toks.len(), types.len()));
     }
-    let toks = &toks[..VOCAB_SIZE];
-    let vocab: HashMap<String, u32> = toks.iter().enumerate().map(|(i, t)| (t.as_str().unwrap_or("").to_string(), i as u32)).collect();
+    let toks: Vec<&str> = toks[..VOCAB_SIZE].iter().enumerate().map(|(i, t)| t.as_str().ok_or_else(|| anyhow!("token {i} is not a string"))).collect::<Result<_>>()?;
+    let mut vocab: HashMap<String, u32> = HashMap::with_capacity(VOCAB_SIZE);
+    for (i, t) in toks.iter().enumerate() {
+        if let Some(prev) = vocab.insert(t.to_string(), i as u32) {
+            return Err(anyhow!("duplicate token {t:?} at ids {prev} and {i}"));
+        }
+    }
     let merges: Vec<(String, String)> = merges
         .iter()
-        .map(|m| {
-            let s = m.as_str().unwrap_or("");
-            let (a, b) = s.split_once(' ').unwrap_or((s, ""));
-            (a.to_string(), b.to_string())
+        .enumerate()
+        .map(|(i, m)| {
+            let s = m.as_str().ok_or_else(|| anyhow!("merge {i} is not a string"))?;
+            let (a, b) = s.split_once(' ').ok_or_else(|| anyhow!("merge {i} has no space: {s:?}"))?;
+            Ok((a.to_string(), b.to_string()))
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let bpe = BPE::builder()
         .vocab_and_merges(vocab.into_iter().collect::<ahash::AHashMap<_, _>>(), merges)
         .ignore_merges(true)
@@ -52,18 +59,18 @@ pub fn from_gguf(g: &GgufSet) -> Result<Tokenizer> {
     let split = Split::new(SplitPattern::Regex(INKLING2_PRE.to_string()), SplitDelimiterBehavior::Isolated, false).map_err(|e| anyhow!("split: {e}"))?;
     tk.with_pre_tokenizer(Some(Sequence::new(vec![split.into(), ByteLevel::new(false, false, false).into()])));
     tk.with_decoder(Some(ByteLevelDec::default()));
-    if let Some(types) = types {
+    {
         let mut special = Vec::new();
         let mut user = Vec::new();
         for (i, t) in types.iter().take(VOCAB_SIZE).enumerate() {
             match t.as_u64() {
-                Some(3) => special.push(AddedToken::from(toks[i].as_str().unwrap_or("").to_string(), true)),
-                Some(4) => user.push(AddedToken::from(toks[i].as_str().unwrap_or("").to_string(), false)),
+                Some(3) => special.push(AddedToken::from(toks[i].to_string(), true)),
+                Some(4) => user.push(AddedToken::from(toks[i].to_string(), false)),
                 _ => {}
             }
         }
-        let _ = tk.add_special_tokens(special);
-        let _ = tk.add_tokens(user);
+        tk.add_special_tokens(special).map_err(|e| anyhow!("special tokens: {e}"))?;
+        tk.add_tokens(user).map_err(|e| anyhow!("user tokens: {e}"))?;
     }
     Ok(tk)
 }
