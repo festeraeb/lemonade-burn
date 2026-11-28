@@ -1,0 +1,1 @@
+<|message_system|><|content_text|>You are a concise assistant.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|>
