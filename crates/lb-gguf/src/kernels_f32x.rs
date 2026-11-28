@@ -121,6 +121,56 @@ unsafe fn dot_avx512(row: &[u8], x: &[f32]) -> f32 {
     _mm512_reduce_add_ps(_mm512_add_ps(a0, a1))
 }
 
+/// Dot of one NVFP4 row with `x` on a named kernel. AVX2+FMA has a dedicated body (it is also used for
+/// the AVX-512 level); the scalar level is [`crate::kernels::dot_nvfp4`]. Panics if the CPU lacks it.
+pub fn dot_nvfp4_at(level: SimdLevel, row: &[u8], x: &[f32]) -> f32 {
+    assert_eq!(row.len() / 36 * 64, x.len());
+    match level {
+        SimdLevel::Scalar => crate::kernels::dot_nvfp4(row, x),
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx2 | SimdLevel::Avx512 => {
+            assert!(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"));
+            // SAFETY: the features were checked on the line above; lengths were checked by the assert_eq.
+            unsafe { dot_nvfp4_avx2(row, x) }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        _ => crate::kernels::dot_nvfp4(row, x),
+    }
+}
+
+/// AVX2+FMA NVFP4 row: levels come from a byte shuffle of the nibbles, sub-block by sub-block
+/// (8 low-nibble values against `x[16s..]`, 8 high-nibble values against `x[16s+8..]`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_nvfp4_avx2(row: &[u8], x: &[f32]) -> f32 {
+    use crate::types::{ue4m3_half, NVFP4_LEVELS};
+    let nb = row.len() / 36;
+    let lut = _mm_loadu_si128(NVFP4_LEVELS.as_ptr() as *const __m128i);
+    let m = _mm_set1_epi8(0x0f);
+    let (mut a0, mut a1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+    for b in 0..nb {
+        let blk = row.as_ptr().add(b * 36);
+        let xp = x.as_ptr().add(b * 64);
+        for s in 0..4 {
+            let d = ue4m3_half(*blk.add(s));
+            let bytes = _mm_loadl_epi64(blk.add(4 + 8 * s) as *const __m128i);
+            let lo = _mm_shuffle_epi8(lut, _mm_and_si128(bytes, m));
+            let hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(bytes, 4), m));
+            let lof = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo));
+            let hif = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi));
+            let t = _mm256_fmadd_ps(hif, _mm256_loadu_ps(xp.add(16 * s + 8)), _mm256_mul_ps(lof, _mm256_loadu_ps(xp.add(16 * s))));
+            if s & 1 == 0 {
+                a0 = _mm256_fmadd_ps(_mm256_set1_ps(d), t, a0);
+            } else {
+                a1 = _mm256_fmadd_ps(_mm256_set1_ps(d), t, a1);
+            }
+        }
+    }
+    let mut lanes = [0f32; 8];
+    _mm256_storeu_ps(lanes.as_mut_ptr(), _mm256_add_ps(a0, a1));
+    lanes.iter().sum()
+}
+
 /// `out[r] = W[r, :] . x` for one activation row, Q4_0 weights, rows split across rayon threads.
 /// `min_rows_per_task` bounds the split (0 = 64). Any other weight type falls back to the reference.
 pub fn matvec_q4_0_f32x(w: QuantMat<'_>, x: &[f32], out: &mut [f32], min_rows_per_task: usize) {

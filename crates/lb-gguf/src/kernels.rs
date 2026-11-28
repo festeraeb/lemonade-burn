@@ -47,6 +47,7 @@ impl<'a> QuantMat<'a> {
             GgmlType::Q4_0 => dot_q4_0(row, x),
             GgmlType::Q8_0 => dot_q8_0(row, x),
             GgmlType::MXFP4 => dot_mxfp4(row, x),
+            GgmlType::NVFP4 => crate::kernels_f32x::dot_nvfp4_at(crate::kernels_i8::simd_level(), row, x),
             _ => {
                 let mut buf = vec![0f32; self.cols];
                 self.ty.dequant_row(row, &mut buf);
@@ -101,6 +102,26 @@ pub fn dot_mxfp4(row: &[u8], x: &[f32]) -> f32 {
             s += MXFP4_LEVELS[(b[1 + j] >> 4) as usize] as f32 * xs[j + 16];
         }
         acc += e8m0_half(b[0]) * s;
+    }
+    acc
+}
+
+/// NVFP4 row dot product (scalar, f32): per 16-value sub-block, the integer levels dotted with `x`,
+/// then times the sub-block's UE4M3 scale (which already carries the factor 1/2 of the doubled levels).
+pub fn dot_nvfp4(row: &[u8], x: &[f32]) -> f32 {
+    use crate::types::{ue4m3_half, NVFP4_LEVELS};
+    debug_assert_eq!(row.len() / 36 * 64, x.len());
+    let mut acc = 0f32;
+    for (b, xs) in row.chunks_exact(36).zip(x.chunks_exact(64)) {
+        for s in 0..4 {
+            let mut sum = 0f32;
+            for j in 0..8 {
+                let q = b[4 + 8 * s + j];
+                sum += NVFP4_LEVELS[(q & 15) as usize] as f32 * xs[16 * s + j];
+                sum += NVFP4_LEVELS[(q >> 4) as usize] as f32 * xs[16 * s + j + 8];
+            }
+            acc += ue4m3_half(b[s]) * sum;
+        }
     }
     acc
 }

@@ -1,5 +1,5 @@
 //! What ggml's CPU matmul does to an f32 activation before the dot with a quantised weight: it converts the activation
-//! row to the weight type's `vec_dot_type` (ggml-cpu.c `type_traits_cpu`): Q8_0 for Q4_0/Q8_0/IQ4_NL/MXFP4, Q8_K for the
+//! row to the weight type's `vec_dot_type` (ggml-cpu.c `type_traits_cpu`): Q8_0 for Q4_0/Q8_0/IQ4_NL/MXFP4/NVFP4, Q8_K for the
 //! k- and i-quants, BF16 for BF16, F16 for F16, nothing for F32. These round trips let a CPU reference reproduce
 //! llama.cpp's numbers instead of the exact f32 product (the difference is large where an activation block holds an
 //! outlier: the other values of its 32/256-block lose most of their bits). Semantics from ggml-quants.c and
@@ -69,7 +69,7 @@ pub fn act_round(ty: GgmlType, x: &mut [f32], cols: usize) {
         GgmlType::F32 | GgmlType::Other(_) => {}
         GgmlType::BF16 => x.iter_mut().for_each(|v| *v = bf16r(*v)),
         GgmlType::F16 => x.iter_mut().for_each(|v| *v = f16r(*v)),
-        GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::IQ4NL | GgmlType::MXFP4 => {
+        GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::IQ4NL | GgmlType::MXFP4 | GgmlType::NVFP4 => {
             assert_eq!(cols % 32, 0);
             x.chunks_exact_mut(cols).for_each(q8_0_roundtrip)
         }
