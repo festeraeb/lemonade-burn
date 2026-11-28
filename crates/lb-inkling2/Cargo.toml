@@ -11,6 +11,7 @@ lb-gguf.workspace = true
 rayon.workspace = true
 half = "2"
 anyhow.workspace = true
+clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokenizers.workspace = true

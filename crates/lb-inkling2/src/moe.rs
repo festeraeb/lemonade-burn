@@ -2,18 +2,14 @@
 //! fused gate/up experts with per-expert output scales, SITU, down projection, weighted sum.
 //! The FFN post-conv and the residual belong to the layer driver (`model.rs`).
 
-use crate::math::situ;
-use crate::tap::{self, key};
+use crate::math::{sigmoid, situ};
+use crate::tap::{self, put};
 use crate::weights::{mm, Model};
 use crate::Taps;
 use lb_gguf::QuantMat;
 
 /// Added to the sum of the selected probabilities before normalising (spec: `w / (sum + 1e-20)`).
 pub const ROUTE_SUM_EPS: f32 = 1e-20;
-
-fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
-}
 
 /// Router for one token. `p = sigmoid(logits)`; the `k` experts with the largest `p + bias`
 /// are selected (ties to the lower id), in descending order of `p + bias`; their weights are
@@ -50,12 +46,6 @@ pub fn gate_up_situ(gate_up: QuantMat<'_>, scale: f32, x: &[f32], m: usize, n_ff
         h.extend(g.iter().zip(u).map(|(&g, &u)| situ(g * scale, u * scale, beta, lin_beta)));
     }
     h
-}
-
-fn put(taps: &mut Option<&mut Taps>, name: &str, slot: usize, v: &[f32]) {
-    if let Some(t) = taps.as_deref_mut() {
-        t.insert(key(name, slot), v.to_vec());
-    }
 }
 
 impl Model<'_> {

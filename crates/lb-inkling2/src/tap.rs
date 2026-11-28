@@ -5,9 +5,25 @@
 //! `[token][dim]`, row-major, one row per token of the call. Names follow llama.cpp's `cb()`
 //! names where known (`ffn_moe_*`, `ffn_out`, `l_out`, `result_*`); the rest are provisional.
 
+use crate::Taps;
+
 /// `"<name>-<slot>"`.
 pub fn key(name: &str, slot: usize) -> String {
     format!("{name}-{slot}")
+}
+
+/// Store layer tap `"<name>-<slot>"` when tapping is on.
+pub fn put(taps: &mut Option<&mut Taps>, name: &str, slot: usize, v: &[f32]) {
+    if let Some(t) = taps.as_deref_mut() {
+        t.insert(key(name, slot), v.to_vec());
+    }
+}
+
+/// Store whole-model tap `name` (bare key) when tapping is on.
+pub fn put_bare(taps: &mut Option<&mut Taps>, name: &str, v: &[f32]) {
+    if let Some(t) = taps.as_deref_mut() {
+        t.insert(name.to_string(), v.to_vec());
+    }
 }
 
 // ---- inputs (bare names) ----

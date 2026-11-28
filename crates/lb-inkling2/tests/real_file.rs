@@ -26,6 +26,7 @@ fn forward_rejects_bad_tokens() {
     assert!(m.forward_all(&[5, 200058], &mut cache, None).is_err());
     assert_eq!(cache.len, 0);
     assert!(cache.kv.iter().all(|k| k.is_empty()));
+    assert!(cache.conv.iter().all(|s| s.iter().all(|&v| v == 0.0)), "conv state touched by a rejected call");
 }
 
 #[test]

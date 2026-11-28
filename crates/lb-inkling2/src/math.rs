@@ -4,6 +4,16 @@
 /// only. When true, `w[3]` multiplies the current token and `w[0]` the oldest of the window.
 const CUR_TOKEN_IS_LAST_TAP: bool = true;
 
+/// The literal eps of the weightless RMS inside `mix` and `control` (forward spec: `rms(x, 1e-6)`),
+/// independent of the file's `layer_norm_rms_epsilon`.
+pub const MIX_EPS: f32 = 1e-6;
+
+/// `1 / (1 + exp(-x))` in f32.
+#[inline]
+pub fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
 /// Weight index for window row `k` (0 = oldest past input .. 3 = current token).
 #[inline]
 fn tap(k: usize) -> usize {
@@ -148,7 +158,7 @@ pub fn control(
 
 /// SITU: `beta*tanh(g/beta) * sigmoid(g) * lin_beta*tanh(u/lin_beta)` (sigmoid of the raw gate).
 pub fn situ(g: f32, u: f32, beta: f32, lin_beta: f32) -> f32 {
-    let sig = 1.0 / (1.0 + (-g).exp());
+    let sig = sigmoid(g);
     beta * (g / beta).tanh() * sig * (lin_beta * (u / lin_beta).tanh())
 }
 

@@ -7,7 +7,7 @@
 //! K 0, V `n_head_kv*D` (1024), attention post-conv `2*n_head_kv*D` (2048), FFN post-conv
 //! `2*n_head_kv*D + E` (4352).
 
-use crate::math::{clip_heads, convolve_step, rel_bin, rms_row, tau};
+use crate::math::{clip_heads, convolve_step, rel_bin, rms_row, sigmoid, tau};
 use crate::tap::{self, key};
 use crate::weights::{mm, Model};
 use crate::{Config, Taps};
@@ -132,10 +132,6 @@ pub fn attend(
 
 fn f16r(x: f32) -> f32 {
     half::f16::from_f32(x).to_f32()
-}
-
-fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
 }
 
 impl Model<'_> {

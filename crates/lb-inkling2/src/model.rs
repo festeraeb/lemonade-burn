@@ -4,8 +4,8 @@
 //! and `run` only wire them.
 
 use crate::attn::{conv_off_ffn, conv_region, conv_state_len, AttnInputs, SlotKv};
-use crate::math::{control, convolve_step, mix, norm_row, softcap};
-use crate::tap::{self, key};
+use crate::math::{control, convolve_step, mix, norm_row, softcap, MIX_EPS};
+use crate::tap::{self, put, put_bare};
 use crate::weights::{mm, Model};
 use crate::{Config, Taps};
 use anyhow::{bail, Result};
@@ -49,18 +49,6 @@ pub fn column(x: &[f32], n_col: usize, j: usize, m: usize, e: usize) -> Vec<f32>
     (0..m).flat_map(|t| x[(t * n_col + j) * e..(t * n_col + j + 1) * e].iter().copied()).collect()
 }
 
-fn put(taps: &mut Option<&mut Taps>, name: &str, slot: usize, v: &[f32]) {
-    if let Some(t) = taps.as_deref_mut() {
-        t.insert(key(name, slot), v.to_vec());
-    }
-}
-
-fn put_bare(taps: &mut Option<&mut Taps>, name: &str, v: &[f32]) {
-    if let Some(t) = taps.as_deref_mut() {
-        t.insert(name.to_string(), v.to_vec());
-    }
-}
-
 impl Model<'_> {
     /// Embedding rows (Q8_0 table, dequantised) through `token_embd_norm`; `tokens.len() * E`.
     /// Ids must be `< n_vocab` (the caller validates against `n_vocab_unpadded`).
@@ -89,7 +77,7 @@ impl Model<'_> {
         (0..m)
             .flat_map(|t| {
                 let r = t * e..(t + 1) * e;
-                control(&cur[r.clone()], &msg[r], &ct.down, &ct.gain, &ct.forget, c.loop_rank, c.eps)
+                control(&cur[r.clone()], &msg[r], &ct.down, &ct.gain, &ct.forget, c.loop_rank, MIX_EPS)
             })
             .collect()
     }
@@ -98,7 +86,7 @@ impl Model<'_> {
     /// `m * 4 * E` (columns Q, K, V, FFN per token).
     pub fn loop_messages(&self, ip: usize, bank: &[&[f32]], bank_out: &[f32], m: usize) -> Vec<f32> {
         let lc = self.layers[ip].loop_ctrl.as_ref().expect("loop layer has loop weights");
-        depth_mix(bank, bank_out, &lc.msg_query, 4, m, self.cfg.n_embd, self.cfg.eps)
+        depth_mix(bank, bank_out, &lc.msg_query, 4, m, self.cfg.n_embd, MIX_EPS)
     }
 
     /// Output head for `m` rows of the output depth-mix result `x`: `output_norm`, Q8_0 head,
@@ -152,7 +140,7 @@ impl Model<'_> {
         if let Some(q) = &l.attn_res_query {
             let nq = if swa { 1 } else { 3 };
             let bref: Vec<&[f32]> = blocks.iter().map(|b| b.as_slice()).collect();
-            let mx = depth_mix(&bref, &cur, q, nq, m, e, eps);
+            let mx = depth_mix(&bref, &cur, q, nq, m, e, MIX_EPS);
             put(&mut taps, tap::ATTN_MIX, slot, &mx);
             for (j, inp) in inputs.iter_mut().enumerate() {
                 *inp = column(&mx, nq, if swa { 0 } else { j }, m, e);
@@ -187,7 +175,7 @@ impl Model<'_> {
 
         // FFN: depth mix, loop control, norm, MoE, post-conv, residual.
         let bref: Vec<&[f32]> = blocks.iter().map(|b| b.as_slice()).collect();
-        let mut x = depth_mix(&bref, &cur, &l.ffn_res_query, 1, m, e, eps);
+        let mut x = depth_mix(&bref, &cur, &l.ffn_res_query, 1, m, e, MIX_EPS);
         put(&mut taps, tap::FFN_MIX, slot, &x);
         if let Some(msg) = messages {
             x = self.loop_control(ip, 3, &x, &column(msg, 4, 3, m, e), m);
@@ -263,7 +251,7 @@ impl Model<'_> {
         let t0 = if all { 0 } else { m - 1 };
         let rows = m - t0;
         let bref: Vec<&[f32]> = blocks.iter().map(|b| &b[t0 * e..]).collect();
-        let x = depth_mix(&bref, &cur[t0 * e..], &self.output_res_query, 1, rows, e, c.eps);
+        let x = depth_mix(&bref, &cur[t0 * e..], &self.output_res_query, 1, rows, e, MIX_EPS);
         let logits = self.output_head(&x, rows, taps);
         cache.len += m;
         Ok(logits)
