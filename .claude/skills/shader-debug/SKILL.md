@@ -21,9 +21,9 @@ Tool source and design: `tools/shader-debug/README.md`. Upstream doc (how to rea
 | What | Where |
 |---|---|
 | Repo + branch | T440 `/codebase/repos/lemonade-burn`, branch `fable/engine-inkling2-2026-11-28`; build worktree `/data/builds/lb-inkling2-wt`, `CARGO_TARGET_DIR=/data/cargo-target/lb-inkling2` |
-| Model | c1 `/mnt/models/inkling2-ref/model/Inkling-2-Mini-UD-Q4_K_XL.gguf`; T440 `/mnt/raid0/models/inkling-2-mini/Mainline_Support/` (same sha256 `e6427665...3cd3`) |
-| llama.cpp reference (CPU, AVX build, -fa off) | c1 `/mnt/models/inkling2-ref/out/`: `ids.txt` (5 prompts, 37/70/75/80/1282 tokens, no BOS), `logits.f32` (batch), `logits1.f32` (token by token), `greedy.jsonl`, `<i>/dump/` |
-| c1 | `ssh cesarops1` from the T440. Xeon E5-2680 v2: AVX + F16C only (no AVX2/FMA/BMI2), no compilers. Its GPUs serve gemma4/hermes: CPU only there. |
+| Model | T440 `/mnt/raid0/models/inkling-2-mini/Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf` (sha256 `e6427665...3cd3`) |
+| llama.cpp reference (CPU, AVX build on c1, -fa off) | T440 `/data/shared/inkling2-ref/` (shared, read-only use): `ids.txt` (5 prompts, 37/70/75/80/1282 tokens, no BOS), `logits.f32` (batch), `logits1.f32` (token by token), `greedy.jsonl`, `tok.jsonl`, `<i>/dump/` |
+| Where to run | The T440, CPU only, `nice -n 10`. The fleet runs in low-power standby (c1, c2, c4 asleep): do not wake them. The T440 P100s serve Kolibri (:8150): do not touch GPUs. |
 
 ## Build (on the T440)
 
@@ -31,14 +31,15 @@ Tool source and design: `tools/shader-debug/README.md`. Upstream doc (how to rea
 cd /data/builds/lb-inkling2-wt && git fetch origin && git checkout --detach origin/fable/engine-inkling2-2026-11-28
 export CARGO_TARGET_DIR=/data/cargo-target/lb-inkling2
 nice -n 19 cargo test -p lb-shader-debug
-RUSTFLAGS="-C target-cpu=ivybridge" nice -n 19 cargo build --release -p lb-shader-debug -j 6
-scp $CARGO_TARGET_DIR/release/shader-debug cesarops1:/mnt/models/inkling2-ref/bin/
+nice -n 19 cargo build --release -p lb-shader-debug -j 6
 ```
 
-## Runs (on c1, `cd /mnt/models/inkling2-ref`)
+## Runs (on the T440, in a scratch dir such as `/data/ori-work/shader-debug-<date>`)
 
 ```bash
-M=model/Inkling-2-Mini-UD-Q4_K_XL.gguf
+SD=$CARGO_TARGET_DIR/release/shader-debug; R=/data/shared/inkling2-ref
+M=/mnt/raid0/models/inkling-2-mini/Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf
+mkdir -p out bin && ln -sfn $R/ids.txt out/ids.txt && ln -sfn $R/logits.f32 out/logits.f32 && ln -sfn $SD bin/shader-debug
 # 1. Quant decode: every quant type in the model, largest tensor of each, CPU decoder vs ggml port.
 nice -n 10 bin/shader-debug golden --gguf $M --blocks 2048 --backend lb-gguf | tee sd-golden.txt
 # 2. Logits, offline against the llama.cpp reference. Short prompts: every position. Long prompt: last token
@@ -63,5 +64,5 @@ one request at a time: `--ref http://10.44.0.12:8140 --prompt "<rendered chat pr
 ```
 shader-debug Inkling <commit>: golden <n PASS>/<n FAIL>/<n SKIP> (list FAIL/SKIP types);
 logit-diff short: argmax <a>/<b>, max |d| <x>, worst position <p>; long: argmax <a>/<b>, max |d| <x> at <p>.
-Files: c1:/mnt/models/inkling2-ref/sd-*.txt
+Files: t440:<scratch dir>/sd-*.txt
 ```
