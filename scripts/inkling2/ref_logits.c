@@ -23,7 +23,7 @@ static int tok_line(const struct llama_vocab*vocab,const char*line,ssize_t k,FIL
   char*t=malloc(k+1);int m=0;for(int i=0;i<k;i++){if(line[i]=='\\'&&line[i+1]=='n'){t[m++]='\n';i++;}else t[m++]=line[i];}
   int cap=m+16; int*ids=malloc(4*cap);int c=llama_tokenize(vocab,t,m,ids,cap,false,true);
   if(c<0){cap=-c;ids=realloc(ids,4*cap);c=llama_tokenize(vocab,t,m,ids,cap,false,true);}
-  for(int i=0;i<c;i++)fprintf(out,"%d ",ids[i]);fprintf(out,"\n");free(t);free(ids);return c;}
+  for(int i=0;i<c;i++)fprintf(out,i?" %d":"%d",ids[i]);fprintf(out,"\n");free(t);free(ids);return c;}
 int main(int argc,char**argv){
   if(argc<5&&!(argc==4&&!strcmp(argv[2],"tok"))){fprintf(stderr,"usage: %s <model.gguf> <logits|logits1|greedy|tok|tokf|detok> <ids.txt|text.txt> <out> [n_greedy]\n       %s <model.gguf> tok \"literal text\"   (prints ids to stdout)\n",argv[0],argv[0]);return 1;}
   llama_backend_init();
@@ -36,7 +36,7 @@ int main(int argc,char**argv){
   struct llama_context*ctx=llama_init_from_model(model,cp); if(!ctx){fprintf(stderr,"ctx failed\n");return 1;}
   if(!strcmp(argv[2],"tokf")){FILE*in=fopen(argv[3],"rb");if(!in){fprintf(stderr,"cannot open %s\n",argv[3]);return 1;}fseek(in,0,SEEK_END);long sz=ftell(in);fseek(in,0,SEEK_SET);char*t=malloc(sz+1);if(fread(t,1,sz,in)!=(size_t)sz){return 1;}fclose(in);
     int cap=sz+16;int*ids=malloc(4*cap);int c=llama_tokenize(vocab,t,sz,ids,cap,false,true);if(c<0){cap=-c;ids=realloc(ids,4*cap);c=llama_tokenize(vocab,t,sz,ids,cap,false,true);}
-    FILE*out=fopen(argv[4],"w");for(int i=0;i<c;i++)fprintf(out,"%d ",ids[i]);fprintf(out,"\n");fclose(out);return 0;}
+    FILE*out=fopen(argv[4],"w");for(int i=0;i<c;i++)fprintf(out,i?" %d":"%d",ids[i]);fprintf(out,"\n");fclose(out);return 0;}
   if(!strcmp(argv[2],"tok")||!strcmp(argv[2],"detok")){
     FILE*in=fopen(argv[3],"r"),*out=fopen(argv[4],"w"); char*line=NULL;size_t cap=0;ssize_t k;
     while((k=getline(&line,&cap,in))>0){ if(line[k-1]=='\n')line[--k]=0;

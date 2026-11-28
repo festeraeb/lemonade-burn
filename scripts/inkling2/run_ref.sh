@@ -6,7 +6,7 @@
 #      PROMPT_DIR (default <outdir>/prompts_rendered), N_GREEDY (default 64), CTX (default 4096).
 # Writes:
 #   <outdir>/ids.txt                      one prompt per line, space-separated ids, no BOS (ref_logits tokf, specials parsed)
-#   <outdir>/<i>/dump/<name>-<slot>.bin   eval-callback dumps for the tap list (raw f32; i32 for index tensors), i = 1..N
+#   <outdir>/<i>/dump/<name>-<slot>.bin  (f32) or .i32 (index tensors) plus .meta sidecars, i = 1..N; fails if a tap has no dump
 #   <outdir>/logits.f32, logits1.f32      [n_tokens_total][n_vocab] LE f32 (batch / token-by-token), prompts concatenated
 #   <outdir>/greedy.jsonl                 {"prompt": i, "ids": [...], "gen": [...]} per prompt
 set -euo pipefail
@@ -33,14 +33,24 @@ for i in $(seq 1 "$NP"); do
 done
 
 for i in $(seq 1 "$NP"); do
-  D="$OUT/$i/dump"; mkdir -p "$D"; rm -f "$D"/*.bin
+  D="$OUT/$i/dump"; mkdir -p "$D"; rm -f "$D"/*.bin "$D"/*.i32 "$D"/*.meta
   N=$(sed -n "${i}p" "$OUT/ids.txt" | wc -w)
   echo "== prompt $i: $N tokens"
-  REF_DUMP_DIR="$D" REF_DUMP_KEEP="$KEEP" nice -n 10 "$BIN/eval-callback" -m "$MODEL" -f "$PDIR/$i.txt" \
+  # REF_PROMPT_FILE makes evalcb read the file verbatim and tokenise exactly like ref_logits tokf (no BOS, specials parsed)
+  REF_PROMPT_FILE="$PDIR/$i.txt" REF_DUMP_DIR="$D" REF_DUMP_KEEP="$KEEP" nice -n 10 "$BIN/eval-callback" -m "$MODEL" \
     -ngl 0 -c "${CTX:-4096}" -b 2048 -ub 512 -fa off -t "$NT" > "$OUT/$i/evalcb.log" 2>&1
   M=$(grep -m1 -o 'number of input tokens = [0-9]*' "$OUT/$i/evalcb.log" | grep -o '[0-9]*$' || true)
-  [ "$M" = "$N" ] || echo "WARNING: prompt $i: eval-callback tokenised ${M:-?} tokens, ref_logits $N (BOS difference?)" >&2
-  echo "   dumps: $(ls "$D" | wc -l)"
+  [ "$M" = "$N" ] || { echo "FATAL: prompt $i: eval-callback tokenised ${M:-?} tokens, ref_logits $N" >&2; exit 1; }
+  if grep -q 'evalcb: SKIPPED' "$OUT/$i/evalcb.log"; then
+    echo "FATAL: prompt $i: evalcb skipped wanted tensors:" >&2; grep 'evalcb: SKIPPED' "$OUT/$i/evalcb.log" | head -20 >&2; exit 1
+  fi
+  MISSING=""
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    if ! { compgen -G "$D/$name.bin" || compgen -G "$D/$name.i32" || compgen -G "$D/$name-*.bin" || compgen -G "$D/$name-*.i32"; } >/dev/null; then MISSING="$MISSING $name"; fi
+  done < <(grep -v '^\s*$' "$TAPS")
+  [ -z "$MISSING" ] || { echo "FATAL: prompt $i: no dump for tap names:$MISSING" >&2; exit 1; }
+  echo "   dumps: $(ls "$D" | grep -c -v '\.meta$')"
 done
 
 echo "== logits (batch)";           nice -n 10 "$BIN/ref_logits" "$MODEL" logits  "$OUT/ids.txt" "$OUT/logits.f32"

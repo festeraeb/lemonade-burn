@@ -6,11 +6,14 @@
 //   REF_DUMP_ALL=1     keep every named tensor (overrides REF_DUMP_KEEP).
 //   REF_DUMP_MAXELEMS  skip tensors larger than this many elements (default 268435456).
 //
-// Output: <REF_DUMP_DIR>/<tensor name>.bin, e.g. ffn_moe_topk-3.bin, raw little-endian.
-//   float tensors (f32/f16/bf16/quantized) are converted to f32; I32 tensors are written as raw i32;
-//   everything else is skipped. A name seen again (later ubatch or later decode call) is appended to;
-//   the first sighting in a process truncates. Views/reshapes (names containing " (") and
-//   non-contiguous tensors are skipped. Layout is ggml memory order (ne0 fastest).
+// Output per tensor name, e.g. ffn_moe_topk-3: <REF_DUMP_DIR>/<name>.bin (float tensors, converted to f32) or
+// <name>.i32 (I32 tensors), raw little-endian, plus <name>.meta (one JSON line per appended chunk:
+// {"dtype","ne":[4]}). Strided views are packed row by row. A name seen again (later ubatch or decode
+// call) is appended to; the first sighting truncates. Views/reshapes (names containing " (") are not dumped.
+// Every WANTED tensor that cannot be dumped is reported on stderr as "evalcb: SKIPPED wanted tensor <name>: <why>".
+// Layout is ggml memory order (ne0 fastest).
+// REF_PROMPT_FILE: if set, that file is read verbatim (no escape processing) and tokenised with
+// add_special=false, parse_special=true (identical to ref_logits tokf); -p/-f are ignored.
 #include "arg.h"
 #include "common.h"
 #include "debug.h"
@@ -32,7 +35,7 @@ struct dump_cfg {
     std::set<std::string> keep;
     size_t max_elems = (size_t) 1 << 28;
     std::set<std::string> seen;
-    size_t n_dumped = 0, n_skipped_noncontig = 0;
+    size_t n_dumped = 0, n_skipped = 0;
 };
 
 static dump_cfg g_cfg;
@@ -68,28 +71,40 @@ static bool my_cb(struct ggml_tensor * t, bool ask, void * ud) {
     const bool want = g_cfg.all || g_cfg.keep.count(base);
     if (ask) return want;
     if (!want) return true;
+#define SKIP(why) do { g_cfg.n_skipped++; fprintf(stderr, "evalcb: SKIPPED wanted tensor %s: %s\n", t->name, why); } while (0)
 
     const size_t n = (size_t) ggml_nelements(t);
-    if (n > g_cfg.max_elems) return true;
+    if (n > g_cfg.max_elems) { SKIP("more than REF_DUMP_MAXELEMS elements"); return true; }
     const bool is_i32 = t->type == GGML_TYPE_I32;
     const ggml_type_traits * tr = ggml_get_type_traits(t->type);
     const bool is_float = t->type == GGML_TYPE_F32 || (tr && tr->to_float);
-    if (!is_i32 && !is_float) return true;
-    if (!ggml_is_contiguous(t)) { g_cfg.n_skipped_noncontig++; return true; }
+    if (!is_i32 && !is_float) { SKIP("dtype is neither float nor i32"); return true; }
+    if (t->nb[0] != ggml_type_size(t->type)) { SKIP("elements along dim 0 are not packed"); return true; }
 
-    std::vector<char> raw(ggml_nbytes(t));
-    ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+    // Gather rows (strided views such as ffn_moe_topk are packed here), then convert to f32 if needed.
+    const size_t row_bytes = ggml_row_size(t->type, t->ne[0]);
+    const size_t rows = n / (size_t) t->ne[0];
+    std::vector<char> packed(row_bytes * rows);
+    {
+        size_t r = 0;
+        for (int64_t i3 = 0; i3 < t->ne[3]; ++i3) {
+            for (int64_t i2 = 0; i2 < t->ne[2]; ++i2) {
+                for (int64_t i1 = 0; i1 < t->ne[1]; ++i1, ++r) {
+                    const size_t off = (size_t) i3 * t->nb[3] + (size_t) i2 * t->nb[2] + (size_t) i1 * t->nb[1];
+                    ggml_backend_tensor_get(t, packed.data() + r * row_bytes, off, row_bytes);
+                }
+            }
+        }
+    }
 
     std::vector<float> f32;
-    const void * out = raw.data();
-    size_t out_bytes = raw.size();
+    const void * out = packed.data();
+    size_t out_bytes = packed.size();
     if (!is_i32 && t->type != GGML_TYPE_F32) {
         f32.resize(n);
         const size_t row = (size_t) t->ne[0];
-        const size_t row_bytes = ggml_row_size(t->type, t->ne[0]);
-        const size_t rows = n / row;
         for (size_t r = 0; r < rows; ++r) {
-            tr->to_float(raw.data() + r * row_bytes, f32.data() + r * row, (int64_t) row);
+            tr->to_float(packed.data() + r * row_bytes, f32.data() + r * row, (int64_t) row);
         }
         out = f32.data();
         out_bytes = n * sizeof(float);
@@ -97,16 +112,20 @@ static bool my_cb(struct ggml_tensor * t, bool ask, void * ud) {
 
     std::string name = t->name;
     for (char & c : name) if (c == '/' || c == ' ') c = '_';
-    std::string path = g_cfg.dir + "/" + name + ".bin";
+    const std::string path = g_cfg.dir + "/" + name + (is_i32 ? ".i32" : ".bin");
     const bool first = g_cfg.seen.insert(name).second;
     FILE * f = fopen(path.c_str(), first ? "wb" : "ab");
-    if (f) {
-        fwrite(out, 1, out_bytes, f);
-        fclose(f);
-        g_cfg.n_dumped++;
-    } else {
-        fprintf(stderr, "evalcb: cannot open %s\n", path.c_str());
+    if (!f) { SKIP("cannot open output file"); return true; }
+    fwrite(out, 1, out_bytes, f);
+    fclose(f);
+    // sidecar: one JSON line per appended chunk, in order
+    FILE * m = fopen((g_cfg.dir + "/" + name + ".meta").c_str(), first ? "wb" : "ab");
+    if (m) {
+        fprintf(m, "{\"dtype\":\"%s\",\"ne\":[%lld,%lld,%lld,%lld]}\n", is_i32 ? "i32" : "f32",
+                (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3]);
+        fclose(m);
     }
+    g_cfg.n_dumped++;
     return true;
 }
 
@@ -114,9 +133,18 @@ static bool run(llama_context * ctx, const common_params & params) {
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
-    const bool add_bos = llama_vocab_get_add_bos(vocab);
-
-    std::vector<llama_token> tokens = common_tokenize(ctx, params.prompt, add_bos, true);
+    (void) vocab;
+    std::string prompt = params.prompt;
+    if (const char * pf = getenv("REF_PROMPT_FILE")) {
+        FILE * f = fopen(pf, "rb");
+        if (!f) { LOG_ERR("%s : cannot open REF_PROMPT_FILE %s\n", __func__, pf); return false; }
+        prompt.clear();
+        char buf[65536]; size_t k;
+        while ((k = fread(buf, 1, sizeof buf, f)) > 0) prompt.append(buf, k);
+        fclose(f);
+    }
+    // add_special=false, parse_special=true: same as ref_logits tokf (no BOS)
+    std::vector<llama_token> tokens = common_tokenize(ctx, prompt, false, true);
 
     if (tokens.empty()) {
         LOG_ERR("%s : there are not input tokens to process - (try to provide a prompt with '-p')\n", __func__);
@@ -180,8 +208,8 @@ int main(int argc, char ** argv) {
 
     LOG("\n");
     llama_perf_context_print(ctx);
-    fprintf(stderr, "evalcb: wrote %zu tensor dumps (%zu distinct names), skipped %zu non-contiguous\n",
-            g_cfg.n_dumped, g_cfg.seen.size(), g_cfg.n_skipped_noncontig);
+    fprintf(stderr, "evalcb: wrote %zu tensor dumps (%zu distinct names), skipped %zu wanted tensors\n",
+            g_cfg.n_dumped, g_cfg.seen.size(), g_cfg.n_skipped);
 
     llama_backend_free();
     return 0;
