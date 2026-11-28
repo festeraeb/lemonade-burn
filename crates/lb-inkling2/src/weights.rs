@@ -7,7 +7,7 @@
 
 use crate::Config;
 use anyhow::{anyhow, bail, Result};
-use lb_gguf::{matvec_f32, GgmlType, GgufSet, QuantMat, TensorInfo};
+use lb_gguf::{GgmlType, GgufSet, QuantMat, TensorInfo};
 use rayon::prelude::*;
 
 /// Whether matmul inputs are rounded as ggml's CPU matmul rounds them (`LB_INK_ACT_EMU`, default 1).
@@ -17,14 +17,48 @@ pub fn act_emu() -> bool {
 }
 
 /// `out[t * rows + r] = W[r] . x[t]` for `m` rows of `x`; inputs rounded per `LB_INK_ACT_EMU`.
+///
+/// Every (row, token) product is the same per-row block dot (`QuantMat::dot`: block scale applied
+/// after the in-block sum, as ggml's quantised dots do) whatever `m` is, so a batch gives exactly
+/// the numbers of one-token calls. Types without a block dot are dequantised once per row.
 pub fn mm(w: QuantMat<'_>, x: &[f32], m: usize) -> Vec<f32> {
-    let mut out = vec![0f32; m * w.rows];
-    if act_emu() && w.ty != GgmlType::F32 {
-        let mut xr = x.to_vec();
-        lb_gguf::act::act_round(w.ty, &mut xr, w.cols);
-        matvec_f32(w, &xr, m, &mut out);
+    assert_eq!(x.len(), m * w.cols);
+    if m == 0 {
+        return Vec::new();
+    }
+    let xr: std::borrow::Cow<[f32]> = if act_emu() && w.ty != GgmlType::F32 {
+        let mut v = x.to_vec();
+        lb_gguf::act::act_round(w.ty, &mut v, w.cols);
+        v.into()
     } else {
-        matvec_f32(w, x, m, &mut out);
+        x.into()
+    };
+    let (rows, cols) = (w.rows, w.cols);
+    let block_dot = matches!(w.ty, GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::MXFP4 | GgmlType::NVFP4);
+    const CHUNK: usize = 32;
+    // Transposed result [r][t], filled per chunk of rows, then laid out as [t][r].
+    let mut tr = vec![0f32; rows * m];
+    tr.par_chunks_mut(CHUNK * m).enumerate().for_each(|(ci, o)| {
+        let mut buf = if block_dot { Vec::new() } else { vec![0f32; cols] };
+        for (i, orow) in o.chunks_exact_mut(m).enumerate() {
+            let r = ci * CHUNK + i;
+            if !block_dot {
+                w.dequant_row(r, &mut buf);
+            }
+            for (t, ov) in orow.iter_mut().enumerate() {
+                let xt = &xr[t * cols..(t + 1) * cols];
+                *ov = if block_dot { w.dot(r, xt) } else { buf.iter().zip(xt).map(|(a, b)| a * b).sum() };
+            }
+        }
+    });
+    if m == 1 {
+        return tr;
+    }
+    let mut out = vec![0f32; m * rows];
+    for (r, row) in tr.chunks_exact(m).enumerate() {
+        for (t, &v) in row.iter().enumerate() {
+            out[t * rows + r] = v;
+        }
     }
     out
 }
@@ -252,6 +286,16 @@ impl<'a> Model<'a> {
             let dns = vecf_opt(g, &p("ffn_down_exps.scale"), &[nx])?;
             if gus.is_some() != dns.is_some() {
                 bail!("blk.{il}: only one of ffn_gate_up_exps.scale / ffn_down_exps.scale present");
+            }
+            let (gu_nv, dn_nv) = (gu.ty == GgmlType::NVFP4, dn.ty == GgmlType::NVFP4);
+            if gu_nv != dn_nv {
+                bail!("blk.{il}: expert types differ ({} gate_up, {} down)", gu.ty.name(), dn.ty.name());
+            }
+            if gu_nv && gus.is_none() {
+                bail!("blk.{il}: NVFP4 experts without ffn_gate_up_exps.scale / ffn_down_exps.scale");
+            }
+            if !gu_nv && gus.is_some() {
+                bail!("blk.{il}: expert .scale tensors on {} (non-NVFP4) experts", gu.ty.name());
             }
             let in_loop = (cfg.loop_start..cfg.loop_end).contains(&il);
             let loop_ctrl = if in_loop {

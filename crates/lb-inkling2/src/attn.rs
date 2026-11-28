@@ -8,6 +8,7 @@
 //! `2*n_head_kv*D + E` (4352).
 
 use crate::math::{clip_heads, convolve_step, rel_bin, rms_row, tau};
+use crate::tap::{self, key};
 use crate::weights::{mm, Model};
 use crate::{Config, Taps};
 use rayon::prelude::*;
@@ -62,12 +63,13 @@ pub fn conv_region(conv: &mut [f32], off: usize, ch: usize) -> &mut [f32] {
 }
 
 /// Relative-position bias of one head for distance `d` (without the `-sink` term):
-/// `pad_zero_row(table)[rel_bin(d, extent)] . r_head`, where `table` has `table.len()/rel_len`
-/// rows (bins) of `rel_len`; a bin at or past the last row is the zero row.
+/// `pad_zero_row(table)[rel_bin(d, extent)] . r_head`, where `table` has at least `extent` rows
+/// (bins) of `rel_len`; bin `extent` (distance outside `0..extent`) selects the zero row.
 pub fn rel_bias(table: &[f32], r_head: &[f32], d: isize, extent: usize) -> f32 {
     let rl = r_head.len();
+    debug_assert!(table.len() >= extent * rl, "bias table has fewer than extent rows");
     let b = rel_bin(d, extent);
-    if b >= table.len() / rl {
+    if b >= extent {
         return 0.0;
     }
     table[b * rl..(b + 1) * rl].iter().zip(r_head).map(|(a, r)| a * r).sum()
@@ -171,9 +173,8 @@ impl Model<'_> {
     /// slot's conv state, `conv_state_len` floats), and returns the post-conv attention output,
     /// `m * n_embd` (before the residual).
     ///
-    /// Taps (provisional names, `<name>-<slot>`, `m` rows each): `attn_q` (clipped, tau-scaled),
-    /// `attn_k` (conv+clip), `attn_v` (conv+RMS), `attn_rel` (clipped, tau-scaled), `attn_sink`,
-    /// `attn_gated` (softmax output times gate), `attn_out` (post-conv).
+    /// Taps (`<name>-<slot>`, `m` rows each; names and contents in `crate::tap`): `ATTN_Q`,
+    /// `ATTN_K`, `ATTN_V`, `ATTN_REL`, `ATTN_SINK`, `ATTN_GATED`, `ATTN_OUT`.
     #[allow(clippy::too_many_arguments)]
     pub fn attention(
         &self,
@@ -278,13 +279,13 @@ impl Model<'_> {
         }
 
         if let Some(tp) = taps {
-            tp.insert(format!("attn_q-{slot}"), q);
-            tp.insert(format!("attn_k-{slot}"), k_tap);
-            tp.insert(format!("attn_v-{slot}"), v_tap);
-            tp.insert(format!("attn_rel-{slot}"), r);
-            tp.insert(format!("attn_sink-{slot}"), sink);
-            tp.insert(format!("attn_gated-{slot}"), o);
-            tp.insert(format!("attn_out-{slot}"), out.clone());
+            tp.insert(key(tap::ATTN_Q, slot), q);
+            tp.insert(key(tap::ATTN_K, slot), k_tap);
+            tp.insert(key(tap::ATTN_V, slot), v_tap);
+            tp.insert(key(tap::ATTN_REL, slot), r);
+            tp.insert(key(tap::ATTN_SINK, slot), sink);
+            tp.insert(key(tap::ATTN_GATED, slot), o);
+            tp.insert(key(tap::ATTN_OUT, slot), out.clone());
         }
         out
     }
