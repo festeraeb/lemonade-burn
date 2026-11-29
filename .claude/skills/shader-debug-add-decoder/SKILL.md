@@ -15,7 +15,11 @@ need to read any other file: every name, number and line you need is below.
 - Output plain code edits (SEARCH/REPLACE blocks or whole functions). Do not emit `<tool_call>` markup:
   the harness cannot run it and your edit is lost.
 - Port ggml exactly. Never "improve" the formula: the point is an independent copy of ggml.
-- Done = `cargo test -p lb-shader-debug` passes with no warnings, including your new test.
+- Done = `cargo test -p lb-shader-debug` passes, including your new test, with no warning that points into
+  `tools/shader-debug`. Ignore `warning: unused workspace dependency ...` from the root Cargo.toml: not yours.
+- Module-level items (`const`, `fn`) go outside any `impl` or `fn` block, written exactly as given.
+- Gate for a forge `test_cmd` (copy this; a plain `! grep '^warning'` fails on the workspace warnings):
+  `cargo test -p lb-shader-debug > L 2>&1; grep -q '<test> ... ok' L && grep -q 'test result: ok' L && ! grep -q FAILED L && ! grep -A2 '^warning' L | grep -q 'tools/shader-debug'`
 
 ## The 6 edits (NVFP4 as the worked example)
 
