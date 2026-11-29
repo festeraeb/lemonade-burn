@@ -41,14 +41,17 @@ SD=$CARGO_TARGET_DIR/release/shader-debug; R=/data/shared/inkling2-ref
 M=/mnt/raid0/models/inkling-2-mini/Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf
 mkdir -p out bin && ln -sfn $R/ids.txt out/ids.txt && ln -sfn $R/logits.f32 out/logits.f32 && ln -sfn $SD bin/shader-debug
 # 1. Quant decode: every quant type in the model, largest tensor of each, CPU decoder vs ggml port.
-nice -n 10 bin/shader-debug golden --gguf $M --blocks 2048 --backend lb-gguf | tee sd-golden.txt
-# 2. Logits, offline against the llama.cpp reference. Short prompts: every position. Long prompt: last token
-#    and positions around the 1024 sliding window.
-for i in 1 2 3 4; do nice -n 10 bin/shader-debug logit-diff --gguf $M --k 10 --ref-logits out/logits.f32 --ids out/ids.txt --prompt-index $i --positions all; done | tee sd-logit-short.txt
-nice -n 10 bin/shader-debug logit-diff --gguf $M --k 10 --ref-logits out/logits.f32 --ids out/ids.txt --prompt-index 5 --positions 0,1,4,1000,1023,1024,1025,1281 | tee sd-logit-long.txt
+nice -n 10 bin/shader-debug golden --gguf $M --blocks 2048 | tee sd-golden.txt
 ```
 
-Optional live check (looser: CUDA numerics) against the fleet seat on c2's T10, only after a Buzz post,
+Logits: logit-diff is not ported yet. For Inkling use the parity tool, which compares every position against the reference:
+```bash
+nice -n 10 $CARGO_TARGET_DIR/release/inkling2-check --model $M --ids $R/ids.txt --line 1 --ref-logits $R/logits.f32 --skip-chain | tee sd-logits-1.txt
+```
+
+SKIP lines: a type with no reference decoder yet. Add one with the `shader-debug-add-decoder` skill.
+
+Optional live check (c2 is asleep in low-power standby: only with operator OK),
 one request at a time: `--ref http://10.44.0.12:8140 --prompt "<rendered chat prompt>"`.
 
 ## Reading results

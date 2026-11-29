@@ -1,0 +1,23 @@
+[package]
+name = "lb-shader-debug"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Correctness tools for lemonade-burn kernels: quant golden decode check (and logit diff, next step). Port of festeraeb shader_debug."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "shader-debug"
+path = "src/main.rs"
+
+[features]
+# WGSL / SPIR-V decode backends (wgpu + naga): not ported yet, see upstream/quant_golden.rs.
+gpu = []
+
+[dependencies]
+lb-gguf.workspace = true
+clap.workspace = true
+half = "2"
