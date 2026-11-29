@@ -28,10 +28,11 @@ pub enum GgmlType {
     Q6_K,
     Iq4Nl,
     Iq4Xs,
+    Nvfp4,
 }
 
 impl GgmlType {
-    pub const ALL: [GgmlType; 7] = [
+    pub const ALL: [GgmlType; 8] = [
         GgmlType::Q4_0,
         GgmlType::Q8_0,
         GgmlType::Q4_K,
@@ -39,6 +40,7 @@ impl GgmlType {
         GgmlType::Q6_K,
         GgmlType::Iq4Nl,
         GgmlType::Iq4Xs,
+        GgmlType::Nvfp4,
     ];
     /// ggml `enum ggml_type` value (ggml.h).
     pub fn id(self) -> u32 {
@@ -50,6 +52,7 @@ impl GgmlType {
             GgmlType::Q6_K => 14,
             GgmlType::Iq4Nl => 20,
             GgmlType::Iq4Xs => 23,
+            GgmlType::Nvfp4 => 40,
         }
     }
     pub fn from_id(id: u32) -> Option<Self> {
@@ -64,6 +67,7 @@ impl GgmlType {
             GgmlType::Q6_K => "Q6_K",
             GgmlType::Iq4Nl => "IQ4_NL",
             GgmlType::Iq4Xs => "IQ4_XS",
+            GgmlType::Nvfp4 => "NVFP4",
         }
     }
     pub fn from_name(s: &str) -> Option<Self> {
@@ -79,12 +83,14 @@ impl GgmlType {
             GgmlType::Q6_K => 210,
             GgmlType::Iq4Nl => 18,
             GgmlType::Iq4Xs => 136,
+            GgmlType::Nvfp4 => 36,
         }
     }
     /// Elements per block.
     pub fn block_elems(self) -> usize {
         match self {
             GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::Iq4Nl => 32,
+            GgmlType::Nvfp4 => 64,
             _ => 256,
         }
     }
@@ -92,6 +98,7 @@ impl GgmlType {
     pub fn sub_block(self) -> usize {
         match self {
             GgmlType::Q6_K => 16,
+            GgmlType::Nvfp4 => 16,
             _ => 32,
         }
     }
@@ -128,6 +135,27 @@ fn ref_q8_0(b: &[u8], y: &mut [f32]) {
     let d = f16(b, 0);
     for j in 0..32 {
         y[j] = (b[2 + j] as i8) as f32 * d;
+    }
+}
+
+/// block_nvfp4: d[4] (UE4M3, one per 16 values), qs[32] (E2M1 nibbles). ggml-quants.c dequantize_row_nvfp4.
+const KVALUES_FP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+fn ue4m3_to_f32(x: u8) -> f32 {
+    if x == 0 || x == 0x7F {
+        return 0.0;
+    }
+    let (exp, man) = (((x >> 3) & 0xF) as i32, (x & 0x7) as f32);
+    let raw = if exp == 0 { man * 2f32.powi(-9) } else { (1.0 + man / 8.0) * 2f32.powi(exp - 7) };
+    raw * 0.5
+}
+fn ref_nvfp4(b: &[u8], y: &mut [f32]) {
+    for s in 0..4 {
+        let d = ue4m3_to_f32(b[s]);
+        for j in 0..8 {
+            let q = b[4 + s * 8 + j];
+            y[s * 16 + j] = KVALUES_FP4[(q & 0x0F) as usize] as f32 * d;
+            y[s * 16 + j + 8] = KVALUES_FP4[(q >> 4) as usize] as f32 * d;
+        }
     }
 }
 
@@ -249,6 +277,7 @@ pub fn reference_decode(t: GgmlType, raw: &[u8]) -> Vec<f32> {
             GgmlType::Q6_K => ref_q6_k(b, o),
             GgmlType::Iq4Nl => ref_iq4_nl(b, o),
             GgmlType::Iq4Xs => ref_iq4_xs(b, o),
+            GgmlType::Nvfp4 => ref_nvfp4(b, o),
         }
     }
     y
@@ -515,6 +544,19 @@ mod tests {
         b[3] = (-6i8) as u8;
         let y = reference_decode(GgmlType::Q8_0, &b);
         assert_eq!(&y[..2], &[2.0, -3.0]);
+    }
+
+    #[test]
+    fn nvfp4_reference_one_block() {
+        let mut b = vec![0u8; 36];
+        b[0] = 0x38; // exp 7, man 0 -> 1.0 * 0.5 = 0.5
+        b[1] = 0x40; // exp 8, man 0 -> 2.0 * 0.5 = 1.0
+        b[4] = 0x72; // sub 0, j 0: low nibble 2 -> 2*0.5 = 1.0 at y[0]; high nibble 7 -> 12*0.5 = 6.0 at y[8]
+        b[12] = 0x0D; // sub 1, j 0: low nibble 13 -> -6*1.0 = -6.0 at y[16]; high 0 -> 0.0 at y[24]
+        let y = reference_decode(GgmlType::Nvfp4, &b);
+        assert_eq!(y.len(), 64);
+        assert_eq!((y[0], y[8], y[16], y[24]), (1.0, 6.0, -6.0, 0.0));
+        assert!(y[32..].iter().all(|&v| v == 0.0)); // sub-blocks 2, 3 have scale 0
     }
 
     #[test]
