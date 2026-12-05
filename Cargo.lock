@@ -3883,6 +3883,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lb-capture"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lb-card-profile"
 version = "0.1.0"
 dependencies = [
@@ -3984,6 +3992,7 @@ dependencies = [
  "burn",
  "burn-flex",
  "clap",
+ "lb-capture",
  "lb-expert-host",
  "lb-gguf",
  "lb-littlebit",
@@ -4095,6 +4104,15 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower",
+]
+
+[[package]]
+name = "lb-shader-debug"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "half",
+ "lb-gguf",
 ]
 
 [[package]]

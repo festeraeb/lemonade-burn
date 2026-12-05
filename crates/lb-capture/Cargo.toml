@@ -1,0 +1,11 @@
+[package]
+name = "lb-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "What the engine can write out about a model while it runs: the NautiBurn routing scrape and value captures (residual stream, mixer and FFN outputs, router) for any architecture"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

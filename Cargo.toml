@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/lb-ternary", "crates/lb-convert", "crates/lb-model", "crates/lb-server", "crates/lb-gguf", "crates/lb-lfm2", "crates/lb-ternary-gpu", "crates/lb-q4-gpu", "crates/lb-calibrate", "crates/lb-addmodel", "crates/lb-expert-predict", "crates/lb-expert-host", "crates/lb-qwen35", "crates/lb-littlebit", "crates/lb-card-profile", "crates/lb-mimo2", "crates/lb-deepseek4", "crates/lb-inkling2", "tools/shader-debug"]
+members = ["crates/lb-ternary", "crates/lb-convert", "crates/lb-model", "crates/lb-server", "crates/lb-gguf", "crates/lb-lfm2", "crates/lb-ternary-gpu", "crates/lb-q4-gpu", "crates/lb-calibrate", "crates/lb-addmodel", "crates/lb-expert-predict", "crates/lb-expert-host", "crates/lb-qwen35", "crates/lb-littlebit", "crates/lb-card-profile", "crates/lb-mimo2", "crates/lb-deepseek4", "crates/lb-inkling2", "crates/lb-capture", "tools/shader-debug"]
 # `cargo build` at the root stays CPU-only; the GPU crates (wgpu) build with -p or the `gpu` features.
-default-members = ["crates/lb-ternary", "crates/lb-convert", "crates/lb-model", "crates/lb-server", "crates/lb-gguf", "crates/lb-lfm2", "crates/lb-calibrate", "crates/lb-expert-predict", "crates/lb-expert-host", "crates/lb-qwen35", "crates/lb-littlebit", "crates/lb-card-profile", "crates/lb-mimo2", "crates/lb-deepseek4", "crates/lb-inkling2"]
+default-members = ["crates/lb-ternary", "crates/lb-convert", "crates/lb-model", "crates/lb-server", "crates/lb-gguf", "crates/lb-lfm2", "crates/lb-calibrate", "crates/lb-expert-predict", "crates/lb-expert-host", "crates/lb-qwen35", "crates/lb-littlebit", "crates/lb-card-profile", "crates/lb-mimo2", "crates/lb-deepseek4", "crates/lb-inkling2", "crates/lb-capture"]
 
 [workspace.package]
 version = "0.1.0"
@@ -23,6 +23,7 @@ lb-ternary = { path = "crates/lb-ternary" }
 lb-convert = { path = "crates/lb-convert" }
 lb-model = { path = "crates/lb-model" }
 lb-gguf = { path = "crates/lb-gguf" }
+lb-capture = { path = "crates/lb-capture" }
 lb-lfm2 = { path = "crates/lb-lfm2" }
 lb-q4-gpu = { path = "crates/lb-q4-gpu" }
 lb-calibrate = { path = "crates/lb-calibrate" }

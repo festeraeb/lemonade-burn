@@ -16,6 +16,7 @@ vulkan = ["gpu", "lb-q4-gpu/vulkan"]
 
 [dependencies]
 lb-gguf.workspace = true
+lb-capture.workspace = true
 lb-expert-host.workspace = true
 lb-littlebit.workspace = true
 lb-q4-gpu = { workspace = true, optional = true }
