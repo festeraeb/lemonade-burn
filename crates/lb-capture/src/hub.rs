@@ -156,11 +156,34 @@ struct Run {
     fault: Option<String>,
 }
 
+/// The sizes of the model a hub belongs to: what a row of each tap holds, and how many layers
+/// there are. Used to refuse a request before it runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shape {
+    pub n_layer: u32,
+    pub n_embd: u32,
+    /// 0 for a dense model.
+    pub n_expert: u32,
+    pub top_k: u32,
+}
+
+impl Shape {
+    pub fn width(&self, tap: Tap) -> u64 {
+        (match tap {
+            Tap::LOut | Tap::FfnInp | Tap::AttnOut | Tap::FfnOut => self.n_embd,
+            Tap::MoeLogits => self.n_expert,
+            Tap::MoeTopk | Tap::MoeWeights => self.top_k,
+        }) as u64
+    }
+}
+
 struct Cfg {
     dir: Option<PathBuf>,
     max_values: u64,
     model_id: String,
     arch: String,
+    shape: Shape,
+    scrape_dir: Option<PathBuf>,
 }
 
 /// One per loaded model. See the module text for how a forward pass uses it.
@@ -178,7 +201,7 @@ impl Hub {
     pub fn new(dir: Option<PathBuf>, max_values: u64, model_id: &str, arch: &str) -> Self {
         Self {
             armed: AtomicBool::new(false),
-            cfg: Mutex::new(Cfg { dir, max_values, model_id: model_id.into(), arch: arch.into() }),
+            cfg: Mutex::new(Cfg { dir, max_values, model_id: model_id.into(), arch: arch.into(), shape: Shape::default(), scrape_dir: None }),
             run: Mutex::new(None),
             seq: AtomicU64::new(0),
         }
@@ -188,6 +211,60 @@ impl Hub {
     pub fn from_env(model_id: &str, arch: &str) -> Self {
         let max = std::env::var("LB_CAPTURE_MAX_VALUES").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_MAX_VALUES);
         Self::new(std::env::var_os("LB_CAPTURE_DIR").map(PathBuf::from), max, model_id, arch)
+    }
+
+    /// Called by the model the hub is attached to: its name, family and sizes, and where its
+    /// routing scrape writes (a capture must not share that directory).
+    pub fn set_model(&self, model_id: &str, arch: &str, shape: Shape, scrape_dir: Option<PathBuf>) {
+        let mut c = self.cfg.lock().unwrap();
+        c.model_id = model_id.into();
+        c.arch = arch.into();
+        c.shape = shape;
+        c.scrape_dir = scrape_dir;
+    }
+
+    pub fn shape(&self) -> Shape {
+        self.cfg.lock().unwrap().shape
+    }
+
+    /// Would this capture be accepted for a request of `n_prompt` prompt tokens and at most
+    /// `max_new` generated ones? Checks the spec against the model's sizes and the size guard
+    /// without arming anything; returns the estimated number of values.
+    pub fn check(&self, spec: &Spec, n_prompt: u32, max_new: u32) -> Result<u64, String> {
+        spec.check()?;
+        let (shape, max, on) = {
+            let c = self.cfg.lock().unwrap();
+            (c.shape, c.max_values, c.dir.is_some())
+        };
+        if !on {
+            return Err("captures are off on this server: start it with LB_CAPTURE_DIR set".into());
+        }
+        if let Some(l) = spec.layers.iter().find(|&&l| l >= shape.n_layer) {
+            return Err(format!("layer {l} does not exist: this model has layers 0..{}", shape.n_layer.saturating_sub(1)));
+        }
+        if let Some(t) = spec.taps.iter().find(|&&t| shape.width(t) == 0) {
+            return Err(format!("this model has no {} (it is not a mixture-of-experts model)", t.name()));
+        }
+        let rows = match spec.scope {
+            Scope::Prompt => n_prompt as u64,
+            Scope::Generated => max_new as u64,
+            Scope::All => n_prompt as u64 + max_new as u64,
+        };
+        let est = spec.estimate(shape.n_layer, rows, |t| shape.width(t));
+        if est > max {
+            return Err(format!(
+                "this capture would store about {est} values, over the limit of {max} (LB_CAPTURE_MAX_VALUES); \
+                 ask for fewer layers or taps, or thin the positions"
+            ));
+        }
+        Ok(est)
+    }
+
+    /// `check`, then arm, for the request about to run.
+    pub fn arm_request(&self, spec: Spec, n_prompt: u32, max_new: u32) -> Result<(), String> {
+        let est = self.check(&spec, n_prompt, max_new)?;
+        let scrape = self.cfg.lock().unwrap().scrape_dir.clone();
+        self.arm(spec, n_prompt, est, scrape.as_deref())
     }
 
     pub fn dir(&self) -> Option<PathBuf> {

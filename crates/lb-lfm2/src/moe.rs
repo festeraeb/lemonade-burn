@@ -11,9 +11,10 @@ use crate::weights::{ExpertMats, Weights};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
+#[cfg(test)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "gpu")]
 use std::sync::Mutex;
 
 #[cfg(feature = "gpu")]

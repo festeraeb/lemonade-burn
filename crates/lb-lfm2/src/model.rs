@@ -54,6 +54,8 @@ pub struct Lfm2 {
     /// it only copies tensors out, so the forward pass computes the same numbers either way.
     capture_on: AtomicBool,
     capture: std::sync::Mutex<Vec<CapturedLayer>>,
+    /// Where an armed request's tapped values go (`lb_capture`); `None` until a host attaches one.
+    pub hub: Option<Arc<lb_capture::Hub>>,
     /// Matrices replaced by factorised sub-1-bit layers (`attach_littlebit`), keyed by the GGUF
     /// offset of the matrix they replace (`MatRef::start`).
     pub littlebit: std::collections::HashMap<usize, Arc<lb_littlebit::Linear>>,
@@ -183,6 +185,7 @@ impl Lfm2 {
             pcard: None,
             capture_on: AtomicBool::new(false),
             capture: std::sync::Mutex::new(Vec::new()),
+            hub: None,
             littlebit: std::collections::HashMap::new(),
             #[cfg(feature = "gpu")]
             littlebit_dev: std::collections::HashMap::new(),
@@ -201,6 +204,21 @@ impl Lfm2 {
 
     pub fn capture_enabled(&self) -> bool {
         self.capture_on.load(Ordering::Relaxed)
+    }
+
+    /// Attach the hub that requests arm value captures on (`lb_capture`), and tell it this
+    /// model's sizes. Forward passes then hand it the tapped values of an armed request.
+    pub fn attach_hub(&mut self, hub: Arc<lb_capture::Hub>) {
+        let cfg = self.cfg();
+        let shape = lb_capture::Shape { n_layer: cfg.n_layer as u32, n_embd: cfg.n_embd as u32, n_expert: cfg.n_expert as u32, top_k: cfg.n_expert_used as u32 };
+        hub.set_model(&self.scraper.model_id(), &cfg.arch, shape, self.scraper.dir());
+        self.hub = Some(hub);
+    }
+
+    /// The attached hub while a request has a capture armed; one atomic load otherwise.
+    #[inline]
+    fn hub_armed(&self) -> Option<&lb_capture::Hub> {
+        self.hub.as_deref().filter(|h| h.on())
     }
 
     /// Everything captured since the last call, in pass and layer order.
@@ -808,7 +826,7 @@ impl Lfm2 {
         // One decode token device-resident when asked and possible (see `device_decode.rs`);
         // `None` means it declined and nothing changed, so the path below runs as before.
         #[cfg(feature = "gpu")]
-        if tokens.len() == 1 && self.store.knobs.device_decode() && !self.capture_enabled() && self.littlebit.is_empty() {
+        if tokens.len() == 1 && self.store.knobs.device_decode() && !self.capture_enabled() && self.hub_armed().is_none() && self.littlebit.is_empty() {
             if let Some(logits) = crate::device_decode::token(self, tokens[0], cache) {
                 return logits;
             }
@@ -816,7 +834,7 @@ impl Lfm2 {
         // a prompt (several tokens) device-resident when asked and possible (`device_prefill.rs`);
         // `None` means it declined before touching any state, so the host path runs as before
         #[cfg(feature = "gpu")]
-        if tokens.len() > 1 && self.store.knobs.device_prefill() && !self.capture_enabled() && self.littlebit.is_empty() {
+        if tokens.len() > 1 && self.store.knobs.device_prefill() && !self.capture_enabled() && self.hub_armed().is_none() && self.littlebit.is_empty() {
             if let Some(logits) = crate::device_prefill::prefill(self, tokens, cache, all_logits) {
                 return logits;
             }
@@ -849,6 +867,16 @@ impl Lfm2 {
         let e = cfg.n_embd;
 
         let capturing = self.capture_enabled();
+        // An armed value capture: each wanted point is copied out as the pass reaches it. On this
+        // host path every tap is the tensor itself, nothing is derived.
+        let hub = self.hub_armed();
+        let tap = |layer: usize, tap: lb_capture::Tap, t: &Tensor<2>| {
+            if let Some(h) = hub {
+                if h.want(layer as u32, tap) {
+                    h.put(layer as u32, tap, pos0 as u32, e, &Self::to_vec(t.clone()));
+                }
+            }
+        };
         let mut x = self.embed(tokens);
         for (li, layer) in self.w.layers.iter().enumerate() {
             let h = self.rms_norm(x.clone(), &layer.attn_norm);
@@ -872,7 +900,9 @@ impl Lfm2 {
                     self.attn_block(h, li, q, k, v, o, q_norm, k_norm, cache, pos0, &cos, &sin, &mask)
                 }
             };
+            tap(li, lb_capture::Tap::AttnOut, &op_out);
             x = x + op_out;
+            tap(li, lb_capture::Tap::FfnInp, &x);
             let x_mid = if capturing { Some(Self::to_vec(x.clone())) } else { None };
 
             let h2 = self.rms_norm(x.clone(), &layer.ffn_norm);
@@ -889,19 +919,32 @@ impl Lfm2 {
                     let (out, routes) = moe_ffn(&self.w, router, bias, gate, up, down, &hv, m, &self.store, li, &self.stats);
                     self.timings.matmul_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     self.scraper.record(li, pos0, &routes);
+                    if let Some(h) = hub {
+                        if h.want(li as u32, lb_capture::Tap::MoeTopk) || h.want(li as u32, lb_capture::Tap::MoeWeights) {
+                            for (i, r) in routes.iter().enumerate() {
+                                let ids: Vec<u32> = r.experts.iter().map(|&x| x as u32).collect();
+                                h.routes(li as u32, (pos0 + i) as u32, &ids, &r.weights);
+                            }
+                        }
+                    }
                     if capturing {
                         layer_routes = routes;
                     }
                     self.from_vec(out, m, e)
                 }
             };
+            tap(li, lb_capture::Tap::FfnOut, &ffn_out);
             x = x + ffn_out;
+            tap(li, lb_capture::Tap::LOut, &x);
             if let Some(x_mid) = x_mid {
                 let x_out = Self::to_vec(x.clone());
                 self.capture.lock().unwrap().push(CapturedLayer { layer: li, pos0, m, x_mid, x_out, routes: layer_routes });
             }
         }
         cache.len = total;
+        if let Some(h) = hub {
+            h.commit(); // a host pass is never abandoned
+        }
         let x = if all_logits { x } else { x.slice([m - 1..m, 0..e]) };
         let x = self.rms_norm(x, &self.w.final_norm);
         self.linear(x, &self.w.embd)

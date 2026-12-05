@@ -14,6 +14,6 @@ pub mod scrape;
 pub mod st;
 pub mod tap;
 
-pub use hub::{Hub, Positions, Scope, Spec, Written};
+pub use hub::{Hub, Positions, Scope, Shape, Spec, Written};
 pub use scrape::{Activation, Route, Scrape, Scraper};
 pub use tap::{Tap, TapSink, Taps};
