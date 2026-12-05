@@ -38,9 +38,10 @@ or `{"error": ...}`. `/v1/models` shows `"lb_capture": true` when the server tak
 | `tag` | free text copied into the file |
 
 A request is checked before it runs: unknown layer, a router tap on a dense model, or an
-estimated size over the limit is a 400. A capture request runs alone like any other request,
-runs its whole prompt (no prompt-cache reuse), and on the device paths that do not have taps
-yet falls back to the host path, so it is slower than a plain request.
+estimated size over the limit is a 400. A capture request runs alone like any other request
+and runs its whole prompt (no prompt-cache reuse). On lfm2 / lfm2moe it runs on the device
+paths (decode and prefill) like a plain request, at a small cost (see below); a family whose
+device path has no taps yet refuses the request.
 
 ## Taps
 
@@ -83,8 +84,46 @@ Read it in Python with `safetensors.numpy.load_file(path)` or, with numpy alone,
 | Family | Path | Taps |
 |---|---|---|
 | lfm2 / lfm2moe | host (CPU) | `l_out`, `ffn_inp`, `attn_out`, `ffn_out`, `ffn_moe_topk`, `ffn_moe_weights` |
-| lfm2 / lfm2moe | device decode and prefill | not yet: a capture request runs the host path |
+| lfm2 / lfm2moe | device decode and device prefill (CUDA and wgpu builds) | `l_out`, `ffn_inp`, `ffn_moe_topk`, `ffn_moe_weights`; `attn_out`, `ffn_out` derived (listed in `derived`) |
 | qwen35moe, others | | not yet: a capture request is refused |
+
+`ffn_moe_logits` has no tap on any lfm2 path (the device routers never keep the logits in a
+buffer, the host router returns only the chosen experts): a request for it alone ends with
+"the capture collected no rows".
+
+The older in-memory capture (`Lfm2::set_capture`, `CapturedLayer`) still sends every pass to the
+host path; only the hub (`lb_capture`) has device taps.
+
+### How the lfm2 device paths tap (`device_decode.rs`, `device_prefill.rs`)
+
+The fused device kernels hold only the residual stream `x`, updated in place: after a layer's
+second `add_rms_norm` it is that layer's `ffn_inp`, after the next layer's pre-norm (or the final
+norm) it is that layer's `l_out`. An armed pass asks the hub once what it wants (`TapPlan`) and
+copies `x` at those points:
+
+- **decode**: into one persistent `[2 * n_layer, n_embd]` buffer (row `2L` = `ffn_inp`, `2L+1` =
+  `l_out`), read together with the token's logits and routes. No extra sync. A token with a
+  capture armed runs un-graphed under `LB_DD_GRAPH`, so the recorded graph is the plain token's.
+- **prefill**: `ffn_inp` into a buffer of the chunk's size, and the layer's closing fence
+  (`sync_recycle`) becomes a read of that buffer, of `x` (`l_out`) and of the routes for a tapped
+  layer. Same number of syncs; layers not tapped keep the fence.
+- `attn_out[N] = ffn_inp[N] - l_out[N-1]` (the embedding for layer 0) and
+  `ffn_out[N] = l_out[N] - ffn_inp[N]` on the host. Asking for either makes the pass copy the
+  residual points it needs, wanted or not.
+- Routes come from the read-back the scraper already uses (the same rows the scrape file gets).
+- A device pass that is abandoned and re-run on the host rolls its staged rows back.
+- With nothing armed the cost is one atomic load per pass (`hub_armed`).
+
+Measured 2026-12-05 on one Tesla P100 (CUDA build, whole-layer residency, LFM2.5-24B-A2B Q4_0;
+42 prompt tokens then 8 decode tokens): the pass takes 0.68 s unarmed, 0.70 s with every tap
+on 5 layers armed, 0.76 s with every tap on all 40 layers. The same check also passed on the
+same card through the wgpu build (Vulkan). Not run on hardware: the prefill card split
+(`LB_PREFILL_CARD`), the E2 expert cache decode, in-box cards; their tap code is the same
+copies of `x`, but no test has covered them.
+
+Checked by `lfm2-tapcheck` (below). The derived taps lose precision where the residual stream is
+large next to what the block added (worst seen: `attn_out` at the BOS position, about 2.5e-4
+relative L2 against the host's directly computed value, where the residual taps agree to 4e-6).
 
 ## Adding taps to a forward pass
 
@@ -113,3 +152,14 @@ hub.commit();          // or hub.rollback() when the pass is abandoned and re-ru
   the hub against a plain re-computation (seeded), refusals.
 - `cargo test -p lb-lfm2 --test capture`: on the synthetic model, the file equals the
   in-memory `CapturedLayer` bit for bit, taps add up to the residual stream, no logit changes.
+- `lfm2-tapcheck` (`--features cuda` or `gpu`, a real model on a card): one prefill plus
+  teacher-forced decode tokens, run on the device paths unarmed (twice), on the device paths
+  armed, and on the host path armed. Gates: arming changes no device logit (bit for bit); per
+  tap and layer, max relative L2 of device against host within `--tol-residual` (1e-2) for
+  `l_out` / `ffn_inp` and `--tol-derived` (5e-2) for `attn_out` / `ffn_out`; routes identical or
+  every differing position a near tie of the host router's selection scores; the device file
+  marks the derived taps. `--graph` (graph replay in the unarmed runs), `LB_PREFILL_UBATCH=16`
+  (several chunks, GEMM and rows kernels), `--host-moe --gpu-budget-mb 9000` (host-run MoE
+  layers inside the device token) cover the other branches. `lfm2-check` has no numeric logit
+  tolerance (its gates are top-1 agreement and greedy identity); the tolerances above are this
+  check's own, and on a P100 the measured values are three to four orders of magnitude inside them.
