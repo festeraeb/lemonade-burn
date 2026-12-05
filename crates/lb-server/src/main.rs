@@ -323,6 +323,9 @@ fn worker<D: Decoder>(mut model: D, codec: Arc<TextCodec>, rx: std_mpsc::Receive
     let mut session: Option<Session<D>> = None;
     capture_ok.store(model.attach_capture(hub.clone()), Ordering::Release);
     warm_up(&model);
+    // the warm-up's routes are not a request's: without this they were written into the first request's scrape files
+    // (measured on c1: a 22-token prompt's prefill file held 1672 rows, 836 of them the warm-up's)
+    model.discard_request();
     READY.store(true, Ordering::Release);
     while let Ok(job) = rx.recv() {
         // the session is taken out for the job: a panic mid-pass leaves none behind
