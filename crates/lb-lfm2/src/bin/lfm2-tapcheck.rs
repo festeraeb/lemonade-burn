@@ -72,6 +72,12 @@ struct Args {
     /// device runs are host prefill + device decode.
     #[arg(long, default_value_t = false)]
     host_moe: bool,
+    /// A work-to-weights placement that names in-box cards (`gpu://bus:...`): those MoE layers run
+    /// on a second card of this process, as in the two-card seat layout. The trunk card then
+    /// holds the rest; whether the device prefill takes the prompt in that layout is reported,
+    /// not required.
+    #[arg(long)]
+    w2w_placement: Option<PathBuf>,
 }
 
 struct Run {
@@ -101,6 +107,16 @@ fn real_main() -> Result<()> {
     model.placement = lb_lfm2::moe::Placement::whole_layers(cfg.n_expert, &bytes_per_expert, args.gpu_budget_mb * 1_000_000);
     let n_res = model.load_residents().map_err(|e| anyhow::anyhow!(e))?;
     let n_dense = model.load_dense(args.gpu_dense_mb * 1_000_000).map_err(|e| anyhow::anyhow!(e))?;
+    let in_box = match &args.w2w_placement {
+        Some(p) => match model.attach_inbox(p).map_err(|e| anyhow::anyhow!("--w2w-placement {}: {e}", p.display()))? {
+            Some(st) => {
+                println!("w2w in-box: {st}");
+                true
+            }
+            None => anyhow::bail!("--w2w-placement {} names no in-box card", p.display()),
+        },
+        None => false,
+    };
     let gpu_name = model.store.gpu.as_ref().map(|g| g.name.clone()).unwrap_or_default();
     let dir = args.out.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("lfm2-tapcheck-{}", std::process::id())));
     let _ = std::fs::remove_dir_all(&dir);
@@ -202,8 +218,11 @@ fn real_main() -> Result<()> {
     show("host, armed", &host);
     let mut gates: Vec<(String, bool)> = Vec::new();
     let n_pos = prompt.len() + decode.len();
-    gates.push((format!("device runs took the device paths ({} prefill + {} decode tokens each, no fallback)", if args.host_moe { 0 } else { prompt.len() }, decode.len()),
-        [&plain, &dev].iter().all(|r| r.dp_tokens == if args.host_moe { 0 } else { prompt.len() as u64 } && r.dd_tokens == decode.len() as u64 && r.fallbacks == 0)));
+    // prompt tokens the device prefill must have taken: all of them, none with host-run MoE layers, and with in-box cards whatever
+    // the unarmed run took (reported; the armed run must take the same)
+    let want_dp = if args.host_moe { 0 } else if in_box { plain.dp_tokens } else { prompt.len() as u64 };
+    gates.push((format!("device runs took the device paths ({want_dp} prefill + {} decode tokens each, no fallback)", decode.len()),
+        [&plain, &dev].iter().all(|r| r.dp_tokens == want_dp && r.dd_tokens == decode.len() as u64 && r.fallbacks == 0)));
     gates.push(("host run took the host path (no device tokens)".into(), host.dp_tokens == 0 && host.dd_tokens == 0));
 
     // logits: arming changes nothing on the device path

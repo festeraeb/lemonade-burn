@@ -1122,9 +1122,12 @@ pub fn token(m: &Lfm2, tok: u32, cache: &mut Cache) -> Option<Tensor<2>> {
         let ib = m.store.inbox.as_ref().expect("in-box layers ran");
         ib.stats.tokens.fetch_add(1, Ordering::Relaxed);
         ib.stats.device_layers.fetch_add(inbox_layers, Ordering::Relaxed);
+        // an armed capture's route taps need them as much as the scraper does: without this read
+        // the rows of an in-box layer would be whatever the trunk's routes buffer holds (zeros)
+        let card_routes = m.scraper.enabled() || plan.as_ref().is_some_and(|p| p.routes.iter().enumerate().any(|(li, &w)| w && ib.card_of(li).is_some()));
         for (ci, card) in ib.cards.iter().enumerate() {
             ib.stats.card_syncs.fetch_add(1, Ordering::Relaxed);
-            if m.scraper.enabled() {
+            if card_routes {
                 let b = match card.gpu.read_raw(vec![(card.routes.clone(), prep.n_slots * 8), (card.weights.clone(), prep.n_slots * 4)]) {
                     Ok(b) => b,
                     Err(err) => return abandon(m, cache, &format!("in-box card {} routes read: {err}", card.name)),
