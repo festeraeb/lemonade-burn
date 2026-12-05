@@ -79,6 +79,10 @@ pub struct Prep {
     /// The captured token (`LB_DD_GRAPH`), for the sequence whose `DevCache::gen` it names.
     graph: Option<GraphSlot>,
     tp: TokenParams,
+    /// An armed value capture's copies of `x`, `[2 * n_layer, n_embd]`: row `2 * li` holds layer
+    /// `li`'s `ffn_inp`, row `2 * li + 1` its `l_out`. Persistent for the same reason as `x`, built
+    /// on the first armed token; read with the token's logits (no extra sync).
+    taps: Option<Handle>,
     /// Why no token can take this path (a matrix not resident, ...); `None` = it can.
     pub(crate) blocker: Option<String>,
     /// MoE layers without a stacked resident layer: the host runs these (`dd_host_moe`) or the
@@ -141,6 +145,73 @@ pub struct DevCache {
 }
 
 static DEV_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// What an armed value capture (`lb_capture::Hub`) needs from one device pass, asked of the hub
+/// once per pass (its `want` takes a lock). The device holds only the residual stream `x`, so it
+/// copies `x` where it equals `ffn_inp` and `l_out`; `attn_out` and `ffn_out` are derived on the
+/// host from those by subtraction and marked derived in the file. Router logits are not tapped
+/// on the device (the fused router kernels never hold them in a buffer).
+pub(crate) struct TapPlan {
+    /// Copy `x` after layer `li`'s mixer add (`ffn_inp`): asked for, or needed to derive.
+    pub(crate) fi: Vec<bool>,
+    /// Copy `x` after layer `li` (`l_out`): asked for, or needed to derive `ffn_out[li]` or
+    /// `attn_out[li + 1]`.
+    pub(crate) lo: Vec<bool>,
+    /// Hand layer `li`'s routes (`ffn_moe_topk` / `ffn_moe_weights`) to the hub.
+    pub(crate) routes: Vec<bool>,
+    want: Vec<[bool; 4]>,
+}
+
+impl TapPlan {
+    /// `None` when nothing is armed or the armed capture wants nothing a device pass can give.
+    pub(crate) fn new(m: &Lfm2) -> Option<Self> {
+        use lb_capture::Tap;
+        let hub = m.hub_armed()?;
+        let n = m.cfg().n_layer;
+        let mut p = TapPlan { fi: vec![false; n], lo: vec![false; n], routes: vec![false; n], want: vec![[false; 4]; n] };
+        for li in 0..n {
+            if !hub.want_layer(li as u32) {
+                continue;
+            }
+            let w = |t| hub.want(li as u32, t);
+            let want = [w(Tap::FfnInp), w(Tap::LOut), w(Tap::AttnOut), w(Tap::FfnOut)];
+            p.fi[li] |= want[0] || want[2] || want[3];
+            p.lo[li] |= want[1] || want[3];
+            if want[2] && li > 0 {
+                p.lo[li - 1] = true;
+            }
+            p.routes[li] = m.cfg().is_moe(li) && (w(Tap::MoeTopk) || w(Tap::MoeWeights));
+            p.want[li] = want;
+        }
+        (p.fi.iter().chain(&p.lo).chain(&p.routes).any(|&b| b)).then_some(p)
+    }
+
+    /// Hand the hub layer `li`'s residual rows (`rows` tokens from `pos0`): `fi` = `ffn_inp`,
+    /// `lo` = `l_out`, `prev` = `l_out` of layer `li - 1` (the embedding for layer 0). Each is
+    /// `Some` when this plan asked the device for it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit(&self, hub: &lb_capture::Hub, li: usize, pos0: usize, e: usize, fi: Option<&[f32]>, lo: Option<&[f32]>, prev: Option<&[f32]>) {
+        use lb_capture::Tap;
+        let [w_fi, w_lo, w_attn, w_ffn] = self.want[li];
+        let (l, p) = (li as u32, pos0 as u32);
+        if let (true, Some(fi)) = (w_fi, fi) {
+            hub.put(l, Tap::FfnInp, p, e, fi);
+        }
+        if let (true, Some(lo)) = (w_lo, lo) {
+            hub.put(l, Tap::LOut, p, e, lo);
+        }
+        if let (true, Some(fi), Some(prev)) = (w_attn, fi, prev) {
+            let d: Vec<f32> = fi.iter().zip(prev).map(|(a, b)| a - b).collect();
+            hub.put(l, Tap::AttnOut, p, e, &d);
+            hub.mark_derived(Tap::AttnOut);
+        }
+        if let (true, Some(fi), Some(lo)) = (w_ffn, fi, lo) {
+            let d: Vec<f32> = lo.iter().zip(fi).map(|(a, b)| a - b).collect();
+            hub.put(l, Tap::FfnOut, p, e, &d);
+            hub.mark_derived(Tap::FfnOut);
+        }
+    }
+}
 
 /// What the static check says about a pass, before any state is touched.
 #[derive(Debug, PartialEq, Eq)]
@@ -248,6 +319,7 @@ impl Prep {
             rscratch: (gpu.upload_f32(&vec![0f32; cfg.n_expert.max(1)]), gpu.upload_f32(&vec![0f32; cfg.n_expert.max(1)])),
             graph: None,
             tp: TokenParams::new(gpu, 0, 1, 1),
+            taps: None,
             blocker,
             host_moe_layers,
             warned: false,
@@ -380,7 +452,13 @@ pub fn token(m: &Lfm2, tok: u32, cache: &mut Cache) -> Option<Tensor<2>> {
     // no host-run layers. Sequence per device state: the token after `graph_prepare` runs normally
     // (warm-up), the next one is recorded (the window records launches and runs none of them) and
     // replayed, every later one only writes its inputs and replays.
+    // An armed value capture (`TapPlan`): `x` is copied into `prep.taps` where it holds a tapped
+    // point. Such a token runs un-graphed, so a recorded graph stays exactly the plain token's.
+    let plan = TapPlan::new(m);
+    let tap_buf: Option<Handle> = plan.as_ref().map(|_| prep.taps.get_or_insert_with(|| gpu.upload_f32(&vec![0f32; 2 * cfg.n_layer * e])).clone());
+    let tap_row = |row: usize| tap_buf.as_ref().expect("armed").clone().offset_start((row * e * 4) as u64).offset_end(((2 * cfg.n_layer - 1 - row) * e * 4) as u64);
     let graph_ok = knobs.dd_graph()
+        && plan.is_none()
         && prep.host_moe_layers.is_empty()
         && m.store.remote.is_none()
         && m.store.inbox.is_none()
@@ -501,6 +579,10 @@ pub fn token(m: &Lfm2, tok: u32, cache: &mut Cache) -> Option<Tensor<2>> {
             Some((outs, base)) => gpu.sum_add_rms_norm(&outs, &prep.weights, &prep.routes, &prep.x, &lp.attn_norm, (k_used, e, base, prep.n_slots), eps),
                 None => gpu.add_rms_norm(&prep.x, y.as_ref(), &lp.attn_norm, e, eps),
             };
+            // `x` is now layer li-1's l_out
+            if li > 0 && plan.as_ref().is_some_and(|p| p.lo[li - 1]) {
+                gpu.qw_copy(&prep.x, &tap_row(2 * (li - 1) + 1), e);
+            }
             fl!();
             let op_out = match (&layer.op, &lp.op) {
                 (Operator::Conv { in_proj, out_proj, .. }, OpPrep::Conv { taps }) => {
@@ -548,6 +630,10 @@ pub fn token(m: &Lfm2, tok: u32, cache: &mut Cache) -> Option<Tensor<2>> {
             } else {
                 gpu.add_rms_norm(&prep.x, Some(&op_out), &lp.ffn_norm, e, eps)
             };
+            // `x` is now layer li's ffn_inp
+            if plan.as_ref().is_some_and(|p| p.fi[li]) {
+                gpu.qw_copy(&prep.x, &tap_row(2 * li), e);
+            }
             fl!();
             let ffn_out = match &layer.ffn {
                 Ffn::Dense { gate, up, down } => {
@@ -973,6 +1059,10 @@ pub fn token(m: &Lfm2, tok: u32, cache: &mut Cache) -> Option<Tensor<2>> {
         Some((outs, base)) => gpu.sum_add_rms_norm(&outs, &prep.weights, &prep.routes, &prep.x, &prep.final_norm, (k_used, e, base, prep.n_slots), eps),
             None => gpu.add_rms_norm(&prep.x, y.as_ref(), &prep.final_norm, e, eps),
         };
+        // `x` is now the last layer's l_out
+        if plan.as_ref().is_some_and(|p| p.lo[cfg.n_layer - 1]) {
+            gpu.qw_copy(&prep.x, &tap_row(2 * cfg.n_layer - 1), e);
+        }
         let logits_h = match head(m).expect("checked in Prep::new") {
             Head::Q6(h6) => h6.launch(gpu, &hf, 1),
             Head::Q4(h4) => h4.launch(gpu, &hf, 1),
@@ -1006,7 +1096,11 @@ pub fn token(m: &Lfm2, tok: u32, cache: &mut Cache) -> Option<Tensor<2>> {
         dev_moe = prep.layers.iter().filter(|l| l.moe_index.is_some()).count() as u64;
     }
     m.timings.dd_issue_ns.fetch_add(t_issue.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    let read = gpu.read_raw(vec![(logits, vocab * 4), (prep.routes.clone(), prep.n_slots * 8), (prep.weights.clone(), prep.n_slots * 4)]);
+    let mut want = vec![(logits, vocab * 4), (prep.routes.clone(), prep.n_slots * 8), (prep.weights.clone(), prep.n_slots * 4)];
+    if let Some(t) = tap_buf.as_ref() {
+        want.push((t.clone(), 2 * cfg.n_layer * e * 4));
+    }
+    let read = gpu.read_raw(want);
     if e2 {
         stage.host_syncs.fetch_add(1, Ordering::Relaxed);
     }
@@ -1051,8 +1145,10 @@ pub fn token(m: &Lfm2, tok: u32, cache: &mut Cache) -> Option<Tensor<2>> {
         }
     }
 
-    // the scraper, in layer order, device layers from the read-back and host layers as run
-    if m.scraper.enabled() {
+    // the scraper (and an armed capture's route taps), in layer order, device layers from the
+    // read-back and host layers as run
+    let hub = plan.as_ref().and(m.hub_armed());
+    if m.scraper.enabled() || hub.is_some() {
         let mut host = host_routes.into_iter().peekable();
         for (li, lp) in prep.layers.iter().enumerate() {
             let Some(mi) = lp.moe_index else { continue };
@@ -1062,8 +1158,26 @@ pub fn token(m: &Lfm2, tok: u32, cache: &mut Cache) -> Option<Tensor<2>> {
                 let b = mi * k_used;
                 Route { experts: (0..k_used).map(|i| routes[2 * (b + i)] as usize).collect(), weights: weights[b..b + k_used].to_vec() }
             };
-            m.scraper.record(li, pos0, std::slice::from_ref(&route));
+            if let (Some(h), Some(p)) = (hub, plan.as_ref()) {
+                if p.routes[li] {
+                    let ids: Vec<u32> = route.experts.iter().map(|&x| x as u32).collect();
+                    h.routes(li as u32, pos0 as u32, &ids, &route.weights);
+                }
+            }
+            if m.scraper.enabled() {
+                m.scraper.record(li, pos0, std::slice::from_ref(&route));
+            }
         }
+    }
+    // an armed capture's residual taps: `x` as copied at each point, `attn_out` / `ffn_out` derived
+    if let (Some(h), Some(p)) = (hub, plan.as_ref()) {
+        let tv = f32s(&bytes[3]);
+        let row = |r: usize| &tv[r * e..(r + 1) * e];
+        for li in 0..cfg.n_layer {
+            let prev = if li == 0 { Some(&emb[..]) } else { p.lo[li - 1].then(|| row(2 * (li - 1) + 1)) };
+            p.emit(h, li, pos0, e, p.fi[li].then(|| row(2 * li)), p.lo[li].then(|| row(2 * li + 1)), prev);
+        }
+        h.commit();
     }
     m.stats.gpu_hits.fetch_add((dev_moe + inbox_layers) * k_used as u64, Ordering::Relaxed);
     if let Some(d) = cache.dev.as_mut() {
@@ -1181,6 +1295,9 @@ fn abandon(m: &Lfm2, cache: &mut Cache, why: &str) -> Option<Tensor<2>> {
     // if the host was behind, the only copy of the earlier positions' conv state was the device's
     assert!(cache.host_len >= cache.len, "device decode: {why}, and the host state is behind the device's: the sequence cannot continue");
     eprintln!("lb-lfm2: device decode token abandoned ({why}); the old path runs it");
+    if let Some(h) = m.hub_armed() {
+        h.rollback(); // the host pass that re-runs the token hands in its own rows
+    }
     cache.dev = None;
     m.timings.dd_fallbacks.fetch_add(1, Ordering::Relaxed);
     None

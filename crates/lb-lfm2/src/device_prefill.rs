@@ -45,7 +45,7 @@
 //! success the device is ahead (`cache.host_len` stays behind `cache.len`), exactly as after device
 //! decode tokens, so decode continues on the device and a later host pass pulls once.
 
-use crate::device_decode::{head, pull_if_stale, push, Head, LayerPrep, OpPrep, Prep};
+use crate::device_decode::{head, pull_if_stale, push, Head, LayerPrep, OpPrep, Prep, TapPlan};
 use crate::model::{Cache, Lfm2};
 use crate::moe::Route;
 use crate::weights::{Ffn, MatRef, Operator};
@@ -157,15 +157,30 @@ struct Pass {
     scrape: bool,
 }
 
+/// An armed value capture's view of one chunk (`TapPlan`): what to copy, and the host copy of the
+/// last `l_out` read (the embedding rows before layer 0), carried across the two cards' layer
+/// ranges so `attn_out` of the first layer on the decode card can be derived.
+struct ChunkTaps<'a> {
+    plan: &'a TapPlan,
+    hub: &'a lb_capture::Hub,
+    prev: Option<Vec<f32>>,
+}
+
 /// Run layers `range` of the chunk whose residual is `x` (on `cv`'s card). Each layer ends with a
 /// sync that recycles its scratch, so only `x`, the caches and the routes stay allocated.
-fn run_layers(m: &Lfm2, cv: &CardView, range: Range<usize>, x: &Handle, ps: &Pass, hits: &mut u64) -> Result<(), String> {
+///
+/// With `taps` (an armed capture) a layer that is tapped copies `x` after its mixer add into a
+/// buffer of its own (`ffn_inp`), and its layer-end sync becomes a read of that copy, of `x`
+/// (`l_out`) and of the routes as needed: the same number of syncs as without.
+fn run_layers(m: &Lfm2, cv: &CardView, range: Range<usize>, x: &Handle, ps: &Pass, hits: &mut u64, mut taps: Option<&mut ChunkTaps>) -> Result<(), String> {
     let cfg = m.cfg();
     let (e, l, hd, eps) = (cfg.n_embd, cfg.l_cache, cfg.head_dim(), cfg.rms_eps);
     let (nh, k_used, n_exp) = (cfg.n_head, cfg.n_expert_used, cfg.n_expert);
     let (gpu, mc, p0, cap) = (cv.gpu, ps.mc, ps.p0, ps.cap);
     let lin = |r: &MatRef, h: &Handle| if ps.gemm { cv.mat(r).launch_gemm(gpu, h, mc) } else { cv.mat(r).launch(gpu, h, mc) };
     let mut tm = Instant::now();
+    // the ffn_inp copy: a plain buffer (not scratch), so the layer-end recycle leaves it alone
+    let fi_buf: Option<Handle> = taps.as_ref().filter(|t| range.clone().any(|li| t.plan.fi[li])).map(|_| gpu.upload_f32(&vec![0f32; mc * e]));
     for li in range {
         let layer = &m.w.layers[li];
         let lp = &cv.layers[li];
@@ -197,9 +212,29 @@ fn run_layers(m: &Lfm2, cv: &CardView, range: Range<usize>, x: &Handle, ps: &Pas
             _ => unreachable!("layer {li}: operator and its device copy disagree"),
         };
         let h2 = gpu.rms_norm_rows(x, Some(&op_out), &lp.ffn_norm, mc, e, eps);
+        // `x` is now this layer's ffn_inp
+        let (tap_fi, tap_lo, tap_routes) = match taps.as_ref() {
+            Some(t) => (t.plan.fi[li], t.plan.lo[li], t.plan.routes[li]),
+            None => (false, false, false),
+        };
+        if tap_fi {
+            gpu.qw_copy(x, fi_buf.as_ref().expect("allocated for a tapped range"), mc * e);
+        }
         mark(gpu, &mut tm, 1);
         let mut is_moe = false;
         let mut scraped = false;
+        // routes and weights in hand on the host: for the scraper and an armed capture's route taps
+        let routes_out = |r: &[u32], w: &[f32]| {
+            if ps.scrape {
+                record_routes(m, li, p0, mc, k_used, r, w);
+            }
+            if let (true, Some(t)) = (tap_routes, taps.as_ref()) {
+                for tk in 0..mc {
+                    t.hub.routes(li as u32, (p0 + tk) as u32, &r[2 * tk * k_used..2 * (tk + 1) * k_used].iter().step_by(2).copied().collect::<Vec<u32>>(), &w[tk * k_used..(tk + 1) * k_used]);
+                }
+            }
+        };
+        let want_routes = ps.scrape || tap_routes;
         let ffn_out = match &layer.ffn {
             Ffn::Dense { gate, up, down } => {
                 let hh = if ps.gemm { GpuQ4Mat::launch_gemm_gate_up(gpu, cv.mat(gate), cv.mat(up), &h2, mc) } else { GpuQ4Mat::launch_gate_up_silu(gpu, cv.mat(gate), cv.mat(up), &h2, mc) };
@@ -217,11 +252,11 @@ fn run_layers(m: &Lfm2, cv: &CardView, range: Range<usize>, x: &Handle, ps: &Pas
                 let outs = if ps.gemm {
                     // the host groups the chunk's slots by expert: one read of the routes (and the
                     // weights, for the scraper) in the middle of the layer
-                    let want = if ps.scrape { vec![(cv.routes.clone(), 8 * slots), (cv.weights.clone(), 4 * slots)] } else { vec![(cv.routes.clone(), 8 * slots)] };
+                    let want = if want_routes { vec![(cv.routes.clone(), 8 * slots), (cv.weights.clone(), 4 * slots)] } else { vec![(cv.routes.clone(), 8 * slots)] };
                     let b = gpu.read_raw_keep(want).map_err(|err| format!("layer {li} routes: {err}"))?;
                     let r = u32s(&b[0]);
-                    if ps.scrape {
-                        record_routes(m, li, p0, mc, k_used, &r, &f32s(&b[1]));
+                    if want_routes {
+                        routes_out(&r, &f32s(&b[1]));
                         scraped = true;
                     }
                     let (perm, tiles) = lb_q4_gpu::gemm::group_slots(&r, n_exp);
@@ -240,11 +275,40 @@ fn run_layers(m: &Lfm2, cv: &CardView, range: Range<usize>, x: &Handle, ps: &Pas
         };
         gpu.add_rows(x, &ffn_out, mc * e);
         mark(gpu, &mut tm, 1);
-        if is_moe && ps.scrape && !scraped {
-            let b = gpu.read_raw(vec![(cv.routes.clone(), 8 * mc * k_used), (cv.weights.clone(), 4 * mc * k_used)]).map_err(|err| format!("layer {li} routes: {err}"))?;
-            record_routes(m, li, p0, mc, k_used, &u32s(&b[0]), &f32s(&b[1]));
-        } else {
+        // the layer-end sync: a read when anything is wanted back (it recycles as the fence does)
+        let mut want: Vec<(Handle, usize)> = Vec::new();
+        let route_at = (is_moe && want_routes && !scraped).then(|| {
+            want.push((cv.routes.clone(), 8 * mc * k_used));
+            want.push((cv.weights.clone(), 4 * mc * k_used));
+            want.len() - 2
+        });
+        let fi_at = tap_fi.then(|| {
+            want.push((fi_buf.clone().expect("allocated"), 4 * mc * e));
+            want.len() - 1
+        });
+        let lo_at = tap_lo.then(|| {
+            want.push((x.clone(), 4 * mc * e));
+            want.len() - 1
+        });
+        if want.is_empty() {
             gpu.sync_recycle().map_err(|err| format!("layer {li} fence: {err}"))?;
+        } else {
+            let b = gpu.read_raw(want).map_err(|err| format!("layer {li} read: {err}"))?;
+            if let Some(i) = route_at {
+                routes_out(&u32s(&b[i]), &f32s(&b[i + 1]));
+            }
+            if let Some(t) = taps.as_mut() {
+                let fi = fi_at.map(|i| f32s(&b[i]));
+                let lo = lo_at.map(|i| f32s(&b[i]));
+                t.plan.emit(t.hub, li, p0, e, fi.as_deref(), lo.as_deref(), t.prev.as_deref());
+                t.prev = lo;
+            }
+        }
+        if let Some(t) = taps.as_mut() {
+            if !tap_lo {
+                // nothing later derives from this layer's l_out (the plan reads it when needed)
+                t.prev = None;
+            }
         }
     }
     Ok(())
@@ -462,6 +526,9 @@ pub fn prefill(m: &Lfm2, tokens: &[u32], cache: &mut Cache, all_logits: bool) ->
     let mut hits = 0u64;
     let gmin = gemm_min();
     let (seq, scrape) = (knobs.dd_router_seq(), m.scraper.enabled());
+    // an armed value capture (`TapPlan`): asked of the hub once for the whole prompt
+    let plan = TapPlan::new(m);
+    let hub = plan.as_ref().and(m.hub_armed());
     let main = CardView { gpu, mats: &m.dense.resident, stacks: &m.store.layers, layers: &prep.layers, k: &dev_k, v: &dev_v, conv: &dev_conv, rope: &rope, rope_rows, routes: &routes, weights: &weights };
 
     // the prefill card: its state brought to pos0 from the decode card's (the source of truth),
@@ -508,6 +575,11 @@ pub fn prefill(m: &Lfm2, tokens: &[u32], cache: &mut Cache, all_logits: bool) ->
         if timing_on() {
             TIMING[0].fetch_add(t_emb.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
+        // an armed capture: layer 0's attn_out is derived against the embedding rows
+        let mut ctaps = match (plan.as_ref(), hub) {
+            (Some(plan), Some(hub)) => Some(ChunkTaps { plan, hub, prev: Some(emb.clone()) }),
+            _ => None,
+        };
         // the chunk's residual stream: a real buffer (not scratch), so a layer-end recycle keeps it
         let x: Handle = match (pc, pstate.as_ref()) {
             (Some(p), Some(st)) => {
@@ -516,7 +588,7 @@ pub fn prefill(m: &Lfm2, tokens: &[u32], cache: &mut Cache, all_logits: bool) ->
                 let (prope, prows) = st.rope.as_ref().map(|(h, r)| (h, *r)).expect("built above");
                 let cv = CardView { gpu: &p.gpu, mats: &p.mats, stacks: &p.stacks, layers: &p.layers, k: &st.k, v: &st.v, conv: &st.conv, rope: prope, rope_rows: prows, routes: rt, weights: wt };
                 let xa = p.gpu.upload_f32(&emb);
-                if let Err(err) = run_layers(m, &cv, 0..split, &xa, &ps, &mut hits) {
+                if let Err(err) = run_layers(m, &cv, 0..split, &xa, &ps, &mut hits, ctaps.as_mut()) {
                     return fail(m, cache, &format!("prefill card, chunk at {p0}: {err}"));
                 }
                 p.stats.card_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -528,7 +600,7 @@ pub fn prefill(m: &Lfm2, tokens: &[u32], cache: &mut Cache, all_logits: bool) ->
             }
             _ => gpu.upload_f32(&emb),
         };
-        if let Err(err) = run_layers(m, &main, split..n_layer, &x, &ps, &mut hits) {
+        if let Err(err) = run_layers(m, &main, split..n_layer, &x, &ps, &mut hits, ctaps.as_mut()) {
             return fail(m, cache, &format!("chunk at {p0}: {err}"));
         }
         let last = c0 + mc == n;
@@ -567,6 +639,9 @@ pub fn prefill(m: &Lfm2, tokens: &[u32], cache: &mut Cache, all_logits: bool) ->
         st.len = total;
         p.stats.state_copy_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
+    if let Some(h) = hub {
+        h.commit();
+    }
     m.stats.gpu_hits.fetch_add(hits, Ordering::Relaxed);
     if let Some(d) = cache.dev.as_mut() {
         d.len = total;
@@ -592,6 +667,9 @@ fn fail(m: &Lfm2, cache: &mut Cache, why: &str) -> Option<Tensor<2>> {
     }
     assert!(cache.host_len >= cache.len, "device prefill: {why}, with the host behind: cannot continue");
     eprintln!("lb-lfm2: device prefill abandoned ({why}); the host path runs the prompt");
+    if let Some(h) = m.hub_armed() {
+        h.rollback(); // the host pass redoes the prompt and hands in its own rows
+    }
     cache.dev = None;
     m.timings.dd_fallbacks.fetch_add(1, Ordering::Relaxed);
     None

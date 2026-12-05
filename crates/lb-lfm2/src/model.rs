@@ -217,7 +217,7 @@ impl Lfm2 {
 
     /// The attached hub while a request has a capture armed; one atomic load otherwise.
     #[inline]
-    fn hub_armed(&self) -> Option<&lb_capture::Hub> {
+    pub(crate) fn hub_armed(&self) -> Option<&lb_capture::Hub> {
         self.hub.as_deref().filter(|h| h.on())
     }
 
@@ -826,7 +826,7 @@ impl Lfm2 {
         // One decode token device-resident when asked and possible (see `device_decode.rs`);
         // `None` means it declined and nothing changed, so the path below runs as before.
         #[cfg(feature = "gpu")]
-        if tokens.len() == 1 && self.store.knobs.device_decode() && !self.capture_enabled() && self.hub_armed().is_none() && self.littlebit.is_empty() {
+        if tokens.len() == 1 && self.store.knobs.device_decode() && !self.capture_enabled() && self.littlebit.is_empty() {
             if let Some(logits) = crate::device_decode::token(self, tokens[0], cache) {
                 return logits;
             }
@@ -834,7 +834,7 @@ impl Lfm2 {
         // a prompt (several tokens) device-resident when asked and possible (`device_prefill.rs`);
         // `None` means it declined before touching any state, so the host path runs as before
         #[cfg(feature = "gpu")]
-        if tokens.len() > 1 && self.store.knobs.device_prefill() && !self.capture_enabled() && self.hub_armed().is_none() && self.littlebit.is_empty() {
+        if tokens.len() > 1 && self.store.knobs.device_prefill() && !self.capture_enabled() && self.littlebit.is_empty() {
             if let Some(logits) = crate::device_prefill::prefill(self, tokens, cache, all_logits) {
                 return logits;
             }
