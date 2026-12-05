@@ -26,6 +26,8 @@ pub struct LiveTargets {
     pub knobs: Option<Arc<Knobs>>,
     /// LFM2 only: the routing scraper.
     pub scraper: Option<Arc<Scraper>>,
+    /// Value captures (`lb_capture`), when the server has a hub.
+    pub capture: Option<Arc<lb_capture::Hub>>,
     /// Server: `max_tokens` when a request gives none.
     pub default_max_tokens: Arc<AtomicUsize>,
     /// Server: the context the model was loaded with (the ceiling for `default_max_tokens`).
@@ -97,6 +99,7 @@ enum Change {
     ScrapeDir(Option<PathBuf>),
     ScrapeModelId(String),
     ScrapeClassId(String),
+    CaptureMaxValues(u64),
     DefaultMaxTokens(usize),
 }
 
@@ -189,6 +192,11 @@ impl Tunables {
                 "description": "where NautiBurn routing scrape files go, one per request; null switches recording off"}));
             v.push(json!({"name": "scrape_model_id", "value": s.model_id(), "type": "string", "scope": "live", "source": "NAUTIBURN_MODEL_ID", "description": "model_id written into scrape files"}));
             v.push(json!({"name": "scrape_class_id", "value": s.class_id(), "type": "string", "scope": "live", "source": "NAUTIBURN_CLASS_ID", "description": "class_id written into scrape files"}));
+        }
+        if let Some(h) = &self.live.capture {
+            v.push(json!({"name": "capture_max_values", "value": h.max_values(), "type": "int", "range": [1, u32::MAX], "scope": "live", "source": "LB_CAPTURE_MAX_VALUES",
+                "default": lb_capture::hub::DEFAULT_MAX_VALUES,
+                "description": "largest value capture one request may ask for, in stored values (4 bytes each); a bigger request is refused before it runs"}));
         }
         v.push(json!({"name": "default_max_tokens", "value": self.live.default_max_tokens.load(Ordering::Relaxed), "type": "int", "range": [1, self.live.ctx], "scope": "live", "source": "--default-max-tokens",
             "description": "max_tokens for a request that gives none"}));
@@ -292,6 +300,13 @@ impl Tunables {
                 scraper.ok_or_else(not_lfm2)?;
                 as_str(value).map(Change::ScrapeClassId)
             }
+            "capture_max_values" => {
+                if self.live.capture.is_none() {
+                    return Err(invalid("this server has no capture hub".to_string()));
+                }
+                let n = value.as_u64().filter(|n| *n >= 1 && *n <= u32::MAX as u64).ok_or_else(|| invalid(format!("expected an integer 1..={}, got {value}", u32::MAX)))?;
+                Ok(Change::CaptureMaxValues(n))
+            }
             "default_max_tokens" => {
                 let n = value.as_u64().ok_or_else(|| invalid(format!("expected a positive integer, got {value}")))? as usize;
                 if n == 0 || n > self.live.ctx {
@@ -389,6 +404,10 @@ impl Tunables {
                     self.live.scraper.as_ref().expect("validated").set_class_id(id.clone());
                     json!(id)
                 }
+                Change::CaptureMaxValues(n) => {
+                    self.live.capture.as_ref().expect("validated").set_max_values(n);
+                    json!(n)
+                }
                 Change::DefaultMaxTokens(n) => {
                     self.live.default_max_tokens.store(n, Ordering::Relaxed);
                     json!(n)
@@ -407,7 +426,7 @@ mod tests {
     fn lfm2_tunables() -> (Tunables, Arc<Knobs>, Arc<Scraper>) {
         let knobs = Arc::new(Knobs::default());
         let scraper = Arc::new(Scraper::new(None, "m".into(), "c".into()));
-        let live = LiveTargets { knobs: Some(knobs.clone()), scraper: Some(scraper.clone()), default_max_tokens: Arc::new(AtomicUsize::new(512)), ctx: 2048 };
+        let live = LiveTargets { knobs: Some(knobs.clone()), scraper: Some(scraper.clone()), capture: None, default_max_tokens: Arc::new(AtomicUsize::new(512)), ctx: 2048 };
         let fixed = Tunables::fixed_from_start("/m/x.gguf", true, 14500, 900, Some("/s"), 2048, 80, "x");
         (Tunables::new(live, fixed), knobs, scraper)
     }
@@ -508,7 +527,7 @@ mod tests {
 
     #[test]
     fn a_model_without_experts_only_has_the_server_knobs() {
-        let live = LiveTargets { knobs: None, scraper: None, default_max_tokens: Arc::new(AtomicUsize::new(512)), ctx: 4096 };
+        let live = LiveTargets { knobs: None, scraper: None, capture: None, default_max_tokens: Arc::new(AtomicUsize::new(512)), ctx: 4096 };
         let t = Tunables::new(live, Tunables::fixed_from_start("/m/bitnet", false, 0, 0, None, 4096, 8, "bitnet"));
         let d = t.describe();
         let live: Vec<&str> = d["tunables"].as_array().unwrap().iter().filter(|e| e["scope"] == "live").map(|e| e["name"].as_str().unwrap()).collect();
@@ -518,5 +537,21 @@ mod tests {
         let req: Map<String, Value> = serde_json::from_value(json!({"default_max_tokens": 1000})).unwrap();
         t.apply(&req).unwrap();
         assert_eq!(t.live.default_max_tokens.load(Ordering::Relaxed), 1000);
+    }
+
+    #[test]
+    fn capture_limit_is_a_live_knob_when_there_is_a_hub() {
+        let hub = Arc::new(lb_capture::Hub::new(None, 100, "m", "a"));
+        let live = LiveTargets { knobs: None, scraper: None, capture: Some(hub.clone()), default_max_tokens: Arc::new(AtomicUsize::new(512)), ctx: 4096 };
+        let t = Tunables::new(live, vec![]);
+        let d = t.describe();
+        let e = d["tunables"].as_array().unwrap().iter().find(|e| e["name"] == "capture_max_values").expect("listed").clone();
+        assert_eq!((e["value"].as_u64(), e["scope"].as_str()), (Some(100), Some("live")));
+        let req: Map<String, Value> = serde_json::from_value(json!({"capture_max_values": 5000})).unwrap();
+        t.apply(&req).unwrap();
+        assert_eq!(hub.max_values(), 5000);
+        let bad: Map<String, Value> = serde_json::from_value(json!({"capture_max_values": 0})).unwrap();
+        assert!(t.apply(&bad).is_err());
+        assert_eq!(hub.max_values(), 5000);
     }
 }

@@ -1064,7 +1064,7 @@ fn main() -> Result<()> {
             let (codec, ctx): (Arc<TextCodec>, usize) = lrx.recv()?.map_err(|e| anyhow::anyhow!("qwen35moe load: {e}"))?;
             let model_id = args.model_id.clone().unwrap_or_else(|| args.model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "qwen35moe".into()));
             let kernel: &'static str = "qwen35moe q5_k/q6_k/q8_0 file-density kernels, CUDA layer pipeline";
-            let live = LiveTargets { knobs: None, scraper: None, default_max_tokens: default_max_tokens.clone(), ctx };
+            let live = LiveTargets { knobs: None, scraper: None, capture: Some(hub.clone()), default_max_tokens: default_max_tokens.clone(), ctx };
             (codec, ctx, model_id, kernel, None, None, live)
         }
         #[cfg(not(feature = "qwen"))]
@@ -1208,7 +1208,7 @@ fn main() -> Result<()> {
         let kernel = model.kernel_name();
         let stats = model.stats.clone();
         let tm = model.timings.clone();
-        let live = LiveTargets { knobs: Some(model.knobs()), scraper: Some(model.scraper.clone()), default_max_tokens: default_max_tokens.clone(), ctx };
+        let live = LiveTargets { knobs: Some(model.knobs()), scraper: Some(model.scraper.clone()), capture: Some(hub.clone()), default_max_tokens: default_max_tokens.clone(), ctx };
         let wc = codec.clone();
         let (whub, wok) = (hub.clone(), capture_ok.clone());
         std::thread::Builder::new().name("lb-model".into()).spawn(move || worker(model, wc, jrx, whub, wok))?;
@@ -1219,7 +1219,7 @@ fn main() -> Result<()> {
         let ctx = args.ctx.min(model.cfg.max_position_embeddings);
         let model_id = args.model_id.clone().unwrap_or_else(|| args.model.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "bitnet".into()));
         let kernel = model.kernel_name();
-        let live = LiveTargets { knobs: None, scraper: None, default_max_tokens: default_max_tokens.clone(), ctx };
+        let live = LiveTargets { knobs: None, scraper: None, capture: Some(hub.clone()), default_max_tokens: default_max_tokens.clone(), ctx };
         let wc = codec.clone();
         let (whub, wok) = (hub.clone(), capture_ok.clone());
         std::thread::Builder::new().name("lb-model".into()).spawn(move || worker(model, wc, jrx, whub, wok))?;
@@ -1235,6 +1235,14 @@ fn main() -> Result<()> {
         rayon::current_num_threads(),
         &model_id,
     );
+    let mut fixed = fixed;
+    fixed.push(tunables::Fixed {
+        name: "capture_dir",
+        value: json!(hub.dir().map(|p| p.to_string_lossy().into_owned())),
+        ty: "path|null",
+        source: "LB_CAPTURE_DIR",
+        description: "where value capture files go; unset = capture requests are refused (docs/CAPTURE.md)",
+    });
     let tunables = Arc::new(Tunables::new(live, fixed));
     eprintln!(
         "lemonade-burn-server: loaded {} in {:.1}s (kernel {}, {} threads, ctx {ctx})",
@@ -1301,7 +1309,7 @@ mod http_tests {
     fn router() -> (Router, Arc<lb_lfm2::Knobs>) {
         let knobs = Arc::new(lb_lfm2::Knobs::default());
         let scraper = Arc::new(lb_lfm2::moe::Scraper::new(None, "m".into(), "c".into()));
-        let live = LiveTargets { knobs: Some(knobs.clone()), scraper: Some(scraper), default_max_tokens: Arc::new(AtomicUsize::new(512)), ctx: 2048 };
+        let live = LiveTargets { knobs: Some(knobs.clone()), scraper: Some(scraper), capture: None, default_max_tokens: Arc::new(AtomicUsize::new(512)), ctx: 2048 };
         let fixed = Tunables::fixed_from_start("/m/x.gguf", true, 14500, 900, None, 2048, 80, "x");
         (tunables_router(Arc::new(Tunables::new(live, fixed))), knobs)
     }
