@@ -4093,6 +4093,7 @@ dependencies = [
  "clap",
  "futures-util",
  "http-body-util",
+ "lb-capture",
  "lb-card-profile",
  "lb-gguf",
  "lb-lfm2",

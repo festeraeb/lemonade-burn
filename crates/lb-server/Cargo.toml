@@ -22,6 +22,7 @@ qwen = ["cuda", "dep:lb-qwen35", "dep:lb-gguf", "lb-qwen35/cuda"]
 [dependencies]
 lb-model.workspace = true
 lb-lfm2.workspace = true
+lb-capture.workspace = true
 lb-ternary.workspace = true
 lb-qwen35 = { path = "../lb-qwen35", optional = true }
 lb-gguf = { workspace = true, optional = true }

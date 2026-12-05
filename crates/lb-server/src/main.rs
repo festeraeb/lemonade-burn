@@ -107,13 +107,24 @@ struct Job {
     max_tokens: usize,
     params: SamplingParams,
     stop: Vec<String>,
+    /// A value capture to arm for this request (`lb_capture`).
+    capture: Option<lb_capture::Spec>,
     tx: mpsc::UnboundedSender<Gen>,
 }
 
 #[derive(Debug)]
 enum Gen {
     Text(String),
-    Done { finish_reason: &'static str, prompt_tokens: usize, cached_tokens: usize, completion_tokens: usize, prefill_s: f64, decode_s: f64 },
+    Done {
+        finish_reason: &'static str,
+        prompt_tokens: usize,
+        cached_tokens: usize,
+        completion_tokens: usize,
+        prefill_s: f64,
+        decode_s: f64,
+        /// The capture file written for this request, or why none was; `None` when none was asked for.
+        capture: Option<Result<lb_capture::Written, String>>,
+    },
     Error(String),
 }
 
@@ -133,6 +144,10 @@ struct AppState {
     w2w: Option<Arc<lb_lfm2::remote::RemoteTier>>,
     /// LFM2 only: the forward-pass time split, shared with the model thread.
     timings: Option<Arc<lb_lfm2::model::Timings>>,
+    /// Value captures (`lb_capture`): requests are checked against it here and armed on it by the model thread.
+    capture: Arc<lb_capture::Hub>,
+    /// Set by the model thread once the loaded decoder has taken the hub (it has capture taps).
+    capture_ok: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn now() -> u64 {
@@ -164,6 +179,11 @@ pub trait Decoder: Send + 'static {
     /// per-request state so it cannot leak into the next request. A no-op after a normal
     /// finish, which already consumed it.
     fn discard_request(&self) {}
+    /// Take the hub that requests arm value captures on; the decoder's forward passes then hand it the tapped values of an armed
+    /// request and tell it the model's sizes. False: this decoder has no capture taps (a capture request is refused).
+    fn attach_capture(&mut self, _hub: Arc<lb_capture::Hub>) -> bool {
+        false
+    }
     /// A state the sequence can later be rewound to (prompt-prefix reuse). `None`: not supported.
     type Checkpoint: Send;
     fn checkpoint(&self, _cache: &mut Self::Cache) -> Option<Self::Checkpoint> {
@@ -244,6 +264,10 @@ impl Decoder for lb_lfm2::Lfm2 {
     fn discard_request(&self) {
         self.scraper.take();
     }
+    fn attach_capture(&mut self, hub: Arc<lb_capture::Hub>) -> bool {
+        self.attach_hub(hub);
+        true
+    }
 }
 
 /// The last conversation's state, kept between requests so a prompt that starts the same way
@@ -295,16 +319,19 @@ fn warm_up<D: Decoder>(model: &D) {
     }
 }
 
-fn worker<D: Decoder>(model: D, codec: Arc<TextCodec>, rx: std_mpsc::Receiver<Job>) {
+fn worker<D: Decoder>(mut model: D, codec: Arc<TextCodec>, rx: std_mpsc::Receiver<Job>, hub: Arc<lb_capture::Hub>, capture_ok: Arc<std::sync::atomic::AtomicBool>) {
     let mut session: Option<Session<D>> = None;
+    capture_ok.store(model.attach_capture(hub.clone()), Ordering::Release);
     warm_up(&model);
     READY.store(true, Ordering::Release);
     while let Ok(job) = rx.recv() {
         // the session is taken out for the job: a panic mid-pass leaves none behind
-        let prev = if prompt_cache_on() { session.take() } else { None };
+        // a capture request runs its whole prompt: positions answered from the kept session would never reach the taps
+        let prev = if prompt_cache_on() && job.capture.is_none() { session.take() } else { None };
         session = None;
         let t_job = Instant::now();
-        let res = guarded(&model, || run_job(&model, &codec, &job, prev));
+        let res = guarded(&model, || run_job(&model, &codec, &job, prev, &hub));
+        hub.disarm(); // a no-op after a normal finish; a request that ended early must not leave a capture armed
         if std::env::var("LB_TRACE_REQ").is_ok() {
             eprintln!("lb-server: job of {} prompt tokens took {:.0} ms in the model thread", job.prompt.len(), t_job.elapsed().as_secs_f64() * 1e3);
         }
@@ -324,8 +351,14 @@ fn guarded<D: Decoder, T>(model: &D, work: impl FnOnce() -> T) -> std::thread::R
     res
 }
 
-fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Session<D>>) -> Option<Session<D>> {
+fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Session<D>>, hub: &lb_capture::Hub) -> Option<Session<D>> {
     let to_vec = |t: burn::tensor::Tensor<2>| t.into_data().try_to_vec::<f32>().expect("logits");
+    if let Some(spec) = &job.capture {
+        if let Err(e) = hub.arm_request(spec.clone(), job.prompt.len() as u32, job.max_tokens as u32) {
+            let _ = job.tx.send(Gen::Error(format!("capture: {e}")));
+            return prev;
+        }
+    }
     let mut sampler = Sampler::new(job.params.clone());
     let t0 = Instant::now();
     // reuse the kept conversation's state for the part of the prompt it shares
@@ -438,6 +471,11 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
         let _ = job.tx.send(Gen::Text(text[sent..].to_string()));
     }
     model.after_request(&job.prompt, &generated);
+    let capture = job.capture.as_ref().map(|_| match hub.finish(&job.prompt, &generated) {
+        Ok(Some(w)) => Ok(w),
+        Ok(None) => Err("no capture was armed when the request ended".to_string()),
+        Err(e) => Err(e),
+    });
     let _ = job.tx.send(Gen::Done {
         finish_reason: finish,
         prompt_tokens: job.prompt.len(),
@@ -445,14 +483,20 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
         completion_tokens: n,
         prefill_s,
         decode_s: t1.elapsed().as_secs_f64(),
+        capture,
     });
     Some(Session { cache, seq, cps })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct ChatReq {
     #[serde(default)]
     model: Option<String>,
+    /// Capture internal values of this request to a file (`lb_capture::Spec`): `{"layers": [..], "taps": ["l_out", ..],
+    /// "positions": "all" | "mean" | {"every": k} | {"last": k}, "scope": "prompt" | "generated" | "all"}`. The reply's
+    /// `lb_capture` names the file. Needs a server started with `LB_CAPTURE_DIR`.
+    #[serde(default)]
+    capture: Option<lb_capture::Spec>,
     #[serde(default)]
     messages: Vec<Value>,
     #[serde(default)]
@@ -607,10 +651,18 @@ impl AppState {
             top_k: req.top_k.unwrap_or(0),
             seed: req.seed.unwrap_or_else(|| now() ^ 0x9e37_79b9),
         };
+        if let Some(spec) = &req.capture {
+            if !self.capture_ok.load(Ordering::Acquire) {
+                return Err(err(StatusCode::BAD_REQUEST, "capture: the loaded model family has no capture taps in this build"));
+            }
+            if let Err(e) = self.capture.check(spec, prompt.len() as u32, max_tokens as u32) {
+                return Err(err(StatusCode::BAD_REQUEST, format!("capture: {e}")));
+            }
+        }
         let (tx, rx) = mpsc::unbounded_channel();
         let n = prompt.len();
         self.jobs
-            .send(Job { prompt, max_tokens, params, stop, tx })
+            .send(Job { prompt, max_tokens, params, stop, capture: req.capture.clone(), tx })
             .map_err(|_| err(StatusCode::SERVICE_UNAVAILABLE, "model worker stopped"))?;
         Ok((rx, n))
     }
@@ -682,7 +734,7 @@ async fn respond(st: Arc<AppState>, req: ChatReq, prompt: Vec<u32>, chat: bool, 
                     }
                     None => text.push_str(&t),
                 },
-                Some(Gen::Done { finish_reason, prompt_tokens, cached_tokens, completion_tokens, prefill_s, decode_s }) => {
+                Some(Gen::Done { finish_reason, prompt_tokens, cached_tokens, completion_tokens, prefill_s, decode_s, capture }) => {
                     if let Some(sp) = split.as_mut() {
                         let (r, c) = sp.push("", true);
                         reasoning.push_str(&r);
@@ -697,7 +749,7 @@ async fn respond(st: Arc<AppState>, req: ChatReq, prompt: Vec<u32>, chat: bool, 
                     } else {
                         json!({"index": 0, "text": text, "finish_reason": finish_reason})
                     };
-                    return Json(json!({
+                    let mut body = json!({
                         "id": id, "object": if chat {"chat.completion"} else {"text_completion"}, "created": created, "model": model,
                         "choices": [choice],
                         "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": prompt_tokens + completion_tokens,
@@ -705,8 +757,11 @@ async fn respond(st: Arc<AppState>, req: ChatReq, prompt: Vec<u32>, chat: bool, 
                         "timings": {"prompt_s": prefill_s, "predicted_s": decode_s, "cache_n": cached_tokens, "prompt_n": prompt_tokens - cached_tokens,
                                     "prompt_per_second": (prompt_tokens - cached_tokens) as f64 / prefill_s.max(1e-9),
                                     "predicted_per_second": completion_tokens as f64 / decode_s.max(1e-9)}
-                    }))
-                    .into_response();
+                    });
+                    if let Some(c) = &capture {
+                        body["lb_capture"] = capture_json(c);
+                    }
+                    return Json(body).into_response();
                 }
                 Some(Gen::Error(e)) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
                 None => return err(StatusCode::INTERNAL_SERVER_ERROR, "worker dropped request"),
@@ -759,7 +814,7 @@ fn stream_events(
                     }
                     None => queue.push_back(Event::default().data(chunk(json!({"content": t}), Value::Null).to_string())),
                 },
-                Some(Gen::Done { finish_reason, prompt_tokens, cached_tokens, completion_tokens, .. }) => {
+                Some(Gen::Done { finish_reason, prompt_tokens, cached_tokens, completion_tokens, capture, .. }) => {
                     if let Some(sp) = split.as_mut() {
                         let (r, c) = sp.push("", true);
                         if !r.is_empty() {
@@ -772,6 +827,9 @@ fn stream_events(
                     let mut last = chunk(json!({}), json!(finish_reason));
                     last["usage"] = json!({"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": prompt_tokens + completion_tokens,
                                            "prompt_tokens_details": {"cached_tokens": cached_tokens}});
+                    if let Some(c) = &capture {
+                        last["lb_capture"] = capture_json(c);
+                    }
                     queue.push_back(Event::default().data(last.to_string()));
                     queue.push_back(Event::default().data("[DONE]"));
                     rx = None;
@@ -787,13 +845,70 @@ fn stream_events(
     })
 }
 
+/// What a reply says about its capture: the file and what is in it, or why there is none.
+fn capture_json(c: &Result<lb_capture::Written, String>) -> Value {
+    match c {
+        Ok(w) => json!({
+            "path": w.path, "n_tokens": w.n_tokens, "bytes": w.bytes,
+            "tensors": w.tensors.iter().map(|(name, shape)| json!({"name": name, "shape": shape})).collect::<Vec<_>>()
+        }),
+        Err(e) => json!({"error": e}),
+    }
+}
+
+#[derive(Deserialize)]
+struct CaptureReq {
+    /// The text to run (tokenised as a plain completion prompt); or give `token_ids`.
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    token_ids: Option<Vec<u32>>,
+    capture: lb_capture::Spec,
+}
+
+/// `POST /v1/capture`: run a text (or token ids) through the model without generating anything and write the asked-for internal
+/// values to a capture file. The reply names the file. One text per call; calls queue behind other requests.
+async fn capture(State(st): State<Arc<AppState>>, Json(req): Json<CaptureReq>) -> Response {
+    let prompt = match (&req.token_ids, &req.text) {
+        (Some(ids), None) if !ids.is_empty() => ids.clone(),
+        (None, Some(t)) => match st.codec.encode(t) {
+            Ok(p) => p,
+            Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        _ => return err(StatusCode::BAD_REQUEST, "give exactly one of `text` or `token_ids` (not empty)"),
+    };
+    if req.capture.scope == lb_capture::Scope::Generated {
+        return err(StatusCode::BAD_REQUEST, "capture: /v1/capture generates nothing, so scope \"generated\" would be empty; use \"prompt\" or \"all\"");
+    }
+    let creq = ChatReq { max_tokens: Some(0), capture: Some(req.capture), ..Default::default() };
+    let (mut rx, _) = match st.submit(&creq, prompt) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    loop {
+        match rx.recv().await {
+            Some(Gen::Text(_)) => {}
+            Some(Gen::Done { prompt_tokens, prefill_s, capture, .. }) => {
+                return match capture {
+                    Some(Ok(w)) => Json(json!({"object": "lb.capture", "model": st.model_id, "prompt_tokens": prompt_tokens, "prompt_s": prefill_s, "lb_capture": capture_json(&Ok(w))})).into_response(),
+                    Some(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("capture: {e}")),
+                    None => err(StatusCode::INTERNAL_SERVER_ERROR, "capture: the request ran without one"),
+                };
+            }
+            Some(Gen::Error(e)) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+            None => return err(StatusCode::INTERNAL_SERVER_ERROR, "worker dropped request"),
+        }
+    }
+}
+
 async fn models(State(st): State<Arc<AppState>>) -> Response {
     if !READY.load(Ordering::Acquire) {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": {"message": "model is warming up", "type": "loading"}}))).into_response();
     }
     Json(json!({"object": "list", "data": [{
         "id": st.model_id, "object": "model", "created": st.started, "owned_by": RUNTIME_NAME,
-        "context_length": st.ctx
+        "context_length": st.ctx,
+        "lb_capture": st.capture.dir().is_some() && st.capture_ok.load(Ordering::Acquire)
     }]})).into_response()
 }
 
@@ -916,6 +1031,9 @@ fn main() -> Result<()> {
     let is_gguf = args.model.extension().map(|e| e.eq_ignore_ascii_case("gguf")).unwrap_or(false);
     let (jtx, jrx) = std_mpsc::channel::<Job>();
     let default_max_tokens = Arc::new(AtomicUsize::new(args.default_max_tokens));
+    // value captures: off unless LB_CAPTURE_DIR is set; the model thread hands the hub to the decoder
+    let hub = Arc::new(lb_capture::Hub::from_env("", ""));
+    let capture_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
     type Loaded = (Arc<TextCodec>, usize, String, &'static str, Option<Arc<lb_lfm2::moe::PlacementStats>>, Option<Arc<lb_lfm2::model::Timings>>, LiveTargets);
     let mut w2w: Option<Arc<lb_lfm2::remote::RemoteTier>> = None;
     #[cfg(feature = "qwen")]
@@ -933,10 +1051,11 @@ fn main() -> Result<()> {
             }
             let (ltx, lrx) = std_mpsc::channel();
             let (path, ctx_arg) = (args.model.clone(), args.ctx);
+            let (whub, wok) = (hub.clone(), capture_ok.clone());
             std::thread::Builder::new().name("lb-model".into()).spawn(move || match qwen::load(&path, ctx_arg) {
                 Ok((model, codec, ctx)) => {
                     let _ = ltx.send(Ok((codec.clone(), ctx)));
-                    worker(model, codec, jrx)
+                    worker(model, codec, jrx, whub, wok)
                 }
                 Err(e) => {
                     let _ = ltx.send(Err(e.to_string()));
@@ -1091,7 +1210,8 @@ fn main() -> Result<()> {
         let tm = model.timings.clone();
         let live = LiveTargets { knobs: Some(model.knobs()), scraper: Some(model.scraper.clone()), default_max_tokens: default_max_tokens.clone(), ctx };
         let wc = codec.clone();
-        std::thread::Builder::new().name("lb-model".into()).spawn(move || worker(model, wc, jrx))?;
+        let (whub, wok) = (hub.clone(), capture_ok.clone());
+        std::thread::Builder::new().name("lb-model".into()).spawn(move || worker(model, wc, jrx, whub, wok))?;
         (codec, ctx, model_id, kernel, Some(stats), Some(tm), live)
     } else {
         let model = BitNet::load(&args.model, &dev)?;
@@ -1101,7 +1221,8 @@ fn main() -> Result<()> {
         let kernel = model.kernel_name();
         let live = LiveTargets { knobs: None, scraper: None, default_max_tokens: default_max_tokens.clone(), ctx };
         let wc = codec.clone();
-        std::thread::Builder::new().name("lb-model".into()).spawn(move || worker(model, wc, jrx))?;
+        let (whub, wok) = (hub.clone(), capture_ok.clone());
+        std::thread::Builder::new().name("lb-model".into()).spawn(move || worker(model, wc, jrx, whub, wok))?;
         (codec, ctx, model_id, kernel, None, None, live)
     };
     let fixed = Tunables::fixed_from_start(
@@ -1134,6 +1255,8 @@ fn main() -> Result<()> {
         placement,
         timings,
         w2w,
+        capture: hub,
+        capture_ok,
     });
     let app = Router::new()
         .route("/health", get(health))
@@ -1142,6 +1265,7 @@ fn main() -> Result<()> {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/completions", post(completions))
+        .route("/v1/capture", post(capture))
         .route("/api/v1/topology", get(topology))
         .with_state(state)
         .merge(tunables_router(tunables));
