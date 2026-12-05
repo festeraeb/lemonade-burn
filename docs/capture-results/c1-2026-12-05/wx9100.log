@@ -1,0 +1,72 @@
+lb-q4-gpu: AMD Radeon Pro WX 9100 (RADV VEGA10) [0000:23:00.0] gfx900 (Vega 10), BAR0 256 MiB of 16.0 GiB VRAM (no ReBAR), power cap 170 W of 170, link 8.0 GT/s PCIe x16, prefill chunks capped at 128 rows
+lb-card-profile: [0000:23:00.0] AMD Radeon Pro WX 9100 (RADV VEGA10) matched profile amd-vega10: LB_PREFILL_MAX_ROWS=128 (profile)
+lb-lfm2: prefaulted 13.58 GB of the GGUF mapping in 27700 ms
+loaded /mnt/models/lfm25/LFM2.5-24B-A2B-QAD-Q4_0.gguf in 55.9s on Wgpu(WgpuDevice { kind: DiscreteGpu(2), backend: Auto }): 40 layers (dense lead 2), 64 experts top-4, 2432 experts resident, 107 dense matrices
+sequence: 42 prefill tokens then 8 teacher-forced decode tokens; layers [0, 1, 2, 9, 20, 31, 39] (0:conv/dense 1:conv/dense 2:attn/moe 9:conv/moe 20:conv/moe 31:conv/moe 39:conv/moe); dd_graph in unarmed device runs: false
+run device, unarmed        1.26s, device prefill tokens 42, device decode tokens 8, fallbacks 0, graph replays 0
+run device, unarmed again  1.74s, device prefill tokens 42, device decode tokens 8, fallbacks 0, graph replays 0
+run device, armed          1.91s, device prefill tokens 42, device decode tokens 8, fallbacks 0, graph replays 0, file /mnt/models/vk/results/capture/wx9100/cap-1796495526-0.safetensors
+run host, armed            3.59s, device prefill tokens 0, device decode tokens 0, fallbacks 0, graph replays 0, file /mnt/models/vk/results/capture/wx9100/cap-1796495530-1.safetensors
+
+logits, device unarmed vs device unarmed again: 50/50 rows bit-identical
+logits, device unarmed vs device ARMED:         50/50 rows bit-identical
+logits, device armed vs host armed: top-1 50/50, max |dlogit| 2.432e-5, max relative L2 1.995e-6
+
+files: device 40 tensors, derived = "attn_out,ffn_out"; host 40 tensors, derived = ""
+tensor names: 40 in both, only device [], only host []
+ffn_moe_logits: absent from both files (not tapped on either path)
+
+tap                 rows    max relL2       at pos  gate
+l_out-0               50     1.084e-6           25  ok
+l_out-1               50     7.245e-7           22  ok
+l_out-2               50     1.018e-6            3  ok
+l_out-9               50     1.223e-6            8  ok
+l_out-20              50     1.857e-6            5  ok
+l_out-31              50     1.876e-6           11  ok
+l_out-39              50     2.435e-6           33  ok
+ffn_inp-0             50     1.037e-6           37  ok
+ffn_inp-1             50     1.147e-6           25  ok
+ffn_inp-2             50     9.276e-7            3  ok
+ffn_inp-9             50     1.255e-6           24  ok
+ffn_inp-20            50     1.805e-6            5  ok
+ffn_inp-31            50     1.803e-6           11  ok
+ffn_inp-39            50     2.594e-6           33  ok
+attn_out-0            50     4.765e-7            1  ok
+attn_out-1            50     1.078e-6           37  ok
+attn_out-2            50     9.433e-7            3  ok
+attn_out-9            50     1.617e-6           48  ok
+attn_out-20           50     8.596e-6            1  ok
+attn_out-31           50     1.565e-4            0  ok
+attn_out-39           50     7.864e-6            0  ok
+ffn_out-0             50     1.825e-6           37  ok
+ffn_out-1             50     2.356e-6           37  ok
+ffn_out-2             50     1.545e-6            0  ok
+ffn_out-9             50     1.869e-6           17  ok
+ffn_out-20            50     1.092e-5            1  ok
+ffn_out-31            50     7.078e-5            0  ok
+ffn_out-39            50     2.709e-6           33  ok
+ffn_moe_weights-2     50     8.804e-7           25  (see routes)
+ffn_moe_weights-9     50     1.251e-6           28  (see routes)
+ffn_moe_weights-20    50     1.657e-6            9  (see routes)
+ffn_moe_weights-31    50     1.511e-6           19  (see routes)
+ffn_moe_weights-39    50     1.095e-6            0  (see routes)
+
+ffn_moe_topk-2: 50/50 positions identical; route weights max rel L2 where identical 8.80e-7
+ffn_moe_topk-9: 50/50 positions identical; route weights max rel L2 where identical 1.25e-6
+ffn_moe_topk-20: 50/50 positions identical; route weights max rel L2 where identical 1.66e-6
+ffn_moe_topk-31: 50/50 positions identical; route weights max rel L2 where identical 1.51e-6
+ffn_moe_topk-39: 50/50 positions identical; route weights max rel L2 where identical 1.10e-6
+
+gates (residual tol 1e-2, derived tol 5e-2; worst residual 2.594e-6, worst derived 1.565e-4):
+  [ok] device runs took the device paths (42 prefill + 8 decode tokens each, no fallback)
+  [ok] host run took the host path (no device tokens)
+  [ok] device logits with a capture armed == device logits with nothing armed, bit for bit
+  [ok] device file marks attn_out and ffn_out derived; host file marks nothing
+  [ok] both files hold the same tensors
+  [ok] token_ids and positions equal
+  [ok] routes identical, or each differing position a near tie (selection scores within 1e-3)
+  [ok] 28/28 residual and derived tensors within tolerance
+
+RESULT: PASS
+capture of ffn_moe_logits alone on the device path: refused at finish: the capture collected no rows: the path that ran has no taps for the layers and taps asked for
+rc=0

@@ -1,0 +1,37 @@
+== E tapcheck, two-card layout (RX 6700 XT trunk, WX 5100 holds MoE layers 28-39)
+lb-lfm2 w2w in-box: card wx = device bus:0000:04:00.0 (Wgpu(WgpuDevice { kind: DiscreteGpu(0), backend: Auto })): 12 whole MoE layers, 3888 MiB, in 2.4s; card-to-card copies THROUGH THE HOST (no devic
+w2w in-box: {"card_syncs":0,"cards":[{"cuda_index":0,"device_transport":false,"layers":[28,29,30,31,32,33,34,35,36,37,38,39],"mib":3888.0,"name":"wx"}],"device_layers":0,"device_tokens":0,"host_layers
+ffn_moe_topk-2: 50/50 positions identical; route weights max rel L2 where identical 5.86e-7
+ffn_moe_topk-9: 50/50 positions identical; route weights max rel L2 where identical 1.02e-6
+ffn_moe_topk-20: 50/50 positions identical; route weights max rel L2 where identical 1.03e-6
+ffn_moe_topk-28: 50/50 positions identical; route weights max rel L2 where identical 7.62e-7
+ffn_moe_topk-30: 50/50 positions identical; route weights max rel L2 where identical 7.78e-7
+ffn_moe_topk-31: 50/50 positions identical; route weights max rel L2 where identical 1.12e-6
+ffn_moe_topk-39: 50/50 positions identical; route weights max rel L2 where identical 7.54e-7
+gates (residual tol 1e-2, derived tol 5e-2; worst residual 9.071e-7, worst derived 1.802e-6):
+  [ok] device runs took the device paths (0 prefill + 8 decode tokens each, no fallback)
+  [ok] host run took the host path (no device tokens)
+  [ok] device logits with a capture armed == device logits with nothing armed, bit for bit
+  [ok] device file marks attn_out and ffn_out derived; host file marks nothing
+  [ok] both files hold the same tensors
+  [ok] token_ids and positions equal
+  [ok] routes identical, or each differing position a near tie (selection scores within 1e-3)
+  [ok] 32/32 residual and derived tensors within tolerance
+RESULT: PASS
+rc=0
+hwmon for wx9100: /sys/class/hwmon/hwmon3 temp1_input temp2_input temp3_input 
+== B teacher-forced agreement with the CUDA reference, WX 9100, cache 6500 MiB, old bundle vs new
+bin-old-bundle: rc=0
+bin-old-bundle: prompt 0: 322 positions, 9.53 tok/s, device tokens 322 fallbacks 0
+bin-old-bundle: TOTAL top-1 == reference 322/322 (100.00 %), max |logit diff| 1.764e-5, mean KLD(ref||this) 6.973e-12
+bin-capture: rc=0
+bin-capture: prompt 0: 322 positions, 9.83 tok/s, device tokens 322 fallbacks 0
+bin-capture: TOTAL top-1 == reference 322/322 (100.00 %), max |logit diff| 1.764e-5, mean KLD(ref||this) 6.973e-12
+== C decode speed with nothing armed, WX 9100, old/new alternating x3
+bin-old-bundle run 1: prompt 0: 42 positions, 9.02 tok/s, device tokens 42 fallbacks 0  rc=1
+bin-capture run 1: prompt 0: 42 positions, 9.22 tok/s, device tokens 42 fallbacks 0  rc=1
+bin-old-bundle run 2: prompt 0: 42 positions, 8.85 tok/s, device tokens 42 fallbacks 0  rc=1
+bin-capture run 2: prompt 0: 42 positions, 9.15 tok/s, device tokens 42 fallbacks 0  rc=1
+bin-old-bundle run 3: prompt 0: 42 positions, 9.02 tok/s, device tokens 42 fallbacks 0  rc=1
+bin-capture run 3: prompt 0: 42 positions, 9.22 tok/s, device tokens 42 fallbacks 0  rc=1
+== temps max: 13:43:58 temp1_input=26C temp2_input=28C temp3_input=27C 

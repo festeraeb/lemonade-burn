@@ -125,6 +125,35 @@ Checked by `lfm2-tapcheck` (below). The derived taps lose precision where the re
 large next to what the block added (worst seen: `attn_out` at the BOS position, about 2.5e-4
 relative L2 against the host's directly computed value, where the residual taps agree to 4e-6).
 
+## Checked on c1's AMD cards (2026-12-05, wgpu/Vulkan, RADV)
+
+Bundle `/mnt/models/engines/lemonade-burn/20261205-capture-e420df2` on c1, LFM2.5-24B-A2B Q4_0.
+Logs and the scripts that produced them: `docs/capture-results/c1-2026-12-05/`.
+
+| Check | Result |
+|---|---|
+| `lfm2-tapcheck`, WX 9100 (all layers on the card; device prefill + decode) | pass; worst residual 2.6e-6, worst derived 1.6e-4 relative L2; routes identical; armed logits == unarmed, bit for bit |
+| `lfm2-tapcheck`, RX 6700 XT (`--host-moe`, 9000 MB; device decode, host-run MoE layers) | pass; worst residual 9.2e-7, worst derived 1.9e-6 |
+| `lfm2-tapcheck --w2w-placement`, two cards (RX 6700 XT trunk, WX 5100 layers 28-39) | pass; worst residual 9.1e-7, derived 1.8e-6; routes of in-box layers identical |
+| `c1_agree.sh` (322 positions against the CUDA reference), old bundle vs new, WX 9100 | both 322/322 top-1, max logit diff 1.764e-5, same KLD |
+| `c1_short.sh` decode speed, nothing armed, old/new alternating x3, WX 9100 | old 9.02 / 8.85 / 9.02 tok/s; new 9.22 / 9.15 / 9.22 (the new build also carries later kernel commits, so this shows no loss, not what captures cost) |
+| Server, two-card seat layout, capture vs a CPU-only server on the same text | same tensors, positions and routes; residual taps within 1e-5 relative L2 |
+| Server, two-card layout, chat with and without a capture | same text; 21.3 tok/s with, 21.9 without (one run each) |
+| Routing scrape files, old server vs new, same requests | byte-identical apart from the request id, after the first request (see below) |
+| Through lemond's adapter (`user.lfm25-burn-vk`): load, chat, chat with `capture` | loads in 175 s; lemond passes the `capture` field and returns `lb_capture` |
+
+Two faults found by these checks and fixed:
+- Capture: on decode tokens the routes of layers on an in-box (second) card were written as zeros,
+  because that card's routes were fetched only when the routing scrape was on. The residual taps
+  were right. `lfm2-tapcheck --w2w-placement` now covers the layout.
+- Routing scrape, older than this work: the server's warm-up pass left its routes pending, so the
+  first request after every start wrote them into its scrape files (a 22-token prompt's prefill
+  file held 1672 rows, 836 of them the warm-up's). The server now drops them after the warm-up.
+  Files from later requests are unchanged.
+
+Not checked on c1: the expert-cache decode with a capture armed (the `--cache-mb` layout
+`c1_agree.sh` uses was run only unarmed), the RX 570, and a capture armed mid-sequence.
+
 ## Adding taps to a forward pass
 
 ```rust

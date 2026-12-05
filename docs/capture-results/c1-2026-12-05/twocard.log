@@ -1,0 +1,85 @@
+lb-q4-gpu: AMD Radeon RX 6700 XT (RADV NAVI22) [0000:0c:00.0] gfx1031 (Navi 22), BAR0 256 MiB of 12.0 GiB VRAM (no ReBAR), power cap 203 W of 233, link 16.0 GT/s PCIe x16
+lb-card-profile: [0000:0c:00.0] AMD Radeon RX 6700 XT (RADV NAVI22) matched profile amd-rdna2: LB_ROUTER_SPLIT_ANY=1 (profile)
+lb-lfm2: prefaulted 13.58 GB of the GGUF mapping in 398 ms
+lb-q4-gpu: AMD Radeon Pro WX 5100 Graphics (RADV POLARIS10) [0000:04:00.0] gfx803 (Polaris 10/20), BAR0 256 MiB of 8.0 GiB VRAM (no ReBAR), power cap 47 W of 70, link 8.0 GT/s PCIe x8
+lb-card-profile: [0000:04:00.0] AMD Radeon Pro WX 5100 Graphics (RADV POLARIS10) matched profile amd-polaris
+lb-lfm2 w2w in-box: card wx = device bus:0000:04:00.0 (Wgpu(WgpuDevice { kind: DiscreteGpu(0), backend: Auto })): 12 whole MoE layers, 3888 MiB, in 2.4s; card-to-card copies THROUGH THE HOST (no device transport: NCCL not loadable)
+w2w in-box: {"card_syncs":0,"cards":[{"cuda_index":0,"device_transport":false,"layers":[28,29,30,31,32,33,34,35,36,37,38,39],"mib":3888.0,"name":"wx"}],"device_layers":0,"device_tokens":0,"host_layers":0}
+loaded /mnt/models/lfm25/LFM2.5-24B-A2B-QAD-Q4_0.gguf in 16.0s on Wgpu(WgpuDevice { kind: DiscreteGpu(1), backend: Auto }): 40 layers (dense lead 2), 64 experts top-4, 1664 experts resident, 107 dense matrices
+sequence: 42 prefill tokens then 8 teacher-forced decode tokens; layers [0, 2, 9, 20, 28, 30, 31, 39] (0:conv/dense 2:attn/moe 9:conv/moe 20:conv/moe 28:conv/moe 30:attn/moe 31:conv/moe 39:conv/moe); dd_graph in unarmed device runs: false
+lb-lfm2: device prefill declined, the host path runs: in-box expert cards are attached (not wired into prefill yet)
+run device, unarmed        1.82s, device prefill tokens 0, device decode tokens 8, fallbacks 0, graph replays 0
+run device, unarmed again  1.71s, device prefill tokens 0, device decode tokens 8, fallbacks 0, graph replays 0
+run device, armed          1.72s, device prefill tokens 0, device decode tokens 8, fallbacks 0, graph replays 0, file /mnt/models/vk/results/capture/twocard/cap-1796496153-0.safetensors
+run host, armed            2.20s, device prefill tokens 0, device decode tokens 0, fallbacks 0, graph replays 0, file /mnt/models/vk/results/capture/twocard/cap-1796496156-1.safetensors
+
+logits, device unarmed vs device unarmed again: 50/50 rows bit-identical
+logits, device unarmed vs device ARMED:         50/50 rows bit-identical
+logits, device armed vs host armed: top-1 50/50, max |dlogit| 1.144e-5, max relative L2 8.445e-7
+
+files: device 48 tensors, derived = "attn_out,ffn_out"; host 48 tensors, derived = ""
+tensor names: 48 in both, only device [], only host []
+ffn_moe_logits: absent from both files (not tapped on either path)
+
+tap                 rows    max relL2       at pos  gate
+l_out-0               50     7.978e-7           43  ok
+l_out-2               50     6.709e-7           43  ok
+l_out-9               50     8.215e-7           44  ok
+l_out-20              50     8.802e-7           49  ok
+l_out-28              50     7.617e-7           49  ok
+l_out-30              50     6.738e-7           49  ok
+l_out-31              50     6.665e-7           49  ok
+l_out-39              50     8.969e-7           47  ok
+ffn_inp-0             50     9.071e-7           43  ok
+ffn_inp-2             50     6.112e-7           43  ok
+ffn_inp-9             50     8.095e-7           44  ok
+ffn_inp-20            50     8.739e-7           44  ok
+ffn_inp-28            50     7.615e-7           47  ok
+ffn_inp-30            50     6.920e-7           49  ok
+ffn_inp-31            50     6.543e-7           49  ok
+ffn_inp-39            50     8.725e-7           47  ok
+attn_out-0            50     3.306e-7           43  ok
+attn_out-2            50     6.633e-7           43  ok
+attn_out-9            50     9.827e-7           44  ok
+attn_out-20           50     1.310e-6           49  ok
+attn_out-28           50     1.029e-6           49  ok
+attn_out-30           50     8.965e-7           43  ok
+attn_out-31           50     8.276e-7           42  ok
+attn_out-39           50     5.720e-7           48  ok
+ffn_out-0             50     1.715e-6           43  ok
+ffn_out-2             50     9.289e-7           43  ok
+ffn_out-9             50     1.344e-6           48  ok
+ffn_out-20            50     1.802e-6           47  ok
+ffn_out-28            50     1.162e-6           49  ok
+ffn_out-30            50     1.020e-6           44  ok
+ffn_out-31            50     1.600e-6           45  ok
+ffn_out-39            50     8.513e-7           42  ok
+ffn_moe_weights-2     50     5.865e-7           42  (see routes)
+ffn_moe_weights-9     50     1.021e-6           48  (see routes)
+ffn_moe_weights-20    50     1.032e-6           47  (see routes)
+ffn_moe_weights-28    50     7.619e-7           42  (see routes)
+ffn_moe_weights-30    50     7.784e-7           42  (see routes)
+ffn_moe_weights-31    50     1.123e-6           45  (see routes)
+ffn_moe_weights-39    50     7.543e-7           42  (see routes)
+
+ffn_moe_topk-2: 50/50 positions identical; route weights max rel L2 where identical 5.86e-7
+ffn_moe_topk-9: 50/50 positions identical; route weights max rel L2 where identical 1.02e-6
+ffn_moe_topk-20: 50/50 positions identical; route weights max rel L2 where identical 1.03e-6
+ffn_moe_topk-28: 50/50 positions identical; route weights max rel L2 where identical 7.62e-7
+ffn_moe_topk-30: 50/50 positions identical; route weights max rel L2 where identical 7.78e-7
+ffn_moe_topk-31: 50/50 positions identical; route weights max rel L2 where identical 1.12e-6
+ffn_moe_topk-39: 50/50 positions identical; route weights max rel L2 where identical 7.54e-7
+
+gates (residual tol 1e-2, derived tol 5e-2; worst residual 9.071e-7, worst derived 1.802e-6):
+  [ok] device runs took the device paths (0 prefill + 8 decode tokens each, no fallback)
+  [ok] host run took the host path (no device tokens)
+  [ok] device logits with a capture armed == device logits with nothing armed, bit for bit
+  [ok] device file marks attn_out and ffn_out derived; host file marks nothing
+  [ok] both files hold the same tensors
+  [ok] token_ids and positions equal
+  [ok] routes identical, or each differing position a near tie (selection scores within 1e-3)
+  [ok] 32/32 residual and derived tensors within tolerance
+
+RESULT: PASS
+capture of ffn_moe_logits alone on the device path: refused at finish: the capture collected no rows: the path that ran has no taps for the layers and taps asked for
+rc=0

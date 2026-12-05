@@ -1,0 +1,46 @@
+== A tapcheck RX 6700 XT (decode on the card, MoE layers that do not fit run on the host)
+gates (residual tol 1e-2, derived tol 5e-2; worst residual 9.156e-7, worst derived 1.857e-6):
+  [ok] device runs took the device paths (0 prefill + 8 decode tokens each, no fallback)
+  [ok] host run took the host path (no device tokens)
+  [ok] device logits with a capture armed == device logits with nothing armed, bit for bit
+  [ok] device file marks attn_out and ffn_out derived; host file marks nothing
+  [ok] both files hold the same tensors
+  [ok] token_ids and positions equal
+  [ok] routes identical, or each differing position a near tie (selection scores within 1e-3)
+  [ok] 28/28 residual and derived tensors within tolerance
+RESULT: PASS
+rc=0
+== B teacher-forced agreement with the CUDA reference, WX 9100, old bundle vs new (first prompt, 322 positions)
+bin-old-bundle: rc=101
+bin-capture: rc=101
+== C decode speed with nothing armed, WX 9100, old/new alternating x3 (c1_short.sh)
+bin-old-bundle run 1:  rc=101
+bin-capture run 1:  rc=101
+bin-old-bundle run 2:  rc=101
+bin-capture run 2:  rc=101
+bin-old-bundle run 3:  rc=101
+bin-capture run 3:  rc=101
+== D server in the two-card seat layout (RX 6700 XT trunk + WX 5100 layers 28-39) with captures, against a CPU-only server
+-- two-card
+{"data":[{"context_length":2048,"created":1796495720,"id":"u4-gpu2","lb_capture":true,"object":"model","owned_by":"lemonade-burn"}],"object":"list"}
+
+{"lb_capture":{"bytes":3938616,"n_tokens":24,"path":"/mnt/models/vk/results/capture/srv-gpu2/cap-1796495726-0.safetensors","tensors":[{"name":"token_ids","shape
+
+chat: '<think>\nThe user is asking' decode tok/s 21.26 capture 
+plain chat: '<think>\nThe user is asking' decode tok/s 21.85
+placement: 1664 experts in whole layers (8833 MB)
+uploaded 1664 experts (8833 MB) to the GPU
+lb-lfm2 w2w in-box: card wx = device bus:0000:04:00.0 (Wgpu(WgpuDevice { kind: DiscreteGpu(0), backend: Auto })): 12 whole MoE layers, 3888 MiB, in 1.9s; card-to-card copies THROUGH THE HOST (no devic
+w2w in-box: {"card_syncs":0,"cards":[{"cuda_index":0,"device_transport":false,"layers":[28,29,30,31,32,33,34,35,36,37,38,39],"mib":3888.0,"name":"wx"}],"device_layers":0,"device_tokens":0,"host_layers
+lemonade-burn-server: loaded u4-gpu2 in 15.4s (kernel lfm2 q4_0 (resident experts on GPU, rest CPU), 8 threads, ctx 2048)
+-- cpu only
+{"data":[{"context_length":2048,"created":1796495729,"id":"u4-cpu","lb_capture":true,"object":"model","owned_by":"lemonade-burn"}],"object":"list"}
+
+{"lb_capture":{"bytes":3938616,"n_tokens":24,"path":"/mnt/models/vk/results/capture/srv-cpu/cap-1796495766-0.safetensors","tensors":[{"name":"token_ids","shape"
+
+chat: '<think>\nThe user is asking' decode tok/s 2.90 capture 
+plain chat: '<think>\nThe user is asking' decode tok/s 2.77
+lemonade-burn-server: loaded u4-cpu in 0.8s (kernel lfm2 q4_0 (CPU), 8 threads, ctx 2048)
+== temps (max)
+13:34:32 wx9100 edge 20C
+== done 18:36:18Z

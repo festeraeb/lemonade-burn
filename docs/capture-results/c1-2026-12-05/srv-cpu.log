@@ -1,0 +1,3 @@
+lemonade-burn-server: loaded u4-cpu in 0.8s (kernel lfm2 q4_0 (CPU), 8 threads, ctx 2048)
+lemonade-burn-server: listening on http://127.0.0.1:18130
+lemonade-burn-server: warm-up of 96 tokens took 28.8s

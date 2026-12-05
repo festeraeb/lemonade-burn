@@ -1,0 +1,9 @@
+placement: 1664 experts in whole layers (8833 MB)
+lb-lfm2: prefaulted 13.58 GB of the GGUF mapping in 401 ms
+uploaded 1664 experts (8833 MB) to the GPU
+dense: 107 matrices resident (751 MB of 1034 MB available)
+lb-lfm2 w2w in-box: card wx = device bus:0000:04:00.0 (Wgpu(WgpuDevice { kind: DiscreteGpu(0), backend: Auto })): 12 whole MoE layers, 3888 MiB, in 1.8s; card-to-card copies THROUGH THE HOST (no device transport: NCCL not loadable)
+w2w in-box: {"card_syncs":0,"cards":[{"cuda_index":0,"device_transport":false,"layers":[28,29,30,31,32,33,34,35,36,37,38,39],"mib":3888.0,"name":"wx"}],"device_layers":0,"device_tokens":0,"host_layers":0}
+lemonade-burn-server: loaded scr-old in 11.3s (kernel lfm2 q4_0 (resident experts on GPU, rest CPU), 8 threads, ctx 2048)
+lemonade-burn-server: listening on http://127.0.0.1:18130
+lemonade-burn-server: warm-up of 96 tokens took 3.1s

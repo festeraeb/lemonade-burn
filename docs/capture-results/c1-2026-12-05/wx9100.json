@@ -1,0 +1,479 @@
+{
+  "decode": 8,
+  "device": "Wgpu(WgpuDevice { kind: DiscreteGpu(2), backend: Auto })",
+  "device_file": "/mnt/models/vk/results/capture/wx9100/cap-1796495526-0.safetensors",
+  "device_vs_host_logits": {
+    "max_abs": 0.000024318695068359375,
+    "max_rel_l2": 1.9952682856599355e-6,
+    "top1": 50
+  },
+  "gates": [
+    {
+      "gate": "device runs took the device paths (42 prefill + 8 decode tokens each, no fallback)",
+      "ok": true
+    },
+    {
+      "gate": "host run took the host path (no device tokens)",
+      "ok": true
+    },
+    {
+      "gate": "device logits with a capture armed == device logits with nothing armed, bit for bit",
+      "ok": true
+    },
+    {
+      "gate": "device file marks attn_out and ffn_out derived; host file marks nothing",
+      "ok": true
+    },
+    {
+      "gate": "both files hold the same tensors",
+      "ok": true
+    },
+    {
+      "gate": "token_ids and positions equal",
+      "ok": true
+    },
+    {
+      "gate": "l_out-0 rel L2 1.08e-6 <= 1e-2",
+      "ok": true
+    },
+    {
+      "gate": "l_out-1 rel L2 7.24e-7 <= 1e-2",
+      "ok": true
+    },
+    {
+      "gate": "l_out-2 rel L2 1.02e-6 <= 1e-2",
+      "ok": true
+    },
+    {
+      "gate": "l_out-9 rel L2 1.22e-6 <= 1e-2",
+      "ok": true
+    },
+    {
+      "gate": "l_out-20 rel L2 1.86e-6 <= 1e-2",
+      "ok": true
+    },
+    {
+      "gate": "l_out-31 rel L2 1.88e-6 <= 1e-2",
+      "ok": true
+    },
+    {
+      "gate": "l_out-39 rel L2 2.44e-6 <= 1e-2",
+      "ok": true
+    },
+    {
+      "gate": "ffn_inp-0 rel L2 1.04e-6 <= 1e-2",
+      "ok": true
+    },
+    {
+      "gate": "ffn_inp-1 rel L2 1.15e-6 <= 1e-2",
+      "ok": true
+    },
+    {
+      "gate": "ffn_inp-2 rel L2 9.28e-7 <= 1e-2",
+      "ok": true
+    },
+    {
+      "gate": "ffn_inp-9 rel L2 1.26e-6 <= 1e-2",
+      "ok": true
+    },
+    {
+      "gate": "ffn_inp-20 rel L2 1.80e-6 <= 1e-2",
+      "ok": true
+    },
+    {
+      "gate": "ffn_inp-31 rel L2 1.80e-6 <= 1e-2",
+      "ok": true
+    },
+    {
+      "gate": "ffn_inp-39 rel L2 2.59e-6 <= 1e-2",
+      "ok": true
+    },
+    {
+      "gate": "attn_out-0 rel L2 4.76e-7 <= 5e-2",
+      "ok": true
+    },
+    {
+      "gate": "attn_out-1 rel L2 1.08e-6 <= 5e-2",
+      "ok": true
+    },
+    {
+      "gate": "attn_out-2 rel L2 9.43e-7 <= 5e-2",
+      "ok": true
+    },
+    {
+      "gate": "attn_out-9 rel L2 1.62e-6 <= 5e-2",
+      "ok": true
+    },
+    {
+      "gate": "attn_out-20 rel L2 8.60e-6 <= 5e-2",
+      "ok": true
+    },
+    {
+      "gate": "attn_out-31 rel L2 1.56e-4 <= 5e-2",
+      "ok": true
+    },
+    {
+      "gate": "attn_out-39 rel L2 7.86e-6 <= 5e-2",
+      "ok": true
+    },
+    {
+      "gate": "ffn_out-0 rel L2 1.82e-6 <= 5e-2",
+      "ok": true
+    },
+    {
+      "gate": "ffn_out-1 rel L2 2.36e-6 <= 5e-2",
+      "ok": true
+    },
+    {
+      "gate": "ffn_out-2 rel L2 1.54e-6 <= 5e-2",
+      "ok": true
+    },
+    {
+      "gate": "ffn_out-9 rel L2 1.87e-6 <= 5e-2",
+      "ok": true
+    },
+    {
+      "gate": "ffn_out-20 rel L2 1.09e-5 <= 5e-2",
+      "ok": true
+    },
+    {
+      "gate": "ffn_out-31 rel L2 7.08e-5 <= 5e-2",
+      "ok": true
+    },
+    {
+      "gate": "ffn_out-39 rel L2 2.71e-6 <= 5e-2",
+      "ok": true
+    },
+    {
+      "gate": "routes identical, or each differing position a near tie (selection scores within 1e-3)",
+      "ok": true
+    }
+  ],
+  "graph": false,
+  "host_file": "/mnt/models/vk/results/capture/wx9100/cap-1796495530-1.safetensors",
+  "layers": [
+    0,
+    1,
+    2,
+    9,
+    20,
+    31,
+    39
+  ],
+  "logits_armed_bit_identical_rows": 50,
+  "logits_repeat_bit_identical_rows": 50,
+  "model": "/mnt/models/lfm25/LFM2.5-24B-A2B-QAD-Q4_0.gguf",
+  "pass": true,
+  "positions": 50,
+  "prefill": 42,
+  "routes": [
+    {
+      "differing": [],
+      "identical": 50,
+      "positions": 50,
+      "same_set_other_order": 0,
+      "tensor": "ffn_moe_topk-2",
+      "weights_max_rel_l2": 8.804102029575274e-7
+    },
+    {
+      "differing": [],
+      "identical": 50,
+      "positions": 50,
+      "same_set_other_order": 0,
+      "tensor": "ffn_moe_topk-9",
+      "weights_max_rel_l2": 1.2505360611371566e-6
+    },
+    {
+      "differing": [],
+      "identical": 50,
+      "positions": 50,
+      "same_set_other_order": 0,
+      "tensor": "ffn_moe_topk-20",
+      "weights_max_rel_l2": 1.6572479616700575e-6
+    },
+    {
+      "differing": [],
+      "identical": 50,
+      "positions": 50,
+      "same_set_other_order": 0,
+      "tensor": "ffn_moe_topk-31",
+      "weights_max_rel_l2": 1.5109117198775328e-6
+    },
+    {
+      "differing": [],
+      "identical": 50,
+      "positions": 50,
+      "same_set_other_order": 0,
+      "tensor": "ffn_moe_topk-39",
+      "weights_max_rel_l2": 1.0953511045183223e-6
+    }
+  ],
+  "taps": [
+    {
+      "at_row": 25,
+      "kind": "residual",
+      "max_rel_l2": 1.0841176451774463e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "l_out-0"
+    },
+    {
+      "at_row": 22,
+      "kind": "residual",
+      "max_rel_l2": 7.244631858171484e-7,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "l_out-1"
+    },
+    {
+      "at_row": 3,
+      "kind": "residual",
+      "max_rel_l2": 1.0175415148517139e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "l_out-2"
+    },
+    {
+      "at_row": 8,
+      "kind": "residual",
+      "max_rel_l2": 1.2233410888413216e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "l_out-9"
+    },
+    {
+      "at_row": 5,
+      "kind": "residual",
+      "max_rel_l2": 1.8574899412979202e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "l_out-20"
+    },
+    {
+      "at_row": 11,
+      "kind": "residual",
+      "max_rel_l2": 1.8764026646633084e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "l_out-31"
+    },
+    {
+      "at_row": 33,
+      "kind": "residual",
+      "max_rel_l2": 2.4354470271379592e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "l_out-39"
+    },
+    {
+      "at_row": 37,
+      "kind": "residual",
+      "max_rel_l2": 1.0368189378590987e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "ffn_inp-0"
+    },
+    {
+      "at_row": 25,
+      "kind": "residual",
+      "max_rel_l2": 1.1466623967562998e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "ffn_inp-1"
+    },
+    {
+      "at_row": 3,
+      "kind": "residual",
+      "max_rel_l2": 9.276422544293376e-7,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "ffn_inp-2"
+    },
+    {
+      "at_row": 24,
+      "kind": "residual",
+      "max_rel_l2": 1.255323450032455e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "ffn_inp-9"
+    },
+    {
+      "at_row": 5,
+      "kind": "residual",
+      "max_rel_l2": 1.804692108385277e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "ffn_inp-20"
+    },
+    {
+      "at_row": 11,
+      "kind": "residual",
+      "max_rel_l2": 1.802570361252056e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "ffn_inp-31"
+    },
+    {
+      "at_row": 33,
+      "kind": "residual",
+      "max_rel_l2": 2.594011503457365e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "ffn_inp-39"
+    },
+    {
+      "at_row": 1,
+      "kind": "derived",
+      "max_rel_l2": 4.7646059232331364e-7,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "attn_out-0"
+    },
+    {
+      "at_row": 37,
+      "kind": "derived",
+      "max_rel_l2": 1.0777802974781517e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "attn_out-1"
+    },
+    {
+      "at_row": 3,
+      "kind": "derived",
+      "max_rel_l2": 9.432660941896491e-7,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "attn_out-2"
+    },
+    {
+      "at_row": 48,
+      "kind": "derived",
+      "max_rel_l2": 1.6166339472973138e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "attn_out-9"
+    },
+    {
+      "at_row": 1,
+      "kind": "derived",
+      "max_rel_l2": 8.596112226735111e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "attn_out-20"
+    },
+    {
+      "at_row": 0,
+      "kind": "derived",
+      "max_rel_l2": 0.00015648709660005456,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "attn_out-31"
+    },
+    {
+      "at_row": 0,
+      "kind": "derived",
+      "max_rel_l2": 7.86370234668457e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "attn_out-39"
+    },
+    {
+      "at_row": 37,
+      "kind": "derived",
+      "max_rel_l2": 1.8249948345266656e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "ffn_out-0"
+    },
+    {
+      "at_row": 37,
+      "kind": "derived",
+      "max_rel_l2": 2.356036034155164e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "ffn_out-1"
+    },
+    {
+      "at_row": 0,
+      "kind": "derived",
+      "max_rel_l2": 1.5447119151907704e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "ffn_out-2"
+    },
+    {
+      "at_row": 17,
+      "kind": "derived",
+      "max_rel_l2": 1.8686669714327237e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "ffn_out-9"
+    },
+    {
+      "at_row": 1,
+      "kind": "derived",
+      "max_rel_l2": 0.000010919223172657468,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "ffn_out-20"
+    },
+    {
+      "at_row": 0,
+      "kind": "derived",
+      "max_rel_l2": 0.00007077735966209948,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "ffn_out-31"
+    },
+    {
+      "at_row": 33,
+      "kind": "derived",
+      "max_rel_l2": 2.7086550326934506e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "ffn_out-39"
+    },
+    {
+      "at_row": 25,
+      "kind": "weights",
+      "max_rel_l2": 8.804102029575274e-7,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "ffn_moe_weights-2"
+    },
+    {
+      "at_row": 28,
+      "kind": "weights",
+      "max_rel_l2": 1.2505360611371566e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "ffn_moe_weights-9"
+    },
+    {
+      "at_row": 9,
+      "kind": "weights",
+      "max_rel_l2": 1.6572479616700575e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "ffn_moe_weights-20"
+    },
+    {
+      "at_row": 19,
+      "kind": "weights",
+      "max_rel_l2": 1.5109117198775328e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "ffn_moe_weights-31"
+    },
+    {
+      "at_row": 0,
+      "kind": "weights",
+      "max_rel_l2": 1.0953511045183223e-6,
+      "rows": 50,
+      "shape_equal": true,
+      "tensor": "ffn_moe_weights-39"
+    }
+  ],
+  "tol_derived": 0.05,
+  "tol_residual": 0.01
+}
