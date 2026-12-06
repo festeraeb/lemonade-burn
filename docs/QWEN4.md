@@ -168,3 +168,28 @@ device for contexts over 2048, then the AMD-card run when c1 is awake.
   `LB_WGPU_DEVICE='name:MI25' lemonade-burn-server --model <shard 1 of UD-IQ2_M> --gpu --gpu-budget-mb 9000 --ctx 2048 --host 0.0.0.0 --port <p> --model-id qwen4-35b-a3b-iq2m`
   (`bus:<pci id>` if two cards match the name; 9000 is the measured setting, 10.7 GB used).
 * Device path limits: no capture taps, no checkpoints (a request reuses the kept conversation only if it extends it), context <= 2048.
+
+## Speed work, step 1 (2026-12-06, P100 #1 Vulkan; MI25 pass blocked, see below)
+
+Decode profile before this step (P100 Vulkan, `LB_Q4_PROF=1`, ms/token): host PLE n-gram gather ~106 (cold page faults on the 11.5 GB table),
+expert slot_fill 112-140, expert kernels 43-59, delta-net mixer 31-41, ffn HC 19-29, router+shared 20-26, attn HC 16-23, router read-back 9-19,
+MoE combine 11-18, attention 9-12, head 11-14, PLE kernels 3-8.
+
+Changes (commit "resident experts"): the first layers whose experts fit the budget keep ALL 256 experts on the card (`ResLayer`); for those the
+router's ids stay on the device and `iq::qmv_multi` computes the 8 experts in one launch each for gate / up / down (no read-back, no slot copy);
+the n-gram table is read through once at load (`LB_Q4_NOWARM=1` skips). Merged with the 2-D dispatch grid of kern-merge (`gr` from
+`CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X`); `iq_matvec` incl. the tall-grid test passes on P100 Vulkan (run with `--test-threads=1`: two `Gpu`
+in one process segfaults).
+
+| | check | decode | note |
+|---|---|---|---|
+| before (P100 Vulkan, budget 9000) | 871/871 | 2.60 tok/s | |
+| after (same, p3 only) | p3 144/144 top-1 vs CPU path, max dlogit 1e-4 | 4.53 tok/s (32 tokens); teacher-forced 1.47 tok/s incl. cold fills | 18 of 40 layers resident (5.4 GB), 2867 slots for the rest; warm-up 336 s cold from disk |
+
+Not yet re-run: the full 871 check after the change, CUDA numbers, anything on the MI25.
+
+MI25 attempt (c1, new MI25 23:00.0, `--budget-mb 13000`, all layers resident, model on c1-local disk `~/lb-qwen4/models`): the run hung a gfx job
+(`ring gfx timeout, signaled seq=29, emitted seq=30`, 3 min into the run), the amdgpu reset failed (PSP resume timeout) and the kernel wedged
+(fence wait in `amdgpu_vm_fini`, hung `amdgpu_info_ioctl` on the other cards). VRAM showed 16 GiB in use: 13000 MB experts + 2 GB dense is too
+close to the 16 GB card; the hanging job is unidentified. Use a budget of about 9000-10000 first. c1 also logs a continuous machine-check storm
+(corrected errors, socket 1, banks 7/9, thousands of events) while 25 GB of page cache was live.
