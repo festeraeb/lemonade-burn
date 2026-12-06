@@ -36,6 +36,9 @@ struct Args {
     out: Option<PathBuf>,
     #[arg(long, default_value_t = false)]
     resume: bool,
+    /// also write the residual stream (`l_out`, every layer) of the prompt as an `lb_capture` file into this directory (needs a fresh run: not with --resume)
+    #[arg(long)]
+    capture: Option<PathBuf>,
     #[arg(long, env = "LB_THREADS", default_value_t = 16)]
     threads: usize,
     /// load the model and tokenizer, print the config and the prompt ids, and stop (no tensor data beyond small F32 ones)
@@ -183,8 +186,15 @@ fn main() -> Result<()> {
     let mut taps = Taps::new();
     let t0 = Instant::now();
     let first: Vec<u32> = prompt.iter().chain(&generated).cloned().collect();
-    let logits = model.forward(&first, &mut cache, if a.ref_dir.is_some() && generated.is_empty() { Some(&mut taps) } else { None })?;
+    let logits = model.forward(&first, &mut cache, if (a.ref_dir.is_some() || a.capture.is_some()) && generated.is_empty() { Some(&mut taps) } else { None })?;
     eprintln!("prefill {} tokens: {:.1} s", first.len(), t0.elapsed().as_secs_f64());
+    if let Some(dir) = &a.capture {
+        if !generated.is_empty() {
+            anyhow::bail!("--capture needs the prompt run from scratch (not --resume)");
+        }
+        let path = lb_deepseek4::write_capture(&taps, c.n_layer, c.hc * d, &first, dir, &a.model.display().to_string())?;
+        println!("capture written: {} (l_out, {} layers, {} values per token)", path.display(), c.n_layer, c.hc * d);
+    }
 
     if let (Some(dir), true) = (&a.ref_dir, generated.is_empty()) {
         let m = prompt.len();

@@ -8,6 +8,7 @@ description = "deepseek41 (DeepSeek V4.1 Flash: 4-stream hyper-connections, MQA 
 
 [dependencies]
 lb-gguf.workspace = true
+lb-capture.workspace = true
 rayon.workspace = true
 half = "2"
 anyhow.workspace = true

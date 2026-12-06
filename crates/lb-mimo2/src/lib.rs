@@ -200,7 +200,31 @@ impl Cache {
 }
 
 /// Named intermediate tensors, recorded under llama.cpp's callback names (`l_out-<il>` etc.), `[token][dim]`.
-pub type Taps = HashMap<String, Vec<f32>>;
+pub use lb_capture::Taps;
+
+/// Write the residual-stream entries (`l_out-<il>`) of `taps` as a value-capture file (`lb_capture`, tap `l_out`, every layer, all
+/// positions) into `dir`, with `ids` as the file's token ids; returns the file's path. `row_width` is `n_embd`: `l_out-<il>` holds `[token][n_embd]` (the residual stream).
+/// The map's entries are copied as they are (rows start at position 0); no key is renamed. Used by `--capture` of the check binary.
+pub fn write_capture(taps: &Taps, n_layer: usize, row_width: usize, ids: &[u32], dir: &std::path::Path, model_id: &str) -> Result<std::path::PathBuf> {
+    use lb_capture::{Hub, Positions, Scope, Shape, Spec, Tap};
+    let hub = Hub::new(Some(dir.to_path_buf()), u64::MAX, model_id, "mimo2");
+    hub.set_model(model_id, "mimo2", Shape { n_layer: n_layer as u32, n_embd: row_width as u32, n_expert: 0, top_k: 0 }, None);
+    let spec = Spec { layers: vec![], taps: vec![Tap::LOut], positions: Positions::All, scope: Scope::All, tag: None };
+    hub.arm_request(spec, ids.len() as u32, 0).map_err(|e| anyhow!(e))?;
+    for il in 0..n_layer {
+        let Some(v) = taps.get(&Tap::LOut.key(il as u32)) else { continue };
+        if v.len() != ids.len() * row_width {
+            hub.disarm();
+            bail!("l_out-{il} holds {} values, expected {} tokens x {row_width}", v.len(), ids.len());
+        }
+        hub.put(il as u32, Tap::LOut, 0, row_width, v);
+    }
+    hub.commit();
+    match hub.finish(ids, &[]).map_err(|e| anyhow!(e))? {
+        Some(w) => Ok(w.path),
+        None => bail!("capture was not armed"),
+    }
+}
 
 fn rms_norm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
     let n = w.len();
@@ -483,6 +507,38 @@ pub fn types_used(g: &GgufSet) -> Vec<(GgmlType, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_file_holds_the_l_out_entries_bit_for_bit() {
+        let (n_layer, n_tok, width) = (3usize, 4usize, 6);
+        let mut taps = Taps::new();
+        for il in 0..n_layer {
+            taps.insert(format!("l_out-{il}"), (0..n_tok * width).map(|i| (i as f32 * 0.37 + il as f32 * 11.0).sin() * 3.5 - il as f32).collect());
+            taps.insert(format!("attn_out-{il}"), vec![9.0; n_tok * width]); // other entries are not written
+        }
+        taps.insert("result_output--1".into(), vec![1.0; 5]);
+        let ids = [5u32, 9, 2, 40];
+        let dir = std::env::temp_dir().join(format!("lb-mimo2-capture-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = write_capture(&taps, n_layer, width, &ids, &dir, "synthetic").unwrap();
+        let (ts, meta) = lb_capture::st::read(&path).unwrap();
+        assert!(meta.iter().any(|(k, v)| k == "arch" && v == "mimo2"));
+        let find = |n: &str| ts.iter().find(|t| t.name == n).unwrap_or_else(|| panic!("no tensor {n}"));
+        match &find("token_ids").data {
+            lb_capture::st::Data::U32(v) => assert_eq!(v, &ids),
+            _ => panic!("token_ids is U32"),
+        }
+        for il in 0..n_layer {
+            let t = find(&format!("l_out-{il}"));
+            assert_eq!(t.shape, vec![n_tok, width]);
+            let lb_capture::st::Data::F32(got) = &t.data else { panic!("F32") };
+            let want = &taps[&format!("l_out-{il}")];
+            assert_eq!(got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), want.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "l_out-{il}");
+        }
+        assert!(ts.iter().all(|t| t.name == "token_ids" || t.name == "positions" || t.name.starts_with("l_out-")), "only l_out and the ids are written");
+        // a wrong row width is refused, not written
+        assert!(write_capture(&taps, n_layer, width + 1, &ids, &dir, "synthetic").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn rope_neox_rotates_pairs_and_keeps_tail() {
         let mut x: Vec<f32> = (0..8).map(|i| i as f32 + 1.0).collect();
