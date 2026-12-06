@@ -1,0 +1,21 @@
+[package]
+name = "lb-qwen4"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "qwen4exp (Qwen4-35B-A3B: hyper-connections, gated delta-net + QSA sparse attention hybrid, PLE n-gram hash embeddings, 256-expert MoE) CPU reference forward and teacher-forced check against llama.cpp"
+
+[dependencies]
+lb-gguf.workspace = true
+lb-capture.workspace = true
+lb-qwen35 = { path = "../lb-qwen35" }
+rayon.workspace = true
+half = "2"
+anyhow.workspace = true
+clap.workspace = true
+tokenizers.workspace = true
+
+[[bin]]
+name = "qwen4-check"
+path = "src/bin/qwen4-check.rs"

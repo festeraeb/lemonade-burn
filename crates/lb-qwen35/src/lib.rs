@@ -444,7 +444,7 @@ impl<'a> Model<'a> {
 
     fn delta_net(&self, w: &LinW<'_>, h: &[f32], conv_state: &mut [f32], s: &mut [f32]) -> Vec<f32> {
         let c = &self.cfg;
-        let (hk, hv, nk, nv, ch) = (c.head_k, c.head_v(), c.n_k_heads, c.n_v_heads, c.conv_channels());
+        let (hk, nk, nv, ch) = (c.head_k, c.n_k_heads, c.n_v_heads, c.conv_channels());
         let mut qkv = vec![0f32; ch];
         matvec(&w.qkv.0, h, &mut qkv);
         let mut z = vec![0f32; c.d_inner];
@@ -456,58 +456,8 @@ impl<'a> Model<'a> {
                 softplus(alpha + w.dt_bias[i]) * w.a[i]
             })
             .collect();
-        // causal conv over [state(d_conv-1 columns) | new column], then SiLU; state keeps the last d_conv-1 columns
-        let kd = c.d_conv;
-        let mut conv_out = vec![0f32; ch];
-        for cc in 0..ch {
-            let mut sum = 0f32;
-            for t in 0..kd - 1 {
-                sum += conv_state[t * ch + cc] * w.conv[cc * kd + t];
-            }
-            sum += qkv[cc] * w.conv[cc * kd + kd - 1];
-            conv_out[cc] = silu(sum);
-        }
-        for t in 0..kd - 2 {
-            let (a, b) = conv_state.split_at_mut((t + 1) * ch);
-            a[t * ch..(t + 1) * ch].copy_from_slice(&b[..ch]);
-        }
-        conv_state[(kd - 2) * ch..(kd - 1) * ch].copy_from_slice(&qkv);
-        let (qc, rest) = conv_out.split_at_mut(nk * hk);
-        let (kc, vc) = rest.split_at_mut(nk * hk);
-        for hh in 0..nk {
-            l2_norm(&mut qc[hh * hk..(hh + 1) * hk], c.eps);
-            l2_norm(&mut kc[hh * hk..(hh + 1) * hk], c.eps);
-        }
-        let qscale = 1.0 / (hk as f32).sqrt();
-        let mut out = vec![0f32; nv * hv];
-        // v head h reads k/q head h % n_k_heads (ggml repeat tiling)
-        s.par_chunks_mut(hv * hk).zip(out.par_chunks_mut(hv)).enumerate().for_each(|(hh, (st, oh))| {
-            let kh = hh % nk;
-            let k = &kc[kh * hk..(kh + 1) * hk];
-            let q = &qc[kh * hk..(kh + 1) * hk];
-            let v = &vc[hh * hv..(hh + 1) * hv];
-            let decay = g[hh].exp();
-            for i in 0..hv {
-                let row = &mut st[i * hk..(i + 1) * hk];
-                for r in row.iter_mut() {
-                    *r *= decay;
-                }
-                let sk = dot(row, k);
-                let d = (v[i] - sk) * beta[hh];
-                for (r, kj) in row.iter_mut().zip(k) {
-                    *r += kj * d;
-                }
-                oh[i] = dot(row, q) * qscale;
-            }
-        });
-        // gated RMS norm per v head, then output projection
-        let mut gated = vec![0f32; c.d_inner];
-        for hh in 0..nv {
-            let n = rms_norm(&out[hh * hv..(hh + 1) * hv], &w.norm, c.eps);
-            for i in 0..hv {
-                gated[hh * hv + i] = n[i] * silu(z[hh * hv + i]);
-            }
-        }
+        let geom = DeltaGeom { d_conv: c.d_conv, head_k: hk, n_k_heads: nk, n_v_heads: nv, eps: c.eps };
+        let gated = delta_net_core(&geom, &qkv, &z, &beta, &g, &w.conv, &w.norm, conv_state, s, silu);
         let mut y = vec![0f32; c.n_embd];
         matvec(&w.out.0, &gated, &mut y);
         y
@@ -560,6 +510,89 @@ impl<'a> Model<'a> {
         }
         out
     }
+}
+
+/// Geometry of one gated delta-net block (shared by every model that uses it: qwen35moe, qwen4exp).
+#[derive(Clone, Copy, Debug)]
+pub struct DeltaGeom {
+    pub d_conv: usize,
+    pub head_k: usize,
+    pub n_k_heads: usize,
+    pub n_v_heads: usize,
+    pub eps: f32,
+}
+
+/// The part of a gated delta-net block between the projections and the output matrix, for ONE token: causal depthwise conv
+/// over `[state | new column]` + SiLU (state keeps the last `d_conv-1` columns), q/k L2 norm, the delta rule on `s`
+/// (`[n_v_heads][head_v][head_k]`), and the gated RMS norm of each v head. `beta` is already sigmoided, `g` is
+/// `softplus(alpha + dt_bias) * a`. `out_gate` is the activation applied to `z` in the gated norm: SiLU for qwen35moe,
+/// sigmoid for qwen4exp (the one numerical difference between the two). Returns the `d_inner` values fed to `ssm_out`.
+#[allow(clippy::too_many_arguments)]
+pub fn delta_net_core(
+    geom: &DeltaGeom,
+    qkv: &[f32],
+    z: &[f32],
+    beta: &[f32],
+    g: &[f32],
+    conv_w: &[f32],
+    norm_w: &[f32],
+    conv_state: &mut [f32],
+    s: &mut [f32],
+    out_gate: fn(f32) -> f32,
+) -> Vec<f32> {
+    let (hk, nk, nv, kd) = (geom.head_k, geom.n_k_heads, geom.n_v_heads, geom.d_conv);
+    let ch = 2 * nk * hk + z.len();
+    let hv = z.len() / nv;
+    let mut conv_out = vec![0f32; ch];
+    for cc in 0..ch {
+        let mut sum = 0f32;
+        for t in 0..kd - 1 {
+            sum += conv_state[t * ch + cc] * conv_w[cc * kd + t];
+        }
+        sum += qkv[cc] * conv_w[cc * kd + kd - 1];
+        conv_out[cc] = silu(sum);
+    }
+    for t in 0..kd - 2 {
+        let (a, b) = conv_state.split_at_mut((t + 1) * ch);
+        a[t * ch..(t + 1) * ch].copy_from_slice(&b[..ch]);
+    }
+    conv_state[(kd - 2) * ch..(kd - 1) * ch].copy_from_slice(qkv);
+    let (qc, rest) = conv_out.split_at_mut(nk * hk);
+    let (kc, vc) = rest.split_at_mut(nk * hk);
+    for hh in 0..nk {
+        l2_norm(&mut qc[hh * hk..(hh + 1) * hk], geom.eps);
+        l2_norm(&mut kc[hh * hk..(hh + 1) * hk], geom.eps);
+    }
+    let qscale = 1.0 / (hk as f32).sqrt();
+    let mut out = vec![0f32; nv * hv];
+    // v head h reads k/q head h % n_k_heads (ggml repeat tiling)
+    s.par_chunks_mut(hv * hk).zip(out.par_chunks_mut(hv)).enumerate().for_each(|(hh, (st, oh))| {
+        let kh = hh % nk;
+        let k = &kc[kh * hk..(kh + 1) * hk];
+        let q = &qc[kh * hk..(kh + 1) * hk];
+        let v = &vc[hh * hv..(hh + 1) * hv];
+        let decay = g[hh].exp();
+        for i in 0..hv {
+            let row = &mut st[i * hk..(i + 1) * hk];
+            for r in row.iter_mut() {
+                *r *= decay;
+            }
+            let sk = dot(row, k);
+            let d = (v[i] - sk) * beta[hh];
+            for (r, kj) in row.iter_mut().zip(k) {
+                *r += kj * d;
+            }
+            oh[i] = dot(row, q) * qscale;
+        }
+    });
+    let mut gated = vec![0f32; nv * hv];
+    for hh in 0..nv {
+        let n = rms_norm(&out[hh * hv..(hh + 1) * hv], norm_w, geom.eps);
+        for i in 0..hv {
+            gated[hh * hv + i] = n[i] * out_gate(z[hh * hv + i]);
+        }
+    }
+    gated
 }
 
 fn swiglu(gate: &QuantMat<'_>, up: &QuantMat<'_>, down: &QuantMat<'_>, h: &[f32]) -> Vec<f32> {
@@ -618,8 +651,13 @@ pub fn l2_norm(x: &mut [f32], eps: f32) {
 /// NeoX-style rotary on the first `n_rot` values of a head: pairs `(i, i + n_rot/2)`, `theta_i = pos * base^(-2i/n_rot)`
 /// accumulated in f32 as ggml does. Text positions make all four M-RoPE sections (11,11,10,0) use the same angle.
 pub fn rope_neox(x: &mut [f32], pos: usize, c: &Config) {
-    let half = c.n_rot / 2;
-    let theta_scale = c.rope_base.powf(-2.0 / c.n_rot as f32);
+    rope_neox_raw(x, pos, c.n_rot, c.rope_base)
+}
+
+/// [`rope_neox`] with the rotary width and base given directly.
+pub fn rope_neox_raw(x: &mut [f32], pos: usize, n_rot: usize, rope_base: f32) {
+    let half = n_rot / 2;
+    let theta_scale = rope_base.powf(-2.0 / n_rot as f32);
     let mut theta = pos as f32;
     for i in 0..half {
         let (s, co) = theta.sin_cos();

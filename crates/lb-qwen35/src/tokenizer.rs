@@ -16,9 +16,11 @@ const QWEN35_PRE: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[
 
 pub fn from_gguf(g: &Gguf) -> Result<Tokenizer> {
     let pre = g.meta_str("tokenizer.ggml.pre").unwrap_or("");
-    if g.meta_str("tokenizer.ggml.model") != Some("gpt2") || pre != "qwen35" {
-        return Err(anyhow!("tokenizer model/pre {:?}/{pre:?} not supported (gpt2/qwen35)", g.meta_str("tokenizer.ggml.model")));
+    // `qwen4` is the qwen35 regex with `ignore_merges` (llama.cpp: a pre-token that is itself a vocabulary entry is used whole)
+    if g.meta_str("tokenizer.ggml.model") != Some("gpt2") || (pre != "qwen35" && pre != "qwen4") {
+        return Err(anyhow!("tokenizer model/pre {:?}/{pre:?} not supported (gpt2/qwen35|qwen4)", g.meta_str("tokenizer.ggml.model")));
     }
+    let ignore_merges = pre == "qwen4";
     let toks = g.meta.get("tokenizer.ggml.tokens").and_then(|v| v.as_array()).ok_or_else(|| anyhow!("no tokens"))?;
     let merges = g.meta.get("tokenizer.ggml.merges").and_then(|v| v.as_array()).ok_or_else(|| anyhow!("no merges"))?;
     let types = g.meta.get("tokenizer.ggml.token_type").and_then(|v| v.as_array());
@@ -31,7 +33,7 @@ pub fn from_gguf(g: &Gguf) -> Result<Tokenizer> {
             (a.to_string(), b.to_string())
         })
         .collect();
-    let bpe = BPE::builder().vocab_and_merges(vocab.into_iter().collect::<ahash::AHashMap<_, _>>(), merges).build().map_err(|e| anyhow!("bpe: {e}"))?;
+    let bpe = BPE::builder().vocab_and_merges(vocab.into_iter().collect::<ahash::AHashMap<_, _>>(), merges).ignore_merges(ignore_merges).build().map_err(|e| anyhow!("bpe: {e}"))?;
     let mut tk = Tokenizer::new(bpe);
     let split = Split::new(SplitPattern::Regex(QWEN35_PRE.to_string()), SplitDelimiterBehavior::Isolated, false).map_err(|e| anyhow!("split: {e}"))?;
     tk.with_pre_tokenizer(Some(Sequence::new(vec![split.into(), ByteLevel::new(false, false, false).into()])));

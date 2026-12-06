@@ -4087,6 +4087,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lb-qwen4"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "half",
+ "lb-capture",
+ "lb-gguf",
+ "lb-qwen35",
+ "rayon",
+ "tokenizers",
+]
+
+[[package]]
 name = "lb-server"
 version = "0.1.0"
 dependencies = [
