@@ -154,24 +154,15 @@ impl Slots {
             self.map.remove(&old);
         }
         let total: usize = bytes.iter().map(|b| b.len()).sum();
-        let mut words = vec![0u32; self.slot_bytes / 4];
-        let mut off = 0usize;
+        // each matrix starts on a 4-byte boundary
+        let mut buf: Vec<u8> = Vec::with_capacity(self.slot_bytes);
         for b in bytes {
-            // each matrix starts on a 4-byte boundary (the sizes of all three are multiples of 2; pad to keep the kernels' byte reads simple)
-            let mut i = 0;
-            while i < b.len() {
-                let n = (b.len() - i).min(4);
-                let mut w = [0u8; 4];
-                // byte-granular copy into a word array
-                for k in 0..n {
-                    let pos = off + i + k;
-                    words[pos / 4] |= (b[i + k] as u32) << (8 * (pos % 4));
-                }
-                let _ = &mut w;
-                i += n;
-            }
-            off += b.len().div_ceil(4) * 4;
+            buf.extend_from_slice(b);
+            buf.resize(buf.len().div_ceil(4) * 4, 0);
         }
+        let off = buf.len();
+        buf.resize(self.slot_bytes, 0);
+        let words: Vec<u32> = buf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         debug_assert!(off <= self.slot_bytes && total <= off);
         gpu.write_u32(&self.handles[s], &words);
         self.owner[s] = Some(key);
