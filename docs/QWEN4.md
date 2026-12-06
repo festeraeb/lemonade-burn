@@ -246,3 +246,26 @@ Findings (what the 135-146 ms/token is):
   852-1348 MHz during decode (sampled over 5 s: mclk 167, 500, 500, 500, 945 MHz). That cuts bandwidth-bound phases. I did not change it (power policy is not mine to change):
   testing `pp_power_profile_mode` COMPUTE or `high` on the card is the next cheap experiment and needs approval.
 * the earlier chain hang is still unexplained; per-layer wait stays on.
+
+## MI25 speed round 3 (c1 new MI25, Vulkan/RADV, budget 10000, default clock policy)
+
+Approved temporary clock-policy test (new MI25 only, 128-token decode of p3, same binary, same prompt; power cap left at 170 W, original values recorded and restored):
+
+| policy | decode tok/s before kernel work | decode tok/s after word-wise matvec |
+|---|---|---|
+| auto (default; mclk sat at 167-500 MHz of 945) | 7.18 | 10.12 |
+| `power_dpm_force_performance_level=high` (sclk 1500, mclk 945 throughout) | 9.42 | 10.61 |
+| manual + `pp_power_profile_mode` 5 (COMPUTE) | 9.71 | 10.72 |
+
+Junction peak 56 C, package power peak 113 W (cap 170). Afterwards `power_dpm_force_performance_level` reads `auto`, `pp_power_profile_mode` shows `0 BOOTUP_DEFAULT*`, `power1_cap` 170000000 (checked by cat). Conclusion: the governor costs ~30% while the kernels are bandwidth-latency bound, and only ~5% once they are not; nothing persistent was changed.
+
+Kernel steps (each: p3 144/144 on the MI25, max |dlogit| 1e-4, no ring timeout; decode of p3, 48 tokens):
+| step | decode tok/s |
+|---|---|
+| matvec with x in shared memory (round 2) | 7.4 |
+| word-wise unpacking: Q8_0 (unaligned 32-bit loads), Q4_K, Q5_K (aligned words, 8 words per sub-block), Q6_K | 10.84 (matrix times cold: 8192x2048 Q4_K 228 -> 115 us, HC down 98 -> 74, HC up 103 -> 55, shared up 71 -> 47) |
+| HC block: the file's merged down+inject tensor as ONE launch (inject logits view = `lo` + 1 KiB), silu folded into the up matvec's x load | 11.10 |
+
+Full 871 after these: p3 144/144, p1 201/201, p2 258/258 (max |dlogit| 4e-4), p4 268/268 = **871/871**; teacher-forced 6.9-7.2 tok/s, greedy decode 10.2-11.1 tok/s.
+Per token now (p3 decode): ~90 ms = resident layers 46 ms (24), slot layers 36 ms (16), head/embed ~8 ms. A dependent dispatch costs ~15 us, so fusion is worth ~0.6 ms/token per dispatch pair removed; the remaining cost is kernel arithmetic (IQ expert kernels 59/58/87 us per layer for 8 experts, HC matvecs, delta-net mixer) and the 320 us wait per layer.
+Not done: IQ2_S / IQ3 expert kernels word-wise, delta-net conv+head fusion, router+shared fusion, sync once per token (the chain hang is still unexplained), batched prefill. 20 tok/s not reached; llama.cpp HIP 38.7 tok/s.
