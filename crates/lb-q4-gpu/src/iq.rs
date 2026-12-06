@@ -279,7 +279,7 @@ fn sub_dot(w: &[u32], tab: &[u32], xl: &Shared<[f32]>, base: usize, sb: usize, #
 
 /// `out[o_off + r] = W[r, :] . x[x_off ..]` for `r < rows`. `w_off` = byte offset of row 0 inside `w`.
 #[cube(launch)]
-fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, nk: u32, e_stride: u32, x_stride: u32, #[comptime] kind: u32, #[comptime] xlen: u32) {
+fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, nk: u32, e_stride: u32, x_stride: u32, xscale: f32, #[comptime] kind: u32, #[comptime] xlen: u32, #[comptime] act: u32) {
     let mut sm = Shared::<[f32]>::new_slice(128usize);
     let mut xl = Shared::<[f32]>::new_slice(xlen as usize);
     let lane = (UNIT_POS % 32u32) as usize;
@@ -296,7 +296,13 @@ fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], r
     let xb = x_off as usize + kb0 * x_stride as usize;
     let mut i = UNIT_POS as usize;
     while i < cols as usize {
-        xl[(i / 32usize) * 33usize + i % 32usize] = x[xb + i];
+        let mut xv = x[xb + i];
+        if act == 1u32 {
+            // silu(x * scale), as the HC low-rank gate wants
+            xv = xv * xscale;
+            xv = xv / (1.0f32 + Exp::exp(-xv));
+        }
+        xl[(i / 32usize) * 33usize + i % 32usize] = xv;
         i += 128usize;
     }
     sync_cube();
@@ -327,7 +333,7 @@ fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], r
 /// Same product as `qmv_kernel` for few rows with long columns (HC down / inject, ...): one row per cube, all 128 units split the row
 /// (the 4-rows-per-cube kernel leaves most of the card idle when there are only 4-256 rows).
 #[cube(launch)]
-fn qmv_wide_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, nk: u32, e_stride: u32, x_stride: u32, #[comptime] kind: u32, #[comptime] xlen: u32) {
+fn qmv_wide_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, nk: u32, e_stride: u32, x_stride: u32, xscale: f32, #[comptime] kind: u32, #[comptime] xlen: u32, #[comptime] act: u32) {
     let mut sm = Shared::<[f32]>::new_slice(128usize);
     let mut xl = Shared::<[f32]>::new_slice(xlen as usize);
     let t = UNIT_POS as usize;
@@ -341,7 +347,13 @@ fn qmv_wide_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u3
     let xb = x_off as usize + kb0 * x_stride as usize;
     let mut i = UNIT_POS as usize;
     while i < cols as usize {
-        xl[(i / 32usize) * 33usize + i % 32usize] = x[xb + i];
+        let mut xv = x[xb + i];
+        if act == 1u32 {
+            // silu(x * scale), as the HC low-rank gate wants
+            xv = xv * xscale;
+            xv = xv / (1.0f32 + Exp::exp(-xv));
+        }
+        xl[(i / 32usize) * 33usize + i % 32usize] = xv;
         i += 128usize;
     }
     sync_cube();
@@ -414,6 +426,17 @@ pub fn qmv(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: 
 /// the router kernel); with 0 all blocks use `m`.
 #[allow(clippy::too_many_arguments)]
 pub fn qmv_multi(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize, nk: usize, e_stride: usize, x_stride: usize, ids: &Handle, ids_len: usize) {
+    qmv_multi_act(gpu, tab, m, x, x_len, x_off, out, out_len, o_off, nk, e_stride, x_stride, ids, ids_len, 0, 1.0);
+}
+
+/// `out = m . silu(x * scale)`: the activation is applied while x is copied into shared memory (saves a dispatch).
+#[allow(clippy::too_many_arguments)]
+pub fn qmv_silu(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize, scale: f32) {
+    qmv_multi_act(gpu, tab, m, x, x_len, x_off, out, out_len, o_off, 1, 0, 0, tab, 2944, 1, scale);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn qmv_multi_act(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize, nk: usize, e_stride: usize, x_stride: usize, ids: &Handle, ids_len: usize, act: u32, xscale: f32) {
     // a 2-D grid because wgpu limits one dispatch dimension to 65535 groups
     let wide = m.rows * nk <= 512 && m.cols >= 2048 && std::env::var_os("LB_Q4_WIDE").is_some();
     let groups = if wide { m.rows * nk } else { (m.rows * nk).div_ceil(4) };
@@ -444,8 +467,10 @@ pub fn qmv_multi(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x
                     nk as u32,
                     e_stride as u32,
                     x_stride as u32,
+                    xscale,
                     m.kind,
                     xlen as u32,
+                    act,
                 );
             }
         };

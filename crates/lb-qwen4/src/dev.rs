@@ -7,13 +7,15 @@
 use crate::{Config, Hc, Layer, Mixer, Model, PleW};
 use anyhow::{bail, Result};
 use lb_gguf::{GgmlType, QuantMat};
-use lb_q4_gpu::iq::{qmv, qmv_multi, tables, IqMat};
+use lb_q4_gpu::iq::{qmv, qmv_multi, qmv_silu, tables, IqMat};
 use lb_q4_gpu::Gpu;
 use lb_q4_gpu::cubecl_server::Handle;
 use std::collections::HashMap;
 
 struct DHc {
     norm: Handle,
+    /// down + inject as one matrix (the file's merged tensor): one launch gives `lo` (first hc_lr outputs) and the injection logits (next hc)
+    dn_inj: Option<IqMat>,
     down: IqMat,
     inject: Option<IqMat>,
     up: IqMat,
@@ -219,7 +221,13 @@ fn view(m: &IqMat, row0: usize, rows: usize) -> IqMat {
 
 fn up_hc(gpu: &Gpu, h: &Hc<'_>, bytes: &mut usize) -> Result<DHc> {
     *bytes += h.norm.len() * 4;
-    Ok(DHc { norm: f32h(gpu, &h.norm), down: up(gpu, &h.down, bytes)?, inject: match &h.inject { Some(i) => Some(up(gpu, i, bytes)?), None => None }, up: up(gpu, &h.up, bytes)? })
+    if let Some(i) = &h.inject {
+        let comb = [h.down.bytes, i.bytes].concat();
+        let m = IqMat::upload(gpu, h.down.ty, h.down.rows + i.rows, h.down.cols, &comb).map_err(|e| anyhow::anyhow!(e))?;
+        *bytes += m.bytes_on_device();
+        return Ok(DHc { norm: f32h(gpu, &h.norm), down: view(&m, 0, h.down.rows), inject: Some(view(&m, h.down.rows, i.rows)), dn_inj: Some(m), up: up(gpu, &h.up, bytes)? });
+    }
+    Ok(DHc { norm: f32h(gpu, &h.norm), down: up(gpu, &h.down, bytes)?, inject: None, dn_inj: None, up: up(gpu, &h.up, bytes)? })
 }
 
 impl Slots {
@@ -314,13 +322,15 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let head = up_hc(&gpu, &m.head, &mut bytes)?;
         let output = up(&gpu, &m.output, &mut bytes)?;
         let (ne, hcd) = (c.n_embd, c.hc_dim());
+        assert!((c.hc_lr * 4) % 256 == 0, "inject view needs a 256-byte aligned offset");
+        let lo = zeros(&gpu, c.hc_lr + c.hc);
         let ws = Ws {
             emb: zeros(&gpu, ne),
             res: zeros(&gpu, hcd),
             xn: zeros(&gpu, hcd),
-            lo: zeros(&gpu, c.hc_lr),
+            lo: lo.clone(),
             gate: zeros(&gpu, hcd),
-            inj: zeros(&gpu, c.hc),
+            inj: lo.clone().offset_start((c.hc_lr * 4) as u64),
             cur: zeros(&gpu, ne),
             qf: zeros(&gpu, c.n_head * hd * 2),
             kraw: zeros(&gpu, nkv * hd),
@@ -575,14 +585,15 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let c = &self.m.cfg;
         let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
         let (ne, hc, hcd) = (c.n_embd, c.hc, c.hc_dim());
+        let lo_len = c.hc_lr + c.hc;
         g.q4_rms_rows(x, &h.norm, &w.xn, hc, ne, hcd, ne, c.eps);
-        qmv(g, tab, &h.down, &w.xn, hcd, 0, &w.lo, c.hc_lr, 0);
-        g.q4_silu_scale(&w.lo, c.hc_lr, 1.0 / hc as f32);
-        qmv(g, tab, &h.up, &w.lo, c.hc_lr, 0, &w.gate, hcd, 0);
-        g.q4_hc_mix(&w.xn, &w.gate, &w.cur, ne, hc);
-        if let Some(i) = &h.inject {
-            qmv(g, tab, i, &w.xn, hcd, 0, &w.inj, hc, 0);
+        // one launch for down (+ the injection logits when the block has them), silu folded into the up launch
+        match &h.dn_inj {
+            Some(m) => qmv(g, tab, m, &w.xn, hcd, 0, &w.lo, lo_len, 0),
+            None => qmv(g, tab, &h.down, &w.xn, hcd, 0, &w.lo, lo_len, 0),
         }
+        qmv_silu(g, tab, &h.up, &w.lo, lo_len, 0, &w.gate, hcd, 0, 1.0 / hc as f32);
+        g.q4_hc_mix(&w.xn, &w.gate, &w.cur, ne, hc);
     }
 
     /// One token at `pos` (sequence position, also the K/V slot). Returns the logits.
