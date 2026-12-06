@@ -92,6 +92,8 @@ struct Ws {
     pnorm: Handle,
     logits: Handle,
     pos: Handle,
+    conv: Handle,
+    dn_out: Handle,
 }
 
 pub struct DevModel<'m, 'a> {
@@ -103,6 +105,7 @@ pub struct DevModel<'m, 'a> {
     output: IqMat,
     ws: Ws,
     slots: Slots,
+    simple_dn: bool,
     cap: usize,
     pub dense_bytes: usize,
 }
@@ -253,7 +256,12 @@ impl<'m, 'a> DevModel<'m, 'a> {
             pnorm: zeros(&gpu, hcd),
             logits: zeros(&gpu, c.vocab),
             pos: gpu.upload_u32(vec![0u32; 1]),
+            conv: zeros(&gpu, ch),
+            dn_out: zeros(&gpu, c.d_inner),
         };
+        // the fused qwen35 delta-net kernel is written for 32-wide subgroups; other widths (Vega: 64) and LB_Q4_DN_SIMPLE=1 take the portable kernels
+        let simple_dn = std::env::var("LB_Q4_DN_SIMPLE").is_ok_and(|v| v != "0") || !gpu.use_plane || gpu.plane_size.1 != 32;
+        eprintln!("qwen4 device: delta-net kernel = {} (subgroup width {})", if simple_dn { "portable" } else { "fused" }, gpu.plane_size.1);
         // expert slot size: the largest gate + up + down of any layer
         let mut slot_bytes = 0usize;
         for l in &m.layers {
@@ -263,7 +271,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let n_slots = ((budget_mb * 1_000_000) / slot_bytes).clamp(c.n_used, c.n_layer * c.n_expert);
         let slots = Slots::new(&gpu, n_slots, slot_bytes);
         eprintln!("qwen4 device: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, c.n_layer * c.n_expert);
-        Ok(DevModel { m, gpu, tab, layers, head, output, ws, slots, cap, dense_bytes: bytes })
+        Ok(DevModel { m, gpu, tab, layers, head, output, ws, slots, simple_dn, cap, dense_bytes: bytes })
     }
 
     pub fn expert_stats(&self) -> (u64, u64) {
@@ -345,8 +353,13 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     qmv(g, tab, qkv, &w.cur, ne, 0, &w.qkv, ch, 0);
                     qmv(g, tab, z, &w.cur, ne, 0, &w.z, c.d_inner, 0);
                     qmv(g, tab, ba, &w.cur, ne, 0, &w.ba, 2 * c.n_v_heads, 0);
-                    let (o, _) = g.qw_delta_net_gate(&w.qkv, &w.z, &w.ba, conv, dt, a, norm, st2, s, &w.pos, (ch, c.d_conv, c.n_k_heads, c.n_v_heads, c.head_k, c.head_k), c.eps, true);
-                    qmv(g, tab, out, &o, c.d_inner, 0, &w.aout, ne, 0);
+                    if self.simple_dn {
+                        g.q4_delta_net_simple(&w.qkv, &w.z, &w.ba, conv, dt, a, norm, st2, s, &w.conv, &w.dn_out, ch, c.n_k_heads, c.n_v_heads, c.eps);
+                        qmv(g, tab, out, &w.dn_out, c.d_inner, 0, &w.aout, ne, 0);
+                    } else {
+                        let (o, _) = g.qw_delta_net_gate(&w.qkv, &w.z, &w.ba, conv, dt, a, norm, st2, s, &w.pos, (ch, c.d_conv, c.n_k_heads, c.n_v_heads, c.head_k, c.head_k), c.eps, true);
+                        qmv(g, tab, out, &o, c.d_inner, 0, &w.aout, ne, 0);
+                    }
                 }
             }
             g.q4_hc_combine(&w.res, &w.aout, &w.inj, ne, hc);

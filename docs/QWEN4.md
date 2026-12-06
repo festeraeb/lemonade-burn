@@ -13,7 +13,7 @@ Model: `/mnt/raid0/models/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-000
 | 2. CPU forward + check | done; agreement with llama.cpp measured (below) |
 | 3. capture taps | done on the CPU path; file checked against llama.cpp's callback dump; arming changes no logit (bitwise) |
 | 4. server | done: `lemonade-burn-server --model <qwen4 gguf>` with `--features qwen4` (CPU decoder, chat template of the GGUF rendered by `ChatStyle::Qwen4`, unit-tested against jinja2 on the GGUF's own template; thinking off by default, i.e. effort `off` and `<think></think>` after the assistant header; served and answered a 28-token chat on 2026-12-06) |
-| 5. GPU path (wgpu/Vulkan) | NOT STARTED. Blocker named below. |
+| 5. GPU path | done and checked on a Tesla P100 (t440 #1) under both wgpu/Vulkan and CUDA; not yet run on an MI25 (c1 asleep) or any AMD card. Section "GPU path" below. |
 
 ## What the pass is (all of it taken from qwen4exp.cpp, none guessed)
 
@@ -114,20 +114,45 @@ prefill; after spreading the MoE rows over all cores 1.1-1.2 tok/s on a 268-toke
 Server chat (28-token prompt, 24 new tokens, f32): 0.58 tok/s prompt, 0.50 tok/s decode on the loaded machine. This is the reference
 path, not the product.
 
-## GPU path (step 5): not started, blocker
+## GPU path (step 5), measured on t440 P100 #1 (2026-12-06)
 
-The Vulkan/wgpu kernels in `lb-q4-gpu` (cubecl) cover Q4_0, Q4_K/Q5_K, Q6_K, Q8_0, F32 and the qwen35 delta-net / attention / router / MoE
-combine ops (`qwen_ops.rs`). What qwen4exp needs and is missing:
+What was built:
+* `lb-q4-gpu/src/iq.rs`: one generic matvec kernel at file density (raw GGUF bytes as u32 words, 32 lanes per row, shared-memory tree) for
+  F32, Q8_0, Q4_K, Q5_K, Q6_K, IQ2_S, IQ3_XXS, IQ3_S, BF16, F16; the lattice tables are one uploaded buffer. `tests/iq_matvec.rs` checks each
+  against `lb_gguf` dequantisation on real tensors of the file: max difference / sum|w x| between 9.7e-9 and 1.1e-7 (f32 rounding).
+  Run: `LB_CUDA_DEVICE=1 QWEN4_MODEL=<shard 1> cargo test --release --features cuda -p lb-q4-gpu --test iq_matvec -- --nocapture`.
+* `lb-q4-gpu/src/qwen4_ops.rs`: HC norm / low-rank gate / sigmoid-mean / scatter, PLE (two kernels, 9-column ring for the conv history),
+  silu helpers. The delta-net core is the qwen35 fused kernel with a comptime flag for the sigmoid output gate (`qw_delta_net_gate`);
+  attention, router and expert combine are the qwen35 kernels.
+* `lb-qwen4/src/dev.rs` (`gpu` / `cuda` / `vulkan` features): the device forward, op for op the CPU pass. Dense weights (1.97 GB incl.
+  K/V and recurrent state) stay on the card; the experts are copied from the host mmap on demand into an LRU pool of fixed-size slots
+  (`budget_mb`, slot = 1.25 MB: gate + up + down); the router's 8 ids are read back once per layer. The n-gram table and the token
+  embedding stay on the host. Attention is dense, so **context is limited to 2048 tokens on the device path** (QSA only selects below
+  that; the selection branch exists only on the CPU).
+* Server: `lemonade-burn-server --features qwen4-vulkan` (or `qwen4-cuda`) with `--gpu --gpu-budget-mb N`.
 
-1. IQ2_S, IQ3_XXS and IQ3_S dequant+matvec kernels (the grids of `lb-gguf/src/iq_grids.rs` as device constants): these are the experts,
-   15 GB of the 15.1 GB main file, so without them nothing useful runs on the card.
-2. HC mixer ops (grouped RMS, low-rank down/up, sigmoid-mean, 4-way scatter), the PLE block (hash on the host, 16 rows gathered from the
-   host table and uploaded, dilated conv with a 9-column history), the sigmoid-gated variant of `qw_delta_net`, the attention gate and
-   the QSA selection for contexts beyond 2048.
-3. Expert residency for a 16 GB MI25: 15 GB of experts do not fit beside the dense weights, so experts go in host RAM with the GPU cache of
-   the lfm2 path (`--gpu-budget-mb`); the n-gram table stays on the host.
-4. Checks against this CPU path with the same harness (`qwen4-check` on both, same sequences).
+Check (same four sequences as above, teacher-forced, f32 activations on the device):
+| | top-1 vs CPU path | max / mean abs logit diff vs CPU path | top-1 vs llama.cpp |
+|---|---|---|---|
+| CUDA P100 #1 | 871/871 | 3e-4 / <1e-5 | 817/871 (same as CPU f32: 127/186/253/251) |
+| wgpu Vulkan P100 #1 | 871/871 | 2.2e-3 / <1e-5 | 817/871 |
+The Vulkan run of p3 alone was also repeated with `--gen 32`; every Vulkan position agrees with the CPU top-1.
 
-Next concrete step: item 1 on c1's RX 6700 XT (wgpu Vulkan), one kernel at a time, each checked against `lb_gguf` dequant (bit-exact rows
-are already established), then the HC / PLE / delta-net ops, then the MoE layer. Nothing was loaded on any MI25 and no GPU on t440 or c1
-was used in this work.
+Commands: `cargo build --release --features cuda -p lb-qwen4` (binary `/data/cargo-target/release/qwen4-gpu-check`) or, for Vulkan,
+`CARGO_TARGET_DIR=/data/cargo-target-vk cargo build --release --features vulkan -p lb-qwen4`;
+`LB_WGPU_DEVICE=discrete:1 qwen4-gpu-check --model $M --tokens p3.seq.u32 --out p3.vk.f32 --budget-mb 9000 --gen 32`
+(`LB_CUDA_DEVICE=1` for the CUDA build), then `qwen4-check compare --a p3.vk.f32 --b p3.rs.f32 --n 144`.
+
+Speed (P100 #1, 9000 MB expert cache = 7180 of 10240 experts, Vulkan unless stated):
+* greedy decode, 32 tokens after the 144-token p3 sequence: **2.60 tok/s Vulkan**, 3.64 tok/s CUDA (these include cache misses, 5175 on p3).
+* teacher-forced (one token at a time, cold cache fills): 3.0-3.8 tok/s Vulkan on p1/p2/p4, 6.4 tok/s CUDA on p3 with a warm cache.
+* server, `--gpu --gpu-budget-mb 9000 --ctx 2048`, Vulkan, 28-token chat prompt, 48 new tokens: 2.73 tok/s decode, 2.0 tok/s prompt (token at a time).
+* CPU path for comparison: 0.4-1.2 tok/s.
+Nothing is tuned: single-token launches, ~45 kernels per layer, one read-back per layer, byte-addressed dequant. Untested: AMD cards
+(MI25, 6700 XT, WX 5100), contexts over 2048, a card with less than ~12 GB, `LB_QWEN_ACTQ` on the device (no activation rounding there).
+
+Memory for a 16 GB card: the run above used 10.7 GB of the P100 at `--gpu-budget-mb 9000`. The pool is `budget_mb / 1.25 MB` slots, so
+`--gpu-budget-mb 11000` (about 12.9 GB total) is the untested upper guess for an MI25; every 1000 MB is 800 more cached experts.
+
+Next: batched prefill (the device path is one token at a time), device-side top-k so the per-layer read-back goes, QSA selection on the
+device for contexts over 2048, then the AMD-card run when c1 is awake.

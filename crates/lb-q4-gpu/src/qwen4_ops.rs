@@ -26,6 +26,88 @@ fn cube_sum256(sm: &mut Shared<[f32]>, v: f32) -> f32 {
     r
 }
 
+/// Sum over the 128 units of a cube; every unit gets the total.
+#[cube]
+fn cube_sum128(sm: &mut Shared<[f32]>, v: f32) -> f32 {
+    let t = UNIT_POS as usize;
+    sm[t] = v;
+    sync_cube();
+    let mut s = 64usize;
+    while s > 0usize {
+        if t < s {
+            sm[t] += sm[t + s];
+        }
+        sync_cube();
+        s = s / 2usize;
+    }
+    let r = sm[0usize];
+    sync_cube();
+    r
+}
+
+/// Delta-net, step 1 of the portable path (no subgroup ops: the fused qwen35 kernel assumes 32-wide planes): the causal conv over
+/// `[state(3 columns) | new column]` + SiLU for every channel, and the state shift. One unit per channel; state `[3][ch]`.
+#[cube(launch)]
+fn dn_conv_kernel(qkv: &[f32], cw: &[f32], st: &mut [f32], out: &mut [f32], ch: u32) {
+    let c = ABSOLUTE_POS;
+    if c < ch as usize {
+        let n = ch as usize;
+        let mut sum = cw[c * 4usize + 3usize] * qkv[c];
+        sum += st[c] * cw[c * 4usize];
+        sum += st[n + c] * cw[c * 4usize + 1usize];
+        sum += st[2usize * n + c] * cw[c * 4usize + 2usize];
+        out[c] = sum / (1.0f32 + Exp::exp(-sum));
+        st[c] = st[n + c];
+        st[n + c] = st[2usize * n + c];
+        st[2usize * n + c] = qkv[c];
+    }
+}
+
+/// Delta-net, step 2: per v head (one cube of 128): L2-normalise the head's q and k, the delta rule on the head's `[128][128]`
+/// state (unit `i` owns row `i`), gated RMS norm with `sigmoid(z)`. `conv` = the step-1 output `[q | k | v]`.
+#[cube(launch)]
+fn dn_head_kernel(conv: &[f32], z: &[f32], ba: &[f32], a: &[f32], dt: &[f32], nw: &[f32], s: &mut [f32], out: &mut [f32], nk: u32, nv: u32, eps: f32) {
+    let mut sm = Shared::<[f32]>::new_slice(128usize);
+    let mut qs = Shared::<[f32]>::new_slice(128usize);
+    let mut ks = Shared::<[f32]>::new_slice(128usize);
+    let hh = CUBE_POS_X as usize;
+    let t = UNIT_POS as usize;
+    let kh = hh % nk as usize;
+    let qv = conv[kh * 128usize + t];
+    let kv = conv[nk as usize * 128usize + kh * 128usize + t];
+    let sq = cube_sum128(&mut sm, qv * qv);
+    let sk = cube_sum128(&mut sm, kv * kv);
+    qs[t] = qv / Sqrt::sqrt(sq + eps);
+    ks[t] = kv / Sqrt::sqrt(sk + eps);
+    sync_cube();
+    let beta = sigmoid_f(ba[hh]);
+    let xg = ba[nv as usize + hh] + dt[hh];
+    let mut sp = xg;
+    if xg <= 20.0f32 {
+        sp = Log1p::log1p(Exp::exp(xg));
+    }
+    let decay = Exp::exp(sp * a[hh]);
+    let base = hh * 128usize * 128usize + t * 128usize;
+    let vi = conv[2usize * nk as usize * 128usize + hh * 128usize + t];
+    let mut skv = 0.0f32;
+    for j in 0..128usize {
+        let r = s[base + j] * decay;
+        s[base + j] = r;
+        skv += r * ks[j];
+    }
+    let d = (vi - skv) * beta;
+    let mut o = 0.0f32;
+    for j in 0..128usize {
+        let r = s[base + j] + ks[j] * d;
+        s[base + j] = r;
+        o += r * qs[j];
+    }
+    let ov = o / Sqrt::sqrt(128.0f32);
+    let so = cube_sum128(&mut sm, ov * ov);
+    let r = 1.0f32 / Sqrt::sqrt(so / 128.0f32 + eps);
+    out[hh * 128usize + t] = ov * r * nw[t] * sigmoid_f(z[hh * 128usize + t]);
+}
+
 /// `out[row*n + e] = x[row*n + e] * rsqrt(mean(x[row]^2) + eps) * w[row*w_stride + e]`; one cube of 256 per row.
 #[cube(launch)]
 fn rms_rows_kernel(x: &[f32], w: &[f32], out: &mut [f32], n: u32, w_stride: u32, eps: f32) {
@@ -197,6 +279,15 @@ fn blocks(n: usize) -> CubeCount {
 }
 
 impl Gpu {
+    /// The portable delta-net of qwen4exp for one token (see [`dn_conv_kernel`]); `st` = `[3][ch]` conv state, `s` = `[nv][128][128]`,
+    /// `conv` = scratch `[ch]`, result `[nv*128]` into `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4_delta_net_simple(&self, qkv: &Handle, z: &Handle, ba: &Handle, cw: &Handle, dt: &Handle, a: &Handle, nw: &Handle, st: &Handle, s: &Handle, conv: &Handle, out: &Handle, ch: usize, nk: usize, nv: usize, eps: f32) {
+        unsafe {
+            dn_conv_kernel::launch(&self.client, blocks(ch), CubeDim::new_1d(256), BufferArg::from_raw_parts(qkv.clone(), ch), BufferArg::from_raw_parts(cw.clone(), ch * 4), BufferArg::from_raw_parts(st.clone(), 3 * ch), BufferArg::from_raw_parts(conv.clone(), ch), ch as u32);
+            dn_head_kernel::launch(&self.client, CubeCount::Static(nv as u32, 1, 1), CubeDim::new_1d(128), BufferArg::from_raw_parts(conv.clone(), ch), BufferArg::from_raw_parts(z.clone(), nv * 128), BufferArg::from_raw_parts(ba.clone(), 2 * nv), BufferArg::from_raw_parts(a.clone(), nv), BufferArg::from_raw_parts(dt.clone(), nv), BufferArg::from_raw_parts(nw.clone(), 128), BufferArg::from_raw_parts(s.clone(), nv * 128 * 128), BufferArg::from_raw_parts(out.clone(), nv * 128), nk as u32, nv as u32, eps);
+        }
+    }
     pub fn q4_rms_rows(&self, x: &Handle, w: &Handle, out: &Handle, rows: usize, n: usize, w_len: usize, w_stride: usize, eps: f32) {
         unsafe {
             rms_rows_kernel::launch(&self.client, CubeCount::Static(rows as u32, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(x.clone(), rows * n), BufferArg::from_raw_parts(w.clone(), w_len), BufferArg::from_raw_parts(out.clone(), rows * n), n as u32, w_stride as u32, eps);

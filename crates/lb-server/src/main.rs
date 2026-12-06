@@ -56,10 +56,10 @@ struct Args {
     /// LFM2 only: directory of NautiBurn scrape files to plan the expert placement from.
     #[arg(long)]
     placement_from_scrapes: Option<PathBuf>,
-    /// LFM2 only: GPU byte budget for resident experts (MB); 0 = all experts on the CPU.
+    /// LFM2 only (qwen4exp: MB of the card given to the expert slot cache, default 9000 for a 16 GB card): GPU byte budget for resident experts (MB); 0 = all experts on the CPU.
     #[arg(long, default_value_t = 0)]
     gpu_budget_mb: usize,
-    /// LFM2 only: upload the planned residents to the GPU named by LB_WGPU_DEVICE and run
+    /// LFM2 only (and qwen4exp: run the whole forward on the card, LB_WGPU_DEVICE / LB_CUDA_DEVICE): upload the planned residents to the GPU named by LB_WGPU_DEVICE and run
     /// them there (needs the `gpu` feature).
     #[arg(long, default_value_t = false)]
     gpu: bool,
@@ -1068,7 +1068,7 @@ fn main() -> Result<()> {
             })?;
             let (codec, ctx): (Arc<TextCodec>, usize) = lrx.recv()?.map_err(|e| anyhow::anyhow!("qwen4exp load: {e}"))?;
             let model_id = args.model_id.clone().unwrap_or_else(|| args.model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "qwen4exp".into()));
-            let kernel: &'static str = "qwen4exp CPU reference (f32 activations, quantised weights from the mmap)";
+            let kernel: &'static str = if gpu_flag { "qwen4exp device forward (CubeCL), experts cached from the host" } else { "qwen4exp CPU reference (f32 activations, quantised weights from the mmap)" };
             let live = LiveTargets { knobs: None, scraper: None, capture: Some(hub.clone()), default_max_tokens: default_max_tokens.clone(), ctx };
             (codec, ctx, model_id, kernel, None, None, live)
         }
