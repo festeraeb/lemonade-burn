@@ -12,7 +12,7 @@ Model: `/mnt/raid0/models/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-000
 | 1. crate `lb-qwen4` | done: `crates/lb-qwen4` (lib + `qwen4-check`), shares `lb_qwen35::{delta_net_core, rope_neox_raw, tokenizer}`; lb-qwen35 now exports the DeltaNet core with the output-gate activation as a parameter (SiLU for qwen35moe, sigmoid for qwen4exp) |
 | 2. CPU forward + check | done; agreement with llama.cpp measured (below) |
 | 3. capture taps | done on the CPU path; file checked against llama.cpp's callback dump; arming changes no logit (bitwise) |
-| 4. server | done: `lemonade-burn-server --model <qwen4 gguf>` with `--features qwen4` (CPU decoder, chat template of the GGUF, thinking off by default) |
+| 4. server | done: `lemonade-burn-server --model <qwen4 gguf>` with `--features qwen4` (CPU decoder, chat template of the GGUF rendered by `ChatStyle::Qwen4`, unit-tested against jinja2 on the GGUF's own template; thinking off by default, i.e. effort `off` and `<think></think>` after the assistant header; served and answered a 28-token chat on 2026-12-06) |
 | 5. GPU path (wgpu/Vulkan) | NOT STARTED. Blocker named below. |
 
 ## What the pass is (all of it taken from qwen4exp.cpp, none guessed)

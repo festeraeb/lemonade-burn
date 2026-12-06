@@ -174,3 +174,18 @@ impl Default for StreamDecoder {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod qwen4_tests {
+    use super::*;
+    /// Expected strings: the GGUF's own `tokenizer.chat_template` rendered with jinja2 (3.1.2, `generation` tags removed).
+    #[test]
+    fn qwen4_template_matches_jinja() {
+        let m = |r: &str, c: &str| ChatMessage { role: r.into(), content: c.into() };
+        let msgs = vec![m("system", "Be brief."), m("user", "Hi  there\n"), m("assistant", " Hello! \n"), m("user", "Name a lake.")];
+        let off = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi  there\n<|im_end|>\n<|im_start|>assistant\n<think></think>Hello!<|im_end|>\n<|im_start|>user\nName a lake.<|im_end|>\n<|im_start|>assistant\n<think></think>";
+        let on = "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi  there\n<|im_end|>\n<|im_start|>assistant\n<think></think>Hello!<|im_end|>\n<|im_start|>user\nName a lake.<|im_end|>\n<|im_start|>assistant\n<think>";
+        assert_eq!(TextCodec::render_qwen4(&msgs, false), off);
+        assert_eq!(TextCodec::render_qwen4(&msgs, true), on);
+    }
+}
