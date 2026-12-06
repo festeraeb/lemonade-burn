@@ -8,6 +8,10 @@ use lb_q4_gpu::Gpu;
 use std::path::Path;
 use std::time::Instant;
 
+/// Rows whose whole sum|w x| is below this are compared in absolute terms: wgpu/Vulkan flushes f32 subnormals to zero, and real
+/// Qwen3.6 MXFP4 rows exist whose scales are E8M0 0/1 (about 1e-35 in magnitude), where a flushed result is 0 against 2e-35.
+const MAG_FLOOR: f64 = 1e-20;
+
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -40,7 +44,7 @@ fn check(gpu: &Gpu, ty: GgmlType, rows: usize, cols: usize, bytes: &[u8], x: &[f
         }
         let d = (got[r] as f64 - want).abs();
         worst = worst.max(d);
-        worst_rel = worst_rel.max(d / mag.max(1e-30));
+        worst_rel = worst_rel.max(d / mag.max(MAG_FLOOR));
     }
     (worst, worst_rel)
 }
@@ -131,7 +135,7 @@ fn synthetic_offsets() {
             cpu.dequant_row(r, &mut buf);
             let want: f64 = buf.iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum();
             let mag: f64 = buf.iter().zip(&x).map(|(a, b)| (*a as f64 * *b as f64).abs()).sum();
-            assert!((got[oo + r] as f64 - want).abs() / mag.max(1e-30) < 1e-5, "{} row {r}", ty.name());
+            assert!((got[oo + r] as f64 - want).abs() / mag.max(MAG_FLOOR) < 1e-5, "{} row {r}", ty.name());
         }
         assert!(got[..oo].iter().all(|v| *v == -1.0), "wrote before o_off");
         println!("{} offsets ok", ty.name());
@@ -182,6 +186,7 @@ fn real(env: &str, default: &str, ty: GgmlType) {
         let cpu = QuantMat::new(t.ty, nr, cols, bytes);
         let mut buf = vec![0f32; cols];
         let (mut worst, mut worst_rel, mut nchk) = (0f64, 0f64, 0);
+        let (mut wr, mut wgot, mut wwant, mut wmag) = (0usize, 0f64, 0f64, 0f64);
         let mut r = 0;
         while r < nr {
             cpu.dequant_row(r, &mut buf);
@@ -192,10 +197,14 @@ fn real(env: &str, default: &str, ty: GgmlType) {
             }
             let d = (got[r] as f64 - want).abs();
             worst = worst.max(d);
-            worst_rel = worst_rel.max(d / mag.max(1e-30));
+            if d / mag.max(MAG_FLOOR) > worst_rel {
+                (wr, wgot, wwant, wmag) = (r, got[r] as f64, want, mag);
+            }
+            worst_rel = worst_rel.max(d / mag.max(MAG_FLOOR));
             nchk += 1;
             r += step;
         }
+        println!("  worst row {wr}: gpu {wgot:.6e} cpu {wwant:.6e} sum|wx| {wmag:.3e}");
         // speed: 3 warm-up launches, then 50 timed, one sync
         for _ in 0..3 {
             qmv(&gpu, &m, &xh, cols, 0, &out, nr, 0);

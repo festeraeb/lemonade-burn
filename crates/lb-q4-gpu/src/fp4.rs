@@ -130,7 +130,8 @@ fn qmv_kernel(w: &[u32], x: &[f32], out: &mut [f32], rows: u32, cols: u32, row_b
     let mut sm = Shared::<[f32]>::new_slice(128usize);
     let lane = (UNIT_POS % 32u32) as usize;
     let rl = (UNIT_POS / 32u32) as usize;
-    let row = CUBE_POS_X as usize * 4usize + rl;
+    let cube = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
+    let row = cube * 4usize + rl;
     let nsb = cols as usize / 32usize;
     let mut acc = 0.0f32;
     if row < rows as usize {
@@ -193,11 +194,14 @@ impl Fp4Mat {
 /// Launch `out[o_off ..][r] = m.row(r) . x[x_off ..]`. `x_len` / `out_len` are the buffer lengths in floats.
 #[allow(clippy::too_many_arguments)]
 pub fn qmv(gpu: &Gpu, m: &Fp4Mat, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize) {
+    // 4 rows per cube; a 2-D grid because wgpu limits one dispatch dimension to 65535
     let groups = m.rows.div_ceil(4);
+    let gx = groups.clamp(1, 32768);
+    let gy = groups.div_ceil(gx).max(1);
     unsafe {
         qmv_kernel::launch(
             &gpu.client,
-            CubeCount::Static(groups as u32, 1, 1),
+            CubeCount::Static(gx as u32, gy as u32, 1),
             CubeDim::new_1d(128),
             BufferArg::from_raw_parts(m.w.clone(), m.w_words),
             BufferArg::from_raw_parts(x.clone(), x_len),
