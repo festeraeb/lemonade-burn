@@ -433,8 +433,12 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 break;
             }
         }
+        // LB_Q4_RES=N forces the number of resident layers (the budget then only sizes the slot pool), LB_Q4_SLOTS=N the pool size
+        if let Some(n) = std::env::var("LB_Q4_RES").ok().and_then(|v| v.parse::<usize>().ok()) {
+            r_layers = n.min(c.n_layer);
+        }
         let resident = r_layers > 0;
-        let slot_budget = if r_layers == c.n_layer { 0 } else { budget - prefix[r_layers] };
+        let slot_budget = if r_layers == c.n_layer { 0 } else { budget.saturating_sub(prefix[r_layers]) };
         let mut res_layers = Vec::new();
         if resident {
             let t0 = std::time::Instant::now();
@@ -452,10 +456,13 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 let words: Vec<u32> = buf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
                 let n = words.len();
                 res_layers.push(ResLayer { h: gpu.upload_u32(words), words: n, stride, off: [0, pg, pg + pu] });
+                // wait for the copy: queued uploads keep their staging buffers alive (with a large BAR they sit in VRAM, which then spills the
+                // weights to system memory: measured 17.1 GB of 17.2 GB used and 3.9 GB in GTT after an all-resident upload)
+                let _ = gpu.sync();
             }
             eprintln!("qwen4 device: experts of the first {r_layers} of {} layers resident, {:.0} MB uploaded in {:.1}s", c.n_layer, prefix[r_layers] as f64 / 1e6, t0.elapsed().as_secs_f64());
         }
-        let n_slots = if r_layers == c.n_layer { c.n_used } else { (slot_budget / slot_bytes).clamp(c.n_used, c.n_layer * c.n_expert) };
+        let n_slots = if let Some(n) = std::env::var("LB_Q4_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) { n.max(c.n_used) } else if r_layers == c.n_layer { c.n_used } else { (slot_budget / slot_bytes).clamp(c.n_used, c.n_layer * c.n_expert) };
         let slots = Slots::new(&gpu, n_slots, slot_bytes);
         eprintln!("qwen4 device: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, c.n_layer * c.n_expert);
         Ok(DevModel { job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var_os("LB_Q4_FLUSH").is_some(), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, slots, simple_dn, cap, dense_bytes: bytes })

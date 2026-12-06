@@ -286,3 +286,24 @@ Steps (p3 144/144 on the MI25 after each; decode = greedy p3, 48-64 tokens):
 
 Full 871 with depth 2: p3 144/144, p1 201/201, p2 258/258, p4 268/268 = **871/871**, max |dlogit| 5e-4; teacher-forced 9.6-12.3 tok/s, greedy decode 15.5 tok/s; no ring timeout; junction max 46 C.
 Not done / still open: sync-free chain (the unexplained hang for chains of ~18 layers, see round 1 notes: depth 2-3 runs without a problem), pipelining the 16 slot-path layers (each needs the router ids on the host), batched prefill (weight decode would be shared by N tokens; the layer-major loop needs the hang resolved first), fusing delta-net conv+head, HC rms+mix. 20 tok/s not reached; llama.cpp HIP 38.7 tok/s.
+
+## MI25 round 5: residency (c1 new MI25, Vulkan/RADV, DPM auto, 2026-12-06)
+
+Finding: the slot-path layers were the cost (16 layers, 31 ms/token), and VRAM allows most of them to be resident. Two things were found by sampling `mem_info_vram_used` / `mem_info_gtt_used` every 5 s:
+* Uploading the resident layers back to back keeps every queued upload's staging buffer alive (large BAR: in VRAM). An all-resident load hit 17.13 GB of 17.16 GB and amdgpu spilled 3.9 GB of the weights to system memory (GTT): 21 tok/s but a 7 s first span. Fix: `gpu.sync()` after each layer upload. Steady state afterwards is all in VRAM, gtt 0.02 GB.
+* cubecl's pool rounds the 311 MB layer buffers up: measured steady VRAM use is 13.44 GB (32 layers resident), 14.84 GB (36), 16.25 GB (40), i.e. about 0.35 GB per layer plus ~2.2 GB of dense weights, state and scratch. Card total 17.16 GB.
+
+New switches (dev.rs): `LB_Q4_RES=N` forces N resident layers (default stays the budget rule), `LB_Q4_SLOTS=N` sets the slot-pool size. Setting for this card, **36 resident + 1000 slots for the other 4 layers: 14.84 GB used, 2.3 GB free** (the rule says keep >= 2 GB; 37 layers would leave 1.97 GB, 40 leave 0.9 GB). Run: `LB_Q4_RES=36 LB_Q4_SLOTS=1000 qwen4-gpu-check ... --budget-mb 10000`; the server takes the same environment.
+
+| config | decode tok/s (p3, 64 tok) | teacher-forced tok/s | VRAM steady | p3 144 vs CPU path |
+|---|---|---|---|---|
+| 24 resident + 2128 slots (round 4) | 16.99 | 10.2 | 12.37 GB | 144/144 |
+| 32 resident, 8 slots (cache thrashes) | 6.36 | 4.9 | 13.44 GB | 144/144 |
+| 36 resident + 1000 slots | **23.03** (24.93 in the full run) | 16.8 | 14.84 GB | 144/144 |
+| 40 resident (all) | 27.43 | 24.2 | 16.25 GB (0.9 GB free: below the headroom rule) | 144/144 |
+
+Full 871 with 36 resident + 1000 slots: p3 144/144, p1 201/201, p2 258/258 (max |dlogit| 5e-4), p4 268/268 = **871/871**; teacher-forced 19.7-21.3 tok/s (prompt speed, one token at a time), greedy decode 24.9 tok/s (p3, 32 tokens); no ring timeout (journal count 0); junction max 55 C. Longest wait-to-wait span 323 ms.
+
+Device time per call now (`LB_Q4_GPUPROF=1`, per-call numbers; the ms/token column of that report divides by the wrong token count when a teacher-forced run precedes decode, so per token I multiply by layers): HC attn 105 us x 40, HC ffn 108 us x 40, delta-net mixer 293 us x 30, attention mixer 344 us x 10, resident MoE 239 us x 36, slot-path experts 323 us x 4 (+ 91 us route+shared), PLE 609 us, head 2240 us: about 34 ms of device time per token against ~40 ms wall, so decode is now device-bound, not latency-bound. Biggest items: delta-net mixer 8.8 ms, resident MoE 8.6 ms, HC blocks 8.5 ms, attention 3.4 ms, head 2.2 ms.
+
+Not done: items 2 (batched prefill), 3 (chain-hang code review; PIPE stays 2), 4 (fusions), device-side expert lookup for the 4 remaining slot layers (they still wait for the router ids on the host, ~1.7 ms each, 6.8 ms/token); with the headroom rule they could not all be resident anyway unless the pool rounding (0.35 GB vs 0.31 GB per layer) is removed.
