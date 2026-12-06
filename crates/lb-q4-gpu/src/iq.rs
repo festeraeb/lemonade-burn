@@ -75,6 +75,18 @@ fn b32(w: &[u32], i: usize) -> u32 {
     b16(w, i) | (b16(w, i + 2usize) << 16u32)
 }
 
+/// 4 bytes at byte offset `o` (any alignment) as one little-endian word
+#[cube]
+fn ld32u(w: &[u32], o: usize) -> u32 {
+    let i = o >> 2usize;
+    let sh = ((o & 3usize) * 8usize) as u32;
+    let lo = w[i] >> sh;
+    let nz = (sh + 31u32) >> 5u32;
+    let m = 0u32 - nz;
+    let hi = (w[i + 1usize] << (32u32 - sh)) & m;
+    lo | hi
+}
+
 #[cube]
 fn s8(v: u32) -> f32 {
     v as f32 - 256.0f32 * ((v >> 7u32) as f32)
@@ -103,8 +115,13 @@ fn sub_dot(w: &[u32], tab: &[u32], xl: &Shared<[f32]>, base: usize, sb: usize, #
     } else if kind == 1u32 {
         let blk = base + sb * 34usize;
         let d = f16_to_f32(b16(w, blk));
-        for j in 0..32usize {
-            acc += s8(b8(w, blk + 2usize + j)) * xl[xs + j];
+        for k in 0..8usize {
+            let v = ld32u(w, blk + 2usize + 4usize * k);
+            let mut p = 0.0f32;
+            for i in 0..4usize {
+                p += s8((v >> (8u32 * i as u32)) & 255u32) * xl[xs + 4usize * k + i];
+            }
+            acc += p;
         }
         acc = acc * d;
     } else if kind == 2u32 || kind == 3u32 {
@@ -134,14 +151,23 @@ fn sub_dot(w: &[u32], tab: &[u32], xl: &Shared<[f32]>, base: usize, sb: usize, #
         }
         let mut sq = 0.0f32;
         let mut sx = 0.0f32;
-        for l in 0..32usize {
-            let by = b8(w, qs + l);
-            let mut q = (by >> (4u32 * hi)) & 15u32;
+        // the 32 quant bytes of this group are 8 aligned words (blocks are 4-byte aligned for Q4_K / Q5_K)
+        for k in 0..8usize {
+            let wd = w[(qs >> 2usize) + k];
+            let mut hw = 0u32;
             if kind == 3u32 {
-                q += ((b8(w, qh + l) >> (s as u32)) & 1u32) * 16u32;
+                hw = w[(qh >> 2usize) + k];
             }
-            sq += q as f32 * xl[xs + l];
-            sx += xl[xs + l];
+            for i in 0..4usize {
+                let sh = 8u32 * i as u32;
+                let mut q = (wd >> (sh + 4u32 * hi)) & 15u32;
+                if kind == 3u32 {
+                    q += ((hw >> (sh + s as u32)) & 1u32) * 16u32;
+                }
+                let xv = xl[xs + 4usize * k + i];
+                sq += q as f32 * xv;
+                sx += xv;
+            }
         }
         acc = d * scale as f32 * sq - dmin * mn as f32 * sx;
     } else if kind == 4u32 {
@@ -150,14 +176,30 @@ fn sub_dot(w: &[u32], tab: &[u32], xl: &Shared<[f32]>, base: usize, sb: usize, #
         let h = s / 4usize;
         let g = (s % 4usize) as u32;
         let d = f16_to_f32(b16(w, blk + 208usize));
-        for l in 0..32usize {
-            let qlb = b8(w, blk + 64usize * h + ((g % 2u32) as usize) * 32usize + l);
-            let nib = (qlb >> (4u32 * (g / 2u32))) & 15u32;
-            let hb = (b8(w, blk + 128usize + 32usize * h + l) >> (2u32 * g)) & 3u32;
-            let q = (nib | (hb << 4u32)) as f32 - 32.0f32;
-            let sc = s8(b8(w, blk + 192usize + 8usize * h + l / 16usize + 2usize * (g as usize)));
-            acc += d * sc * q * xl[xs + l];
+        let qlo = blk + 64usize * h + ((g % 2u32) as usize) * 32usize;
+        let hbo = blk + 128usize + 32usize * h;
+        let sco = blk + 192usize + 8usize * h + 2usize * (g as usize);
+        let sc0 = s8(b8(w, sco));
+        let sc1 = s8(b8(w, sco + 1usize));
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        for k in 0..8usize {
+            let ql = ld32u(w, qlo + 4usize * k);
+            let hb = ld32u(w, hbo + 4usize * k);
+            let mut p = 0.0f32;
+            for i in 0..4usize {
+                let sh = 8u32 * i as u32;
+                let nib = (ql >> (sh + 4u32 * (g / 2u32))) & 15u32;
+                let hh = (hb >> (sh + 2u32 * g)) & 3u32;
+                p += ((nib | (hh << 4u32)) as f32 - 32.0f32) * xl[xs + 4usize * k + i];
+            }
+            if k < 4usize {
+                s0 += p;
+            } else {
+                s1 += p;
+            }
         }
+        acc = d * (sc0 * s0 + sc1 * s1);
     } else if kind == 5u32 {
         // IQ2_S
         let blk = base + (sb / 8usize) * 82usize;
