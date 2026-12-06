@@ -303,7 +303,27 @@ impl<'a> Model<'a> {
     /// As [`forward`](Self::forward), reporting intermediate tensors to `tr(name, layer, values)`: `attn_out` (the mixer's
     /// output), `attn_residual`, `ffn_out`, `post_moe` (the layer output), named like llama.cpp's graph callbacks.
     pub fn forward_ex(&self, st: &mut State, tok: u32, want_logits: bool, tr: &mut dyn FnMut(&str, usize, &[f32])) -> Option<Vec<f32>> {
+        self.forward_hub(st, tok, want_logits, None, tr)
+    }
+
+    /// As [`forward_ex`](Self::forward_ex), also handing the values to an armed capture hub (`lb_capture`). The tracer points hold:
+    /// `attn_out` the delta the mixer added to the residual stream (`Tap::AttnOut`), `attn_residual` the stream after the mixer
+    /// (`Tap::FfnInp`), `ffn_out` the delta the MoE block added (`Tap::FfnOut`), `post_moe` the stream after the layer (`Tap::LOut`).
+    /// `layer_in` has no tap (it is the previous layer's `l_out`). The router's choice goes in through `hub.routes`; it is
+    /// recomputed from the same input by the same code, so the pass itself does exactly the same arithmetic as without a hub.
+    /// `hub.commit()` runs at the end of the pass.
+    pub fn forward_hub(&self, st: &mut State, tok: u32, want_logits: bool, hub: Option<&lb_capture::Hub>, tr: &mut dyn FnMut(&str, usize, &[f32])) -> Option<Vec<f32>> {
+        use lb_capture::Tap;
+        let hub = hub.filter(|h| h.on());
+        let pos = st.pos as u32;
         let c = &self.cfg;
+        let put = |il: usize, tap: Tap, v: &[f32]| {
+            if let Some(h) = hub {
+                if h.want(il as u32, tap) {
+                    h.put(il as u32, tap, pos, c.n_embd, v);
+                }
+            }
+        };
         let mut x = vec![0f32; c.n_embd];
         self.tok_embd.dequant_row(tok as usize, &mut x);
         for (il, l) in self.layers.iter().enumerate() {
@@ -315,20 +335,35 @@ impl<'a> Model<'a> {
                 _ => unreachable!(),
             };
             tr("attn_out", il, &a);
+            put(il, Tap::AttnOut, &a);
             for (xi, ai) in x.iter_mut().zip(&a) {
                 *xi += ai;
             }
             tr("attn_residual", il, &x);
+            put(il, Tap::FfnInp, &x);
             let h2 = rms_norm(&x, &l.post_norm, c.eps);
+            if let Some(hb) = hub {
+                let il32 = il as u32;
+                if hb.want(il32, Tap::MoeTopk) || hb.want(il32, Tap::MoeWeights) {
+                    let (ids, ws) = self.route_l(l, &h2);
+                    let ids: Vec<u32> = ids.iter().map(|&i| i as u32).collect();
+                    hb.routes(il32, pos, &ids, &ws);
+                }
+            }
             let f = self.moe(il, &h2);
             tr("ffn_out", il, &f);
+            put(il, Tap::FfnOut, &f);
             for (xi, fi) in x.iter_mut().zip(&f) {
                 *xi += fi;
             }
             tr("post_moe", il, &x);
+            put(il, Tap::LOut, &x);
         }
         st.pos += 1;
         st.last_hidden = x.clone();
+        if let Some(h) = hub {
+            h.commit();
+        }
         if !want_logits {
             return None;
         }
