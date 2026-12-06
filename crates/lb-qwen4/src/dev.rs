@@ -23,7 +23,7 @@ struct DHc {
 
 enum DMixer {
     Attn { q: IqMat, k: IqMat, v: IqMat, o: IqMat, qn: Handle, kn: Handle, kc: Handle, vc: Handle },
-    Lin { qkv: IqMat, z: IqMat, ba: IqMat, conv: Handle, a: Handle, dt: Handle, norm: Handle, out: IqMat, st2: Handle, s: Handle },
+    Lin { qz: IqMat, qkv: IqMat, z: IqMat, ba: IqMat, conv: Handle, a: Handle, dt: Handle, norm: Handle, out: IqMat, st2: Handle, s: Handle },
 }
 
 struct DPle {
@@ -41,6 +41,10 @@ struct DLayer {
     hc_ffn: DHc,
     mixer: DMixer,
     ple: Option<DPle>,
+    /// router + shared-expert gate scalar, one F32 matrix (n_expert + 1 rows)
+    rt: IqMat,
+    /// shared gate + up, one matrix (2 * ff_shexp rows)
+    shgu: IqMat,
     router: IqMat,
     sh_gate: IqMat,
     sh_up: IqMat,
@@ -298,7 +302,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 Mixer::Lin(w) => {
                     let qz = up(&gpu, &w.qkv_z, &mut bytes)?;
                     bytes += (w.conv.len() + w.a.len() + w.dt_bias.len() + w.norm.len()) * 4 + (2 * 3 * ch + c.n_v_heads * c.head_k * c.head_k) * 4;
-                    DMixer::Lin { qkv: view(&qz, 0, ch), z: view(&qz, ch, c.d_inner), ba: up(&gpu, &w.beta_alpha, &mut bytes)?, conv: f32h(&gpu, &w.conv), a: f32h(&gpu, &w.a), dt: f32h(&gpu, &w.dt_bias), norm: f32h(&gpu, &w.norm), out: up(&gpu, &w.out, &mut bytes)?, st2: zeros(&gpu, 2 * 3 * ch), s: zeros(&gpu, c.n_v_heads * c.head_k * c.head_k) }
+                    DMixer::Lin { qkv: view(&qz, 0, ch), z: view(&qz, ch, c.d_inner), qz: qz.clone(), ba: up(&gpu, &w.beta_alpha, &mut bytes)?, conv: f32h(&gpu, &w.conv), a: f32h(&gpu, &w.a), dt: f32h(&gpu, &w.dt_bias), norm: f32h(&gpu, &w.norm), out: up(&gpu, &w.out, &mut bytes)?, st2: zeros(&gpu, 2 * 3 * ch), s: zeros(&gpu, c.n_v_heads * c.head_k * c.head_k) }
                 }
             };
             let ple = match (&l.ple, &c.ple) {
@@ -311,6 +315,11 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 hc_ffn: up_hc(&gpu, &l.hc_ffn, &mut bytes)?,
                 mixer,
                 ple,
+                rt: f32mat(&gpu, &[&l.router[..], &l.sh_gate_inp[..]].concat(), c.n_expert + 1, c.n_embd)?,
+                shgu: {
+                    let b = [l.sh_gate.bytes, l.sh_up.bytes].concat();
+                    IqMat::upload(&gpu, l.sh_gate.ty, l.sh_gate.rows + l.sh_up.rows, l.sh_gate.cols, &b).map_err(|e| anyhow::anyhow!(e))?
+                },
                 router: f32mat(&gpu, &l.router, c.n_expert, c.n_embd)?,
                 sh_gate: up(&gpu, &l.sh_gate, &mut bytes)?,
                 sh_up: up(&gpu, &l.sh_up, &mut bytes)?,
@@ -324,6 +333,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let (ne, hcd) = (c.n_embd, c.hc_dim());
         assert!((c.hc_lr * 4) % 256 == 0, "inject view needs a 256-byte aligned offset");
         let lo = zeros(&gpu, c.hc_lr + c.hc);
+        assert!((ch * 4) % 256 == 0 && (c.n_expert * 4) % 256 == 0 && (c.ff_shexp * 4) % 256 == 0);
+        let qkv_buf = zeros(&gpu, ch + c.d_inner);
+        let rt_buf = zeros(&gpu, c.n_expert + 1);
+        let shg_buf = zeros(&gpu, 2 * c.ff_shexp);
         let ws = Ws {
             emb: zeros(&gpu, ne),
             res: zeros(&gpu, hcd),
@@ -336,17 +349,17 @@ impl<'m, 'a> DevModel<'m, 'a> {
             kraw: zeros(&gpu, nkv * hd),
             vraw: zeros(&gpu, nkv * hd),
             aout: zeros(&gpu, ne),
-            qkv: zeros(&gpu, ch),
-            z: zeros(&gpu, c.d_inner),
+            qkv: qkv_buf.clone(),
+            z: qkv_buf.clone().offset_start((ch * 4) as u64),
             ba: zeros(&gpu, 2 * c.n_v_heads),
-            logits_r: zeros(&gpu, c.n_expert),
+            logits_r: rt_buf.clone(),
             w8: zeros(&gpu, c.n_used),
-            sg: zeros(&gpu, 1),
-            sh_g: zeros(&gpu, c.ff_shexp),
-            sh_u: zeros(&gpu, c.ff_shexp),
+            sg: rt_buf.clone().offset_start((c.n_expert * 4) as u64),
+            sh_g: shg_buf.clone(),
+            sh_u: shg_buf.clone().offset_start((c.ff_shexp * 4) as u64),
             sh_h: zeros(&gpu, c.ff_shexp),
             sh_o: zeros(&gpu, ne),
-            eg: zeros(&gpu, c.n_used * c.ff_exp),
+            eg: zeros(&gpu, 2 * c.n_used * c.ff_exp),
             eu: zeros(&gpu, c.n_used * c.ff_exp),
             eh: zeros(&gpu, c.n_used * c.ff_exp),
             ey: zeros(&gpu, c.n_used * ne),
@@ -650,10 +663,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     let a = g.qw_attention(&w.qf, &w.kraw, &w.vraw, qn, kn, kc, vc, &w.pos, (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts);
                     qmv(g, tab, o, &a, nh * hd, 0, &w.aout, ne, 0);
                 }
-                DMixer::Lin { qkv, z, ba, conv, a, dt, norm, out, st2, s } => {
+                DMixer::Lin { qz, qkv: _, z: _, ba, conv, a, dt, norm, out, st2, s } => {
                     let ch = c.conv_channels();
-                    qmv(g, tab, qkv, &w.cur, ne, 0, &w.qkv, ch, 0);
-                    qmv(g, tab, z, &w.cur, ne, 0, &w.z, c.d_inner, 0);
+                    // qkv and z are one tensor: one launch into [qkv | z] (`w.z` is a view of the second part)
+                    qmv(g, tab, qz, &w.cur, ne, 0, &w.qkv, ch + c.d_inner, 0);
                     qmv(g, tab, ba, &w.cur, ne, 0, &w.ba, 2 * c.n_v_heads, 0);
                     if self.simple_dn {
                         g.q4_delta_net_simple(&w.qkv, &w.z, &w.ba, conv, dt, a, norm, st2, s, &w.conv, &w.dn_out, ch, c.n_k_heads, c.n_v_heads, c.eps);
@@ -669,12 +682,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
             self.hc_block(&dl.hc_ffn, &w.res);
             self.prof.mark(g, "hc_ffn");
             // router, shared expert (queued before the read-back so the card works while the host decides)
-            qmv(g, tab, &dl.router, &w.cur, ne, 0, &w.logits_r, c.n_expert, 0);
+            qmv(g, tab, &dl.rt, &w.cur, ne, 0, &w.logits_r, c.n_expert + 1, 0);
             let (routes, weights) = g.qw_route(&w.logits_r, c.n_expert, c.n_used);
             g.q4_copy(&weights, &w.w8, c.n_used, c.n_used, 0);
-            qmv(g, tab, &dl.sh_gate_inp, &w.cur, ne, 0, &w.sg, 1, 0);
-            qmv(g, tab, &dl.sh_gate, &w.cur, ne, 0, &w.sh_g, c.ff_shexp, 0);
-            qmv(g, tab, &dl.sh_up, &w.cur, ne, 0, &w.sh_u, c.ff_shexp, 0);
+            qmv(g, tab, &dl.shgu, &w.cur, ne, 0, &w.sh_g, 2 * c.ff_shexp, 0);
             g.q4_silu_mul(&w.sh_g, &w.sh_u, &w.sh_h, c.ff_shexp);
             qmv(g, tab, &dl.sh_down, &w.sh_h, c.ff_shexp, 0, &w.sh_o, ne, 0);
             if il < self.res.len() {
@@ -684,9 +695,16 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 let ff = c.ff_exp;
                 let mkm = |ty: GgmlType, rows: usize, cols: usize, off: usize| IqMat { w: r.h.clone(), w_words: r.words, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols, row_bytes: ty.row_bytes(cols).unwrap(), w_off: off };
                 let kk = c.n_used;
-                qmv_multi(g, tab, &mkm(hl.gate_exps.ty, ff, ne, r.off[0]), &w.cur, ne, 0, &w.eg, kk * ff, 0, kk, r.stride, 0, &routes, 2 * kk);
-                qmv_multi(g, tab, &mkm(hl.up_exps.ty, ff, ne, r.off[1]), &w.cur, ne, 0, &w.eu, kk * ff, 0, kk, r.stride, 0, &routes, 2 * kk);
-                g.q4_silu_mul(&w.eg, &w.eu, &w.eh, kk * ff);
+                let per_g = hl.gate_exps.row_bytes() * hl.gate_exps.rows / c.n_expert;
+                if hl.gate_exps.ty == hl.up_exps.ty && per_g % 4 == 0 && r.off[1] == per_g && std::env::var_os("LB_Q4_NOGU").is_none() {
+                    // gate and up of an expert are adjacent in the file: one launch, outputs [k][gate | up]
+                    qmv_multi(g, tab, &mkm(hl.gate_exps.ty, 2 * ff, ne, r.off[0]), &w.cur, ne, 0, &w.eg, 2 * kk * ff, 0, kk, r.stride, 0, &routes, 2 * kk);
+                    g.q4_silu_mul_gu(&w.eg, &w.eh, ff, kk);
+                } else {
+                    qmv_multi(g, tab, &mkm(hl.gate_exps.ty, ff, ne, r.off[0]), &w.cur, ne, 0, &w.eg, kk * ff, 0, kk, r.stride, 0, &routes, 2 * kk);
+                    qmv_multi(g, tab, &mkm(hl.up_exps.ty, ff, ne, r.off[1]), &w.cur, ne, 0, &w.eu, kk * ff, 0, kk, r.stride, 0, &routes, 2 * kk);
+                    g.q4_silu_mul(&w.eg, &w.eu, &w.eh, kk * ff);
+                }
                 qmv_multi(g, tab, &mkm(hl.down_exps.ty, ne, ff, r.off[2]), &w.eh, kk * ff, 0, &w.ey, kk * ne, 0, kk, r.stride, ff, &routes, 2 * kk);
                 let f = g.qw_moe_combine(&w.zeros, &w.ey, &weights, &w.sh_o, &w.sg, 1, 0, ne, kk);
                 g.q4_hc_combine(&w.res, &f, &w.inj, ne, hc);

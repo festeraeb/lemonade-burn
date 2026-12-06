@@ -141,6 +141,18 @@ fn silu_scale_kernel(v: &mut [f32], n: u32, scale: f32) {
     }
 }
 
+/// `out[k*ff + r] = silu(gu[k*2ff + r]) * gu[k*2ff + ff + r]` for the routed experts when gate and up come out of one launch
+#[cube(launch)]
+fn silu_mul_gu_kernel(gu: &[f32], out: &mut [f32], ff: u32, n: u32) {
+    let i = ABSOLUTE_POS;
+    if i < n as usize {
+        let k = i / ff as usize;
+        let r = i % ff as usize;
+        let a = gu[k * 2usize * ff as usize + r];
+        out[i] = a / (1.0f32 + Exp::exp(-a)) * gu[k * 2usize * ff as usize + ff as usize + r];
+    }
+}
+
 /// `out[i] = silu(g[i]) * u[i]`
 #[cube(launch)]
 fn silu_mul_kernel(g: &[f32], u: &[f32], out: &mut [f32], n: u32) {
@@ -297,6 +309,12 @@ impl Gpu {
     pub fn q4_silu_scale(&self, v: &Handle, n: usize, scale: f32) {
         unsafe {
             silu_scale_kernel::launch(&self.client, blocks(n), CubeDim::new_1d(256), BufferArg::from_raw_parts(v.clone(), n), n as u32, scale);
+        }
+    }
+    pub fn q4_silu_mul_gu(&self, gu: &Handle, out: &Handle, ff: usize, kk: usize) {
+        let n = ff * kk;
+        unsafe {
+            silu_mul_gu_kernel::launch(&self.client, blocks(n), CubeDim::new_1d(256), BufferArg::from_raw_parts(gu.clone(), 2 * n), BufferArg::from_raw_parts(out.clone(), n), ff as u32, n as u32);
         }
     }
     pub fn q4_silu_mul(&self, g: &Handle, u: &Handle, out: &Handle, n: usize) {

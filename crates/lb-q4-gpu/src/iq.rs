@@ -75,6 +75,17 @@ fn b32(w: &[u32], i: usize) -> u32 {
     b16(w, i) | (b16(w, i + 2usize) << 16u32)
 }
 
+/// the activation applied while x is copied to shared memory: `act` 1 = silu(x * scale)
+#[cube]
+fn x_act(v: f32, scale: f32, #[comptime] act: u32) -> f32 {
+    let mut r = v;
+    if act == 1u32 {
+        r = v * scale;
+        r = r / (1.0f32 + Exp::exp(-r));
+    }
+    r
+}
+
 /// 4 bytes at byte offset `o` (any alignment) as one little-endian word
 #[cube]
 fn ld32u(w: &[u32], o: usize) -> u32 {
@@ -201,24 +212,26 @@ fn sub_dot(w: &[u32], tab: &[u32], xl: &Shared<[f32]>, base: usize, sb: usize, #
         }
         acc = d * (sc0 * s0 + sc1 * s1);
     } else if kind == 5u32 {
-        // IQ2_S
+        // IQ2_S: the 4 index bytes and the 4 sign bytes of this sub-block are one (unaligned) word each
         let blk = base + (sb / 8usize) * 82usize;
         let ib = sb % 8usize;
         let d = f16_to_f32(b16(w, blk));
         let sc = b8(w, blk + 74usize + ib);
         let qhb = b8(w, blk + 66usize + ib);
+        let qsw = ld32u(w, blk + 2usize + 4usize * ib);
+        let sgw = ld32u(w, blk + 34usize + 4usize * ib);
         for l in 0..4usize {
             let sv = if l < 2usize { sc & 15u32 } else { sc >> 4u32 };
             let db = d * (0.5f32 + sv as f32) * 0.25f32;
             let hi = (qhb << (8u32 - 2u32 * (l as u32))) & 768u32;
-            let gi = (b8(w, blk + 2usize + 4usize * ib + l) | hi) as usize;
-            let sg = b8(w, blk + 34usize + 4usize * ib + l);
+            let gi = (((qsw >> (8u32 * l as u32)) & 255u32) | hi) as usize;
+            let sg = (sgw >> (8u32 * l as u32)) & 255u32;
             let lo = tab[896usize + 2usize * gi];
             let hw = tab[896usize + 2usize * gi + 1usize];
             let mut p = 0.0f32;
-            for j in 0..8u32 {
-                let gw = if j < 4u32 { lo } else { hw };
-                p += byte_of(gw, j % 4u32) * sign_of(sg, j) * xl[xs + 8usize * l + j as usize];
+            for j in 0..4u32 {
+                p += byte_of(lo, j) * sign_of(sg, j) * xl[xs + 8usize * l + j as usize];
+                p += byte_of(hw, j) * sign_of(sg, j + 4u32) * xl[xs + 8usize * l + 4usize + j as usize];
             }
             acc += db * p;
         }
@@ -229,10 +242,14 @@ fn sub_dot(w: &[u32], tab: &[u32], xl: &Shared<[f32]>, base: usize, sb: usize, #
         let d = f16_to_f32(b16(w, blk));
         let ss = b32(w, blk + 66usize + 4usize * ib);
         let db = d * (0.5f32 + (ss >> 28u32) as f32) * 0.5f32;
+        let q0 = ld32u(w, blk + 2usize + 8usize * ib);
+        let q1 = ld32u(w, blk + 6usize + 8usize * ib);
         for l in 0..4usize {
             let sg = tab[((ss >> (7u32 * (l as u32))) & 127u32) as usize];
-            let g1 = tab[128usize + b8(w, blk + 2usize + 8usize * ib + 2usize * l) as usize];
-            let g2 = tab[128usize + b8(w, blk + 2usize + 8usize * ib + 2usize * l + 1usize) as usize];
+            let qa = if l < 2usize { q0 } else { q1 };
+            let sh = 16u32 * ((l % 2usize) as u32);
+            let g1 = tab[128usize + ((qa >> sh) & 255u32) as usize];
+            let g2 = tab[128usize + ((qa >> (sh + 8u32)) & 255u32) as usize];
             let mut p = 0.0f32;
             for j in 0..4u32 {
                 p += byte_of(g1, j) * sign_of(sg, j) * xl[xs + 8usize * l + j as usize];
@@ -249,13 +266,18 @@ fn sub_dot(w: &[u32], tab: &[u32], xl: &Shared<[f32]>, base: usize, sb: usize, #
         let s4 = if ib % 2usize == 0usize { sb4 & 15u32 } else { sb4 >> 4u32 };
         let db = d * (1.0f32 + 2.0f32 * s4 as f32);
         let h = b8(w, blk + 66usize + ib);
+        let q0 = ld32u(w, blk + 2usize + 8usize * ib);
+        let q1 = ld32u(w, blk + 6usize + 8usize * ib);
+        let sgw = ld32u(w, blk + 74usize + 4usize * ib);
         for l in 0..4usize {
             let lu = l as u32;
-            let i1 = (b8(w, blk + 2usize + 8usize * ib + 2usize * l) | ((h << (8u32 - 2u32 * lu)) & 256u32)) as usize;
-            let i2 = (b8(w, blk + 2usize + 8usize * ib + 2usize * l + 1usize) | ((h << (7u32 - 2u32 * lu)) & 256u32)) as usize;
+            let qa = if l < 2usize { q0 } else { q1 };
+            let sh = 16u32 * ((l % 2usize) as u32);
+            let i1 = (((qa >> sh) & 255u32) | ((h << (8u32 - 2u32 * lu)) & 256u32)) as usize;
+            let i2 = (((qa >> (sh + 8u32)) & 255u32) | ((h << (7u32 - 2u32 * lu)) & 256u32)) as usize;
             let g1 = tab[384usize + i1];
             let g2 = tab[384usize + i2];
-            let sg = b8(w, blk + 74usize + 4usize * ib + l);
+            let sg = (sgw >> (8u32 * lu)) & 255u32;
             let mut p = 0.0f32;
             for j in 0..4u32 {
                 p += byte_of(g1, j) * sign_of(sg, j) * xl[xs + 8usize * l + j as usize];
@@ -294,15 +316,24 @@ fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], r
     // the cube's x vector into shared memory (all rows of a cube use the same batch: rows % 4 == 0 whenever nk > 1)
     let kb0 = (cube * 4usize) / rows as usize;
     let xb = x_off as usize + kb0 * x_stride as usize;
-    let mut i = UNIT_POS as usize;
+    // four independent loads in flight per unit, then the stores (a load-store loop would pay the memory latency once per 128 floats)
+    let nfull = (cols as usize / 512usize) * 512usize;
+    let mut c = UNIT_POS as usize - UNIT_POS as usize;
+    while c < nfull {
+        let i0 = c + UNIT_POS as usize;
+        let v0 = x[xb + i0];
+        let v1 = x[xb + i0 + 128usize];
+        let v2 = x[xb + i0 + 256usize];
+        let v3 = x[xb + i0 + 384usize];
+        xl[(i0 / 32usize) * 33usize + i0 % 32usize] = x_act(v0, xscale, act);
+        xl[((i0 + 128usize) / 32usize) * 33usize + (i0 + 128usize) % 32usize] = x_act(v1, xscale, act);
+        xl[((i0 + 256usize) / 32usize) * 33usize + (i0 + 256usize) % 32usize] = x_act(v2, xscale, act);
+        xl[((i0 + 384usize) / 32usize) * 33usize + (i0 + 384usize) % 32usize] = x_act(v3, xscale, act);
+        c += 512usize;
+    }
+    let mut i = nfull + UNIT_POS as usize;
     while i < cols as usize {
-        let mut xv = x[xb + i];
-        if act == 1u32 {
-            // silu(x * scale), as the HC low-rank gate wants
-            xv = xv * xscale;
-            xv = xv / (1.0f32 + Exp::exp(-xv));
-        }
-        xl[(i / 32usize) * 33usize + i % 32usize] = xv;
+        xl[(i / 32usize) * 33usize + i % 32usize] = x_act(x[xb + i], xscale, act);
         i += 128usize;
     }
     sync_cube();
@@ -345,15 +376,24 @@ fn qmv_wide_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u3
     // the cube's x vector into shared memory (all rows of a cube use the same batch: rows % 4 == 0 whenever nk > 1)
     let kb0 = (gr) / rows as usize;
     let xb = x_off as usize + kb0 * x_stride as usize;
-    let mut i = UNIT_POS as usize;
+    // four independent loads in flight per unit, then the stores (a load-store loop would pay the memory latency once per 128 floats)
+    let nfull = (cols as usize / 512usize) * 512usize;
+    let mut c = UNIT_POS as usize - UNIT_POS as usize;
+    while c < nfull {
+        let i0 = c + UNIT_POS as usize;
+        let v0 = x[xb + i0];
+        let v1 = x[xb + i0 + 128usize];
+        let v2 = x[xb + i0 + 256usize];
+        let v3 = x[xb + i0 + 384usize];
+        xl[(i0 / 32usize) * 33usize + i0 % 32usize] = x_act(v0, xscale, act);
+        xl[((i0 + 128usize) / 32usize) * 33usize + (i0 + 128usize) % 32usize] = x_act(v1, xscale, act);
+        xl[((i0 + 256usize) / 32usize) * 33usize + (i0 + 256usize) % 32usize] = x_act(v2, xscale, act);
+        xl[((i0 + 384usize) / 32usize) * 33usize + (i0 + 384usize) % 32usize] = x_act(v3, xscale, act);
+        c += 512usize;
+    }
+    let mut i = nfull + UNIT_POS as usize;
     while i < cols as usize {
-        let mut xv = x[xb + i];
-        if act == 1u32 {
-            // silu(x * scale), as the HC low-rank gate wants
-            xv = xv * xscale;
-            xv = xv / (1.0f32 + Exp::exp(-xv));
-        }
-        xl[(i / 32usize) * 33usize + i % 32usize] = xv;
+        xl[(i / 32usize) * 33usize + i % 32usize] = x_act(x[xb + i], xscale, act);
         i += 128usize;
     }
     sync_cube();
