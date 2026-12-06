@@ -188,8 +188,13 @@ in one process segfaults).
 
 Not yet re-run: the full 871 check after the change, CUDA numbers, anything on the MI25.
 
-MI25 attempt (c1, new MI25 23:00.0, `--budget-mb 13000`, all layers resident, model on c1-local disk `~/lb-qwen4/models`): the run hung a gfx job
-(`ring gfx timeout, signaled seq=29, emitted seq=30`, 3 min into the run), the amdgpu reset failed (PSP resume timeout) and the kernel wedged
-(fence wait in `amdgpu_vm_fini`, hung `amdgpu_info_ioctl` on the other cards). VRAM showed 16 GiB in use: 13000 MB experts + 2 GB dense is too
-close to the 16 GB card; the hanging job is unidentified. Use a budget of about 9000-10000 first. c1 also logs a continuous machine-check storm
-(corrected errors, socket 1, banks 7/9, thousands of events) while 25 GB of page cache was live.
+MI25 hang story (c1, both MI25s, Vulkan/RADV). A forward with the first 18 layers resident hung a gfx job
+(`ring gfx timeout, signaled seq=29, emitted seq=30`) on BOTH MI25s (23:00.0 and 2a:00.0), at budgets 13000 and 9500 alike; the first time the
+reset failed (PSP resume timeout) and c1 needed a cold cycle. Findings, all with 2-position / 1-position `--limit` runs on 23:00.0:
+* forcing the portable (wave64) delta-net on the P100 (`LB_Q4_DN_SIMPLE=1`): 8/8 identical to the CPU path, so that kernel is not it;
+* `LB_Q4_PROF=1` (sync after every phase): the whole token runs on the MI25, position 0 logits identical to the CPU path (max dlogit 0.0000);
+* no resident layers (budget 1500, slot path syncs every layer): runs; sync after every resident layer (`LB_Q4_SYNC_EVERY=1`), every 4th, every 9th: run;
+* 18 resident layers chained with no wait: hang. So it is not a wrong kernel but the length of an unsynchronised chain of resident-layer dispatches
+  (cause not pinned down: command buffer length or in-flight temporaries, on RADV Vega only; the P100 runs the same chain).
+Workaround in the code: `sync_every` = 4 by default (`LB_Q4_SYNC_EVERY=0` disables); `LB_Q4_TRACE=1` with `LB_Q4_PROF=1` prints each phase as it completes.
+After that, a full 871 run on the MI25 was started; c1 stopped answering (no ping) during it, so no 871 or speed number on the MI25 exists yet.

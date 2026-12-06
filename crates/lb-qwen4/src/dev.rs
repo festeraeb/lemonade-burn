@@ -102,6 +102,7 @@ pub struct Prof {
     pub on: bool,
     last: Option<std::time::Instant>,
     pub t: Vec<(&'static str, f64, u64)>,
+    n: u64,
 }
 
 impl Prof {
@@ -110,6 +111,10 @@ impl Prof {
             return;
         }
         let _ = g.sync();
+        if std::env::var_os("LB_Q4_TRACE").is_some() {
+            self.n += 1;
+            eprintln!("trace {} {}", self.n, name);
+        }
         let now = std::time::Instant::now();
         if let Some(l) = self.last {
             let d = (now - l).as_secs_f64();
@@ -159,6 +164,9 @@ struct ResLayer {
 
 pub struct DevModel<'m, 'a> {
     pub prof: Prof,
+    /// wait for the card after every n-th resident layer: a chain of all 18 unsynchronised resident layers hangs a gfx job on the MI25 (RADV, both
+    /// cards), 9 or fewer is fine; `LB_Q4_SYNC_EVERY=0` turns it off
+    sync_every: Option<usize>,
     /// the first `res.len()` layers have every expert on the card; the rest use the slot cache
     res: Vec<ResLayer>,
     m: &'m Model<'a>,
@@ -386,7 +394,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let n_slots = if r_layers == c.n_layer { c.n_used } else { (slot_budget / slot_bytes).clamp(c.n_used, c.n_layer * c.n_expert) };
         let slots = Slots::new(&gpu, n_slots, slot_bytes);
         eprintln!("qwen4 device: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, c.n_layer * c.n_expert);
-        Ok(DevModel { res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, slots, simple_dn, cap, dense_bytes: bytes })
+        Ok(DevModel { sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, slots, simple_dn, cap, dense_bytes: bytes })
     }
 
     pub fn expert_stats(&self) -> (u64, u64) {
@@ -509,6 +517,11 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 let f = g.qw_moe_combine(&w.zeros, &w.ey, &weights, &w.sh_o, &w.sg, 1, 0, ne, kk);
                 g.q4_hc_combine(&w.res, &f, &w.inj, ne, hc);
                 self.prof.mark(g, "moe_resident");
+                if let Some(n) = self.sync_every {
+                    if il % n == 0 {
+                        let _ = g.sync();
+                    }
+                }
                 continue;
             }
             self.prof.mark(g, "route+shared");
