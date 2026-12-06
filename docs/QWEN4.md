@@ -1,0 +1,133 @@
+# Qwen4-35B-A3B (`qwen4exp`) on lemonade-burn
+
+Branch `fable/engine-qwen4-2026-12-06` (from `fable/engine-capture-2026-12-05`), worktree `/data/builds/lb-qwen4-wt`.
+Reference: llama.cpp tag b12973 (`/data/builds/llama-b12973`, `src/models/qwen4exp.cpp`), the bundle
+`/mnt/raid0/engines/llama.cpp/20261204-b12973-qwen4-cuda12.8-sm60_61_75-avx512` run on the CPU.
+Model: `/mnt/raid0/models/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf` (+ shard 2 = the n-gram table).
+
+## State (2026-12-06)
+
+| Step | State |
+|---|---|
+| 1. crate `lb-qwen4` | done: `crates/lb-qwen4` (lib + `qwen4-check`), shares `lb_qwen35::{delta_net_core, rope_neox_raw, tokenizer}`; lb-qwen35 now exports the DeltaNet core with the output-gate activation as a parameter (SiLU for qwen35moe, sigmoid for qwen4exp) |
+| 2. CPU forward + check | done; agreement with llama.cpp measured (below) |
+| 3. capture taps | done on the CPU path; file checked against llama.cpp's callback dump; arming changes no logit (bitwise) |
+| 4. server | done: `lemonade-burn-server --model <qwen4 gguf>` with `--features qwen4` (CPU decoder, chat template of the GGUF, thinking off by default) |
+| 5. GPU path (wgpu/Vulkan) | NOT STARTED. Blocker named below. |
+
+## What the pass is (all of it taken from qwen4exp.cpp, none guessed)
+
+* 40 trunk layers + 1 MTP block (not run). Hidden 2048, 4 hyper-connection (HC) streams, low rank 256.
+* HC mixer before every mixer and every MoE and as the output norm: per-stream RMS * gamma (gamma already `1+w` in the file),
+  `lo = silu(down(xn)/hc)`, `gate = up(lo)`, sub-layer input = mean over streams of `xn * sigmoid(gate)`, injection logits
+  `inject(xn)/hc`; output goes back as `stream_s += block * 2 sigmoid(inject_s)`.
+* Layer 1 only: PLE. 16 table rows from the n-gram hash of the last 3 tokens (EOS resets the window, a missing predecessor
+  reads as EOS; multipliers / head offsets / head vocab sizes from the GGUF), `key = ple_key(emb)` per stream, grouped RMS norms,
+  gate `sigmoid(sgn(s) sqrt(max(|s|,1e-6)))` with `s = key.query/sqrt(n_embd)`, a dilated (3) depthwise causal conv of width 4
+  over tokens, `stream += gated + silu(conv)`. The 11.5 GB table stays a mmap; 16 rows of 128 values are dequantised per token.
+* Mixer: 30 gated delta-net layers (`attn_qkv_gate` rows = qkv then z, `ssm_beta_alpha` rows = beta then alpha, the same core as
+  qwen35moe, sigmoid gate in the gated norm) and 10 gated GQA layers (16 heads / 2 kv x 256, q and gate interleaved per head,
+  q/k RMS norm, IMRoPE which for text positions is NEOX over 64 dims at base 1e7, scale 1/16, sigmoid output gate).
+* QSA: the 10 attention layers carry a 4-head indexer. Blocks of 4 keys, one pooled key per block (mean of raw indexer keys,
+  RMS norm, rope at the first member), score `sum_h relu(q_h.k)/sqrt(128)`, top 512 blocks + the incomplete tail. Up to 2048
+  tokens that is every cell, so attention is dense there; `qsa.rs` implements the real selection beyond. **The selection branch
+  (more than 2048 tokens) has not been run against llama.cpp.**
+* MoE: softmax router (F32), top-8 of 256, renormalised weights, SwiGLU, plus the sigmoid-gated shared expert.
+* All quant types of the IQ2_M and Q4_K_XL files (IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, Q4_K, Q5_K, Q6_K, Q8_0, BF16, F16, F32) were already
+  in lb-gguf. `tools/qwen4-ref/dequant_vs_ggml.sh` dumps rows with ggml's own `to_float` and compares bits:
+  0 differing bits in 128,020 sampled values (one tensor per type, 5 rows each: F32, Q8_0, F16, BF16, IQ2_S, IQ3_XXS, IQ3_S, Q5_K, Q4_K, Q6_K, IQ4_NL).
+
+## Reproduce (everything runs on the CPU; no GPU is touched)
+
+```sh
+cd /data/builds/lb-qwen4-wt && cargo build --release -p lb-qwen4        # binary: /data/cargo-target/release/qwen4-check
+# reference harness (C++, links libllama of the b12973 bundle; only produces reference tokens / logits / taps)
+B=/mnt/raid0/engines/llama.cpp/20261204-b12973-qwen4-cuda12.8-sm60_61_75-avx512
+g++ -O1 -std=c++17 -w -I/data/builds/llama-b12973/include -I/data/builds/llama-b12973/ggml/include \
+    tools/qwen4-ref/qwen4_ref.cpp -o /data/builds/lb-qwen4-ref/qwen4_ref -L$B/bin -lllama -lggml -lggml-base -Wl,-rpath,$B/bin:$B/cuda12-libs
+export LD_LIBRARY_PATH=$B/bin:$B/cuda12-libs CUDA_VISIBLE_DEVICES=-1
+M=/mnt/raid0/models/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf
+R=/data/builds/lb-qwen4-ref          # prompts p1..p4.txt live here
+# tokenizer: ids from llama.cpp and from lb, must be identical
+$R/qwen4_ref tokenize $M p1.txt p1.u32 p2.txt p2.u32 p3.txt p3.u32 p4.txt p4.u32
+qwen4-check --model $M tokenize --text p1.txt --out p1.rs.u32 ; cmp p1.u32 p1.rs.u32
+# greedy decode 96 tokens after each prompt, logits of every position written (f32 [pos][248320])
+qwen4-check --model $M gen --tokens p3.u32 --n 96 --out p3.seq.u32 --logits-out p3.rs.f32
+# llama.cpp teacher-forced on the SAME sequence (ubatch 32), then compare
+$R/qwen4_ref logits $M p3.seq.u32 p3.ref.f32 32
+qwen4-check compare --a p3.rs.f32 --b p3.ref.f32 --n 144
+# the same with llama.cpp's activation rounding emulated (Q8_K / Q8_0 / bf16 / f16 K,V,Q)
+LB_QWEN_ACTQ=1 qwen4-check --model $M logits --tokens p3.seq.u32 --out p3.rsq.f32
+# layer by layer (taps of llama.cpp for chosen positions into a dir, then ours against them)
+$R/qwen4_ref logits $M p3.t24.u32 out.f32 32 taps24 0 3 4 6 7 12 23
+LB_QWEN_ACTQ=1 qwen4-check --model $M taps --tokens p3.t24.u32 --ref taps24 --pos 4
+# capture: armed vs unarmed logits (bitwise) and the capture file against llama.cpp taps
+LB_QWEN_ACTQ=1 qwen4-check --model $M capture --tokens p3.t24.u32 --limit 24 --ref taps24 --ref2 taps24_ub1 --pos 0,3,4,6,7,12,23 --dir capdir
+# dequantisers
+tools/qwen4-ref/dequant_vs_ggml.sh
+# server
+cargo build --release -p lb-server --features qwen4
+lemonade-burn-server --model $M --port 8198 --ctx 4096 --model-id qwen4-35b-a3b-iq2m     # LB_CAPTURE_DIR=<dir> turns captures on
+```
+
+## Measured results (UD-IQ2_M, t440 CPU, 2026-12-06)
+
+Prompts: `p1` prose (105 tokens), `p2` Python (162), `p3` chat-formatted request with `<|im_start|>` and thinking off (48), `p4` table plus
+French / Chinese / German / Spanish (172). Our tokenizer gives ids identical to llama.cpp's on all four (487 tokens).
+Each prompt was continued greedily by lb for 96 tokens; the whole sequence (prompt + generated) was then run teacher-forced through
+both engines on the same file, llama.cpp CPU with ubatch 32. 871 positions in total.
+
+| | top-1 agree | mean abs logit diff | max abs logit diff |
+|---|---|---|---|
+| lb f32 activations vs llama.cpp (p3 / p1 / p2 / p4) | 127/144, 186/201, 253/258, 251/268 = **817/871 (93.8%)** | 0.259 / 0.222 / 0.179 / 0.240 (weighted 0.221) | 5.17 / 3.84 / 24.09 / 4.46 |
+| lb with `LB_QWEN_ACTQ=1` (ggml activation rounding emulated) | 133, 186, 254, 252 = **825/871 (94.7%)** | 0.230 / 0.214 / 0.155 / 0.228 (weighted 0.203) | 3.67 / 3.47 / 5.47 / 6.15 |
+
+How to read the 5-6% disagreement: it is the model, not the engine.
+
+* Every disagreement is a near tie of the reference: of the positions where llama.cpp's top-1 beats its top-2 by more than 1 logit,
+  605 of 607 agree (f32) / 606 of 607 (ACTQ); by more than 2 logits, 491 of 491 agree in both modes.
+* llama.cpp against itself, same file, same CPU, ubatch 1 vs ubatch 32 (p3, 144 positions): top-1 agree 132/144 (91.7%), mean abs
+  logit diff 0.222, max 4.33. lb against those two: 127/144 (88.2%) and 133/144 (92.4%). So the engine sits at the reference's own
+  batch-size noise on this 2-bit file.
+* Layer by layer (position 4 of p3, `taps`): layer 0 matches to rounding (HC mixer 7e-6, delta-net output 5e-7 relative L2, llama.cpp
+  against itself 3e-7); the PLE tensors match (`ple_embd` bitwise, `ple_conv_out` 9e-6, `ple_gate` 7e-4); from the first MoE on the
+  difference is ~1e-3 per layer (the activation is re-rounded to Q8_K, a rounding-boundary flip in 2 of 2048 values is enough), and
+  expert choices flip at near ties (201/280 expert sets identical over the captured layers and positions vs 226/280 for llama.cpp
+  ubatch 1 against ubatch 32). That chaos grows to ~20% at the final hidden state at some positions in BOTH comparisons
+  (llama.cpp ubatch 1 vs 32 at position 4: 0.229, lb vs llama.cpp: 0.205).
+* A tighter check would need a bit-exact reproduction of ggml's summation order. Not attempted.
+* Chunked prefill: the CPU path runs one token at a time (prefill and decode alike), so chunking cannot change the result; the
+  llama.cpp side ran in chunks of 32 and the engine agrees with its single-token run as well (above). A batched prefill belongs with the GPU path.
+
+Capture (step 3), p3 first 24 tokens, 7 positions, every layer, taps `l_out ffn_inp attn_out ffn_out ffn_moe_topk ffn_moe_weights`
+(rows are `hc * n_embd` = 8192 wide: the whole stream state, or what a block ADDED to each stream, so `ffn_inp = layer input + attn_out`
+and `l_out = ffn_inp + ffn_out` hold per stream):
+* arming a capture changes no logit: 24/24 positions bit-identical to the unarmed run.
+* file against llama.cpp's callback dump (`l_last`, `hc_combine`, `ffn_moe_topk`, `ffn_moe_weights_norm`; layer 1's `attn_out` has no
+  independent value because the PLE term is added inside llama.cpp's graph, so it is not compared): median / p90 / max relative L2
+  over all layers and positions, state 5.1e-2 / 1.2e-1 / 1.8e-1, ffn delta 7.5e-2 / 2.9e-1 / 5.2e-1; llama.cpp ubatch 1 against ubatch 32
+  in the same metric: 2.2e-2 / 1.5e-1 / 4.3e-1 and 5.3e-2 / 2.8e-1 / 6.4e-1. Layers 0-1 only: state median 4.6e-3, attn delta median 4.6e-5.
+  Output of the run: `/data/builds/lb-qwen4-ref/capture_result.txt`. Through the server: `POST /v1/capture` returned the file with the requested tensors.
+
+Speed (CPU, t440, 48 threads, machine load average 25-70 from other jobs, so a floor): first 4-prompt run 0.4-0.6 tok/s decode and 0.4-0.6 tok/s
+prefill; after spreading the MoE rows over all cores 1.1-1.2 tok/s on a 268-token teacher-forced run (`LB_QWEN_ACTQ=1`, which adds work).
+Server chat (28-token prompt, 24 new tokens, f32): 0.58 tok/s prompt, 0.50 tok/s decode on the loaded machine. This is the reference
+path, not the product.
+
+## GPU path (step 5): not started, blocker
+
+The Vulkan/wgpu kernels in `lb-q4-gpu` (cubecl) cover Q4_0, Q4_K/Q5_K, Q6_K, Q8_0, F32 and the qwen35 delta-net / attention / router / MoE
+combine ops (`qwen_ops.rs`). What qwen4exp needs and is missing:
+
+1. IQ2_S, IQ3_XXS and IQ3_S dequant+matvec kernels (the grids of `lb-gguf/src/iq_grids.rs` as device constants): these are the experts,
+   15 GB of the 15.1 GB main file, so without them nothing useful runs on the card.
+2. HC mixer ops (grouped RMS, low-rank down/up, sigmoid-mean, 4-way scatter), the PLE block (hash on the host, 16 rows gathered from the
+   host table and uploaded, dilated conv with a 9-column history), the sigmoid-gated variant of `qw_delta_net`, the attention gate and
+   the QSA selection for contexts beyond 2048.
+3. Expert residency for a 16 GB MI25: 15 GB of experts do not fit beside the dense weights, so experts go in host RAM with the GPU cache of
+   the lfm2 path (`--gpu-budget-mb`); the n-gram table stays on the host.
+4. Checks against this CPU path with the same harness (`qwen4-check` on both, same sequences).
+
+Next concrete step: item 1 on c1's RX 6700 XT (wgpu Vulkan), one kernel at a time, each checked against `lb_gguf` dequant (bit-exact rows
+are already established), then the HC / PLE / delta-net ops, then the MoE layer. Nothing was loaded on any MI25 and no GPU on t440 or c1
+was used in this work.

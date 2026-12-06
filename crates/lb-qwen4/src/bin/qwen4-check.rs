@@ -33,6 +33,8 @@ enum Cmd {
     Capture { #[arg(long)] tokens: PathBuf, #[arg(long)] limit: usize, #[arg(long = "ref")] refdir: PathBuf, #[arg(long)] ref2: Option<PathBuf>, #[arg(long, value_delimiter = ',')] pos: Vec<usize>, #[arg(long)] dir: PathBuf },
     /// llama.cpp against llama.cpp: relative L2 of every tap file of two reference dirs (the reference's own numerical noise floor)
     Refcmp { #[arg(long)] a: PathBuf, #[arg(long)] b: PathBuf, #[arg(long, value_delimiter = ',')] pos: Vec<usize> },
+    /// lb-gguf dequantisation of tensor rows against ggml's `to_float` dumps (tools/qwen4-ref/ggml_dequant)
+    DequantCmp { #[arg(long)] tensor: String, #[arg(long = "ref")] refdir: PathBuf, #[arg(long, value_delimiter = ',')] rows: Vec<usize> },
     Taps { #[arg(long)] tokens: PathBuf, #[arg(long = "ref")] refdir: PathBuf, #[arg(long, value_delimiter = ',')] pos: Vec<usize> },
 }
 
@@ -317,6 +319,23 @@ fn main() -> Result<()> {
                     println!("{k:28} rel L2 {:.3e}  max|d| {maxd:.3e}  ref rms {:.3e}", (num / den.max(1e-30)).sqrt(), (den / r.len() as f64).sqrt());
                 }
             }
+        }
+        Cmd::DequantCmp { tensor, refdir, rows } => {
+            let (f, t) = g.find(&tensor).context("no such tensor")?;
+            let cols = t.dims[0];
+            let nrows = t.n_elems() / cols;
+            let m = lb_gguf::QuantMat::new(t.ty, nrows, cols, f.tensor_bytes(t));
+            let want = read_f32(&refdir)?;
+            if want.len() != rows.len() * cols { anyhow::bail!("reference holds {} values, expected {}", want.len(), rows.len() * cols); }
+            let (mut diff_bits, mut maxd) = (0usize, 0f32);
+            let mut buf = vec![0f32; cols];
+            for (i, &r) in rows.iter().enumerate() {
+                m.dequant_row(r, &mut buf);
+                for (a, b) in buf.iter().zip(&want[i * cols..(i + 1) * cols]) {
+                    if a.to_bits() != b.to_bits() { diff_bits += 1; maxd = maxd.max((a - b).abs()); }
+                }
+            }
+            println!("{tensor} ({}): {} rows x {cols}: {diff_bits} of {} values differ in bits, max |diff| {maxd:.3e}", t.ty.name(), rows.len(), rows.len() * cols);
         }
         Cmd::Compare { .. } | Cmd::Refcmp { .. } => unreachable!(),
     }

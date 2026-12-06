@@ -1,0 +1,11 @@
+F32 /mnt/raid0/models/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf blk.0.ffn_gate_inp.weight 2048 256
+Q8_0 /mnt/raid0/models/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf blk.0.hc_attn_down_inject.weight 8192 260
+F16 /mnt/raid0/models/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf blk.1.ple_conv1d.weight 4 8192
+BF16 /mnt/raid0/models/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf blk.1.ple_key.weight 2048 8192
+IQ2_S /mnt/raid0/models/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf blk.0.ffn_gate_exps.weight 2048 131072
+IQ3_XXS /mnt/raid0/models/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf blk.10.ffn_gate_exps.weight 2048 131072
+IQ3_S /mnt/raid0/models/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf blk.10.ffn_down_exps.weight 512 524288
+Q5_K /mnt/raid0/models/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf blk.0.ffn_down_shexp.weight 512 2048
+Q4_K /mnt/raid0/models/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf blk.0.attn_qkv_gate.weight 2048 12288
+Q6_K /mnt/raid0/models/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf blk.0.ssm_out.weight 4096 2048
+IQ4_NL /mnt/raid0/models/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf token_embd.weight 2048 248320

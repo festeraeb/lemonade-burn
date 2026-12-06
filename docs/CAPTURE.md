@@ -199,3 +199,11 @@ hub.commit();          // or hub.rollback() when the pass is abandoned and re-ru
   layers inside the device token) cover the other branches. `lfm2-check` has no numeric logit
   tolerance (its gates are top-1 agreement and greedy identity); the tolerances above are this
   check's own, and on a P100 the measured values are three to four orders of magnitude inside them.
+
+## qwen4exp (CPU path)
+
+`lb-qwen4` has taps on its CPU forward (`Model::forward_hub`), served by `lemonade-burn-server --features qwen4`. Rows are
+`hc * n_embd` = 8192 values wide, because the residual stream is 4 hyper-connection streams: `l_out` / `ffn_inp` are the whole stream
+state (stream `s` at offset `s * 2048`), `attn_out` / `ffn_out` are what the block ADDED to each stream (`block * 2 sigmoid(inject_s)`), so
+`ffn_inp = layer input + attn_out` and `l_out = ffn_inp + ffn_out` hold per stream. Router taps as for the other MoE models. Checked
+against llama.cpp b12973's callback dump and for "arming changes no logit" (bit-identical): see `docs/QWEN4.md`.
