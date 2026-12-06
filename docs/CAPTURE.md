@@ -85,7 +85,14 @@ Read it in Python with `safetensors.numpy.load_file(path)` or, with numpy alone,
 |---|---|---|
 | lfm2 / lfm2moe | host (CPU) | `l_out`, `ffn_inp`, `attn_out`, `ffn_out`, `ffn_moe_topk`, `ffn_moe_weights` |
 | lfm2 / lfm2moe | device decode and device prefill (CUDA and wgpu builds) | `l_out`, `ffn_inp`, `ffn_moe_topk`, `ffn_moe_weights`; `attn_out`, `ffn_out` derived (listed in `derived`) |
-| qwen35moe, others | | not yet: a capture request is refused |
+| qwen35moe | host (CPU) reference decoder, `Model::forward_hub` and `qwen35-hidden --capture` (not wired into the server) | `l_out`, `ffn_inp`, `attn_out`, `ffn_out`, `ffn_moe_topk`, `ffn_moe_weights` (checked on a synthetic model only) |
+| mimo2 | check binary only (`mimo2-check --capture`, not the server) | `l_out` only, rows of n_embd |
+| deepseek4 | check binary only (`ds4-check --capture`, not the server) | `l_out` only, rows of hc * n_embd (all 4 hyper-connection streams) |
+| others | | not yet: a capture request is refused |
+
+The qwen35moe CPU taps were checked against the pass's own tracer values on a small synthetic model (bit for bit, both sum
+identities, logits unchanged when armed). `qwen35-hidden --capture` has not yet been run on a real model beside llama.cpp's
+callback dump (`ref_hidden.bin`), so by the rule below the family is not done.
 
 `ffn_moe_logits` has no tap on any lfm2 path (the device routers never keep the logits in a
 buffer, the host router returns only the chosen experts): a request for it alone ends with
