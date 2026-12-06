@@ -44,6 +44,7 @@ fn main() -> Result<()> {
     }
     let mut f = std::io::BufWriter::new(std::fs::File::create(&a.out)?);
     let t1 = Instant::now();
+    let decode_only = std::env::var("LB_Q4_PROF_DECODE").is_ok();
     for (i, &t) in seq.iter().enumerate() {
         let l = dev.forward(t, i, &seq[..=i])?;
         for x in &l {
@@ -60,6 +61,7 @@ fn main() -> Result<()> {
     if a.gen > 0 {
         let mut toks = seq.clone();
         let mut logits = dev.forward(*toks.last().unwrap(), toks.len() - 1, &toks)?;
+        dev.prof.reset();
         let t2 = Instant::now();
         for _ in 0..a.gen {
             let nx = argmax(&logits) as u32;
@@ -68,6 +70,9 @@ fn main() -> Result<()> {
         }
         let dt = t2.elapsed().as_secs_f64();
         println!("greedy decode {} tokens in {:.1}s = {:.2} tok/s", a.gen, dt, a.gen as f64 / dt);
+        if dev.prof.on {
+            print!("{}", dev.prof.report(a.gen + 1));
+        }
     }
     Ok(())
 }

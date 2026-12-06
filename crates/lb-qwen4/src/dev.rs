@@ -96,7 +96,49 @@ struct Ws {
     dn_out: Handle,
 }
 
+/// `LB_Q4_PROF=1`: synchronise after every phase and add up the wall time per phase (distorts the total, shows where it goes).
+#[derive(Default)]
+pub struct Prof {
+    pub on: bool,
+    last: Option<std::time::Instant>,
+    pub t: Vec<(&'static str, f64, u64)>,
+}
+
+impl Prof {
+    fn mark(&mut self, g: &Gpu, name: &'static str) {
+        if !self.on {
+            return;
+        }
+        let _ = g.sync();
+        let now = std::time::Instant::now();
+        if let Some(l) = self.last {
+            let d = (now - l).as_secs_f64();
+            match self.t.iter_mut().find(|e| e.0 == name) {
+                Some(e) => {
+                    e.1 += d;
+                    e.2 += 1;
+                }
+                None => self.t.push((name, d, 1)),
+            }
+        }
+        self.last = Some(std::time::Instant::now());
+    }
+    pub fn reset(&mut self) {
+        self.t.clear();
+        self.last = None;
+    }
+    pub fn report(&self, tokens: usize) -> String {
+        let tot: f64 = self.t.iter().map(|e| e.1).sum();
+        let mut o = format!("profile over {tokens} tokens, {:.1} ms/token total (synchronised after every phase):\n", tot * 1e3 / tokens as f64);
+        for (n, d, c) in &self.t {
+            o += &format!("  {n:14} {:7.2} ms/token  {:5.1}%  ({c} calls)\n", d * 1e3 / tokens as f64, 100.0 * d / tot);
+        }
+        o
+    }
+}
+
 pub struct DevModel<'m, 'a> {
+    pub prof: Prof,
     m: &'m Model<'a>,
     gpu: Gpu,
     tab: Handle,
@@ -271,7 +313,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let n_slots = ((budget_mb * 1_000_000) / slot_bytes).clamp(c.n_used, c.n_layer * c.n_expert);
         let slots = Slots::new(&gpu, n_slots, slot_bytes);
         eprintln!("qwen4 device: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, c.n_layer * c.n_expert);
-        Ok(DevModel { m, gpu, tab, layers, head, output, ws, slots, simple_dn, cap, dense_bytes: bytes })
+        Ok(DevModel { prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, slots, simple_dn, cap, dense_bytes: bytes })
     }
 
     pub fn expert_stats(&self) -> (u64, u64) {
@@ -328,6 +370,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         self.gpu.q4_hc_init(&self.ws.emb, &self.ws.res, ne, hc);
         let ts = c.rope_base.powf(-2.0 / c.n_rot as f32);
+        self.prof.mark(&self.gpu, "embed+upload");
         for il in 0..c.n_layer {
             let (dl, hl) = (&self.layers[il], &m.layers[il]);
             let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
@@ -338,7 +381,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 g.q4_ple_a(&w.pkey, &w.pval, &w.res, &p.nk, &p.nq, &p.nc, &w.pgated, &w.pnorm, ne, hc, c.eps);
                 g.q4_ple_b(&w.res, &w.pgated, &w.pnorm, &p.cw, &p.hist, hcd, pos, pc.conv_kernel, pc.ngram);
             }
+            self.prof.mark(g, "ple");
             self.hc_block(&dl.hc_attn, &w.res);
+            self.prof.mark(g, "hc_attn");
             match &dl.mixer {
                 DMixer::Attn { q, k, v, o, qn, kn, kc, vc } => {
                     let (nh, nkv, hd) = (c.n_head, c.n_head_kv, c.head_dim);
@@ -362,8 +407,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     }
                 }
             }
+            self.prof.mark(g, if matches!(dl.mixer, DMixer::Attn { .. }) { "mixer_attn" } else { "mixer_delta" });
             g.q4_hc_combine(&w.res, &w.aout, &w.inj, ne, hc);
             self.hc_block(&dl.hc_ffn, &w.res);
+            self.prof.mark(g, "hc_ffn");
             // router, shared expert (queued before the read-back so the card works while the host decides)
             qmv(g, tab, &dl.router, &w.cur, ne, 0, &w.logits_r, c.n_expert, 0);
             let (routes, weights) = g.qw_route(&w.logits_r, c.n_expert, c.n_used);
@@ -373,6 +420,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             qmv(g, tab, &dl.sh_up, &w.cur, ne, 0, &w.sh_u, c.ff_shexp, 0);
             g.q4_silu_mul(&w.sh_g, &w.sh_u, &w.sh_h, c.ff_shexp);
             qmv(g, tab, &dl.sh_down, &w.sh_h, c.ff_shexp, 0, &w.sh_o, ne, 0);
+            self.prof.mark(g, "route+shared");
             let r = g.read_u32(&routes, 2 * c.n_used).map_err(|e| anyhow::anyhow!(e))?;
             let ids: Vec<usize> = (0..c.n_used).map(|k| r[2 * k] as usize).collect();
             let ff = c.ff_exp;
@@ -380,6 +428,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 let per = q.row_bytes() * q.rows / n_expert;
                 (&q.bytes[e * per..(e + 1) * per], per)
             }
+            self.prof.mark(g, "readback");
             let mut prot: Vec<usize> = Vec::new();
             let mut slot_of = Vec::new();
             for &e in &ids {
@@ -390,6 +439,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 prot.push(s);
                 slot_of.push(s);
             }
+            self.prof.mark(&self.gpu, "slot_fill");
             let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
             let mk = |ty: GgmlType, rows: usize, cols: usize, off: usize, s: usize| -> IqMat {
                 let rb = ty.row_bytes(cols).unwrap();
@@ -406,12 +456,15 @@ impl<'m, 'a> DevModel<'m, 'a> {
             for (k, &s) in slot_of.iter().enumerate() {
                 qmv(g, tab, &mk(hl.down_exps.ty, ne, ff, od, s), &w.eh, c.n_used * ff, k * ff, &w.ey, c.n_used * ne, k * ne);
             }
+            self.prof.mark(g, "experts");
             let f = g.qw_moe_combine(&w.zeros, &w.ey, &w.w8, &w.sh_o, &w.sg, 1, 0, ne, c.n_used);
             g.q4_hc_combine(&w.res, &f, &w.inj, ne, hc);
+            self.prof.mark(g, "moe_combine");
         }
         let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
         self.hc_block(&self.head, &w.res);
         qmv(g, tab, &self.output, &w.cur, ne, 0, &w.logits, c.vocab, 0);
+        self.prof.mark(g, "head");
         let l = g.read_all(vec![(w.logits.clone(), c.vocab)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
         Ok(l)
     }
