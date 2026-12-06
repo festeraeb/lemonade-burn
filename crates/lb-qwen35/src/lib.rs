@@ -674,7 +674,8 @@ pub fn rope_neox_raw(x: &mut [f32], pos: usize, n_rot: usize, rope_base: f32) {
 pub fn act_quant_roundtrip(ty: GgmlType, x: &[f32]) -> Vec<f32> {
     let mut y = x.to_vec();
     match ty {
-        GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q4K => {
+        // every K- and i-quant weight is dotted with the activation as Q8_K (ggml `vec_dot_type`)
+        GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q4K | GgmlType::Q2K | GgmlType::Q3K | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ3XXS | GgmlType::IQ3S | GgmlType::IQ4XS => {
             for blk in y.chunks_exact_mut(256) {
                 let (mut amax, mut max) = (0f32, 0f32);
                 for &v in blk.iter() {
@@ -705,9 +706,27 @@ pub fn act_quant_roundtrip(ty: GgmlType, x: &[f32]) -> Vec<f32> {
                 }
             }
         }
+        // bf16 weights: the activation is rounded to bf16 (round to nearest even)
+        GgmlType::BF16 => {
+            for v in y.iter_mut() {
+                let b = v.to_bits();
+                let r = b.wrapping_add(0x7fff + ((b >> 16) & 1)) & 0xffff_0000;
+                *v = if v.is_nan() { *v } else { f32::from_bits(r) };
+            }
+        }
+        GgmlType::F16 => {
+            for v in y.iter_mut() {
+                *v = half::f16::from_f32(*v).to_f32();
+            }
+        }
         _ => {}
     }
     y
+}
+
+/// `LB_QWEN_ACTQ=1`: emulate ggml's activation rounding in the matmuls (see [`act_quant_roundtrip`]).
+pub fn act_quant_enabled() -> bool {
+    act_quant_on()
 }
 
 fn act_quant_on() -> bool {

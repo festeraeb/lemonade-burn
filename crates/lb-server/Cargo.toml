@@ -19,7 +19,11 @@ cuda = ["gpu", "lb-lfm2/cuda"]
 # The qwen35moe family on a CUDA layer pipeline (CUDA_VISIBLE_DEVICES lists the cards in stage order).
 qwen = ["cuda", "dep:lb-qwen35", "dep:lb-gguf", "lb-qwen35/cuda"]
 
+# The qwen4exp family on the CPU reference decoder (no GPU path yet).
+qwen4 = ["dep:lb-qwen4", "dep:lb-gguf"]
+
 [dependencies]
+lb-qwen4 = { path = "../lb-qwen4", optional = true }
 lb-model.workspace = true
 lb-lfm2.workspace = true
 lb-capture.workspace = true

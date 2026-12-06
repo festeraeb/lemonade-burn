@@ -4116,6 +4116,7 @@ dependencies = [
  "lb-lfm2",
  "lb-model",
  "lb-qwen35",
+ "lb-qwen4",
  "lb-ternary",
  "rayon",
  "serde",

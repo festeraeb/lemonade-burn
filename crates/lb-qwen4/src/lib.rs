@@ -259,11 +259,13 @@ pub struct Model<'a> {
     layers: Vec<Layer<'a>>,
 }
 
+#[derive(Clone)]
 pub(crate) enum LayerState {
     Attn { k: Vec<f32>, v: Vec<f32>, idx_raw: Vec<f32>, idx_pool: Vec<f32> },
     Lin { conv: Vec<f32>, s: Vec<f32> },
 }
 
+#[derive(Clone)]
 pub struct State {
     pub pos: usize,
     pub tokens: Vec<u32>,
@@ -317,6 +319,9 @@ impl<'a> Model<'a> {
         self.forward_hub(st, tok, want_logits, None, taps)
     }
 
+    /// As [`forward`](Self::forward), also handing the values to an armed capture hub (`lb_capture`; rows are `hc * n_embd` wide, see
+    /// the comment at `AttnOut` in the body; the router's choice goes in through `hub.routes`). Arming changes no arithmetic.
+    /// `hub.commit()` runs at the end of the pass.
     pub fn forward_hub(&self, st: &mut State, tok: u32, want_logits: bool, hub: Option<&lb_capture::Hub>, mut taps: Option<&mut Taps>) -> Option<Vec<f32>> {
         use lb_capture::Tap;
         let hub = hub.filter(|h| h.on());
@@ -354,10 +359,15 @@ impl<'a> Model<'a> {
                 _ => unreachable!(),
             };
             tap(&mut taps, if c.recurrent[il] { "linear_attn_out" } else { "attn_output" }, il as i32, &a);
-            put(il, Tap::AttnOut, ne, &a);
+            // capture rows are `hc * n_embd` wide: AttnOut / FfnOut are what the block ADDED to each stream (`block * 2 sigmoid(inject_s)`),
+            // so `FfnInp = layer input + AttnOut` and `LOut = FfnInp + FfnOut` hold per stream
+            if hub.is_some_and(|h| h.want(il as u32, Tap::AttnOut)) {
+                put(il, Tap::AttnOut, hcd, &hc_delta(c, &a, &inj));
+            }
             hc_combine(c, &mut res, &a, &inj);
             put(il, Tap::FfnInp, hcd, &res);
             let (cur2, inj2) = hc_mix(c, &l.hc_ffn, &res);
+            tap(&mut taps, "hc_mixed#1", il as i32, &cur2);
             if let Some(hb) = hub {
                 let il32 = il as u32;
                 if hb.want(il32, Tap::MoeTopk) || hb.want(il32, Tap::MoeWeights) {
@@ -366,9 +376,11 @@ impl<'a> Model<'a> {
                     hb.routes(il32, pos as u32, &ids, &ws);
                 }
             }
-            let f = self.moe(il, l, &cur2);
+            let f = self.moe(il, l, &cur2, &mut taps);
             tap(&mut taps, "ffn_out", il as i32, &f);
-            put(il, Tap::FfnOut, ne, &f);
+            if hub.is_some_and(|h| h.want(il as u32, Tap::FfnOut)) {
+                put(il, Tap::FfnOut, hcd, &hc_delta(c, &f, &inj2));
+            }
             hc_combine(c, &mut res, &f, &inj2);
             tap(&mut taps, "l_last", il as i32, &res);
             put(il, Tap::LOut, hcd, &res);
@@ -468,6 +480,12 @@ impl<'a> Model<'a> {
             s.copy_from_slice(&n);
             rope_neox_raw(s, pos, c.n_rot, c.rope_base);
         }
+        // llama.cpp's default K/V cache is F16 and its CPU flash attention rounds Q to F16 too (emulated with LB_QWEN_ACTQ=1)
+        if lb_qwen35::act_quant_enabled() {
+            for t in k.iter_mut().chain(v.iter_mut()).chain(q.iter_mut()) {
+                *t = half::f16::from_f32(*t).to_f32();
+            }
+        }
         kc.extend_from_slice(&k);
         vc.extend_from_slice(&v);
         let n = kc.len() / (nkv * hd);
@@ -533,32 +551,65 @@ impl<'a> Model<'a> {
         y
     }
 
-    fn moe(&self, _il: usize, lw: &Layer<'_>, h: &[f32]) -> Vec<f32> {
+    fn moe(&self, il: usize, lw: &Layer<'_>, h: &[f32], taps: &mut Option<&mut Taps>) -> Vec<f32> {
         let c = &self.cfg;
         let (ids, ws) = route(c, &lw.router, h);
         let ne = c.n_embd;
-        let parts: Vec<Vec<f32>> = ids
-            .par_iter()
-            .map(|&e| {
-                let rb_gu = lw.gate_exps.ty.row_bytes(ne).unwrap();
-                let gate = QuantMat::new(lw.gate_exps.ty, c.ff_exp, ne, &lw.gate_exps.bytes[e * c.ff_exp * rb_gu..(e + 1) * c.ff_exp * rb_gu]);
-                let rb_up = lw.up_exps.ty.row_bytes(ne).unwrap();
-                let up = QuantMat::new(lw.up_exps.ty, c.ff_exp, ne, &lw.up_exps.bytes[e * c.ff_exp * rb_up..(e + 1) * c.ff_exp * rb_up]);
-                let rb_dn = lw.down_exps.ty.row_bytes(c.ff_exp).unwrap();
-                let down = QuantMat::new(lw.down_exps.ty, ne, c.ff_exp, &lw.down_exps.bytes[e * ne * rb_dn..(e + 1) * ne * rb_dn]);
-                swiglu_seq(&gate, &up, &down, h)
-            })
-            .collect();
+        // all selected experts at once, rows in parallel (8 experts alone would leave most cores idle); each row's dot is the
+        // same single dequantise-then-dot as `matvec`, so the result does not depend on how the rows are scheduled
+        let (ff, nu) = (c.ff_exp, ids.len());
+        let rb_gu = lw.gate_exps.ty.row_bytes(ne).unwrap();
+        let rb_up = lw.up_exps.ty.row_bytes(ne).unwrap();
+        let rb_dn = lw.down_exps.ty.row_bytes(ff).unwrap();
+        let aq = lb_qwen35::act_quant_enabled();
+        let hg = if aq { lb_qwen35::act_quant_roundtrip(lw.gate_exps.ty, h) } else { h.to_vec() };
+        let hu = if aq { lb_qwen35::act_quant_roundtrip(lw.up_exps.ty, h) } else { h.to_vec() };
+        let mut hidden = vec![0f32; nu * ff];
+        hidden.par_chunks_mut(16).enumerate().for_each_init(
+            || vec![0f32; ne],
+            |buf, (ci, chunk)| {
+                for (j, o) in chunk.iter_mut().enumerate() {
+                    let idx = ci * 16 + j;
+                    let (e, r) = (ids[idx / ff], idx % ff);
+                    let grow = &lw.gate_exps.bytes[(e * ff + r) * rb_gu..(e * ff + r + 1) * rb_gu];
+                    lw.gate_exps.ty.dequant_row(grow, buf);
+                    let g = dot(buf, &hg);
+                    let urow = &lw.up_exps.bytes[(e * ff + r) * rb_up..(e * ff + r + 1) * rb_up];
+                    lw.up_exps.ty.dequant_row(urow, buf);
+                    let u = dot(buf, &hu);
+                    *o = silu(g) * u;
+                }
+            },
+        );
+        // each expert's hidden vector is its own activation row for the down matmul
+        let hidden: Vec<f32> = if aq { hidden.chunks(ff).flat_map(|r| lb_qwen35::act_quant_roundtrip(lw.down_exps.ty, r)).collect() } else { hidden };
+        let mut y = vec![0f32; nu * ne];
+        y.par_chunks_mut(16).enumerate().for_each_init(
+            || vec![0f32; ff],
+            |buf, (ci, chunk)| {
+                for (j, o) in chunk.iter_mut().enumerate() {
+                    let idx = ci * 16 + j;
+                    let (k, r) = (idx / ne, idx % ne);
+                    let e = ids[k];
+                    let drow = &lw.down_exps.bytes[(e * ne + r) * rb_dn..(e * ne + r + 1) * rb_dn];
+                    lw.down_exps.ty.dequant_row(drow, buf);
+                    *o = dot(buf, &hidden[k * ff..(k + 1) * ff]);
+                }
+            },
+        );
         let mut out = vec![0f32; ne];
-        for (y, &wt) in parts.iter().zip(&ws) {
-            for (o, yi) in out.iter_mut().zip(y) {
+        for (k, &wt) in ws.iter().enumerate() {
+            for (o, yi) in out.iter_mut().zip(&y[k * ne..(k + 1) * ne]) {
                 *o += wt * yi;
             }
         }
+        tap(taps, "ffn_moe_out", il as i32, &out);
         let sh = swiglu(&lw.sh_gate, &lw.sh_up, &lw.sh_down, h);
         let gate = sigmoid(dot(&lw.sh_gate_inp, h));
-        for (o, s) in out.iter_mut().zip(&sh) {
-            *o += gate * s;
+        let gated: Vec<f32> = sh.iter().map(|s| gate * s).collect();
+        tap(taps, "ffn_shexp_gated", il as i32, &gated);
+        for (o, s) in out.iter_mut().zip(&gated) {
+            *o += s;
         }
         out
     }
@@ -566,7 +617,12 @@ impl<'a> Model<'a> {
 
 fn tap(taps: &mut Option<&mut Taps>, name: &str, il: i32, v: &[f32]) {
     if let Some(t) = taps.as_deref_mut() {
-        t.entry(format!("{name}-{il}")).or_default().extend_from_slice(v);
+        // "name#k" = the k-th repeat of a name within a layer, written like the reference harness does: "name-il#k"
+        let key = match name.split_once('#') {
+            Some((base, k)) => format!("{base}-{il}#{k}"),
+            None => format!("{name}-{il}"),
+        };
+        t.entry(key).or_default().extend_from_slice(v);
     }
 }
 
@@ -606,6 +662,19 @@ pub fn hc_mix(c: &Config, m: &Hc<'_>, x: &[f32]) -> (Vec<f32>, Vec<f32>) {
     (mixed, inject)
 }
 
+/// What [`hc_combine`] adds to each stream: `block_out * 2 * sigmoid(inject[s])`, `[stream][n_embd]`.
+pub fn hc_delta(c: &Config, block: &[f32], inject: &[f32]) -> Vec<f32> {
+    let ne = c.n_embd;
+    let mut d = vec![0f32; c.hc_dim()];
+    for s in 0..c.hc {
+        let w = 2.0 * sigmoid(inject[s]);
+        for e in 0..ne {
+            d[s * ne + e] = block[e] * w;
+        }
+    }
+    d
+}
+
 /// `res[s] += block_out * 2 * sigmoid(inject[s])`.
 pub fn hc_combine(c: &Config, res: &mut [f32], block: &[f32], inject: &[f32]) {
     let ne = c.n_embd;
@@ -630,27 +699,6 @@ pub fn route(c: &Config, router: &[f32], h: &[f32]) -> (Vec<usize>, Vec<f32>) {
     let sum: f32 = idx.iter().map(|&i| p[i]).sum();
     let w = idx.iter().map(|&i| p[i] / sum).collect();
     (idx, w)
-}
-
-fn matvec_seq(w: &QuantMat<'_>, x: &[f32], out: &mut [f32]) {
-    let mut buf = vec![0f32; w.cols];
-    for (r, o) in out.iter_mut().enumerate() {
-        w.ty.dequant_row(w.row(r), &mut buf);
-        *o = dot(&buf, x);
-    }
-}
-
-fn swiglu_seq(gate: &QuantMat<'_>, up: &QuantMat<'_>, down: &QuantMat<'_>, h: &[f32]) -> Vec<f32> {
-    let mut g = vec![0f32; gate.rows];
-    let mut u = vec![0f32; up.rows];
-    matvec_seq(gate, h, &mut g);
-    matvec_seq(up, h, &mut u);
-    for (gi, ui) in g.iter_mut().zip(&u) {
-        *gi = silu(*gi) * ui;
-    }
-    let mut y = vec![0f32; down.rows];
-    matvec_seq(down, &g, &mut y);
-    y
 }
 
 fn swiglu(gate: &QuantMat<'_>, up: &QuantMat<'_>, down: &QuantMat<'_>, h: &[f32]) -> Vec<f32> {

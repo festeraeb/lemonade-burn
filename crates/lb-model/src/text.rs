@@ -20,6 +20,9 @@ pub enum ChatStyle {
     /// Qwen3.5/3.6 (`qwen35moe`): ChatML, no BOS token, generation prompt `<think>\n` (or `<think>\n\n</think>\n\n` when the
     /// caller asks for no thinking via the `<think></think>` suffix).
     Qwen35,
+    /// Qwen4 (`qwen4exp`), the GGUF's own template: a first system turn `Reasoning effort is set to <effort>.`, messages as ChatML
+    /// (assistant history `<think>reasoning</think>content`), generation prompt `<think>` (effort high) or `<think></think>` (off).
+    Qwen4,
 }
 
 pub struct TextCodec {
@@ -58,7 +61,27 @@ impl TextCodec {
         Ok(ids)
     }
 
+    /// The Qwen4 template (`tokenizer.chat_template` of the qwen4exp GGUFs) for `messages`; `think` = the generation prompt opens
+    /// the reasoning block (effort `high`), else it is closed (effort `off`). Message text is not trimmed, as in the template,
+    /// except assistant content.
+    pub fn render_qwen4(messages: &[ChatMessage], think: bool) -> String {
+        let mut s = format!("<|im_start|>system\nReasoning effort is set to {}.<|im_end|>\n", if think { "high" } else { "off" });
+        for m in messages {
+            match m.role.as_str() {
+                "assistant" => s.push_str(&format!("<|im_start|>assistant\n<think></think>{}<|im_end|>\n", m.content.trim())),
+                "developer" => s.push_str(&format!("<|im_start|>system\n{}<|im_end|>\n", m.content)),
+                "tool" => s.push_str(&format!("<|im_start|>tool\n{}\n<|im_end|>\n", m.content)),
+                r => s.push_str(&format!("<|im_start|>{r}\n{}<|im_end|>\n", m.content)),
+            }
+        }
+        s.push_str(if think { "<|im_start|>assistant\n<think>" } else { "<|im_start|>assistant\n<think></think>" });
+        s
+    }
+
     pub fn render_chat(&self, messages: &[ChatMessage]) -> String {
+        if self.style == ChatStyle::Qwen4 {
+            return Self::render_qwen4(messages, true);
+        }
         if self.style == ChatStyle::ChatMl || self.style == ChatStyle::Qwen35 {
             let mut s = String::new();
             for m in messages {
@@ -88,6 +111,16 @@ impl TextCodec {
     /// `encode_chat` with `suffix` appended after the assistant header (e.g. an empty
     /// `<think></think>` to answer without reasoning).
     pub fn encode_chat_suffix(&self, messages: &[ChatMessage], suffix: &str) -> Result<Vec<u32>> {
+        if self.style == ChatStyle::Qwen4 {
+            // "" = thinking on (the template's default effort), "<think></think>" = off; anything else is appended after the thinking-on prompt
+            let text = match suffix {
+                "<think></think>" => Self::render_qwen4(messages, false),
+                "" => Self::render_qwen4(messages, true),
+                other => format!("{}{other}", Self::render_qwen4(messages, true)),
+            };
+            let enc = self.tok.encode(text.as_str(), false).map_err(|e| anyhow!("encode: {e}"))?;
+            return Ok(enc.get_ids().to_vec());
+        }
         let mut text = self.render_chat(messages);
         if self.style == ChatStyle::Qwen35 {
             text.push_str(match suffix {

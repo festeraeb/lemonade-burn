@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 #include <set>
+#include <map>
 #include <fstream>
 #include <sstream>
 
@@ -29,22 +30,38 @@ static bool cb_eval(struct ggml_tensor * t, bool ask, void *) {
                 strncmp(n, "ffn_out", 7) == 0 || strncmp(n, "linear_attn_out", 15) == 0 || strncmp(n, "attn_output", 11) == 0 ||
                 strncmp(n, "result_norm", 11) == 0 || strncmp(n, "ple_gate", 8) == 0 || strncmp(n, "ple_conv_out", 12) == 0 ||
                 strncmp(n, "ple_embd", 8) == 0 || strncmp(n, "ffn_moe_out", 11) == 0 || strncmp(n, "hc_gate", 7) == 0 ||
-                strncmp(n, "ffn_shexp_gated", 15) == 0 || strncmp(n, "model.input_embed", 17) == 0;
+                strncmp(n, "ffn_shexp_gated", 15) == 0 || strncmp(n, "hc_combine", 10) == 0 || strncmp(n, "ffn_moe_topk", 12) == 0 || strncmp(n, "ffn_moe_weights_norm", 20) == 0 || strncmp(n, "ffn_moe_weights", 15) == 0 || strncmp(n, "model.input_embed", 17) == 0;
     if (!want) return false;
     if (ask) return true;
-    if (t->type != GGML_TYPE_F32) return true;
+    // a name can repeat within a layer (hc_combine: after the mixer, then after the MoE): number the repeats in graph order
+    static std::map<std::string,int> occ; static int occ_chunk = -1;
+    if (occ_chunk != g_chunk_start) { occ.clear(); occ_chunk = g_chunk_start; }
+    int k = occ[n]++;
+    std::string nm = n; if (k > 0) nm += "#" + std::to_string(k);
+    if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_I32) return true;
     // layout: ne[0] fast; tokens on the last dim used (ne[1] or ne[2]); we dump per-token slices
     int64_t n_tok = 0; int64_t per = 0;
     if (t->ne[3] == 1 && t->ne[2] > 1 && t->ne[1] > 0) { n_tok = t->ne[2]; per = t->ne[0]*t->ne[1]; }
     else if (t->ne[2] == 1 && t->ne[3] == 1) { n_tok = t->ne[1]; per = t->ne[0]; }
     else if (t->ne[1] == 1 && t->ne[2] == 1) { n_tok = 1; per = t->ne[0]; }
     else { n_tok = t->ne[2]; per = t->ne[0]*t->ne[1]; }
+    // read the raw bytes (a view may be strided: nbytes covers the strides) and repack to contiguous floats
+    std::vector<char> raw(ggml_nbytes(t));
+    ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
     std::vector<float> buf(ggml_nelements(t));
-    ggml_backend_tensor_get(t, buf.data(), 0, ggml_nbytes(t));
+    {
+        size_t o = 0;
+        for (int64_t i3 = 0; i3 < t->ne[3]; ++i3) for (int64_t i2 = 0; i2 < t->ne[2]; ++i2)
+        for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) {
+            const char * p = raw.data() + i3*t->nb[3] + i2*t->nb[2] + i1*t->nb[1] + i0*t->nb[0];
+            if (t->type == GGML_TYPE_I32) { int32_t v; memcpy(&v, p, 4); buf[o++] = (float) v; }
+            else { float v; memcpy(&v, p, 4); buf[o++] = v; }
+        }
+    }
     for (int64_t i = 0; i < n_tok; ++i) {
         int pos = g_chunk_start + (int) i;
         if (!g_tappos.count(pos)) continue;
-        std::string fn = g_tapdir + "/" + n + ".p" + std::to_string(pos) + ".f32";
+        std::string fn = g_tapdir + "/" + nm + ".p" + std::to_string(pos) + ".f32";
         FILE * f = fopen(fn.c_str(), "wb");
         fwrite(buf.data() + i*per, sizeof(float), per, f);
         fclose(f);

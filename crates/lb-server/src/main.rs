@@ -41,6 +41,8 @@ pub const RUNTIME_NAME: &str = "lemonade-burn";
 
 #[cfg(feature = "qwen")]
 mod qwen;
+#[cfg(feature = "qwen4")]
+mod qwen4;
 pub mod tunables;
 use tunables::{LiveTargets, Tunables};
 
@@ -680,7 +682,7 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<ChatReq>) -> Resp
     if msgs.is_empty() {
         return err(StatusCode::BAD_REQUEST, "messages must not be empty");
     }
-    let qwen35 = st.codec.style == ChatStyle::Qwen35;
+    let qwen35 = matches!(st.codec.style, ChatStyle::Qwen35 | ChatStyle::Qwen4);
     // Qwen3.x: thinking is off unless the request (or LB_THINKING=on) turns it on, the prompt then ends `<think>\n\n</think>\n\n`; other families keep
     // the old rule (only an explicit enable_thinking=false closes the block).
     let think = if qwen35 { Some(thinking_on(&req)) } else { None };
@@ -1043,7 +1045,35 @@ fn main() -> Result<()> {
     let is_qwen = is_gguf && qwen::is_qwen(&args.model);
     #[cfg(not(feature = "qwen"))]
     let is_qwen = false;
-    let (codec, ctx, model_id, kernel, placement, timings, live): Loaded = if is_qwen {
+    #[cfg(feature = "qwen4")]
+    let is_qwen4 = is_gguf && qwen4::is_qwen4(&args.model);
+    #[cfg(not(feature = "qwen4"))]
+    let is_qwen4 = false;
+    let (codec, ctx, model_id, kernel, placement, timings, live): Loaded = if is_qwen4 {
+        #[cfg(feature = "qwen4")]
+        {
+            // the CPU reference decoder: loaded on the model thread like the qwen35 path
+            let (ltx, lrx) = std_mpsc::channel();
+            let (path, ctx_arg) = (args.model.clone(), args.ctx);
+            let (whub, wok) = (hub.clone(), capture_ok.clone());
+            std::thread::Builder::new().name("lb-model".into()).spawn(move || match qwen4::load(&path, ctx_arg) {
+                Ok((model, codec, ctx)) => {
+                    let _ = ltx.send(Ok((codec.clone(), ctx)));
+                    worker(model, codec, jrx, whub, wok)
+                }
+                Err(e) => {
+                    let _ = ltx.send(Err(e.to_string()));
+                }
+            })?;
+            let (codec, ctx): (Arc<TextCodec>, usize) = lrx.recv()?.map_err(|e| anyhow::anyhow!("qwen4exp load: {e}"))?;
+            let model_id = args.model_id.clone().unwrap_or_else(|| args.model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "qwen4exp".into()));
+            let kernel: &'static str = "qwen4exp CPU reference (f32 activations, quantised weights from the mmap)";
+            let live = LiveTargets { knobs: None, scraper: None, capture: Some(hub.clone()), default_max_tokens: default_max_tokens.clone(), ctx };
+            (codec, ctx, model_id, kernel, None, None, live)
+        }
+        #[cfg(not(feature = "qwen4"))]
+        unreachable!()
+    } else if is_qwen {
         #[cfg(feature = "qwen")]
         {
             // the cards are opened and the weights uploaded on the model thread itself: CUDA graphs are recorded on, and replayed from,
