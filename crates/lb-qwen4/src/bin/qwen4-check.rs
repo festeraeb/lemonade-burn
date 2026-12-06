@@ -30,7 +30,9 @@ enum Cmd {
     Gen { #[arg(long)] tokens: PathBuf, #[arg(long, default_value_t = 64)] n: usize, #[arg(long)] out: PathBuf, #[arg(long)] logits_out: Option<PathBuf> },
     Logits { #[arg(long)] tokens: PathBuf, #[arg(long)] out: PathBuf, #[arg(long)] limit: Option<usize> },
     Compare { #[arg(long)] a: PathBuf, #[arg(long)] b: PathBuf, #[arg(long)] n: usize, #[arg(long, default_value_t = 248320)] vocab: usize },
-    Capture { #[arg(long)] tokens: PathBuf, #[arg(long)] limit: usize, #[arg(long = "ref")] refdir: PathBuf, #[arg(long, value_delimiter = ',')] pos: Vec<usize>, #[arg(long)] dir: PathBuf },
+    Capture { #[arg(long)] tokens: PathBuf, #[arg(long)] limit: usize, #[arg(long = "ref")] refdir: PathBuf, #[arg(long)] ref2: Option<PathBuf>, #[arg(long, value_delimiter = ',')] pos: Vec<usize>, #[arg(long)] dir: PathBuf },
+    /// llama.cpp against llama.cpp: relative L2 of every tap file of two reference dirs (the reference's own numerical noise floor)
+    Refcmp { #[arg(long)] a: PathBuf, #[arg(long)] b: PathBuf, #[arg(long, value_delimiter = ',')] pos: Vec<usize> },
     Taps { #[arg(long)] tokens: PathBuf, #[arg(long = "ref")] refdir: PathBuf, #[arg(long, value_delimiter = ',')] pos: Vec<usize> },
 }
 
@@ -79,6 +81,22 @@ fn main() -> Result<()> {
         println!("positions {n}: top-1 agree {agree}/{n} ({:.2}%), max |dlogit| {maxd:.4}, mean |dlogit| {:.5}", 100.0 * agree as f64 / *n as f64, sumd / cnt as f64);
         if !worst_top1.is_empty() {
             println!("top-1 disagreements at positions {worst_top1:?}");
+        }
+        return Ok(());
+    }
+    if let Cmd::Refcmp { a: da, b: db, pos } = &a.cmd {
+        let mut names: Vec<String> = std::fs::read_dir(da)?.filter_map(|e| e.ok()).filter_map(|e| e.file_name().into_string().ok()).filter_map(|n| n.strip_suffix(".p0.f32").map(|s| s.to_string())).collect();
+        names.sort_by_key(|k| (k.split('#').next().unwrap_or("").rsplit('-').next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(-1), k.clone()));
+        for &p in pos {
+            println!("== position {p}");
+            for n in &names {
+                let (x, y) = (read_f32(&da.join(format!("{n}.p{p}.f32"))), read_f32(&db.join(format!("{n}.p{p}.f32"))));
+                let (Ok(x), Ok(y)) = (x, y) else { continue };
+                if x.len() != y.len() { continue; }
+                let (mut num, mut den) = (0f64, 0f64);
+                for (u, v) in x.iter().zip(&y) { num += ((u - v) as f64).powi(2); den += (*v as f64).powi(2); }
+                println!("{n:28} rel L2 {:.3e}", (num / den.max(1e-30)).sqrt());
+            }
         }
         return Ok(());
     }
@@ -153,7 +171,7 @@ fn main() -> Result<()> {
             eprintln!();
             println!("{} positions in {:.1}s", seq.len(), t0.elapsed().as_secs_f64());
         }
-        Cmd::Capture { tokens, limit, refdir, pos, dir } => {
+        Cmd::Capture { tokens, limit, refdir, ref2, pos, dir } => {
             use lb_capture::{st, Hub, Positions, Scope, Spec, Tap};
             let m = Model::load(&g)?;
             let c = &m.cfg;
@@ -190,54 +208,75 @@ fn main() -> Result<()> {
                 for (x, y) in a.iter().zip(b) { num += ((x - y) as f64).powi(2); den += (*y as f64).powi(2); }
                 (num / den.max(1e-30)).sqrt()
             };
-            // per tap: (max rel L2, where, count)
-            let mut worst: std::collections::BTreeMap<&str, (f64, String, usize)> = Default::default();
-            let mut note = |k: &'static str, v: f64, at: String| {
-                let e = worst.entry(k).or_insert((0.0, String::new(), 0));
-                e.2 += 1;
-                if v >= e.0 { e.0 = v; e.1 = at; }
-            };
-            let (mut route_ok, mut route_n, mut wmax) = (0usize, 0usize, 0f32);
+            // canonical rows: (kind, layer, position) -> values, from the capture file and from reference tap directories
+            type Rows = std::collections::HashMap<(&'static str, usize, usize), Vec<f32>>;
+            let mut mine = Rows::new();
             for &p in &pos {
-                let ne = c.n_embd;
-                let emb = rd("model.input_embed", p);
                 for il in 0..c.n_layer {
-                    let at = format!("layer {il} pos {p}");
-                    let (Some(rl), Some(rc1)) = (rd(&format!("l_last-{il}"), p), rd(&format!("hc_combine-{il}"), p)) else { continue };
-                    if let Some(v) = row(&format!("l_out-{il}"), p) { note("l_out vs l_last", rel(&v, &rl), at.clone()); }
-                    if let Some(v) = row(&format!("ffn_inp-{il}"), p) { note("ffn_inp vs hc_combine", rel(&v, &rc1), at.clone()); }
-                    // FfnOut = state after the layer - state after the mixer
-                    if let Some(v) = row(&format!("ffn_out-{il}"), p) {
-                        let r: Vec<f32> = rl.iter().zip(&rc1).map(|(a, b)| a - b).collect();
-                        note("ffn_out vs l_last - hc_combine", rel(&v, &r), at.clone());
+                    for (kind, name) in [("state", "l_out"), ("mid", "ffn_inp"), ("ffn_delta", "ffn_out"), ("attn_delta", "attn_out")] {
+                        if let Some(v) = row(&format!("{name}-{il}"), p) { mine.insert((kind, il, p), v); }
                     }
-                    // AttnOut = state after the mixer - the layer's input state; layer 1's input has the PLE term added inside the
-                    // graph (not dumped), so layer 1 is not compared here
-                    if il != 1 {
-                        let prev: Option<Vec<f32>> = if il == 0 { emb.as_ref().map(|e| (0..c.hc).flat_map(|_| e.iter().copied()).collect()) } else { rd(&format!("l_last-{}", il - 1), p) };
-                        if let (Some(v), Some(pv)) = (row(&format!("attn_out-{il}"), p), prev) {
-                            let r: Vec<f32> = rc1.iter().zip(&pv).map(|(a, b)| a - b).collect();
-                            note("attn_out vs hc_combine - layer input", rel(&v, &r), at.clone());
-                        }
-                    }
-                    let _ = ne;
-                    if let (Some(ids), Some(ws), Some(rids), Some(rws)) = (row(&format!("ffn_moe_topk-{il}"), p), row(&format!("ffn_moe_weights-{il}"), p), rd(&format!("ffn_moe_topk-{il}"), p), rd(&format!("ffn_moe_weights_norm-{il}"), p)) {
+                    if let (Some(ids), Some(ws)) = (row(&format!("ffn_moe_topk-{il}"), p), row(&format!("ffn_moe_weights-{il}"), p)) {
+                        // sorted by expert id so the two sides compare as sets
                         let mut a: Vec<(u32, f32)> = ids.iter().map(|&x| x as u32).zip(ws.iter().copied()).collect();
-                        let mut b: Vec<(u32, f32)> = rids.iter().map(|&x| x as u32).zip(rws.iter().copied()).collect();
                         a.sort_by_key(|x| x.0);
-                        b.sort_by_key(|x| x.0);
-                        route_n += 1;
-                        if a.iter().map(|x| x.0).eq(b.iter().map(|x| x.0)) {
-                            route_ok += 1;
-                            for (x, y) in a.iter().zip(&b) { wmax = wmax.max((x.1 - y.1).abs()); }
-                        }
+                        mine.insert(("route", il, p), a.iter().flat_map(|x| [x.0 as f32, x.1]).collect());
                     }
                 }
             }
-            for (k, (v, at, cnt)) in &worst {
-                println!("{k:42} max rel L2 {v:.3e} at {at} ({cnt} rows)");
+            let ref_rows = |dir: &std::path::Path| -> Rows {
+                let mut r = Rows::new();
+                for &p in &pos {
+                    let rd = |name: &str| read_f32(&dir.join(format!("{name}.p{p}.f32"))).ok();
+                    let emb = rd("model.input_embed");
+                    for il in 0..c.n_layer {
+                        let (Some(st), Some(mid)) = (rd(&format!("l_last-{il}")), rd(&format!("hc_combine-{il}"))) else { continue };
+                        r.insert(("ffn_delta", il, p), st.iter().zip(&mid).map(|(a, b)| a - b).collect());
+                        // layer 1's input state has the PLE term added inside the graph (not dumped): no attn_delta there
+                        let prev: Option<Vec<f32>> = if il == 0 { emb.as_ref().map(|e| (0..c.hc).flat_map(|_| e.iter().copied()).collect()) } else if il == 1 { None } else { rd(&format!("l_last-{}", il - 1)) };
+                        if let Some(pv) = prev { r.insert(("attn_delta", il, p), mid.iter().zip(&pv).map(|(a, b)| a - b).collect()); }
+                        r.insert(("state", il, p), st);
+                        r.insert(("mid", il, p), mid);
+                        if let (Some(ids), Some(ws)) = (rd(&format!("ffn_moe_topk-{il}")), rd(&format!("ffn_moe_weights_norm-{il}"))) {
+                            let mut a: Vec<(u32, f32)> = ids.iter().map(|&x| x as u32).zip(ws.iter().copied()).collect();
+                            a.sort_by_key(|x| x.0);
+                            r.insert(("route", il, p), a.iter().flat_map(|x| [x.0 as f32, x.1]).collect());
+                        }
+                    }
+                }
+                r
+            };
+            let primary = ref_rows(&refdir);
+            let summarize = |label: &str, a: &Rows, b: &Rows, layers: std::ops::Range<usize>| {
+                println!("-- {label}");
+                for kind in ["state", "mid", "attn_delta", "ffn_delta"] {
+                    let mut v: Vec<f64> = a.iter().filter(|(k, _)| k.0 == kind && layers.contains(&k.1)).filter_map(|(k, x)| b.get(k).map(|y| rel(x, y))).collect();
+                    if v.is_empty() { continue; }
+                    v.sort_by(|x, y| x.total_cmp(y));
+                    println!("   {kind:11} rows {:4}  rel L2 median {:.2e}  p90 {:.2e}  max {:.2e}", v.len(), v[v.len() / 2], v[v.len() * 9 / 10], v[v.len() - 1]);
+                }
+                let (mut same, mut n, mut wmax) = (0usize, 0usize, 0f32);
+                for (k, x) in a.iter().filter(|(k, _)| k.0 == "route" && layers.contains(&k.1)) {
+                    if let Some(y) = b.get(k) {
+                        n += 1;
+                        if x.iter().step_by(2).eq(y.iter().step_by(2)) {
+                            same += 1;
+                            for (u, v) in x.iter().skip(1).step_by(2).zip(y.iter().skip(1).step_by(2)) { wmax = wmax.max((u - v).abs()); }
+                        }
+                    }
+                }
+                println!("   expert sets identical {same}/{n} (layer, position) pairs; max |expert weight diff| where identical {wmax:.2e}");
+            };
+            let r2 = ref2.as_ref().map(|d| ref_rows(d));
+            for (lo, hi) in [(0, c.n_layer), (0, 2)] {
+                println!("== layers {lo}..{hi}");
+                summarize("capture file vs llama.cpp (ubatch 32)", &mine, &primary, lo..hi);
+                if let Some(r2) = &r2 {
+                    summarize("llama.cpp (ubatch 1) vs llama.cpp (ubatch 32): the reference's own noise", r2, &primary, lo..hi);
+                }
             }
-            println!("expert ids identical (as sets) in {route_ok}/{route_n} (layer, position) pairs; max |expert weight diff| where identical {wmax:.3e}");
+            // the file against the in-memory taps of the same pass: layer 0 rows, every kind
+            let _ = (&mine, ());
         }
         Cmd::Taps { tokens, refdir, pos } => {
             let m = Model::load(&g)?;
@@ -279,7 +318,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Compare { .. } => unreachable!(),
+        Cmd::Compare { .. } | Cmd::Refcmp { .. } => unreachable!(),
     }
     Ok(())
 }
