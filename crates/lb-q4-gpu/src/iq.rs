@@ -1,0 +1,326 @@
+//! Generic quantised matvec at file density for the Qwen4 files: F32, Q8_0, Q4_K, Q5_K, Q6_K, IQ2_S, IQ3_XXS, IQ3_S, BF16.
+//!
+//! The weight bytes go to the device untouched (as little-endian u32 words; a row need not start on a word). Each output row is
+//! one group of 32 lanes; lane `l` takes the 32-value sub-blocks `l, l+32, ...` of the row, dequantises them exactly as
+//! `lb_gguf` does (the code below is a transcription of `dequant_*_block`, the lattice tables are uploaded once, see [`tables`]) and
+//! the 32 partial sums are added by a shared-memory tree. The activation is plain f32. Same numbers as `lb_gguf` up to f32
+//! summation order. Checked by `tests/iq_matvec.rs`.
+
+use crate::store::Gpu;
+use crate::f16_to_f32;
+use cubecl::prelude::*;
+use cubecl::server::Handle;
+use lb_gguf::GgmlType;
+
+/// Kind codes passed to the kernel (comptime).
+pub const K_F32: u32 = 0;
+pub const K_Q8_0: u32 = 1;
+pub const K_Q4K: u32 = 2;
+pub const K_Q5K: u32 = 3;
+pub const K_Q6K: u32 = 4;
+pub const K_IQ2S: u32 = 5;
+pub const K_IQ3XXS: u32 = 6;
+pub const K_IQ3S: u32 = 7;
+pub const K_BF16: u32 = 8;
+pub const K_F16: u32 = 9;
+
+pub fn kind_of(t: GgmlType) -> Option<u32> {
+    Some(match t {
+        GgmlType::F32 => K_F32,
+        GgmlType::Q8_0 => K_Q8_0,
+        GgmlType::Q4K => K_Q4K,
+        GgmlType::Q5K => K_Q5K,
+        GgmlType::Q6K => K_Q6K,
+        GgmlType::IQ2S => K_IQ2S,
+        GgmlType::IQ3XXS => K_IQ3XXS,
+        GgmlType::IQ3S => K_IQ3S,
+        GgmlType::BF16 => K_BF16,
+        GgmlType::F16 => K_F16,
+        _ => return None,
+    })
+}
+
+// offsets of the tables inside the one table buffer
+const T_KSIGNS: u32 = 0; // 128
+const T_G3XXS: u32 = 128; // 256 u32 (4 bytes each)
+const T_G3S: u32 = 384; // 512 u32
+const T_G2S: u32 = 896; // 1024 entries x 2 words (lo, hi)
+
+/// The lattice tables of the i-quants, uploaded once per device.
+pub fn tables(gpu: &Gpu) -> Handle {
+    use lb_gguf::iq_grids::*;
+    let mut t: Vec<u32> = Vec::with_capacity(896 + 2048);
+    t.extend(KSIGNS_IQ2XS.iter().map(|&b| b as u32));
+    t.extend(IQ3XXS_GRID.iter().copied());
+    t.extend(IQ3S_GRID.iter().copied());
+    for g in IQ2S_GRID.iter() {
+        t.push(*g as u32);
+        t.push((*g >> 32) as u32);
+    }
+    gpu.upload_u32(t)
+}
+
+#[cube]
+fn b8(w: &[u32], i: usize) -> u32 {
+    (w[i >> 2usize] >> (((i & 3usize) * 8usize) as u32)) & 255u32
+}
+
+#[cube]
+fn b16(w: &[u32], i: usize) -> u32 {
+    b8(w, i) | (b8(w, i + 1usize) << 8u32)
+}
+
+#[cube]
+fn b32(w: &[u32], i: usize) -> u32 {
+    b16(w, i) | (b16(w, i + 2usize) << 16u32)
+}
+
+#[cube]
+fn s8(v: u32) -> f32 {
+    v as f32 - 256.0f32 * ((v >> 7u32) as f32)
+}
+
+#[cube]
+fn byte_of(g: u32, j: u32) -> f32 {
+    ((g >> (8u32 * j)) & 255u32) as f32
+}
+
+#[cube]
+fn sign_of(sg: u32, j: u32) -> f32 {
+    1.0f32 - 2.0f32 * (((sg >> j) & 1u32) as f32)
+}
+
+/// Partial dot of the 32 values of sub-block `sb` of the row whose bytes start at `base` with `x[xo + sb*32 ..]`.
+#[cube]
+fn sub_dot(w: &[u32], tab: &[u32], x: &[f32], base: usize, sb: usize, xo: usize, #[comptime] kind: u32) -> f32 {
+    let mut acc = 0.0f32;
+    let xs = xo + sb * 32usize;
+    if kind == 0u32 {
+        let o = (base >> 2usize) + sb * 32usize;
+        for j in 0..32usize {
+            acc += f32::reinterpret(w[o + j]) * x[xs + j];
+        }
+    } else if kind == 1u32 {
+        let blk = base + sb * 34usize;
+        let d = f16_to_f32(b16(w, blk));
+        for j in 0..32usize {
+            acc += s8(b8(w, blk + 2usize + j)) * x[xs + j];
+        }
+        acc = acc * d;
+    } else if kind == 2u32 || kind == 3u32 {
+        // Q4_K (144 bytes) / Q5_K (176 bytes): sub-block s of a 256 block: group j = s/2 of 64, half = s%2
+        let bsz = if kind == 2u32 { 144usize } else { 176usize };
+        let blk = base + (sb / 8usize) * bsz;
+        let s = sb % 8usize;
+        let j = s / 2usize;
+        let hi = (s % 2usize) as u32;
+        let d = f16_to_f32(b16(w, blk));
+        let dmin = f16_to_f32(b16(w, blk + 2usize));
+        let sc = blk + 4usize;
+        let mut scale = 0u32;
+        let mut mn = 0u32;
+        if s < 4usize {
+            scale = b8(w, sc + s) & 63u32;
+            mn = b8(w, sc + s + 4usize) & 63u32;
+        } else {
+            scale = (b8(w, sc + s + 4usize) & 15u32) | ((b8(w, sc + s - 4usize) >> 6u32) << 4u32);
+            mn = (b8(w, sc + s + 4usize) >> 4u32) | ((b8(w, sc + s) >> 6u32) << 4u32);
+        }
+        let mut qs = blk + 16usize + 32usize * j;
+        let mut qh = 0usize;
+        if kind == 3u32 {
+            qh = blk + 16usize;
+            qs = blk + 48usize + 32usize * j;
+        }
+        let mut sq = 0.0f32;
+        let mut sx = 0.0f32;
+        for l in 0..32usize {
+            let by = b8(w, qs + l);
+            let mut q = (by >> (4u32 * hi)) & 15u32;
+            if kind == 3u32 {
+                q += ((b8(w, qh + l) >> (s as u32)) & 1u32) * 16u32;
+            }
+            sq += q as f32 * x[xs + l];
+            sx += x[xs + l];
+        }
+        acc = d * scale as f32 * sq - dmin * mn as f32 * sx;
+    } else if kind == 4u32 {
+        let blk = base + (sb / 8usize) * 210usize;
+        let s = sb % 8usize;
+        let h = s / 4usize;
+        let g = (s % 4usize) as u32;
+        let d = f16_to_f32(b16(w, blk + 208usize));
+        for l in 0..32usize {
+            let qlb = b8(w, blk + 64usize * h + ((g % 2u32) as usize) * 32usize + l);
+            let nib = (qlb >> (4u32 * (g / 2u32))) & 15u32;
+            let hb = (b8(w, blk + 128usize + 32usize * h + l) >> (2u32 * g)) & 3u32;
+            let q = (nib | (hb << 4u32)) as f32 - 32.0f32;
+            let sc = s8(b8(w, blk + 192usize + 8usize * h + l / 16usize + 2usize * (g as usize)));
+            acc += d * sc * q * x[xs + l];
+        }
+    } else if kind == 5u32 {
+        // IQ2_S
+        let blk = base + (sb / 8usize) * 82usize;
+        let ib = sb % 8usize;
+        let d = f16_to_f32(b16(w, blk));
+        let sc = b8(w, blk + 74usize + ib);
+        let qhb = b8(w, blk + 66usize + ib);
+        for l in 0..4usize {
+            let sv = if l < 2usize { sc & 15u32 } else { sc >> 4u32 };
+            let db = d * (0.5f32 + sv as f32) * 0.25f32;
+            let hi = (qhb << (8u32 - 2u32 * (l as u32))) & 768u32;
+            let gi = (b8(w, blk + 2usize + 4usize * ib + l) | hi) as usize;
+            let sg = b8(w, blk + 34usize + 4usize * ib + l);
+            let lo = tab[896usize + 2usize * gi];
+            let hw = tab[896usize + 2usize * gi + 1usize];
+            let mut p = 0.0f32;
+            for j in 0..8u32 {
+                let gw = if j < 4u32 { lo } else { hw };
+                p += byte_of(gw, j % 4u32) * sign_of(sg, j) * x[xs + 8usize * l + j as usize];
+            }
+            acc += db * p;
+        }
+    } else if kind == 6u32 {
+        // IQ3_XXS
+        let blk = base + (sb / 8usize) * 98usize;
+        let ib = sb % 8usize;
+        let d = f16_to_f32(b16(w, blk));
+        let ss = b32(w, blk + 66usize + 4usize * ib);
+        let db = d * (0.5f32 + (ss >> 28u32) as f32) * 0.5f32;
+        for l in 0..4usize {
+            let sg = tab[((ss >> (7u32 * (l as u32))) & 127u32) as usize];
+            let g1 = tab[128usize + b8(w, blk + 2usize + 8usize * ib + 2usize * l) as usize];
+            let g2 = tab[128usize + b8(w, blk + 2usize + 8usize * ib + 2usize * l + 1usize) as usize];
+            let mut p = 0.0f32;
+            for j in 0..4u32 {
+                p += byte_of(g1, j) * sign_of(sg, j) * x[xs + 8usize * l + j as usize];
+                p += byte_of(g2, j) * sign_of(sg, j + 4u32) * x[xs + 8usize * l + 4usize + j as usize];
+            }
+            acc += db * p;
+        }
+    } else if kind == 7u32 {
+        // IQ3_S
+        let blk = base + (sb / 8usize) * 110usize;
+        let ib = sb % 8usize;
+        let d = f16_to_f32(b16(w, blk));
+        let sb4 = b8(w, blk + 106usize + ib / 2usize);
+        let s4 = if ib % 2usize == 0usize { sb4 & 15u32 } else { sb4 >> 4u32 };
+        let db = d * (1.0f32 + 2.0f32 * s4 as f32);
+        let h = b8(w, blk + 66usize + ib);
+        for l in 0..4usize {
+            let lu = l as u32;
+            let i1 = (b8(w, blk + 2usize + 8usize * ib + 2usize * l) | ((h << (8u32 - 2u32 * lu)) & 256u32)) as usize;
+            let i2 = (b8(w, blk + 2usize + 8usize * ib + 2usize * l + 1usize) | ((h << (7u32 - 2u32 * lu)) & 256u32)) as usize;
+            let g1 = tab[384usize + i1];
+            let g2 = tab[384usize + i2];
+            let sg = b8(w, blk + 74usize + 4usize * ib + l);
+            let mut p = 0.0f32;
+            for j in 0..4u32 {
+                p += byte_of(g1, j) * sign_of(sg, j) * x[xs + 8usize * l + j as usize];
+                p += byte_of(g2, j) * sign_of(sg, j + 4u32) * x[xs + 8usize * l + 4usize + j as usize];
+            }
+            acc += db * p;
+        }
+    } else if kind == 8u32 {
+        let o = base + sb * 64usize;
+        for j in 0..32usize {
+            acc += f32::reinterpret(b16(w, o + 2usize * j) << 16u32) * x[xs + j];
+        }
+    } else {
+        let o = base + sb * 64usize;
+        for j in 0..32usize {
+            acc += f16_to_f32(b16(w, o + 2usize * j)) * x[xs + j];
+        }
+    }
+    acc
+}
+
+/// `out[o_off + r] = W[r, :] . x[x_off ..]` for `r < rows`. `w_off` = byte offset of row 0 inside `w`.
+#[cube(launch)]
+fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, #[comptime] kind: u32) {
+    let mut sm = Shared::<[f32]>::new_slice(128usize);
+    let lane = (UNIT_POS % 32u32) as usize;
+    let rl = (UNIT_POS / 32u32) as usize;
+    let row = CUBE_POS_X as usize * 4usize + rl;
+    let nsb = cols as usize / 32usize;
+    let mut acc = 0.0f32;
+    if row < rows as usize {
+        let base = w_off as usize + row * row_bytes as usize;
+        let mut sb = lane;
+        while sb < nsb {
+            acc += sub_dot(w, tab, x, base, sb, x_off as usize, kind);
+            sb += 32usize;
+        }
+    }
+    sm[UNIT_POS as usize] = acc;
+    sync_cube();
+    let mut s = 16usize;
+    while s > 0usize {
+        if lane < s {
+            sm[UNIT_POS as usize] += sm[UNIT_POS as usize + s];
+        }
+        sync_cube();
+        s = s / 2usize;
+    }
+    if lane == 0usize && row < rows as usize {
+        out[o_off as usize + row] = sm[UNIT_POS as usize];
+    }
+}
+
+/// A matrix (or a view of rows of one) on the device: raw file bytes.
+#[derive(Clone)]
+pub struct IqMat {
+    pub w: Handle,
+    pub w_words: usize,
+    pub kind: u32,
+    pub rows: usize,
+    pub cols: usize,
+    pub row_bytes: usize,
+    pub w_off: usize,
+}
+
+impl IqMat {
+    /// Upload `bytes` (rows x row_bytes, as in the file) as words.
+    pub fn upload(gpu: &Gpu, ty: GgmlType, rows: usize, cols: usize, bytes: &[u8]) -> Result<Self, String> {
+        let kind = kind_of(ty).ok_or_else(|| format!("no device kernel for {}", ty.name()))?;
+        let row_bytes = ty.row_bytes(cols).ok_or("row bytes")?;
+        if bytes.len() != rows * row_bytes {
+            return Err(format!("{} bytes for {rows} x {row_bytes}", bytes.len()));
+        }
+        let mut words = vec![0u32; bytes.len().div_ceil(4) + 1];
+        for (i, c) in bytes.chunks(4).enumerate() {
+            let mut b = [0u8; 4];
+            b[..c.len()].copy_from_slice(c);
+            words[i] = u32::from_le_bytes(b);
+        }
+        let w_words = words.len();
+        Ok(Self { w: gpu.upload_u32(words), w_words, kind, rows, cols, row_bytes, w_off: 0 })
+    }
+    pub fn bytes_on_device(&self) -> usize {
+        self.w_words * 4
+    }
+}
+
+/// Launch `out[o_off ..][r] = m.row(r) . x[x_off ..]`. `x_len` / `out_len` are the buffer lengths in floats.
+#[allow(clippy::too_many_arguments)]
+pub fn qmv(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize) {
+    let groups = m.rows.div_ceil(4);
+    unsafe {
+        qmv_kernel::launch(
+            &gpu.client,
+            CubeCount::Static(groups as u32, 1, 1),
+            CubeDim::new_1d(128),
+            BufferArg::from_raw_parts(m.w.clone(), m.w_words),
+            BufferArg::from_raw_parts(tab.clone(), 2944),
+            BufferArg::from_raw_parts(x.clone(), x_len),
+            BufferArg::from_raw_parts(out.clone(), out_len),
+            m.rows as u32,
+            m.cols as u32,
+            m.row_bytes as u32,
+            m.w_off as u32,
+            x_off as u32,
+            o_off as u32,
+            m.kind,
+        );
+    }
+}

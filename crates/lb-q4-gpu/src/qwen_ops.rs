@@ -254,7 +254,7 @@ fn qw_dn_recur_kernel(s: &mut [f32], conv: &[f32], beta: &[f32], g: &[f32], out:
 fn qw_dn_fused_kernel(
     qkv: &[f32], z: &[f32], ba: &[f32], cw: &[f32], dt: &[f32], a: &[f32], nw: &[f32],
     st2: &mut [f32], s: &mut [f32], out: &mut [f32], outp: &mut [f32], pp: &[u32], eps: &[f32],
-    #[comptime] nk: usize, #[comptime] nv: usize, #[comptime] hk: usize, #[comptime] ch: usize,
+    #[comptime] nk: usize, #[comptime] nv: usize, #[comptime] hk: usize, #[comptime] ch: usize, #[comptime] sigmoid_gate: bool,
 ) {
     let hh = CUBE_POS as usize;
     let t = UNIT_POS as usize;
@@ -355,7 +355,13 @@ fn qw_dn_fused_kernel(
     let ov = os[t];
     let so = lane_sum(&mut sm, ov * ov, false);
     let r = 1.0f32 / Sqrt::sqrt(so / (hk as f32) + eps[0]);
-    let val = ov * r * nw[t] * silu_f(z[hh * hk + t]);
+    let zv = z[hh * hk + t];
+    // qwen35moe gates the normed output with SiLU(z), qwen4exp with sigmoid(z): the one numerical difference between the two blocks
+    let mut gz = silu_f(zv);
+    if sigmoid_gate {
+        gz = sigmoid_f(zv);
+    }
+    let val = ov * r * nw[t] * gz;
     out[hh * hk + t] = val;
     outp[hh * hk + perm16_idx(t)] = val;
 }
@@ -992,7 +998,13 @@ impl Gpu {
     /// `2 * (kd-1) * ch` (double buffered, see the kernel) and `s` `[nv * hv * hk]`, both persistent (`upload_f32`), updated in place;
     /// `pos_h` holds the token position (its parity picks the conv-state buffer). Returns the gated-normed `[d_inner]` (natural, permuted).
     #[allow(clippy::too_many_arguments)]
-    pub fn qw_delta_net(&self, qkv: &Handle, z: &Handle, ba: &Handle, conv_w: &Handle, dt: &Handle, a: &Handle, norm_w: &Handle, conv_state: &Handle, s: &Handle, pos_h: &Handle, (ch, kd, nk, nv, hk, hv): (usize, usize, usize, usize, usize, usize), eps: f32) -> (Handle, Handle) {
+    pub fn qw_delta_net(&self, qkv: &Handle, z: &Handle, ba: &Handle, conv_w: &Handle, dt: &Handle, a: &Handle, norm_w: &Handle, conv_state: &Handle, s: &Handle, pos_h: &Handle, dims: (usize, usize, usize, usize, usize, usize), eps: f32) -> (Handle, Handle) {
+        self.qw_delta_net_gate(qkv, z, ba, conv_w, dt, a, norm_w, conv_state, s, pos_h, dims, eps, false)
+    }
+
+    /// As [`qw_delta_net`](Self::qw_delta_net); `sigmoid_gate` selects the output gate of the gated norm (qwen4exp: sigmoid, qwen35moe: SiLU).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qw_delta_net_gate(&self, qkv: &Handle, z: &Handle, ba: &Handle, conv_w: &Handle, dt: &Handle, a: &Handle, norm_w: &Handle, conv_state: &Handle, s: &Handle, pos_h: &Handle, (ch, kd, nk, nv, hk, hv): (usize, usize, usize, usize, usize, usize), eps: f32, sigmoid_gate: bool) -> (Handle, Handle) {
         assert!(kd == 4 && hk == 128 && hv == 128, "fused delta-net kernel is written for conv width 4 and 128-wide heads");
         let out = self.scratch(nv * hv * 4);
         let outp = self.scratch(nv * hv * 4);
@@ -1004,7 +1016,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(conv_w.clone(), ch * kd), BufferArg::from_raw_parts(dt.clone(), nv), BufferArg::from_raw_parts(a.clone(), nv),
                 BufferArg::from_raw_parts(norm_w.clone(), hv), BufferArg::from_raw_parts(conv_state.clone(), 2 * (kd - 1) * ch), BufferArg::from_raw_parts(s.clone(), nv * hv * hk),
                 BufferArg::from_raw_parts(out.clone(), nv * hv), BufferArg::from_raw_parts(outp.clone(), nv * hv), BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(e, 1),
-                nk, nv, hk, ch,
+                nk, nv, hk, ch, sigmoid_gate,
             );
         }
         (out, outp)

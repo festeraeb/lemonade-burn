@@ -1,0 +1,73 @@
+//! `qwen4-gpu-check`: the device forward against the CPU path (and optionally the logits of a CPU run) on the same token sequences.
+//!   qwen4-gpu-check --model M --tokens SEQ.u32 --out gpu.f32 [--limit N] [--budget-mb MB] [--cap 2048]
+//! The logits of every position go to `--out` (f32 [pos][vocab]); `qwen4-check compare` then gives the same metrics as for the CPU path.
+use anyhow::{Context, Result};
+use clap::Parser;
+use lb_gguf::GgufSet;
+use lb_qwen4::dev::DevModel;
+use lb_qwen4::{argmax, Model};
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Instant;
+
+#[derive(Parser)]
+struct Args {
+    #[arg(long)]
+    model: PathBuf,
+    #[arg(long)]
+    tokens: PathBuf,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long)]
+    limit: Option<usize>,
+    #[arg(long, default_value_t = 9000)]
+    budget_mb: usize,
+    #[arg(long, default_value_t = 2048)]
+    cap: usize,
+    /// after the teacher-forced pass, greedy-decode this many tokens and report tok/s
+    #[arg(long, default_value_t = 0)]
+    gen: usize,
+}
+
+fn main() -> Result<()> {
+    let a = Args::parse();
+    let g = GgufSet::open(&a.model).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let m = Model::load(&g)?;
+    let gpu = lb_q4_gpu::Gpu::open().map_err(|e| anyhow::anyhow!(e))?;
+    let t0 = Instant::now();
+    let mut dev = DevModel::new(&m, gpu, a.cap, a.budget_mb)?;
+    eprintln!("device model ready in {:.1}s", t0.elapsed().as_secs_f64());
+    let b = std::fs::read(&a.tokens).context("tokens")?;
+    let mut seq: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    if let Some(l) = a.limit {
+        seq.truncate(l);
+    }
+    let mut f = std::io::BufWriter::new(std::fs::File::create(&a.out)?);
+    let t1 = Instant::now();
+    for (i, &t) in seq.iter().enumerate() {
+        let l = dev.forward(t, i, &seq[..=i])?;
+        for x in &l {
+            f.write_all(&x.to_le_bytes())?;
+        }
+        if i % 8 == 7 {
+            eprint!("\r{}/{} {:.2} tok/s", i + 1, seq.len(), (i + 1) as f64 / t1.elapsed().as_secs_f64());
+        }
+    }
+    eprintln!();
+    let dt = t1.elapsed().as_secs_f64();
+    let (h, mi) = dev.expert_stats();
+    println!("teacher-forced {} positions in {:.1}s = {:.2} tok/s (expert slots: {h} hits, {mi} misses)", seq.len(), dt, seq.len() as f64 / dt);
+    if a.gen > 0 {
+        let mut toks = seq.clone();
+        let mut logits = dev.forward(*toks.last().unwrap(), toks.len() - 1, &toks)?;
+        let t2 = Instant::now();
+        for _ in 0..a.gen {
+            let nx = argmax(&logits) as u32;
+            toks.push(nx);
+            logits = dev.forward(nx, toks.len() - 1, &toks)?;
+        }
+        let dt = t2.elapsed().as_secs_f64();
+        println!("greedy decode {} tokens in {:.1}s = {:.2} tok/s", a.gen, dt, a.gen as f64 / dt);
+    }
+    Ok(())
+}

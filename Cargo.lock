@@ -4095,6 +4095,7 @@ dependencies = [
  "half",
  "lb-capture",
  "lb-gguf",
+ "lb-q4-gpu",
  "lb-qwen35",
  "rayon",
  "tokenizers",

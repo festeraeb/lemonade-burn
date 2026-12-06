@@ -1,0 +1,422 @@
+//! Device forward of qwen4exp (CubeCL kernels: wgpu/Vulkan, or CUDA with the `cuda` feature), one token at a time, mirroring the CPU
+//! pass in `lib.rs` op for op. Dense weights live on the card at file density; the 256 experts of each layer live in the host mmap and
+//! are copied on demand into a pool of fixed-size slots (an LRU cache sized by `budget_mb`); the router's choice is read back once per
+//! layer to decide which slots to fill. The n-gram table and the token embedding stay on the host (16 + 1 rows dequantised per token).
+//! Attention is dense (valid up to 2048 tokens, where QSA selects every cell): `cap` is at most 2048.
+
+use crate::{Config, Hc, Layer, Mixer, Model, PleW};
+use anyhow::{bail, Result};
+use lb_gguf::{GgmlType, QuantMat};
+use lb_q4_gpu::iq::{qmv, tables, IqMat};
+use lb_q4_gpu::Gpu;
+use lb_q4_gpu::cubecl_server::Handle;
+use std::collections::HashMap;
+
+struct DHc {
+    norm: Handle,
+    down: IqMat,
+    inject: Option<IqMat>,
+    up: IqMat,
+}
+
+enum DMixer {
+    Attn { q: IqMat, k: IqMat, v: IqMat, o: IqMat, qn: Handle, kn: Handle, kc: Handle, vc: Handle },
+    Lin { qkv: IqMat, z: IqMat, ba: IqMat, conv: Handle, a: Handle, dt: Handle, norm: Handle, out: IqMat, st2: Handle, s: Handle },
+}
+
+struct DPle {
+    key: IqMat,
+    value: IqMat,
+    nk: Handle,
+    nq: Handle,
+    nc: Handle,
+    cw: Handle,
+    hist: Handle,
+}
+
+struct DLayer {
+    hc_attn: DHc,
+    hc_ffn: DHc,
+    mixer: DMixer,
+    ple: Option<DPle>,
+    router: IqMat,
+    sh_gate: IqMat,
+    sh_up: IqMat,
+    sh_down: IqMat,
+    sh_gate_inp: IqMat,
+}
+
+/// One expert slot: gate, up and down matrices back to back.
+struct Slots {
+    handles: Vec<Handle>,
+    slot_bytes: usize,
+    map: HashMap<(usize, usize), usize>,
+    owner: Vec<Option<(usize, usize)>>,
+    used: Vec<u64>,
+    tick: u64,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+struct Ws {
+    emb: Handle,
+    res: Handle,
+    xn: Handle,
+    lo: Handle,
+    gate: Handle,
+    inj: Handle,
+    cur: Handle,
+    qf: Handle,
+    kraw: Handle,
+    vraw: Handle,
+    aout: Handle,
+    qkv: Handle,
+    z: Handle,
+    ba: Handle,
+    logits_r: Handle,
+    w8: Handle,
+    sg: Handle,
+    sh_g: Handle,
+    sh_u: Handle,
+    sh_h: Handle,
+    sh_o: Handle,
+    eg: Handle,
+    eu: Handle,
+    eh: Handle,
+    ey: Handle,
+    zeros: Handle,
+    ple_emb: Handle,
+    pkey: Handle,
+    pval: Handle,
+    pgated: Handle,
+    pnorm: Handle,
+    logits: Handle,
+    pos: Handle,
+}
+
+pub struct DevModel<'m, 'a> {
+    m: &'m Model<'a>,
+    gpu: Gpu,
+    tab: Handle,
+    layers: Vec<DLayer>,
+    head: DHc,
+    output: IqMat,
+    ws: Ws,
+    slots: Slots,
+    cap: usize,
+    pub dense_bytes: usize,
+}
+
+fn zeros(gpu: &Gpu, n: usize) -> Handle {
+    gpu.upload_f32(&vec![0f32; n])
+}
+
+fn f32h(gpu: &Gpu, v: &[f32]) -> Handle {
+    gpu.upload_f32(v)
+}
+
+fn f32mat(gpu: &Gpu, v: &[f32], rows: usize, cols: usize) -> Result<IqMat> {
+    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+    IqMat::upload(gpu, GgmlType::F32, rows, cols, &bytes).map_err(|e| anyhow::anyhow!(e))
+}
+
+fn up(gpu: &Gpu, w: &QuantMat<'_>, bytes: &mut usize) -> Result<IqMat> {
+    let m = IqMat::upload(gpu, w.ty, w.rows, w.cols, w.bytes).map_err(|e| anyhow::anyhow!(e))?;
+    *bytes += m.bytes_on_device();
+    Ok(m)
+}
+
+fn view(m: &IqMat, row0: usize, rows: usize) -> IqMat {
+    IqMat { rows, w_off: m.w_off + row0 * m.row_bytes, ..m.clone() }
+}
+
+fn up_hc(gpu: &Gpu, h: &Hc<'_>, bytes: &mut usize) -> Result<DHc> {
+    *bytes += h.norm.len() * 4;
+    Ok(DHc { norm: f32h(gpu, &h.norm), down: up(gpu, &h.down, bytes)?, inject: match &h.inject { Some(i) => Some(up(gpu, i, bytes)?), None => None }, up: up(gpu, &h.up, bytes)? })
+}
+
+impl Slots {
+    fn new(gpu: &Gpu, n: usize, slot_bytes: usize) -> Self {
+        let handles = (0..n).map(|_| gpu.client.empty(slot_bytes)).collect();
+        Slots { handles, slot_bytes, map: HashMap::new(), owner: vec![None; n], used: vec![0; n], tick: 0, hits: 0, misses: 0 }
+    }
+    /// The slot holding (layer, expert), filling it from the host bytes when absent. `protect` slots are not evicted.
+    fn ensure(&mut self, gpu: &Gpu, key: (usize, usize), bytes: [&[u8]; 3], protect: &[usize]) -> usize {
+        self.tick += 1;
+        if let Some(&s) = self.map.get(&key) {
+            self.used[s] = self.tick;
+            self.hits += 1;
+            return s;
+        }
+        self.misses += 1;
+        let s = (0..self.handles.len()).filter(|i| !protect.contains(i)).min_by_key(|&i| (self.owner[i].is_some(), self.used[i])).expect("a free slot");
+        if let Some(old) = self.owner[s] {
+            self.map.remove(&old);
+        }
+        let total: usize = bytes.iter().map(|b| b.len()).sum();
+        let mut words = vec![0u32; self.slot_bytes / 4];
+        let mut off = 0usize;
+        for b in bytes {
+            // each matrix starts on a 4-byte boundary (the sizes of all three are multiples of 2; pad to keep the kernels' byte reads simple)
+            let mut i = 0;
+            while i < b.len() {
+                let n = (b.len() - i).min(4);
+                let mut w = [0u8; 4];
+                // byte-granular copy into a word array
+                for k in 0..n {
+                    let pos = off + i + k;
+                    words[pos / 4] |= (b[i + k] as u32) << (8 * (pos % 4));
+                }
+                let _ = &mut w;
+                i += n;
+            }
+            off += b.len().div_ceil(4) * 4;
+        }
+        debug_assert!(off <= self.slot_bytes && total <= off);
+        gpu.write_u32(&self.handles[s], &words);
+        self.owner[s] = Some(key);
+        self.map.insert(key, s);
+        self.used[s] = self.tick;
+        s
+    }
+}
+
+impl<'m, 'a> DevModel<'m, 'a> {
+    /// Upload the dense weights and size the expert slot pool to `budget_mb` MB (at least 8 slots).
+    pub fn new(m: &'m Model<'a>, gpu: Gpu, cap: usize, budget_mb: usize) -> Result<Self> {
+        let c = &m.cfg;
+        if cap > 2048 {
+            bail!("the device path is dense attention: context is limited to 2048 tokens (QSA selection beyond that is CPU-only)");
+        }
+        let tab = tables(&gpu);
+        let mut bytes = 0usize;
+        let mut layers = Vec::new();
+        let (nkv, hd, ch) = (c.n_head_kv, c.head_dim, c.conv_channels());
+        for (il, l) in m.layers.iter().enumerate() {
+            let mixer = match &l.mixer {
+                Mixer::Attn(w) => {
+                    if w.idx.is_some() && cap > c.idx_top_k {
+                        bail!("layer {il}: QSA needs the indexer beyond {} tokens", c.idx_top_k);
+                    }
+                    bytes += (w.q_norm.len() + w.k_norm.len()) * 4 + 2 * cap * nkv * hd * 4;
+                    DMixer::Attn { q: up(&gpu, &w.q, &mut bytes)?, k: up(&gpu, &w.k, &mut bytes)?, v: up(&gpu, &w.v, &mut bytes)?, o: up(&gpu, &w.o, &mut bytes)?, qn: f32h(&gpu, &w.q_norm), kn: f32h(&gpu, &w.k_norm), kc: zeros(&gpu, cap * nkv * hd), vc: zeros(&gpu, cap * nkv * hd) }
+                }
+                Mixer::Lin(w) => {
+                    let qz = up(&gpu, &w.qkv_z, &mut bytes)?;
+                    bytes += (w.conv.len() + w.a.len() + w.dt_bias.len() + w.norm.len()) * 4 + (2 * 3 * ch + c.n_v_heads * c.head_k * c.head_k) * 4;
+                    DMixer::Lin { qkv: view(&qz, 0, ch), z: view(&qz, ch, c.d_inner), ba: up(&gpu, &w.beta_alpha, &mut bytes)?, conv: f32h(&gpu, &w.conv), a: f32h(&gpu, &w.a), dt: f32h(&gpu, &w.dt_bias), norm: f32h(&gpu, &w.norm), out: up(&gpu, &w.out, &mut bytes)?, st2: zeros(&gpu, 2 * 3 * ch), s: zeros(&gpu, c.n_v_heads * c.head_k * c.head_k) }
+                }
+            };
+            let ple = match (&l.ple, &c.ple) {
+                (Some(w), Some(p)) => Some(up_ple(&gpu, w, p.hist(), c.hc_dim(), &mut bytes)?),
+                _ => None,
+            };
+            bytes += l.router.len() * 4;
+            layers.push(DLayer {
+                hc_attn: up_hc(&gpu, &l.hc_attn, &mut bytes)?,
+                hc_ffn: up_hc(&gpu, &l.hc_ffn, &mut bytes)?,
+                mixer,
+                ple,
+                router: f32mat(&gpu, &l.router, c.n_expert, c.n_embd)?,
+                sh_gate: up(&gpu, &l.sh_gate, &mut bytes)?,
+                sh_up: up(&gpu, &l.sh_up, &mut bytes)?,
+                sh_down: up(&gpu, &l.sh_down, &mut bytes)?,
+                sh_gate_inp: f32mat(&gpu, &l.sh_gate_inp, 1, c.n_embd)?,
+            });
+            let _ = il;
+        }
+        let head = up_hc(&gpu, &m.head, &mut bytes)?;
+        let output = up(&gpu, &m.output, &mut bytes)?;
+        let (ne, hcd) = (c.n_embd, c.hc_dim());
+        let ws = Ws {
+            emb: zeros(&gpu, ne),
+            res: zeros(&gpu, hcd),
+            xn: zeros(&gpu, hcd),
+            lo: zeros(&gpu, c.hc_lr),
+            gate: zeros(&gpu, hcd),
+            inj: zeros(&gpu, c.hc),
+            cur: zeros(&gpu, ne),
+            qf: zeros(&gpu, c.n_head * hd * 2),
+            kraw: zeros(&gpu, nkv * hd),
+            vraw: zeros(&gpu, nkv * hd),
+            aout: zeros(&gpu, ne),
+            qkv: zeros(&gpu, ch),
+            z: zeros(&gpu, c.d_inner),
+            ba: zeros(&gpu, 2 * c.n_v_heads),
+            logits_r: zeros(&gpu, c.n_expert),
+            w8: zeros(&gpu, c.n_used),
+            sg: zeros(&gpu, 1),
+            sh_g: zeros(&gpu, c.ff_shexp),
+            sh_u: zeros(&gpu, c.ff_shexp),
+            sh_h: zeros(&gpu, c.ff_shexp),
+            sh_o: zeros(&gpu, ne),
+            eg: zeros(&gpu, c.n_used * c.ff_exp),
+            eu: zeros(&gpu, c.n_used * c.ff_exp),
+            eh: zeros(&gpu, c.n_used * c.ff_exp),
+            ey: zeros(&gpu, c.n_used * ne),
+            zeros: zeros(&gpu, ne),
+            ple_emb: zeros(&gpu, 4096),
+            pkey: zeros(&gpu, hcd),
+            pval: zeros(&gpu, ne),
+            pgated: zeros(&gpu, hcd),
+            pnorm: zeros(&gpu, hcd),
+            logits: zeros(&gpu, c.vocab),
+            pos: gpu.upload_u32(vec![0u32; 1]),
+        };
+        // expert slot size: the largest gate + up + down of any layer
+        let mut slot_bytes = 0usize;
+        for l in &m.layers {
+            let per = |q: &QuantMat<'_>| q.row_bytes() * q.rows / c.n_expert;
+            slot_bytes = slot_bytes.max(per(&l.gate_exps).div_ceil(4) * 4 + per(&l.up_exps).div_ceil(4) * 4 + per(&l.down_exps).div_ceil(4) * 4);
+        }
+        let n_slots = ((budget_mb * 1_000_000) / slot_bytes).clamp(c.n_used, c.n_layer * c.n_expert);
+        let slots = Slots::new(&gpu, n_slots, slot_bytes);
+        eprintln!("qwen4 device: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, c.n_layer * c.n_expert);
+        Ok(DevModel { m, gpu, tab, layers, head, output, ws, slots, cap, dense_bytes: bytes })
+    }
+
+    pub fn expert_stats(&self) -> (u64, u64) {
+        (self.slots.hits, self.slots.misses)
+    }
+
+    /// Zero the recurrent state and the PLE history (a new sequence); the K/V caches need no clearing.
+    pub fn reset(&mut self) {
+        let c = &self.m.cfg;
+        let ch = c.conv_channels();
+        for l in &self.layers {
+            if let DMixer::Lin { st2, s, .. } = &l.mixer {
+                self.gpu.write_f32(st2, &vec![0f32; 2 * 3 * ch]);
+                self.gpu.write_f32(s, &vec![0f32; c.n_v_heads * c.head_k * c.head_k]);
+            }
+            if let Some(p) = &l.ple {
+                self.gpu.write_f32(&p.hist, &vec![0f32; c.ple.as_ref().unwrap().hist() * c.hc_dim()]);
+            }
+        }
+    }
+
+    fn hc_block(&self, h: &DHc, x: &Handle) {
+        let c = &self.m.cfg;
+        let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
+        let (ne, hc, hcd) = (c.n_embd, c.hc, c.hc_dim());
+        g.q4_rms_rows(x, &h.norm, &w.xn, hc, ne, hcd, ne, c.eps);
+        qmv(g, tab, &h.down, &w.xn, hcd, 0, &w.lo, c.hc_lr, 0);
+        g.q4_silu_scale(&w.lo, c.hc_lr, 1.0 / hc as f32);
+        qmv(g, tab, &h.up, &w.lo, c.hc_lr, 0, &w.gate, hcd, 0);
+        g.q4_hc_mix(&w.xn, &w.gate, &w.cur, ne, hc);
+        if let Some(i) = &h.inject {
+            qmv(g, tab, i, &w.xn, hcd, 0, &w.inj, hc, 0);
+        }
+    }
+
+    /// One token at `pos` (sequence position, also the K/V slot). Returns the logits.
+    pub fn forward(&mut self, tok: u32, pos: usize, tokens: &[u32]) -> Result<Vec<f32>> {
+        let m = self.m;
+        let c = &m.cfg;
+        if pos >= self.cap {
+            bail!("position {pos} beyond the device context {}", self.cap);
+        }
+        let (ne, hc, hcd) = (c.n_embd, c.hc, c.hc_dim());
+        if pos == 0 {
+            self.reset();
+        }
+        let mut emb = vec![0f32; ne];
+        m.tok_embd.dequant_row(tok as usize, &mut emb);
+        self.gpu.write_f32(&self.ws.emb, &emb);
+        self.gpu.qw_write_u32(&self.ws.pos, &[pos as u32]);
+        if let (Some(p), Some(t)) = (&c.ple, &m.ple_table) {
+            let e = crate::ple::gather(p, t, tokens);
+            self.gpu.write_f32(&self.ws.ple_emb, &e);
+        }
+        self.gpu.q4_hc_init(&self.ws.emb, &self.ws.res, ne, hc);
+        let ts = c.rope_base.powf(-2.0 / c.n_rot as f32);
+        for il in 0..c.n_layer {
+            let (dl, hl) = (&self.layers[il], &m.layers[il]);
+            let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
+            if let Some(p) = &dl.ple {
+                let pc = c.ple.as_ref().unwrap();
+                qmv(g, tab, &p.key, &w.ple_emb, 4096, 0, &w.pkey, hcd, 0);
+                qmv(g, tab, &p.value, &w.ple_emb, 4096, 0, &w.pval, ne, 0);
+                g.q4_ple_a(&w.pkey, &w.pval, &w.res, &p.nk, &p.nq, &p.nc, &w.pgated, &w.pnorm, ne, hc, c.eps);
+                g.q4_ple_b(&w.res, &w.pgated, &w.pnorm, &p.cw, &p.hist, hcd, pos, pc.conv_kernel, pc.ngram);
+            }
+            self.hc_block(&dl.hc_attn, &w.res);
+            match &dl.mixer {
+                DMixer::Attn { q, k, v, o, qn, kn, kc, vc } => {
+                    let (nh, nkv, hd) = (c.n_head, c.n_head_kv, c.head_dim);
+                    qmv(g, tab, q, &w.cur, ne, 0, &w.qf, nh * hd * 2, 0);
+                    qmv(g, tab, k, &w.cur, ne, 0, &w.kraw, nkv * hd, 0);
+                    qmv(g, tab, v, &w.cur, ne, 0, &w.vraw, nkv * hd, 0);
+                    let a = g.qw_attention(&w.qf, &w.kraw, &w.vraw, qn, kn, kc, vc, &w.pos, (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts);
+                    qmv(g, tab, o, &a, nh * hd, 0, &w.aout, ne, 0);
+                }
+                DMixer::Lin { qkv, z, ba, conv, a, dt, norm, out, st2, s } => {
+                    let ch = c.conv_channels();
+                    qmv(g, tab, qkv, &w.cur, ne, 0, &w.qkv, ch, 0);
+                    qmv(g, tab, z, &w.cur, ne, 0, &w.z, c.d_inner, 0);
+                    qmv(g, tab, ba, &w.cur, ne, 0, &w.ba, 2 * c.n_v_heads, 0);
+                    let (o, _) = g.qw_delta_net_gate(&w.qkv, &w.z, &w.ba, conv, dt, a, norm, st2, s, &w.pos, (ch, c.d_conv, c.n_k_heads, c.n_v_heads, c.head_k, c.head_k), c.eps, true);
+                    qmv(g, tab, out, &o, c.d_inner, 0, &w.aout, ne, 0);
+                }
+            }
+            g.q4_hc_combine(&w.res, &w.aout, &w.inj, ne, hc);
+            self.hc_block(&dl.hc_ffn, &w.res);
+            // router, shared expert (queued before the read-back so the card works while the host decides)
+            qmv(g, tab, &dl.router, &w.cur, ne, 0, &w.logits_r, c.n_expert, 0);
+            let (routes, weights) = g.qw_route(&w.logits_r, c.n_expert, c.n_used);
+            g.q4_copy(&weights, &w.w8, c.n_used, c.n_used, 0);
+            qmv(g, tab, &dl.sh_gate_inp, &w.cur, ne, 0, &w.sg, 1, 0);
+            qmv(g, tab, &dl.sh_gate, &w.cur, ne, 0, &w.sh_g, c.ff_shexp, 0);
+            qmv(g, tab, &dl.sh_up, &w.cur, ne, 0, &w.sh_u, c.ff_shexp, 0);
+            g.q4_silu_mul(&w.sh_g, &w.sh_u, &w.sh_h, c.ff_shexp);
+            qmv(g, tab, &dl.sh_down, &w.sh_h, c.ff_shexp, 0, &w.sh_o, ne, 0);
+            let r = g.read_u32(&routes, 2 * c.n_used).map_err(|e| anyhow::anyhow!(e))?;
+            let ids: Vec<usize> = (0..c.n_used).map(|k| r[2 * k] as usize).collect();
+            let ff = c.ff_exp;
+            fn eb<'q>(q: &QuantMat<'q>, e: usize, n_expert: usize) -> (&'q [u8], usize) {
+                let per = q.row_bytes() * q.rows / n_expert;
+                (&q.bytes[e * per..(e + 1) * per], per)
+            }
+            let mut prot: Vec<usize> = Vec::new();
+            let mut slot_of = Vec::new();
+            for &e in &ids {
+                let (gb, _) = eb(&hl.gate_exps, e, c.n_expert);
+                let (ub, _) = eb(&hl.up_exps, e, c.n_expert);
+                let (db, _) = eb(&hl.down_exps, e, c.n_expert);
+                let s = self.slots.ensure(&self.gpu, (il, e), [gb, ub, db], &prot);
+                prot.push(s);
+                slot_of.push(s);
+            }
+            let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
+            let mk = |ty: GgmlType, rows: usize, cols: usize, off: usize, s: usize| -> IqMat {
+                let rb = ty.row_bytes(cols).unwrap();
+                IqMat { w: self.slots.handles[s].clone(), w_words: self.slots.slot_bytes / 4, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols, row_bytes: rb, w_off: off }
+            };
+            let per_g = hl.gate_exps.row_bytes() * hl.gate_exps.rows / c.n_expert;
+            let per_u = hl.up_exps.row_bytes() * hl.up_exps.rows / c.n_expert;
+            let (og, ou, od) = (0usize, per_g.div_ceil(4) * 4, per_g.div_ceil(4) * 4 + per_u.div_ceil(4) * 4);
+            for (k, &s) in slot_of.iter().enumerate() {
+                qmv(g, tab, &mk(hl.gate_exps.ty, ff, ne, og, s), &w.cur, ne, 0, &w.eg, c.n_used * ff, k * ff);
+                qmv(g, tab, &mk(hl.up_exps.ty, ff, ne, ou, s), &w.cur, ne, 0, &w.eu, c.n_used * ff, k * ff);
+            }
+            g.q4_silu_mul(&w.eg, &w.eu, &w.eh, c.n_used * ff);
+            for (k, &s) in slot_of.iter().enumerate() {
+                qmv(g, tab, &mk(hl.down_exps.ty, ne, ff, od, s), &w.eh, c.n_used * ff, k * ff, &w.ey, c.n_used * ne, k * ne);
+            }
+            let f = g.qw_moe_combine(&w.zeros, &w.ey, &w.w8, &w.sh_o, &w.sg, 1, 0, ne, c.n_used);
+            g.q4_hc_combine(&w.res, &f, &w.inj, ne, hc);
+        }
+        let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
+        self.hc_block(&self.head, &w.res);
+        qmv(g, tab, &self.output, &w.cur, ne, 0, &w.logits, c.vocab, 0);
+        let l = g.read_all(vec![(w.logits.clone(), c.vocab)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
+        Ok(l)
+    }
+}
+
+fn up_ple(gpu: &Gpu, w: &PleW<'_>, hist_cols: usize, hcd: usize, bytes: &mut usize) -> Result<DPle> {
+    *bytes += (w.norm_key.len() * 3 + w.conv.len() + hist_cols * hcd) * 4;
+    Ok(DPle { key: up(gpu, &w.key, bytes)?, value: up(gpu, &w.value, bytes)?, nk: f32h(gpu, &w.norm_key), nq: f32h(gpu, &w.norm_query), nc: f32h(gpu, &w.norm_conv), cw: f32h(gpu, &w.conv), hist: zeros(gpu, hist_cols * hcd) })
+}
+
+#[allow(dead_code)]
+fn _unused(_: &Config, _: &Layer<'_>) {}
