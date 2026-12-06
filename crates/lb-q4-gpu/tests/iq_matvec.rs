@@ -61,3 +61,39 @@ fn iq_matvec_matches_cpu_dequant_on_real_tensors() {
         assert!(worst_rel < 1e-5, "{name}: {worst_rel}");
     }
 }
+
+/// More than 65535 * 4 rows (F32 kind, seeded): the launch needs the 2-D grid, since wgpu caps one dispatch dimension at
+/// 65535 groups. Needs no model file.
+#[test]
+fn iq_matvec_tall_grid() {
+    let gpu = Gpu::open().expect("device");
+    let tab = tables(&gpu);
+    let (rows, cols) = (65535 * 4 + 4093, 32usize);
+    let mut seed = 0x0bad_cafe_1234_5678u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        ((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    };
+    let w: Vec<f32> = (0..rows * cols).map(|_| rnd()).collect();
+    let bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let m = IqMat::upload(&gpu, lb_gguf::GgmlType::F32, rows, cols, &bytes).unwrap();
+    let x: Vec<f32> = (0..cols).map(|_| rnd() * 3.0).collect();
+    let xh = gpu.upload_f32(&x);
+    let out = gpu.upload_f32(&vec![0f32; rows]);
+    qmv(&gpu, &tab, &m, &xh, cols, 0, &out, rows, 0);
+    let got = gpu.read_all(vec![(out, rows)]).unwrap().remove(0);
+    let mut worst_rel = 0f64;
+    for r in 0..rows {
+        let (mut want, mut mag) = (0f64, 0f64);
+        for c in 0..cols {
+            let p = w[r * cols + c] as f64 * x[c] as f64;
+            want += p;
+            mag += p.abs();
+        }
+        worst_rel = worst_rel.max((got[r] as f64 - want).abs() / mag.max(1e-30));
+    }
+    println!("F32 tall {rows} x {cols}: max diff / sum|w x| {worst_rel:.3e}");
+    assert!(worst_rel < 1e-5, "tall: {worst_rel}");
+}

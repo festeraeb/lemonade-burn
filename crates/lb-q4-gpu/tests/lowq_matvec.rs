@@ -158,3 +158,16 @@ fn real_tensors() {
         }
     }
 }
+
+/// More than 65535 * 4 rows: the launch needs the 2-D grid (wgpu caps one dispatch dimension at 65535 groups).
+#[test]
+fn synthetic_tall_grid() {
+    let gpu = Gpu::open().expect("device");
+    let tab = tables(&gpu);
+    let mut rng = Rng(0x7a11_6e1d_0000_0001);
+    let (rows, cols) = (65535 * 4 + 4093, 32);
+    let bytes = synth(GgmlType::IQ4NL, rows, cols, &mut rng);
+    let (d, rel) = check(&gpu, &tab, GgmlType::IQ4NL, rows, cols, &bytes, &mut rng);
+    println!("IQ4_NL tall {rows} x {cols}: max |diff| {d:.3e}, max diff / sum|w x| {rel:.3e}");
+    assert!(rel < 1e-5, "tall: {rel}");
+}
