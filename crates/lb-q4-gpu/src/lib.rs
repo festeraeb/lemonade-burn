@@ -19,6 +19,7 @@
 pub mod decode;
 pub mod gemm;
 pub mod iq;
+pub mod lowq;
 pub mod qwen4_ops;
 pub mod kquant;
 pub mod littlebit;
