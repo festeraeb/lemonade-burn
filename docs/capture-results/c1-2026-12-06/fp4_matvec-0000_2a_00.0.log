@@ -1,0 +1,28 @@
+
+running 4 tests
+test synthetic_mxfp4 ... MXFP4 synthetic 7 x 32 (row 17 B): max |diff| 4.028e-3, max diff / sum|w x| 3.927e-8
+MXFP4 synthetic 33 x 64 (row 34 B): max |diff| 1.758e-2, max diff / sum|w x| 9.205e-8
+MXFP4 synthetic 129 x 96 (row 51 B): max |diff| 5.960e-2, max diff / sum|w x| 1.033e-7
+MXFP4 synthetic 5 x 4096 (row 2176 B): max |diff| 8.184e-2, max diff / sum|w x| 1.768e-8
+MXFP4 synthetic 4 x 1184 (row 629 B): max |diff| 6.185e-2, max diff / sum|w x| 2.799e-8
+MXFP4 synthetic 1 x 32 (row 17 B): max |diff| 1.770e-8, max diff / sum|w x| 8.805e-9
+MXFP4 synthetic 130 x 1056 (row 561 B): max |diff| 1.287e-1, max diff / sum|w x| 9.684e-8
+ok
+test synthetic_mxfp4_scale_edges ... MXFP4 synthetic 9 x 64 (row 34 B): max |diff| 1.407e16, max diff / sum|w x| 4.386e-8
+MXFP4 synthetic 16 x 512 (row 272 B): max |diff| 6.924e16, max diff / sum|w x| 3.230e-8
+ok
+test synthetic_nvfp4 ... NVFP4 synthetic 7 x 64 (row 36 B): max |diff| 7.459e-4, max diff / sum|w x| 3.463e-8
+NVFP4 synthetic 33 x 128 (row 72 B): max |diff| 3.282e-3, max diff / sum|w x| 1.079e-7
+NVFP4 synthetic 129 x 192 (row 108 B): max |diff| 2.519e-3, max diff / sum|w x| 7.374e-8
+NVFP4 synthetic 5 x 4096 (row 2304 B): max |diff| 4.936e-3, max diff / sum|w x| 8.488e-9
+NVFP4 synthetic 4 x 2368 (row 1332 B): max |diff| 1.247e-3, max diff / sum|w x| 3.784e-9
+NVFP4 synthetic 1 x 64 (row 36 B): max |diff| 2.067e-4, max diff / sum|w x| 2.497e-8
+NVFP4 synthetic 130 x 1088 (row 612 B): max |diff| 7.059e-3, max diff / sum|w x| 2.971e-8
+ok
+test synthetic_offsets ... MXFP4 offsets ok
+NVFP4 offsets ok
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 5.02s
+
+rc=0

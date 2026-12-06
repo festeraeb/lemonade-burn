@@ -1,0 +1,73 @@
+lb-q4-gpu: AMD Radeon RX 6700 XT (RADV NAVI22) [0000:0c:00.0] gfx1031 (Navi 22), BAR0 256 MiB of 12.0 GiB VRAM (no ReBAR), power cap 203 W of 233, link 16.0 GT/s PCIe x16
+lb-card-profile: [0000:0c:00.0] AMD Radeon RX 6700 XT (RADV NAVI22) matched profile amd-rdna2: LB_ROUTER_SPLIT_ANY=1 (profile)
+lb-lfm2: prefaulted 13.58 GB of the GGUF mapping in 55357 ms
+expert cache: 801 slots, 4096 MiB, unseeded
+loaded /mnt/models/lfm25/LFM2.5-24B-A2B-QAD-Q4_0.gguf in 59.4s on Wgpu(WgpuDevice { kind: DiscreteGpu(1), backend: Auto }): 40 layers (dense lead 2), 64 experts top-4, 0 experts resident, 107 dense matrices
+sequence: 42 prefill tokens then 8 teacher-forced decode tokens; layers [0, 1, 2, 9, 20, 31, 39] (0:conv/dense 1:conv/dense 2:attn/moe 9:conv/moe 20:conv/moe 31:conv/moe 39:conv/moe); dd_graph in unarmed device runs: false
+lb-lfm2: device prefill declined, the host path runs: 38 MoE layer(s) not resident as stacked layers
+run device, unarmed        3.26s, device prefill tokens 0, device decode tokens 8, fallbacks 0, graph replays 0
+run device, unarmed again  3.22s, device prefill tokens 0, device decode tokens 8, fallbacks 0, graph replays 0
+run device, armed          3.11s, device prefill tokens 0, device decode tokens 8, fallbacks 0, graph replays 0, file /mnt/models/vk/kern-merge-234c773/cap-cache/rx6700xt/cap-1796570530-0.safetensors
+run host, armed            3.65s, device prefill tokens 0, device decode tokens 0, fallbacks 0, graph replays 0, file /mnt/models/vk/kern-merge-234c773/cap-cache/rx6700xt/cap-1796570534-1.safetensors
+
+logits, device unarmed vs device unarmed again: 50/50 rows bit-identical
+logits, device unarmed vs device ARMED:         50/50 rows bit-identical
+logits, device armed vs host armed: top-1 50/50, max |dlogit| 9.537e-6, max relative L2 7.320e-7
+
+files: device 40 tensors, derived = "attn_out,ffn_out"; host 40 tensors, derived = ""
+tensor names: 40 in both, only device [], only host []
+ffn_moe_logits: absent from both files (not tapped on either path)
+
+tap                 rows    max relL2       at pos  gate
+l_out-0               50     7.978e-7           43  ok
+l_out-1               50     3.527e-7           43  ok
+l_out-2               50     6.709e-7           43  ok
+l_out-9               50     8.215e-7           44  ok
+l_out-20              50     8.802e-7           49  ok
+l_out-31              50     6.375e-7           48  ok
+l_out-39              50     7.875e-7           47  ok
+ffn_inp-0             50     9.071e-7           43  ok
+ffn_inp-1             50     9.156e-7           43  ok
+ffn_inp-2             50     6.112e-7           43  ok
+ffn_inp-9             50     8.095e-7           44  ok
+ffn_inp-20            50     8.739e-7           44  ok
+ffn_inp-31            50     6.506e-7           44  ok
+ffn_inp-39            50     7.620e-7           48  ok
+attn_out-0            50     3.306e-7           43  ok
+attn_out-1            50     7.922e-7           43  ok
+attn_out-2            50     6.633e-7           43  ok
+attn_out-9            50     9.827e-7           44  ok
+attn_out-20           50     1.310e-6           49  ok
+attn_out-31           50     7.815e-7           44  ok
+attn_out-39           50     6.369e-7           45  ok
+ffn_out-0             50     1.715e-6           43  ok
+ffn_out-1             50     1.857e-6           43  ok
+ffn_out-2             50     9.289e-7           43  ok
+ffn_out-9             50     1.344e-6           48  ok
+ffn_out-20            50     1.802e-6           47  ok
+ffn_out-31            50     1.685e-6           45  ok
+ffn_out-39            50     9.325e-7           42  ok
+ffn_moe_weights-2     50     5.865e-7           42  (see routes)
+ffn_moe_weights-9     50     1.021e-6           48  (see routes)
+ffn_moe_weights-20    50     1.032e-6           47  (see routes)
+ffn_moe_weights-31    50     1.169e-6           45  (see routes)
+ffn_moe_weights-39    50     9.024e-7           42  (see routes)
+
+ffn_moe_topk-2: 50/50 positions identical; route weights max rel L2 where identical 5.86e-7
+ffn_moe_topk-9: 50/50 positions identical; route weights max rel L2 where identical 1.02e-6
+ffn_moe_topk-20: 50/50 positions identical; route weights max rel L2 where identical 1.03e-6
+ffn_moe_topk-31: 50/50 positions identical; route weights max rel L2 where identical 1.17e-6
+ffn_moe_topk-39: 50/50 positions identical; route weights max rel L2 where identical 9.02e-7
+
+gates (residual tol 1e-2, derived tol 5e-2; worst residual 9.156e-7, worst derived 1.857e-6):
+  [ok] device runs took the device paths (0 prefill + 8 decode tokens each, no fallback)
+  [ok] host run took the host path (no device tokens)
+  [ok] device logits with a capture armed == device logits with nothing armed, bit for bit
+  [ok] device file marks attn_out and ffn_out derived; host file marks nothing
+  [ok] both files hold the same tensors
+  [ok] token_ids and positions equal
+  [ok] routes identical, or each differing position a near tie (selection scores within 1e-3)
+  [ok] 28/28 residual and derived tensors within tolerance
+
+RESULT: PASS
+capture of ffn_moe_logits alone on the device path: refused at finish: the capture collected no rows: the path that ran has no taps for the layers and taps asked for

@@ -78,6 +78,11 @@ struct Args {
     /// not required.
     #[arg(long)]
     w2w_placement: Option<PathBuf>,
+    /// Run the device decode through the E2 expert cache of this many MiB (as `lfm2-check --cache-mb`):
+    /// no whole layers are made resident, experts stream into cache slots and the misses run on the
+    /// host (`dd_host_moe` is forced on). 0 = whole-layer residency from `--gpu-budget-mb`.
+    #[arg(long, default_value_t = 0)]
+    cache_mb: usize,
 }
 
 struct Run {
@@ -104,9 +109,17 @@ fn real_main() -> Result<()> {
     let mut model = Lfm2::load(&args.model, &Device::default())?;
     let cfg = model.cfg().clone();
     let bytes_per_expert: Vec<usize> = (0..cfg.n_layer).map(|l| model.w.expert_bytes(l)).collect();
-    model.placement = lb_lfm2::moe::Placement::whole_layers(cfg.n_expert, &bytes_per_expert, args.gpu_budget_mb * 1_000_000);
+    let budget_mb = if args.cache_mb > 0 { 0 } else { args.gpu_budget_mb };
+    model.placement = lb_lfm2::moe::Placement::whole_layers(cfg.n_expert, &bytes_per_expert, budget_mb * 1_000_000);
     let n_res = model.load_residents().map_err(|e| anyhow::anyhow!(e))?;
     let n_dense = model.load_dense(args.gpu_dense_mb * 1_000_000).map_err(|e| anyhow::anyhow!(e))?;
+    if args.cache_mb > 0 {
+        // same set-up as lfm2-check --cache-mb, unseeded: the cache fills from the misses of the first passes
+        model.store.la = lb_lfm2::stage::LookaheadCfg::from_env();
+        let la = model.store.la.clone();
+        let (n_slots, bytes) = model.enable_cache_la(args.cache_mb * 1024 * 1024, 8, la.n_landings(), &[]).map_err(|e| anyhow::anyhow!(e))?;
+        println!("expert cache: {n_slots} slots, {:.0} MiB, unseeded", bytes as f64 / 1048576.0);
+    }
     let in_box = match &args.w2w_placement {
         Some(p) => match model.attach_inbox(p).map_err(|e| anyhow::anyhow!("--w2w-placement {}: {e}", p.display()))? {
             Some(st) => {
@@ -163,7 +176,7 @@ fn real_main() -> Result<()> {
 
     let spec = Spec { layers: layers.clone(), taps: Tap::ALL.to_vec(), positions: Positions::All, scope: Scope::All, tag: Some("lfm2-tapcheck".into()) };
     let k = model.knobs();
-    k.set_dd_host_moe(args.host_moe);
+    k.set_dd_host_moe(args.host_moe || args.cache_mb > 0);
     let run = |device: bool, armed: Option<&Spec>| -> Result<Run> {
         k.set_device_decode(device);
         k.set_device_prefill(device);
@@ -220,7 +233,7 @@ fn real_main() -> Result<()> {
     let n_pos = prompt.len() + decode.len();
     // prompt tokens the device prefill must have taken: all of them, none with host-run MoE layers, and with in-box cards whatever
     // the unarmed run took (reported; the armed run must take the same)
-    let want_dp = if args.host_moe { 0 } else if in_box { plain.dp_tokens } else { prompt.len() as u64 };
+    let want_dp = if args.host_moe || args.cache_mb > 0 { 0 } else if in_box { plain.dp_tokens } else { prompt.len() as u64 };
     gates.push((format!("device runs took the device paths ({want_dp} prefill + {} decode tokens each, no fallback)", decode.len()),
         [&plain, &dev].iter().all(|r| r.dp_tokens == want_dp && r.dd_tokens == decode.len() as u64 && r.fallbacks == 0)));
     gates.push(("host run took the host path (no device tokens)".into(), host.dp_tokens == 0 && host.dd_tokens == 0));

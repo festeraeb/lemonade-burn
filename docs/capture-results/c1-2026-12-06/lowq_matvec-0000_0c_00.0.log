@@ -1,0 +1,35 @@
+
+running 4 tests
+test synthetic_iq4_nl ... IQ4_NL synthetic 1 x 256: max |diff| 2.962e-5, max diff / sum|w x| 6.019e-9
+IQ4_NL synthetic 5 x 256: max |diff| 7.218e-5, max diff / sum|w x| 1.577e-8
+IQ4_NL synthetic 7 x 512: max |diff| 2.063e-4, max diff / sum|w x| 1.593e-8
+IQ4_NL synthetic 13 x 768: max |diff| 2.610e-4, max diff / sum|w x| 1.369e-8
+IQ4_NL synthetic 33 x 2048: max |diff| 5.412e-4, max diff / sum|w x| 1.337e-8
+IQ4_NL synthetic 130 x 1280: max |diff| 3.825e-4, max diff / sum|w x| 1.415e-8
+IQ4_NL synthetic 9 x 32: max |diff| 2.538e-5, max diff / sum|w x| 2.577e-8
+IQ4_NL synthetic 6 x 96: max |diff| 2.546e-5, max diff / sum|w x| 1.249e-8
+IQ4_NL synthetic 17 x 800: max |diff| 3.102e-4, max diff / sum|w x| 1.826e-8
+IQ4_NL synthetic 3 x 8192: max |diff| 7.650e-4, max diff / sum|w x| 4.388e-9
+ok
+test synthetic_q2_k ... Q2_K synthetic 1 x 256: max |diff| 9.256e-6, max diff / sum|w x| 1.193e-8
+Q2_K synthetic 5 x 256: max |diff| 1.523e-5, max diff / sum|w x| 1.463e-8
+Q2_K synthetic 7 x 512: max |diff| 4.310e-5, max diff / sum|w x| 1.688e-8
+Q2_K synthetic 13 x 768: max |diff| 5.549e-5, max diff / sum|w x| 2.006e-8
+Q2_K synthetic 33 x 2048: max |diff| 7.244e-5, max diff / sum|w x| 1.010e-8
+Q2_K synthetic 130 x 1280: max |diff| 1.036e-4, max diff / sum|w x| 1.390e-8
+Q2_K synthetic 3 x 8192: max |diff| 2.689e-5, max diff / sum|w x| 7.297e-10
+ok
+test synthetic_q3_k ... Q3_K synthetic 1 x 256: max |diff| 8.718e-6, max diff / sum|w x| 2.516e-9
+Q3_K synthetic 5 x 256: max |diff| 5.475e-5, max diff / sum|w x| 1.175e-8
+Q3_K synthetic 7 x 512: max |diff| 1.066e-4, max diff / sum|w x| 1.033e-8
+Q3_K synthetic 13 x 768: max |diff| 1.440e-4, max diff / sum|w x| 1.190e-8
+Q3_K synthetic 33 x 2048: max |diff| 2.062e-4, max diff / sum|w x| 1.259e-8
+Q3_K synthetic 130 x 1280: max |diff| 2.557e-4, max diff / sum|w x| 1.618e-8
+Q3_K synthetic 3 x 8192: max |diff| 4.251e-4, max diff / sum|w x| 5.010e-9
+ok
+test synthetic_tall_grid ... IQ4_NL tall 266233 x 32: max |diff| 2.578e-4, max diff / sum|w x| 2.652e-7
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 6.44s
+
+rc=0
