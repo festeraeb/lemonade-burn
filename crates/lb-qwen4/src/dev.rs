@@ -7,7 +7,7 @@
 use crate::{Config, Hc, Layer, Mixer, Model, PleW};
 use anyhow::{bail, Result};
 use lb_gguf::{GgmlType, QuantMat};
-use lb_q4_gpu::iq::{qmv, tables, IqMat};
+use lb_q4_gpu::iq::{qmv, qmv_multi, tables, IqMat};
 use lb_q4_gpu::Gpu;
 use lb_q4_gpu::cubecl_server::Handle;
 use std::collections::HashMap;
@@ -123,6 +123,18 @@ impl Prof {
         }
         self.last = Some(std::time::Instant::now());
     }
+    fn add(&mut self, name: &'static str, d: f64) {
+        if !self.on {
+            return;
+        }
+        match self.t.iter_mut().find(|e| e.0 == name) {
+            Some(e) => {
+                e.1 += d;
+                e.2 += 1;
+            }
+            None => self.t.push((name, d, 1)),
+        }
+    }
     pub fn reset(&mut self) {
         self.t.clear();
         self.last = None;
@@ -137,8 +149,18 @@ impl Prof {
     }
 }
 
+/// All 256 experts of a layer on the card, `[expert][gate | up | down]`, each part 4-byte aligned.
+struct ResLayer {
+    h: Handle,
+    words: usize,
+    stride: usize,
+    off: [usize; 3],
+}
+
 pub struct DevModel<'m, 'a> {
     pub prof: Prof,
+    /// the first `res.len()` layers have every expert on the card; the rest use the slot cache
+    res: Vec<ResLayer>,
     m: &'m Model<'a>,
     gpu: Gpu,
     tab: Handle,
@@ -225,6 +247,14 @@ impl<'m, 'a> DevModel<'m, 'a> {
             bail!("the device path is dense attention: context is limited to 2048 tokens (QSA selection beyond that is CPU-only)");
         }
         let tab = tables(&gpu);
+        // the n-gram table is read at 16 random rows per token from an 11.5 GB mmap: cold, every row is a page fault that goes to the
+        // disk (measured 106 ms/token). Read it through once so the rows come from the page cache (`LB_Q4_NOWARM=1` skips).
+        if let (Some(t), None) = (&m.ple_table, std::env::var_os("LB_Q4_NOWARM")) {
+            use rayon::prelude::*;
+            let t0 = std::time::Instant::now();
+            let sum: u64 = t.bytes.par_chunks(1 << 24).map(|ch| ch.iter().step_by(4096).fold(0u64, |a, &b| a + b as u64)).sum();
+            eprintln!("qwen4 device: n-gram table read through in {:.1}s ({})", t0.elapsed().as_secs_f64(), sum & 1);
+        }
         let mut bytes = 0usize;
         let mut layers = Vec::new();
         let (nkv, hd, ch) = (c.n_head_kv, c.head_dim, c.conv_channels());
@@ -310,10 +340,53 @@ impl<'m, 'a> DevModel<'m, 'a> {
             let per = |q: &QuantMat<'_>| q.row_bytes() * q.rows / c.n_expert;
             slot_bytes = slot_bytes.max(per(&l.gate_exps).div_ceil(4) * 4 + per(&l.up_exps).div_ceil(4) * 4 + per(&l.down_exps).div_ceil(4) * 4);
         }
-        let n_slots = ((budget_mb * 1_000_000) / slot_bytes).clamp(c.n_used, c.n_layer * c.n_expert);
+        // resident mode: every expert of every layer on the card (needs ~12 GB), no read-back, no copies
+        let per_part = |q: &QuantMat<'_>| (q.row_bytes() * q.rows / c.n_expert).div_ceil(4) * 4;
+        let strides: Vec<usize> = m.layers.iter().map(|l| per_part(&l.gate_exps) + per_part(&l.up_exps) + per_part(&l.down_exps)).collect();
+        let total_experts: usize = strides.iter().map(|s| s * c.n_expert).sum();
+        // how many leading layers go resident: the largest r whose experts, plus a slot pool of at least half the experts of the
+        // remaining layers, fit the budget
+        let budget = budget_mb * 1_000_000;
+        let mut r_layers = 0usize;
+        let mut pre = 0usize;
+        let mut prefix = vec![0usize];
+        for s in &strides {
+            pre += s * c.n_expert;
+            prefix.push(pre);
+        }
+        for r in (0..=c.n_layer).rev() {
+            let rest = total_experts - prefix[r];
+            if prefix[r] <= budget && (r == c.n_layer || (budget - prefix[r]) * 2 >= rest) {
+                r_layers = r;
+                break;
+            }
+        }
+        let resident = r_layers > 0;
+        let slot_budget = if r_layers == c.n_layer { 0 } else { budget - prefix[r_layers] };
+        let mut res_layers = Vec::new();
+        if resident {
+            let t0 = std::time::Instant::now();
+            for (l, &stride) in m.layers.iter().zip(&strides).take(r_layers) {
+                let (pg, pu, pd) = (per_part(&l.gate_exps), per_part(&l.up_exps), per_part(&l.down_exps));
+                let mut buf = vec![0u8; stride * c.n_expert];
+                for e in 0..c.n_expert {
+                    let o = e * stride;
+                    for (q, off, pp) in [(&l.gate_exps, 0, pg), (&l.up_exps, pg, pu), (&l.down_exps, pg + pu, pd)] {
+                        let per = q.row_bytes() * q.rows / c.n_expert;
+                        buf[o + off..o + off + per].copy_from_slice(&q.bytes[e * per..(e + 1) * per]);
+                        let _ = pp;
+                    }
+                }
+                let words: Vec<u32> = buf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                let n = words.len();
+                res_layers.push(ResLayer { h: gpu.upload_u32(words), words: n, stride, off: [0, pg, pg + pu] });
+            }
+            eprintln!("qwen4 device: experts of the first {r_layers} of {} layers resident, {:.0} MB uploaded in {:.1}s", c.n_layer, prefix[r_layers] as f64 / 1e6, t0.elapsed().as_secs_f64());
+        }
+        let n_slots = if r_layers == c.n_layer { c.n_used } else { (slot_budget / slot_bytes).clamp(c.n_used, c.n_layer * c.n_expert) };
         let slots = Slots::new(&gpu, n_slots, slot_bytes);
         eprintln!("qwen4 device: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, c.n_layer * c.n_expert);
-        Ok(DevModel { prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, slots, simple_dn, cap, dense_bytes: bytes })
+        Ok(DevModel { res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, slots, simple_dn, cap, dense_bytes: bytes })
     }
 
     pub fn expert_stats(&self) -> (u64, u64) {
@@ -365,7 +438,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
         self.gpu.write_f32(&self.ws.emb, &emb);
         self.gpu.qw_write_u32(&self.ws.pos, &[pos as u32]);
         if let (Some(p), Some(t)) = (&c.ple, &m.ple_table) {
+            let t0 = std::time::Instant::now();
             let e = crate::ple::gather(p, t, tokens);
+            self.prof.add("host_ple_gather", t0.elapsed().as_secs_f64());
             self.gpu.write_f32(&self.ws.ple_emb, &e);
         }
         self.gpu.q4_hc_init(&self.ws.emb, &self.ws.res, ne, hc);
@@ -420,6 +495,22 @@ impl<'m, 'a> DevModel<'m, 'a> {
             qmv(g, tab, &dl.sh_up, &w.cur, ne, 0, &w.sh_u, c.ff_shexp, 0);
             g.q4_silu_mul(&w.sh_g, &w.sh_u, &w.sh_h, c.ff_shexp);
             qmv(g, tab, &dl.sh_down, &w.sh_h, c.ff_shexp, 0, &w.sh_o, ne, 0);
+            if il < self.res.len() {
+                let rl = &self.res;
+                // no read-back: the router's ids stay on the card and index the layer's expert buffer
+                let r = &rl[il];
+                let ff = c.ff_exp;
+                let mkm = |ty: GgmlType, rows: usize, cols: usize, off: usize| IqMat { w: r.h.clone(), w_words: r.words, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols, row_bytes: ty.row_bytes(cols).unwrap(), w_off: off };
+                let kk = c.n_used;
+                qmv_multi(g, tab, &mkm(hl.gate_exps.ty, ff, ne, r.off[0]), &w.cur, ne, 0, &w.eg, kk * ff, 0, kk, r.stride, 0, &routes, 2 * kk);
+                qmv_multi(g, tab, &mkm(hl.up_exps.ty, ff, ne, r.off[1]), &w.cur, ne, 0, &w.eu, kk * ff, 0, kk, r.stride, 0, &routes, 2 * kk);
+                g.q4_silu_mul(&w.eg, &w.eu, &w.eh, kk * ff);
+                qmv_multi(g, tab, &mkm(hl.down_exps.ty, ne, ff, r.off[2]), &w.eh, kk * ff, 0, &w.ey, kk * ne, 0, kk, r.stride, ff, &routes, 2 * kk);
+                let f = g.qw_moe_combine(&w.zeros, &w.ey, &weights, &w.sh_o, &w.sg, 1, 0, ne, kk);
+                g.q4_hc_combine(&w.res, &f, &w.inj, ne, hc);
+                self.prof.mark(g, "moe_resident");
+                continue;
+            }
             self.prof.mark(g, "route+shared");
             let r = g.read_u32(&routes, 2 * c.n_used).map_err(|e| anyhow::anyhow!(e))?;
             let ids: Vec<usize> = (0..c.n_used).map(|k| r[2 * k] as usize).collect();

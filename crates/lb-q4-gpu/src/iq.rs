@@ -237,18 +237,22 @@ fn sub_dot(w: &[u32], tab: &[u32], x: &[f32], base: usize, sb: usize, xo: usize,
 
 /// `out[o_off + r] = W[r, :] . x[x_off ..]` for `r < rows`. `w_off` = byte offset of row 0 inside `w`.
 #[cube(launch)]
-fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, #[comptime] kind: u32) {
+fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, nk: u32, e_stride: u32, x_stride: u32, #[comptime] kind: u32) {
     let mut sm = Shared::<[f32]>::new_slice(128usize);
     let lane = (UNIT_POS % 32u32) as usize;
     let rl = (UNIT_POS / 32u32) as usize;
-    let row = CUBE_POS_X as usize * 4usize + rl;
+    // `gr` runs over nk batches of `rows` rows; batch k uses expert ids[2k] (e_stride bytes apart) and x at x_off + k * x_stride
+    let gr = CUBE_POS_X as usize * 4usize + rl;
+    let total = nk as usize * rows as usize;
+    let row = gr % rows as usize;
+    let kb = gr / rows as usize;
     let nsb = cols as usize / 32usize;
     let mut acc = 0.0f32;
-    if row < rows as usize {
-        let base = w_off as usize + row * row_bytes as usize;
+    if gr < total {
+        let base = w_off as usize + ids[2usize * kb] as usize * e_stride as usize + row * row_bytes as usize;
         let mut sb = lane;
         while sb < nsb {
-            acc += sub_dot(w, tab, x, base, sb, x_off as usize, kind);
+            acc += sub_dot(w, tab, x, base, sb, x_off as usize + kb * x_stride as usize, kind);
             sb += 32usize;
         }
     }
@@ -262,8 +266,8 @@ fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], rows: u32, col
         sync_cube();
         s = s / 2usize;
     }
-    if lane == 0usize && row < rows as usize {
-        out[o_off as usize + row] = sm[UNIT_POS as usize];
+    if lane == 0usize && gr < total {
+        out[o_off as usize + gr] = sm[UNIT_POS as usize];
     }
 }
 
@@ -304,7 +308,15 @@ impl IqMat {
 /// Launch `out[o_off ..][r] = m.row(r) . x[x_off ..]`. `x_len` / `out_len` are the buffer lengths in floats.
 #[allow(clippy::too_many_arguments)]
 pub fn qmv(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize) {
-    let groups = m.rows.div_ceil(4);
+    qmv_multi(gpu, tab, m, x, x_len, x_off, out, out_len, o_off, 1, 0, 0, tab, 2944);
+}
+
+/// `nk` matrices at once: output block `k` (`out[o_off + k*rows ..]`) is the product of matrix `k` with `x[x_off + k*x_stride ..]`.
+/// With `e_stride > 0` matrix `k` is the one `ids[2k] * e_stride` bytes after `m` (the 8 routed experts of a layer, ids straight from
+/// the router kernel); with 0 all blocks use `m`.
+#[allow(clippy::too_many_arguments)]
+pub fn qmv_multi(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize, nk: usize, e_stride: usize, x_stride: usize, ids: &Handle, ids_len: usize) {
+    let groups = (m.rows * nk).div_ceil(4);
     unsafe {
         qmv_kernel::launch(
             &gpu.client,
@@ -314,12 +326,16 @@ pub fn qmv(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: 
             BufferArg::from_raw_parts(tab.clone(), 2944),
             BufferArg::from_raw_parts(x.clone(), x_len),
             BufferArg::from_raw_parts(out.clone(), out_len),
+            BufferArg::from_raw_parts(ids.clone(), ids_len),
             m.rows as u32,
             m.cols as u32,
             m.row_bytes as u32,
             m.w_off as u32,
             x_off as u32,
             o_off as u32,
+            nk as u32,
+            e_stride as u32,
+            x_stride as u32,
             m.kind,
         );
     }
