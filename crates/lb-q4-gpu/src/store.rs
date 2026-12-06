@@ -1377,6 +1377,16 @@ impl Gpu {
         y
     }
 
+    /// Open a device-timestamp window (see `LB_Q4_GPUPROF` in lb-qwen4).
+    pub fn gprof_start(&self) -> Option<GpuWindow> {
+        self.client.profile_start().ok().map(GpuWindow)
+    }
+
+    /// Close a window; the duration is resolved later by [`GpuDur::secs`].
+    pub fn gprof_end(&self, w: GpuWindow) -> Option<GpuDur> {
+        self.client.profile_end(w.0).ok().map(GpuDur)
+    }
+
     /// Hand the launches queued so far to the device thread now, without waiting for it.
     ///
     /// CubeCL batches tasks for its device thread in a 32-slot queue and delivers the batch when it
@@ -2387,4 +2397,17 @@ pub fn card_profile_report_opts(full: bool) -> String {
         out += "no CUDA or Vulkan card visible\n";
     }
     out
+}
+
+/// An open device-timestamp window.
+pub struct GpuWindow(cubecl::client::ProfileWindow);
+
+/// A closed window whose device duration can be resolved.
+pub struct GpuDur(cubecl::profile::ProfileDuration);
+
+impl GpuDur {
+    /// Device seconds of the window (blocks until the card has answered); None when the backend carried no measurement.
+    pub fn secs(self) -> Option<f64> {
+        cubecl::future::block_on(self.0.resolve()).map(|t| t.duration().as_secs_f64())
+    }
 }

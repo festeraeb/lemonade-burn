@@ -86,7 +86,7 @@ impl Qwen4Dev {
             let mut last = None;
             for (i, &t) in tokens.iter().enumerate() {
                 hist.push(t);
-                let l = dm.forward(t, cache.len, hist).expect("device forward");
+                let l = dm.forward_opt(t, cache.len, hist, want_last && i + 1 == tokens.len()).expect("device forward");
                 cache.len += 1;
                 if want_last && i + 1 == tokens.len() {
                     last = Some(l);

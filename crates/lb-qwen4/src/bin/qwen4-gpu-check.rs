@@ -48,9 +48,10 @@ fn main() -> Result<()> {
     }
     let mut f = std::io::BufWriter::new(std::fs::File::create(&a.out)?);
     let t1 = Instant::now();
+    let prefill_only = std::env::var_os("LB_Q4_PREFILL_ONLY").is_some();
     let decode_only = std::env::var("LB_Q4_PROF_DECODE").is_ok();
     for (i, &t) in seq.iter().enumerate() {
-        let l = dev.forward(t, i, &seq[..=i])?;
+        let l = dev.forward_opt(t, i, &seq[..=i], !prefill_only || i + 1 == seq.len())?;
         if std::env::var_os("LB_Q4_SPANS").is_some() {
             eprintln!("pos {i}: longest span {:.0} ms", dev.job_max.get() * 1e3);
             dev.job_max.set(0.0);
@@ -85,6 +86,7 @@ fn main() -> Result<()> {
         println!("longest wait-to-wait span: {:.0} ms; time inside the resident-layer waits {:.1} ms/token of {:.1}; resident layers {:.1} ms/token, slot layers {:.1} ms/token", dev.job_max.get() * 1e3, dev.wait_s.get() * 1e3 / a.gen as f64, dt * 1e3 / a.gen as f64, dev.layer_s[0].get() * 1e3 / a.gen as f64, dev.layer_s[1].get() * 1e3 / a.gen as f64);
         if dev.prof.on {
             print!("{}", dev.prof.report(a.gen + 1));
+            print!("{}", dev.prof.gpu_report(a.gen + 1));
         }
     }
     Ok(())

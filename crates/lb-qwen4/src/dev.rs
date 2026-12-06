@@ -108,6 +108,10 @@ pub struct Prof {
     pub on: bool,
     /// hand the queued launches to the device thread at every phase end (`LB_Q4_FLUSH=1`), so the card works while the host encodes the next phase
     pub flush: bool,
+    /// device timestamps per phase (`LB_Q4_GPUPROF=1`, with LB_Q4_PROF=1 for the waits)
+    gpu_on: bool,
+    gwin: Option<lb_q4_gpu::GpuWindow>,
+    gpend: Vec<(&'static str, lb_q4_gpu::GpuDur)>,
     last: Option<std::time::Instant>,
     pub t: Vec<(&'static str, f64, u64)>,
     n: u64,
@@ -122,6 +126,14 @@ impl Prof {
             return;
         }
         let _ = g.sync();
+        if self.gpu_on {
+            if let Some(w) = self.gwin.take() {
+                if let Some(d) = g.gprof_end(w) {
+                    self.gpend.push((name, d));
+                }
+            }
+            self.gwin = g.gprof_start();
+        }
         if std::env::var_os("LB_Q4_TRACE").is_some() {
             self.n += 1;
             eprintln!("trace {} {}", self.n, name);
@@ -154,6 +166,23 @@ impl Prof {
     pub fn reset(&mut self) {
         self.t.clear();
         self.last = None;
+    }
+    pub fn gpu_report(&mut self, tokens: usize) -> String {
+        let mut t: Vec<(&'static str, f64, u64)> = Vec::new();
+        for (name, d) in std::mem::take(&mut self.gpend) {
+            if let Some(x) = d.secs() {
+                match t.iter_mut().find(|e| e.0 == name) {
+                    Some(e) => { e.1 += x; e.2 += 1; }
+                    None => t.push((name, x, 1)),
+                }
+            }
+        }
+        let tot: f64 = t.iter().map(|e| e.1).sum();
+        let mut s = format!("device time per phase over {tokens} tokens, {:.1} ms/token in total:\n", tot * 1e3 / tokens as f64);
+        for (n, d, k) in t {
+            s += &format!("  {:<16} {:>7.2} ms/token  {:>5.1}%  {:>6.1} us/call ({k} calls)\n", n, d * 1e3 / tokens as f64, 100.0 * d / tot, d * 1e6 / k as f64);
+        }
+        s
     }
     pub fn report(&self, tokens: usize) -> String {
         let tot: f64 = self.t.iter().map(|e| e.1).sum();
@@ -429,7 +458,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let n_slots = if r_layers == c.n_layer { c.n_used } else { (slot_budget / slot_bytes).clamp(c.n_used, c.n_layer * c.n_expert) };
         let slots = Slots::new(&gpu, n_slots, slot_bytes);
         eprintln!("qwen4 device: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, c.n_layer * c.n_expert);
-        Ok(DevModel { job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var_os("LB_Q4_FLUSH").is_some(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, slots, simple_dn, cap, dense_bytes: bytes })
+        Ok(DevModel { job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var_os("LB_Q4_FLUSH").is_some(), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, slots, simple_dn, cap, dense_bytes: bytes })
     }
 
     fn job_mark(&self, record: bool) {
@@ -611,6 +640,11 @@ impl<'m, 'a> DevModel<'m, 'a> {
 
     /// One token at `pos` (sequence position, also the K/V slot). Returns the logits.
     pub fn forward(&mut self, tok: u32, pos: usize, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.forward_opt(tok, pos, tokens, true)
+    }
+
+    /// `want_logits = false` (prompt tokens whose logits nobody reads) skips the output norm, the 248k-row head matvec and the read-back.
+    pub fn forward_opt(&mut self, tok: u32, pos: usize, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>> {
         let m = self.m;
         let c = &m.cfg;
         if pos >= self.cap {
@@ -635,6 +669,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let ts = c.rope_base.powf(-2.0 / c.n_rot as f32);
         self.prof.mark(&self.gpu, "embed+upload");
         let mut tl = std::time::Instant::now();
+        // LB_Q4_PIPE=1: instead of waiting for every resident layer, enqueue a 1-float read after it and wait for the PREVIOUS layer's: two layers in flight
+        let pipe = std::env::var_os("LB_Q4_PIPE").is_some();
+        let gref: &Gpu = &self.gpu;
+        let mut pend: Option<lb_q4_gpu::PendingRead<'_>> = None;
         for il in 0..c.n_layer {
             if il > 0 {
                 let d = tl.elapsed().as_secs_f64();
@@ -709,7 +747,15 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 let f = g.qw_moe_combine(&w.zeros, &w.ey, &weights, &w.sh_o, &w.sg, 1, 0, ne, kk);
                 g.q4_hc_combine(&w.res, &f, &w.inj, ne, hc);
                 self.prof.mark(g, "moe_resident");
-                if let Some(n) = self.sync_every {
+                if pipe {
+                    if let Some(p) = pend.take() {
+                        let tw = std::time::Instant::now();
+                        let _ = gref.read_finish(p);
+                        self.wait_s.set(self.wait_s.get() + tw.elapsed().as_secs_f64());
+                        self.job_mark(true);
+                    }
+                    pend = Some(gref.read_begin(vec![(w.sg.clone(), 1)]));
+                } else if let Some(n) = self.sync_every {
                     if il % n == 0 {
                         let tw = std::time::Instant::now();
                         let _ = g.sync();
@@ -718,6 +764,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     }
                 }
                 continue;
+            }
+            if let Some(p) = pend.take() {
+                let _ = gref.read_finish(p);
             }
             self.prof.mark(g, "route+shared");
             let r = g.read_u32(&routes, 2 * c.n_used).map_err(|e| anyhow::anyhow!(e))?;
@@ -761,6 +810,14 @@ impl<'m, 'a> DevModel<'m, 'a> {
             let f = g.qw_moe_combine(&w.zeros, &w.ey, &w.w8, &w.sh_o, &w.sg, 1, 0, ne, c.n_used);
             g.q4_hc_combine(&w.res, &f, &w.inj, ne, hc);
             self.prof.mark(g, "moe_combine");
+        }
+        if let Some(p) = pend.take() {
+            let _ = gref.read_finish(p);
+        }
+        if !want_logits {
+            let _ = self.gpu.sync_recycle();
+            self.job_mark(true);
+            return Ok(Vec::new());
         }
         let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
         self.hc_block(&self.head, &w.res);
