@@ -242,7 +242,8 @@ fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], r
     let lane = (UNIT_POS % 32u32) as usize;
     let rl = (UNIT_POS / 32u32) as usize;
     // `gr` runs over nk batches of `rows` rows; batch k uses expert ids[2k] (e_stride bytes apart) and x at x_off + k * x_stride
-    let gr = CUBE_POS_X as usize * 4usize + rl;
+    let cube = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
+    let gr = cube * 4usize + rl;
     let total = nk as usize * rows as usize;
     let row = gr % rows as usize;
     let kb = gr / rows as usize;
@@ -316,11 +317,14 @@ pub fn qmv(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: 
 /// the router kernel); with 0 all blocks use `m`.
 #[allow(clippy::too_many_arguments)]
 pub fn qmv_multi(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize, nk: usize, e_stride: usize, x_stride: usize, ids: &Handle, ids_len: usize) {
+    // 4 rows per cube; a 2-D grid because wgpu limits one dispatch dimension to 65535 groups
     let groups = (m.rows * nk).div_ceil(4);
+    let gx = groups.clamp(1, 32768);
+    let gy = groups.div_ceil(gx).max(1);
     unsafe {
         qmv_kernel::launch(
             &gpu.client,
-            CubeCount::Static(groups as u32, 1, 1),
+            CubeCount::Static(gx as u32, gy as u32, 1),
             CubeDim::new_1d(128),
             BufferArg::from_raw_parts(m.w.clone(), m.w_words),
             BufferArg::from_raw_parts(tab.clone(), 2944),
