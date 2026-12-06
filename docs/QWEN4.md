@@ -224,3 +224,25 @@ bandwidth bound. The process uses ~35% of one core while decoding and the card d
 each a few tens of microseconds of dependent small kernels (HC mixer = 6 dispatches x 2 per layer, delta-net 8, router 4, shared 3, experts 5).
 Next: fewer dispatches (fuse rms+down, silu+up, mix+inject; fuse the delta-net conv+head+norm; router top-k + weights; one batched launch for shared+routed
 experts), find why a chain of more than one layer in one submission hangs on RADV Vega (then wait once per token instead of per layer), batched prefill.
+
+## MI25 speed round 2 (c1 new MI25, Vulkan/RADV, budget 10000; every row below is a measurement)
+
+Code: matvec kernel stages the activation vector in shared memory (padded to 33 floats per 32, bank-conflict free); `LB_Q4_WIDE=1` selects an
+experimental one-row-per-cube kernel for few-row matrices (slower for the HC down matrix, off by default); bench / timing switches in `qwen4-gpu-check`:
+`LB_Q4_BENCH=1` (launch and per-matrix costs), `LB_Q4_SPANS=1`, `LB_Q4_FLUSH=1` (hand the queue to the device thread at phase ends: no change), decode summary line with
+time inside the resident-layer waits and per-class layer time. Checks after the change: p3 144/144 and the full **871/871** (max |dlogit| 1e-4), no ring timeout; p3 decode 7.0-7.4 tok/s
+(was 6.5-6.9), teacher-forced 5.6-6.1 tok/s.
+
+Findings (what the 135-146 ms/token is):
+* resident layers 70 ms/token (24 layers, 2.9 ms each; 62 ms of it is waiting for the card), slot-path layers 53 ms/token (16 layers, 3.3 ms each), head/embedding ~12 ms.
+  So the card, not host encoding, is the limit; flushing earlier changes nothing.
+* a wait costs 320 us (empty wait 22 us); a dependent tiny dispatch costs ~12 us; a 256x8192 Q8_0 matvec 58-110 us; the 8192x2048 Q4_K matvec 150 us warm, 228 us with cold weights.
+  Dispatch count is therefore NOT the main cost (about 45 dispatches per layer x 12 us = 0.5 ms of 2.9 ms): fusing launches alone would give ~10-15%.
+* the matvec kernels read weights at 10-60 GB/s (cold, per matrix class) and 56-62 GB/s when run back to back for 8 rounds of 0.2 s (HBM2 peak is 484 GB/s). Staging the
+  weight rows through shared memory with coalesced word reads (tried, 871 check not run on it, p3 144/144) did not help (decode 6.1-6.9, kept out of the tree): the kernel is bound by
+  per-element byte decoding (one byte extraction + one shared-memory read per weight), not by the memory pattern. Next kernel step: unpack 4 weights per u32 word (Q8_0, Q4_K,
+  Q6_K, Q5_K), 2 lanes per output row less, f16 scale hoisting; IQ expert kernels (gate 53, up 56, down 96 us per layer for 8 experts) the same.
+* the card's own clock governor (`power_dpm_force_performance_level=auto`, profile BOOTUP_DEFAULT busy set-point 70) leaves the memory clock at 167-500 MHz (of 945) and the core at
+  852-1348 MHz during decode (sampled over 5 s: mclk 167, 500, 500, 500, 945 MHz). That cuts bandwidth-bound phases. I did not change it (power policy is not mine to change):
+  testing `pp_power_profile_mode` COMPUTE or `high` on the card is the next cheap experiment and needs approval.
+* the earlier chain hang is still unexplained; per-layer wait stays on.

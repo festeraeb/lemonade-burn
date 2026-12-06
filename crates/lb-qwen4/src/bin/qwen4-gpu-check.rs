@@ -37,6 +37,10 @@ fn main() -> Result<()> {
     let t0 = Instant::now();
     let mut dev = DevModel::new(&m, gpu, a.cap, a.budget_mb)?;
     eprintln!("device model ready in {:.1}s", t0.elapsed().as_secs_f64());
+    if std::env::var_os("LB_Q4_BENCH").is_some() {
+        dev.bench_launch();
+        return Ok(());
+    }
     let b = std::fs::read(&a.tokens).context("tokens")?;
     let mut seq: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     if let Some(l) = a.limit {
@@ -67,6 +71,9 @@ fn main() -> Result<()> {
         let mut toks = seq.clone();
         let mut logits = dev.forward(*toks.last().unwrap(), toks.len() - 1, &toks)?;
         dev.prof.reset();
+        dev.wait_s.set(0.0);
+        dev.layer_s[0].set(0.0);
+        dev.layer_s[1].set(0.0);
         let t2 = Instant::now();
         for _ in 0..a.gen {
             let nx = argmax(&logits) as u32;
@@ -75,7 +82,7 @@ fn main() -> Result<()> {
         }
         let dt = t2.elapsed().as_secs_f64();
         println!("greedy decode {} tokens in {:.1}s = {:.2} tok/s", a.gen, dt, a.gen as f64 / dt);
-        println!("longest wait-to-wait span: {:.0} ms", dev.job_max.get() * 1e3);
+        println!("longest wait-to-wait span: {:.0} ms; time inside the resident-layer waits {:.1} ms/token of {:.1}; resident layers {:.1} ms/token, slot layers {:.1} ms/token", dev.job_max.get() * 1e3, dev.wait_s.get() * 1e3 / a.gen as f64, dt * 1e3 / a.gen as f64, dev.layer_s[0].get() * 1e3 / a.gen as f64, dev.layer_s[1].get() * 1e3 / a.gen as f64);
         if dev.prof.on {
             print!("{}", dev.prof.report(a.gen + 1));
         }

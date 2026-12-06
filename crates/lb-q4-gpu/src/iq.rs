@@ -92,19 +92,19 @@ fn sign_of(sg: u32, j: u32) -> f32 {
 
 /// Partial dot of the 32 values of sub-block `sb` of the row whose bytes start at `base` with `x[xo + sb*32 ..]`.
 #[cube]
-fn sub_dot(w: &[u32], tab: &[u32], x: &[f32], base: usize, sb: usize, xo: usize, #[comptime] kind: u32) -> f32 {
+fn sub_dot(w: &[u32], tab: &[u32], xl: &Shared<[f32]>, base: usize, sb: usize, #[comptime] kind: u32) -> f32 {
     let mut acc = 0.0f32;
-    let xs = xo + sb * 32usize;
+    let xs = sb * 33usize; // x sits in shared memory, padded to 33 floats per 32 so the lanes (one sub-block each) hit different banks
     if kind == 0u32 {
         let o = (base >> 2usize) + sb * 32usize;
         for j in 0..32usize {
-            acc += f32::reinterpret(w[o + j]) * x[xs + j];
+            acc += f32::reinterpret(w[o + j]) * xl[xs + j];
         }
     } else if kind == 1u32 {
         let blk = base + sb * 34usize;
         let d = f16_to_f32(b16(w, blk));
         for j in 0..32usize {
-            acc += s8(b8(w, blk + 2usize + j)) * x[xs + j];
+            acc += s8(b8(w, blk + 2usize + j)) * xl[xs + j];
         }
         acc = acc * d;
     } else if kind == 2u32 || kind == 3u32 {
@@ -140,8 +140,8 @@ fn sub_dot(w: &[u32], tab: &[u32], x: &[f32], base: usize, sb: usize, xo: usize,
             if kind == 3u32 {
                 q += ((b8(w, qh + l) >> (s as u32)) & 1u32) * 16u32;
             }
-            sq += q as f32 * x[xs + l];
-            sx += x[xs + l];
+            sq += q as f32 * xl[xs + l];
+            sx += xl[xs + l];
         }
         acc = d * scale as f32 * sq - dmin * mn as f32 * sx;
     } else if kind == 4u32 {
@@ -156,7 +156,7 @@ fn sub_dot(w: &[u32], tab: &[u32], x: &[f32], base: usize, sb: usize, xo: usize,
             let hb = (b8(w, blk + 128usize + 32usize * h + l) >> (2u32 * g)) & 3u32;
             let q = (nib | (hb << 4u32)) as f32 - 32.0f32;
             let sc = s8(b8(w, blk + 192usize + 8usize * h + l / 16usize + 2usize * (g as usize)));
-            acc += d * sc * q * x[xs + l];
+            acc += d * sc * q * xl[xs + l];
         }
     } else if kind == 5u32 {
         // IQ2_S
@@ -176,7 +176,7 @@ fn sub_dot(w: &[u32], tab: &[u32], x: &[f32], base: usize, sb: usize, xo: usize,
             let mut p = 0.0f32;
             for j in 0..8u32 {
                 let gw = if j < 4u32 { lo } else { hw };
-                p += byte_of(gw, j % 4u32) * sign_of(sg, j) * x[xs + 8usize * l + j as usize];
+                p += byte_of(gw, j % 4u32) * sign_of(sg, j) * xl[xs + 8usize * l + j as usize];
             }
             acc += db * p;
         }
@@ -193,8 +193,8 @@ fn sub_dot(w: &[u32], tab: &[u32], x: &[f32], base: usize, sb: usize, xo: usize,
             let g2 = tab[128usize + b8(w, blk + 2usize + 8usize * ib + 2usize * l + 1usize) as usize];
             let mut p = 0.0f32;
             for j in 0..4u32 {
-                p += byte_of(g1, j) * sign_of(sg, j) * x[xs + 8usize * l + j as usize];
-                p += byte_of(g2, j) * sign_of(sg, j + 4u32) * x[xs + 8usize * l + 4usize + j as usize];
+                p += byte_of(g1, j) * sign_of(sg, j) * xl[xs + 8usize * l + j as usize];
+                p += byte_of(g2, j) * sign_of(sg, j + 4u32) * xl[xs + 8usize * l + 4usize + j as usize];
             }
             acc += db * p;
         }
@@ -216,20 +216,20 @@ fn sub_dot(w: &[u32], tab: &[u32], x: &[f32], base: usize, sb: usize, xo: usize,
             let sg = b8(w, blk + 74usize + 4usize * ib + l);
             let mut p = 0.0f32;
             for j in 0..4u32 {
-                p += byte_of(g1, j) * sign_of(sg, j) * x[xs + 8usize * l + j as usize];
-                p += byte_of(g2, j) * sign_of(sg, j + 4u32) * x[xs + 8usize * l + 4usize + j as usize];
+                p += byte_of(g1, j) * sign_of(sg, j) * xl[xs + 8usize * l + j as usize];
+                p += byte_of(g2, j) * sign_of(sg, j + 4u32) * xl[xs + 8usize * l + 4usize + j as usize];
             }
             acc += db * p;
         }
     } else if kind == 8u32 {
         let o = base + sb * 64usize;
         for j in 0..32usize {
-            acc += f32::reinterpret(b16(w, o + 2usize * j) << 16u32) * x[xs + j];
+            acc += f32::reinterpret(b16(w, o + 2usize * j) << 16u32) * xl[xs + j];
         }
     } else {
         let o = base + sb * 64usize;
         for j in 0..32usize {
-            acc += f16_to_f32(b16(w, o + 2usize * j)) * x[xs + j];
+            acc += f16_to_f32(b16(w, o + 2usize * j)) * xl[xs + j];
         }
     }
     acc
@@ -237,8 +237,9 @@ fn sub_dot(w: &[u32], tab: &[u32], x: &[f32], base: usize, sb: usize, xo: usize,
 
 /// `out[o_off + r] = W[r, :] . x[x_off ..]` for `r < rows`. `w_off` = byte offset of row 0 inside `w`.
 #[cube(launch)]
-fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, nk: u32, e_stride: u32, x_stride: u32, #[comptime] kind: u32) {
+fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, nk: u32, e_stride: u32, x_stride: u32, #[comptime] kind: u32, #[comptime] xlen: u32) {
     let mut sm = Shared::<[f32]>::new_slice(128usize);
+    let mut xl = Shared::<[f32]>::new_slice(xlen as usize);
     let lane = (UNIT_POS % 32u32) as usize;
     let rl = (UNIT_POS / 32u32) as usize;
     // `gr` runs over nk batches of `rows` rows; batch k uses expert ids[2k] (e_stride bytes apart) and x at x_off + k * x_stride
@@ -248,12 +249,21 @@ fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], r
     let row = gr % rows as usize;
     let kb = gr / rows as usize;
     let nsb = cols as usize / 32usize;
+    // the cube's x vector into shared memory (all rows of a cube use the same batch: rows % 4 == 0 whenever nk > 1)
+    let kb0 = (cube * 4usize) / rows as usize;
+    let xb = x_off as usize + kb0 * x_stride as usize;
+    let mut i = UNIT_POS as usize;
+    while i < cols as usize {
+        xl[(i / 32usize) * 33usize + i % 32usize] = x[xb + i];
+        i += 128usize;
+    }
+    sync_cube();
     let mut acc = 0.0f32;
     if gr < total {
         let base = w_off as usize + ids[2usize * kb] as usize * e_stride as usize + row * row_bytes as usize;
         let mut sb = lane;
         while sb < nsb {
-            acc += sub_dot(w, tab, x, base, sb, x_off as usize + kb * x_stride as usize, kind);
+            acc += sub_dot(w, tab, &xl, base, sb, kind);
             sb += 32usize;
         }
     }
@@ -269,6 +279,51 @@ fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], r
     }
     if lane == 0usize && gr < total {
         out[o_off as usize + gr] = sm[UNIT_POS as usize];
+    }
+}
+
+/// Same product as `qmv_kernel` for few rows with long columns (HC down / inject, ...): one row per cube, all 128 units split the row
+/// (the 4-rows-per-cube kernel leaves most of the card idle when there are only 4-256 rows).
+#[cube(launch)]
+fn qmv_wide_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, nk: u32, e_stride: u32, x_stride: u32, #[comptime] kind: u32, #[comptime] xlen: u32) {
+    let mut sm = Shared::<[f32]>::new_slice(128usize);
+    let mut xl = Shared::<[f32]>::new_slice(xlen as usize);
+    let t = UNIT_POS as usize;
+    let gr = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
+    let total = nk as usize * rows as usize;
+    let row = gr % rows as usize;
+    let kb = gr / rows as usize;
+    let nsb = cols as usize / 32usize;
+    // the cube's x vector into shared memory (all rows of a cube use the same batch: rows % 4 == 0 whenever nk > 1)
+    let kb0 = (gr) / rows as usize;
+    let xb = x_off as usize + kb0 * x_stride as usize;
+    let mut i = UNIT_POS as usize;
+    while i < cols as usize {
+        xl[(i / 32usize) * 33usize + i % 32usize] = x[xb + i];
+        i += 128usize;
+    }
+    sync_cube();
+    let mut acc = 0.0f32;
+    if gr < total {
+        let base = w_off as usize + ids[2usize * kb] as usize * e_stride as usize + row * row_bytes as usize;
+        let mut sb = t;
+        while sb < nsb {
+            acc += sub_dot(w, tab, &xl, base, sb, kind);
+            sb += 128usize;
+        }
+    }
+    sm[t] = acc;
+    sync_cube();
+    let mut s = 64usize;
+    while s > 0usize {
+        if t < s {
+            sm[t] += sm[t + s];
+        }
+        sync_cube();
+        s = s / 2usize;
+    }
+    if t == 0usize && gr < total {
+        out[o_off as usize + gr] = sm[0usize];
     }
 }
 
@@ -317,30 +372,45 @@ pub fn qmv(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: 
 /// the router kernel); with 0 all blocks use `m`.
 #[allow(clippy::too_many_arguments)]
 pub fn qmv_multi(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize, nk: usize, e_stride: usize, x_stride: usize, ids: &Handle, ids_len: usize) {
-    // 4 rows per cube; a 2-D grid because wgpu limits one dispatch dimension to 65535 groups
-    let groups = (m.rows * nk).div_ceil(4);
+    // a 2-D grid because wgpu limits one dispatch dimension to 65535 groups
+    let wide = m.rows * nk <= 512 && m.cols >= 2048 && std::env::var_os("LB_Q4_WIDE").is_some();
+    let groups = if wide { m.rows * nk } else { (m.rows * nk).div_ceil(4) };
     let gx = groups.clamp(1, 32768);
     let gy = groups.div_ceil(gx).max(1);
-    unsafe {
-        qmv_kernel::launch(
-            &gpu.client,
-            CubeCount::Static(gx as u32, gy as u32, 1),
-            CubeDim::new_1d(128),
-            BufferArg::from_raw_parts(m.w.clone(), m.w_words),
-            BufferArg::from_raw_parts(tab.clone(), 2944),
-            BufferArg::from_raw_parts(x.clone(), x_len),
-            BufferArg::from_raw_parts(out.clone(), out_len),
-            BufferArg::from_raw_parts(ids.clone(), ids_len),
-            m.rows as u32,
-            m.cols as u32,
-            m.row_bytes as u32,
-            m.w_off as u32,
-            x_off as u32,
-            o_off as u32,
-            nk as u32,
-            e_stride as u32,
-            x_stride as u32,
-            m.kind,
-        );
+    let nsb = m.cols / 32;
+    assert!(nk == 1 || m.rows % 4 == 0 || wide, "qmv_multi: batches share a cube only when rows % 4 == 0");
+    assert!(nsb <= 256, "qmv: x does not fit shared memory");
+    let xlen = nsb.next_power_of_two().max(64) * 33;
+    macro_rules! go {
+        ($k:ident) => {
+            unsafe {
+                $k::launch(
+                    &gpu.client,
+                    CubeCount::Static(gx as u32, gy as u32, 1),
+                    CubeDim::new_1d(128),
+                    BufferArg::from_raw_parts(m.w.clone(), m.w_words),
+                    BufferArg::from_raw_parts(tab.clone(), 2944),
+                    BufferArg::from_raw_parts(x.clone(), x_len),
+                    BufferArg::from_raw_parts(out.clone(), out_len),
+                    BufferArg::from_raw_parts(ids.clone(), ids_len),
+                    m.rows as u32,
+                    m.cols as u32,
+                    m.row_bytes as u32,
+                    m.w_off as u32,
+                    x_off as u32,
+                    o_off as u32,
+                    nk as u32,
+                    e_stride as u32,
+                    x_stride as u32,
+                    m.kind,
+                    xlen as u32,
+                );
+            }
+        };
+    }
+    if wide {
+        go!(qmv_wide_kernel);
+    } else {
+        go!(qmv_kernel);
     }
 }

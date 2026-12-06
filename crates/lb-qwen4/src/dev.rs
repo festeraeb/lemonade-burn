@@ -100,6 +100,8 @@ struct Ws {
 #[derive(Default)]
 pub struct Prof {
     pub on: bool,
+    /// hand the queued launches to the device thread at every phase end (`LB_Q4_FLUSH=1`), so the card works while the host encodes the next phase
+    pub flush: bool,
     last: Option<std::time::Instant>,
     pub t: Vec<(&'static str, f64, u64)>,
     n: u64,
@@ -108,6 +110,9 @@ pub struct Prof {
 impl Prof {
     fn mark(&mut self, g: &Gpu, name: &'static str) {
         if !self.on {
+            if self.flush {
+                g.flush_queue();
+            }
             return;
         }
         let _ = g.sync();
@@ -170,6 +175,10 @@ pub struct DevModel<'m, 'a> {
     /// wall time between two waits on the card (the longest is what amdgpu's 10 s job timeout sees)
     job_last: std::cell::Cell<Option<std::time::Instant>>,
     pub job_max: std::cell::Cell<f64>,
+    /// seconds spent inside the per-resident-layer wait (the rest of a token is host-side encoding plus GPU time already overlapped)
+    pub wait_s: std::cell::Cell<f64>,
+    /// wall seconds in resident layers / in slot-path layers (all tokens so far)
+    pub layer_s: [std::cell::Cell<f64>; 2],
     /// the first `res.len()` layers have every expert on the card; the rest use the slot cache
     res: Vec<ResLayer>,
     m: &'m Model<'a>,
@@ -397,7 +406,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let n_slots = if r_layers == c.n_layer { c.n_used } else { (slot_budget / slot_bytes).clamp(c.n_used, c.n_layer * c.n_expert) };
         let slots = Slots::new(&gpu, n_slots, slot_bytes);
         eprintln!("qwen4 device: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, c.n_layer * c.n_expert);
-        Ok(DevModel { job_last: Default::default(), job_max: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, slots, simple_dn, cap, dense_bytes: bytes })
+        Ok(DevModel { job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var_os("LB_Q4_FLUSH").is_some(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, slots, simple_dn, cap, dense_bytes: bytes })
     }
 
     fn job_mark(&self, record: bool) {
@@ -411,6 +420,136 @@ impl<'m, 'a> DevModel<'m, 'a> {
             }
         }
         self.job_last.set(Some(now));
+    }
+
+    /// Launch / wait cost on this card: empty wait, k tiny dispatches then one wait, k qmv dispatches then one wait (`LB_Q4_BENCH=1`).
+    pub fn bench_experts(&self) {
+        let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
+        let c = &self.m.cfg;
+        let (ne, kk, ff) = (c.n_embd, c.n_used, c.ff_exp);
+        if self.res.is_empty() { return; }
+        let ids = g.upload_u32((0..2 * kk as u32).map(|i| if i % 2 == 0 { i * 7 + 3 } else { 0 }).collect());
+        let hl = &self.m.layers[0];
+        let r = &self.res[0];
+        for (name, ty, rows, cols, off, xs, x, xl, out, ol) in [
+            ("gate", hl.gate_exps.ty, ff, ne, r.off[0], 0usize, &w.cur, ne, &w.eg, kk * ff),
+            ("up", hl.up_exps.ty, ff, ne, r.off[1], 0, &w.cur, ne, &w.eu, kk * ff),
+            ("down", hl.down_exps.ty, ne, ff, r.off[2], ff, &w.eh, kk * ff, &w.ey, kk * ne),
+        ] {
+            let m = IqMat { w: r.h.clone(), w_words: r.words, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols, row_bytes: ty.row_bytes(cols).unwrap(), w_off: off };
+            for _ in 0..3 { qmv_multi(g, tab, &m, x, xl, 0, out, ol, 0, kk, r.stride, xs, &ids, 2 * kk); let _ = g.sync(); }
+            let mut t = [0f64; 2];
+            for (j, k) in [10usize, 50].iter().enumerate() {
+                let t0 = std::time::Instant::now();
+                for _ in 0..10 {
+                    for _ in 0..*k { qmv_multi(g, tab, &m, x, xl, 0, out, ol, 0, kk, r.stride, xs, &ids, 2 * kk); }
+                    let _ = g.sync();
+                }
+                t[j] = t0.elapsed().as_secs_f64() * 1e5;
+            }
+            eprintln!("bench: experts {name} kind {} 8 x {rows} rows x {cols} cols: {:.1} us per launch", m.kind, (t[1] - t[0]) / 40.0);
+        }
+    }
+
+    /// the same matrix kind over many layers (weights cold in cache), 4 sweeps
+    pub fn bench_cold(&self) {
+        let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
+        let hcd = self.m.cfg.hc_dim();
+        type Sel = fn(&DLayer) -> Option<&IqMat>;
+        let sels: [(&str, Sel); 4] = [
+            ("hc.down", |l| Some(&l.hc_attn.down)),
+            ("hc.up", |l| Some(&l.hc_attn.up)),
+            ("lin.qkv", |l| if let DMixer::Lin { qkv, .. } = &l.mixer { Some(qkv) } else { None }),
+            ("sh_up", |l| Some(&l.sh_up)),
+        ];
+        for (n, f) in sels {
+            let ms: Vec<&IqMat> = self.layers.iter().filter_map(|l| f(l)).collect();
+            for m in &ms { qmv(g, tab, m, &w.xn, hcd, 0, &w.gate, hcd, 0); }
+            let _ = g.sync();
+            let t0 = std::time::Instant::now();
+            for _ in 0..4 {
+                for m in &ms { qmv(g, tab, m, &w.xn, hcd, 0, &w.gate, hcd, 0); }
+                let _ = g.sync();
+            }
+            let mb: usize = ms.iter().map(|m| m.rows * m.row_bytes).sum();
+            let dt = t0.elapsed().as_secs_f64() / 4.0;
+            eprintln!("bench: cold {n}: {} matrices {:.1} MB in {:.0} us = {:.0} us each, {:.1} GB/s", ms.len(), mb as f64 / 1e6, dt * 1e6, dt * 1e6 / ms.len() as f64, mb as f64 / dt / 1e9);
+        }
+    }
+
+    /// sustained back-to-back load (no waits): does the card's clock governor ramp up and what bandwidth does the kernel then reach?
+    pub fn bench_sustained(&self) {
+        let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
+        let hcd = self.m.cfg.hc_dim();
+        let ms: Vec<&IqMat> = self.layers.iter().filter_map(|l| if let DMixer::Lin { qkv, .. } = &l.mixer { Some(qkv) } else { None }).collect();
+        let mb: usize = ms.iter().map(|m| m.rows * m.row_bytes).sum();
+        for round in 0..8 {
+            let t0 = std::time::Instant::now();
+            for _ in 0..40 {
+                for m in &ms { qmv(g, tab, m, &w.xn, hcd, 0, &w.gate, hcd, 0); }
+                let _ = g.sync();
+            }
+            let dt = t0.elapsed().as_secs_f64() / 40.0;
+            eprintln!("bench: sustained round {round}: lin.qkv x{} {:.0} us per sweep = {:.1} GB/s", ms.len(), dt * 1e6, mb as f64 / dt / 1e9);
+        }
+    }
+
+    pub fn bench_launch(&self) {
+        let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
+        let c = &self.m.cfg;
+        let (ne, hc, hcd) = (c.n_embd, c.hc, c.hc_dim());
+        let _ = g.sync();
+        let reps = 200;
+        let t = std::time::Instant::now();
+        for _ in 0..reps { let _ = g.sync(); }
+        eprintln!("bench: empty wait {:.1} us", t.elapsed().as_secs_f64() * 1e6 / reps as f64);
+        for k in [1usize, 10, 50] {
+            let t = std::time::Instant::now();
+            for _ in 0..reps / 4 {
+                for _ in 0..k { g.q4_silu_scale(&w.lo, c.hc_lr, 1.0); }
+                let _ = g.sync();
+            }
+            let d = t.elapsed().as_secs_f64() * 1e6 / (reps / 4) as f64;
+            eprintln!("bench: {k} tiny dispatches + wait {:.1} us ({:.1} us per dispatch incl. one wait)", d, d / k as f64);
+        }
+        let h = &self.head;
+        for k in [1usize, 10, 50] {
+            let t = std::time::Instant::now();
+            for _ in 0..reps / 4 {
+                for _ in 0..k { qmv(g, tab, &h.down, &w.xn, hcd, 0, &w.lo, c.hc_lr, 0); }
+                let _ = g.sync();
+            }
+            let d = t.elapsed().as_secs_f64() * 1e6 / (reps / 4) as f64;
+            eprintln!("bench: {k} hc-down qmv ({} rows x {}) + wait {:.1} us ({:.1} us per qmv)", c.hc_lr, hcd, d, d / k as f64);
+        }
+        let _ = (ne, hc);
+        self.bench_experts();
+        self.bench_cold();
+        self.bench_sustained();
+        // each matrix of a delta layer (0) and an attention layer (3): marginal cost of one dependent qmv
+        for il in [0usize, 3] {
+            let dl = &self.layers[il];
+            let mut list: Vec<(&str, &IqMat)> = vec![("hc.down", &dl.hc_attn.down), ("hc.up", &dl.hc_attn.up), ("router", &dl.router), ("sh_gate", &dl.sh_gate), ("sh_up", &dl.sh_up), ("sh_down", &dl.sh_down), ("sh_gate_inp", &dl.sh_gate_inp)];
+            if let Some(i) = &dl.hc_attn.inject { list.push(("hc.inject", i)); }
+            match &dl.mixer {
+                DMixer::Lin { qkv, z, ba, out, .. } => { list.push(("lin.qkv", qkv)); list.push(("lin.z", z)); list.push(("lin.ba", ba)); list.push(("lin.out", out)); }
+                DMixer::Attn { q, k, v, o, .. } => { list.push(("at.q", q)); list.push(("at.k", k)); list.push(("at.v", v)); list.push(("at.o", o)); }
+            }
+            for (n, m) in list {
+                if m.rows > hcd || m.cols > hcd { continue; }
+                let mut t = [0f64; 2];
+                for _ in 0..3 { qmv(g, tab, m, &w.xn, hcd, 0, &w.gate, hcd, 0); let _ = g.sync(); }
+                for (j, k) in [10usize, 50].iter().enumerate() {
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..10 {
+                        for _ in 0..*k { qmv(g, tab, m, &w.xn, hcd, 0, &w.gate, hcd, 0); }
+                        let _ = g.sync();
+                    }
+                    t[j] = t0.elapsed().as_secs_f64() * 1e5;
+                }
+                eprintln!("bench: layer {il} {n} kind {} {} rows x {} cols: {:.1} us per qmv", m.kind, m.rows, m.cols, (t[1] - t[0]) / 40.0);
+            }
+        }
     }
 
     pub fn expert_stats(&self) -> (u64, u64) {
@@ -471,7 +610,14 @@ impl<'m, 'a> DevModel<'m, 'a> {
         self.gpu.q4_hc_init(&self.ws.emb, &self.ws.res, ne, hc);
         let ts = c.rope_base.powf(-2.0 / c.n_rot as f32);
         self.prof.mark(&self.gpu, "embed+upload");
+        let mut tl = std::time::Instant::now();
         for il in 0..c.n_layer {
+            if il > 0 {
+                let d = tl.elapsed().as_secs_f64();
+                let k = if il - 1 < self.res.len() { 0 } else { 1 };
+                self.layer_s[k].set(self.layer_s[k].get() + d);
+                tl = std::time::Instant::now();
+            }
             let (dl, hl) = (&self.layers[il], &m.layers[il]);
             let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
             if let Some(p) = &dl.ple {
@@ -536,7 +682,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 self.prof.mark(g, "moe_resident");
                 if let Some(n) = self.sync_every {
                     if il % n == 0 {
+                        let tw = std::time::Instant::now();
                         let _ = g.sync();
+                        self.wait_s.set(self.wait_s.get() + tw.elapsed().as_secs_f64());
                         self.job_mark(true);
                     }
                 }
