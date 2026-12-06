@@ -269,3 +269,20 @@ Kernel steps (each: p3 144/144 on the MI25, max |dlogit| 1e-4, no ring timeout; 
 Full 871 after these: p3 144/144, p1 201/201, p2 258/258 (max |dlogit| 4e-4), p4 268/268 = **871/871**; teacher-forced 6.9-7.2 tok/s, greedy decode 10.2-11.1 tok/s.
 Per token now (p3 decode): ~90 ms = resident layers 46 ms (24), slot layers 36 ms (16), head/embed ~8 ms. A dependent dispatch costs ~15 us, so fusion is worth ~0.6 ms/token per dispatch pair removed; the remaining cost is kernel arithmetic (IQ expert kernels 59/58/87 us per layer for 8 experts, HC matvecs, delta-net mixer) and the 320 us wait per layer.
 Not done: IQ2_S / IQ3 expert kernels word-wise, delta-net conv+head fusion, router+shared fusion, sync once per token (the chain hang is still unexplained), batched prefill. 20 tok/s not reached; llama.cpp HIP 38.7 tok/s.
+
+## MI25 speed round 4 (c1 new MI25, Vulkan/RADV, budget 10000, DPM auto)
+
+Measured with device timestamps (`LB_Q4_GPUPROF=1 LB_Q4_PROF=1`, per call): HC attn 105 us, HC ffn 108 us, delta-net mixer 294 us, attention mixer 345 us, routed+shared MoE 238 us (resident layer), slot-path experts 323 us, PLE 609 us, head 2240 us.
+One resident delta layer is therefore ~0.75 ms of device time, yet a token took ~90 ms (40 layers): the card was busy ~40% of the time. The rest is the per-layer wait (submit and completion latency ~0.3 ms) plus gaps between dependent dispatches.
+
+Steps (p3 144/144 on the MI25 after each; decode = greedy p3, 48-64 tokens):
+| step | decode tok/s | note |
+|---|---|---|
+| (round 3 end) | 11.1 | |
+| 4-deep x-fill in the matvec; word-wise IQ2_S/IQ3_XXS/IQ3_S index/sign loads | 10.8-11.1 | matrices faster (HC down cold 89 -> 56 us, qkv 122 -> 102, 8 experts gate 63 -> 44 us) but token time unchanged: dispatch gaps dominate |
+| qkv+z, router+gate scalar, shared gate+up, routed gate+up each as ONE launch (views of one output buffer; `silu_mul_gu`) | 11.2-11.3 | `LB_Q4_NOGU=1` disables the experts one |
+| prompt tokens skip the head/logits (`forward_opt`, used by the server) | prompt +6% | needs `sync_recycle`; without it scratch is not recycled and it is slower |
+| **two resident layers in flight** (`LB_Q4_PIPE=N`, default 2): after each resident layer a 1-float read is enqueued, the wait is for the layer N back | **15.5-16.7** (depth 1: 12.8, depth 3: 14.9-15.8, 0 = old per-layer wait: 11.2) | no ring timeout in any run; chain length stays at 2-3 layers |
+
+Full 871 with depth 2: p3 144/144, p1 201/201, p2 258/258, p4 268/268 = **871/871**, max |dlogit| 5e-4; teacher-forced 9.6-12.3 tok/s, greedy decode 15.5 tok/s; no ring timeout; junction max 46 C.
+Not done / still open: sync-free chain (the unexplained hang for chains of ~18 layers, see round 1 notes: depth 2-3 runs without a problem), pipelining the 16 slot-path layers (each needs the router ids on the host), batched prefill (weight decode would be shared by N tokens; the layer-major loop needs the hang resolved first), fusing delta-net conv+head, HC rms+mix. 20 tok/s not reached; llama.cpp HIP 38.7 tok/s.

@@ -669,10 +669,11 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let ts = c.rope_base.powf(-2.0 / c.n_rot as f32);
         self.prof.mark(&self.gpu, "embed+upload");
         let mut tl = std::time::Instant::now();
-        // LB_Q4_PIPE=1: instead of waiting for every resident layer, enqueue a 1-float read after it and wait for the PREVIOUS layer's: two layers in flight
-        let pipe = std::env::var_os("LB_Q4_PIPE").is_some();
+        // LB_Q4_PIPE=N (default 2, 0 = wait for every resident layer): enqueue a 1-float read after each resident layer and wait for the one N layers back
+        let pipe_depth: usize = std::env::var("LB_Q4_PIPE").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+        let pipe = pipe_depth > 0;
         let gref: &Gpu = &self.gpu;
-        let mut pend: Option<lb_q4_gpu::PendingRead<'_>> = None;
+        let mut pend: std::collections::VecDeque<lb_q4_gpu::PendingRead<'_>> = std::collections::VecDeque::new();
         for il in 0..c.n_layer {
             if il > 0 {
                 let d = tl.elapsed().as_secs_f64();
@@ -748,13 +749,14 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 g.q4_hc_combine(&w.res, &f, &w.inj, ne, hc);
                 self.prof.mark(g, "moe_resident");
                 if pipe {
-                    if let Some(p) = pend.take() {
+                    if pend.len() >= pipe_depth {
+                        let p = pend.pop_front().unwrap();
                         let tw = std::time::Instant::now();
                         let _ = gref.read_finish(p);
                         self.wait_s.set(self.wait_s.get() + tw.elapsed().as_secs_f64());
                         self.job_mark(true);
                     }
-                    pend = Some(gref.read_begin(vec![(w.sg.clone(), 1)]));
+                    pend.push_back(gref.read_begin(vec![(w.sg.clone(), 1)]));
                 } else if let Some(n) = self.sync_every {
                     if il % n == 0 {
                         let tw = std::time::Instant::now();
@@ -765,7 +767,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 }
                 continue;
             }
-            if let Some(p) = pend.take() {
+            while let Some(p) = pend.pop_front() {
                 let _ = gref.read_finish(p);
             }
             self.prof.mark(g, "route+shared");
@@ -811,7 +813,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             g.q4_hc_combine(&w.res, &f, &w.inj, ne, hc);
             self.prof.mark(g, "moe_combine");
         }
-        if let Some(p) = pend.take() {
+        while let Some(p) = pend.pop_front() {
             let _ = gref.read_finish(p);
         }
         if !want_logits {
