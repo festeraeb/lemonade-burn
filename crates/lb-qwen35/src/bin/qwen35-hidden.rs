@@ -1,5 +1,7 @@
 //! qwen35-hidden <model.gguf> <ids-line.txt> <ref_hidden.bin> : per-layer comparison of intermediate tensors against llama.cpp's
 //! graph callbacks (`ref_hidden`), to find the first layer/sub-layer where the decoders part.
+//! `--capture DIR` (after the three arguments) also writes an `lb_capture` value-capture file of the same token ids into DIR
+//! (every layer; l_out, ffn_inp, attn_out, ffn_out, ffn_moe_topk, ffn_moe_weights; all positions) and prints its path.
 use anyhow::Result;
 use std::collections::HashMap;
 use std::io::Read;
@@ -25,10 +27,33 @@ fn main() -> Result<()> {
         p += nt * ne * 4;
         refs.insert(name, (ne, v));
     }
+    let capture_dir: Option<std::path::PathBuf> = match a.get(4).map(|s| s.as_str()) {
+        Some("--capture") => Some(a.get(5).ok_or_else(|| anyhow::anyhow!("--capture needs a directory"))?.into()),
+        Some(other) => anyhow::bail!("unknown argument {other:?}"),
+        None => None,
+    };
+    let hub = match capture_dir {
+        None => None,
+        Some(dir) => {
+        use lb_capture::{Hub, Positions, Scope, Shape, Spec, Tap};
+        let c = &m.cfg;
+        let hub = Hub::new(Some(dir), lb_capture::hub::DEFAULT_MAX_VALUES, &a[1], "qwen35moe");
+        hub.set_model(&a[1], "qwen35moe", Shape { n_layer: c.n_layer as u32, n_embd: c.n_embd as u32, n_expert: c.n_expert as u32, top_k: c.n_used as u32 }, None);
+        let spec = Spec {
+            layers: vec![],
+            taps: vec![Tap::LOut, Tap::FfnInp, Tap::AttnOut, Tap::FfnOut, Tap::MoeTopk, Tap::MoeWeights],
+            positions: Positions::All,
+            scope: Scope::All,
+            tag: Some("qwen35-hidden".into()),
+        };
+        hub.arm_request(spec, ids.len() as u32, 0).map_err(|e| anyhow::anyhow!(e))?;
+        Some(hub)
+        }
+    };
     let mut st = m.new_state();
     for (pos, &t) in ids.iter().enumerate() {
         let mut rows: Vec<(String, usize, f64, f64)> = Vec::new();
-        m.forward_ex(&mut st, t, false, &mut |name, il, v| {
+        m.forward_hub(&mut st, t, false, hub.as_ref(), &mut |name, il, v| {
             let rname = match name {
                 "attn_out" => if m.cfg.is_recurrent(il) { format!("linear_attn_out-{il}") } else { format!("attn_output-{il}") },
                 n => format!("{n}-{il}"),
@@ -46,6 +71,12 @@ fn main() -> Result<()> {
             if *il < 12 || il % 4 == 3 {
                 println!("{n:<22} rel_l2 {rel:.3e} max_abs {maxd:.3e}");
             }
+        }
+    }
+    if let Some(h) = hub {
+        match h.finish(&ids, &[]).map_err(|e| anyhow::anyhow!(e))? {
+            Some(w) => println!("capture written: {} ({} tokens, {} bytes)", w.path.display(), w.n_tokens, w.bytes),
+            None => anyhow::bail!("capture was not armed"),
         }
     }
     Ok(())
