@@ -411,3 +411,8 @@ fn up_ple(gpu: &Gpu, w: &PleW<'_>, hist_cols: usize, hcd: usize, bytes: &mut usi
 
 #[allow(dead_code)]
 fn _unused(_: &Config, _: &Layer<'_>) {}
+
+/// Open the card named by `LB_CUDA_DEVICE` (CUDA build) or `LB_WGPU_DEVICE` (wgpu / Vulkan), as every engine here does.
+pub fn open_gpu() -> Result<Gpu> {
+    Gpu::open().map_err(|e| anyhow::anyhow!(e))
+}

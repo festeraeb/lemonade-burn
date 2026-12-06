@@ -1055,8 +1055,9 @@ fn main() -> Result<()> {
             // the CPU reference decoder: loaded on the model thread like the qwen35 path
             let (ltx, lrx) = std_mpsc::channel();
             let (path, ctx_arg) = (args.model.clone(), args.ctx);
+            let (gpu_flag, budget_mb) = (args.gpu, if args.gpu_budget_mb > 0 { args.gpu_budget_mb as usize } else { 9000 });
             let (whub, wok) = (hub.clone(), capture_ok.clone());
-            std::thread::Builder::new().name("lb-model".into()).spawn(move || match qwen4::load(&path, ctx_arg) {
+            std::thread::Builder::new().name("lb-model".into()).spawn(move || match qwen4::load(&path, ctx_arg, gpu_flag, budget_mb) {
                 Ok((model, codec, ctx)) => {
                     let _ = ltx.send(Ok((codec.clone(), ctx)));
                     worker(model, codec, jrx, whub, wok)

@@ -21,6 +21,10 @@ qwen = ["cuda", "dep:lb-qwen35", "dep:lb-gguf", "lb-qwen35/cuda"]
 
 # The qwen4exp family on the CPU reference decoder (no GPU path yet).
 qwen4 = ["dep:lb-qwen4", "dep:lb-gguf"]
+# ... with the device forward (`--gpu`, `--gpu-budget-mb`; card by LB_CUDA_DEVICE / LB_WGPU_DEVICE)
+qwen4-gpu = ["qwen4", "lb-qwen4/gpu"]
+qwen4-cuda = ["qwen4-gpu", "lb-qwen4/cuda"]
+qwen4-vulkan = ["qwen4-gpu", "lb-qwen4/vulkan"]
 
 [dependencies]
 lb-qwen4 = { path = "../lb-qwen4", optional = true }

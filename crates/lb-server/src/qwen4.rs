@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex};
 pub struct Qwen4Dev {
     model: &'static Model<'static>,
     st: RefCell<State>,
+    #[cfg(feature = "qwen4-gpu")]
+    dev: Option<RefCell<(lb_qwen4::dev::DevModel<'static, 'static>, Vec<u32>)>>,
     cap: usize,
     bos: u32,
     vocab: usize,
@@ -38,7 +40,7 @@ pub fn is_qwen4(p: &Path) -> bool {
     lb_gguf::Gguf::open(p).ok().and_then(|g| g.meta_str("general.architecture").map(|a| a == "qwen4exp")) == Some(true)
 }
 
-pub fn load(path: &Path, ctx: usize) -> Result<(Qwen4Dev, Arc<TextCodec>, usize)> {
+pub fn load(path: &Path, ctx: usize, gpu: bool, budget_mb: usize) -> Result<(Qwen4Dev, Arc<TextCodec>, usize)> {
     // the CPU pass runs about one token per second: the default 96-token warm-up would cost minutes
     if std::env::var("LB_WARMUP").is_err() {
         std::env::set_var("LB_WARMUP", "4");
@@ -47,18 +49,51 @@ pub fn load(path: &Path, ctx: usize) -> Result<(Qwen4Dev, Arc<TextCodec>, usize)
     let model: &'static Model<'static> = Box::leak(Box::new(Model::load(g)?));
     let train_ctx = g.meta_u64("qwen4exp.context_length").unwrap_or(32768) as usize;
     let cap = if ctx == 0 { train_ctx.min(32768) } else { ctx.min(train_ctx) };
+    // the device path is dense attention (QSA selects every cell up to 2048 tokens)
+    let cap = if gpu { cap.min(2048) } else { cap };
     let tok = lb_qwen4::tokenizer::from_gguf(g.first())?;
     // the template adds no BOS; ids as in the GGUF: eos 248046 (<|im_end|>), padding / end of text 248044
     let eos = g.meta_u64("tokenizer.ggml.eos_token_id").unwrap_or(248046) as u32;
     let pad = g.meta_u64("tokenizer.ggml.padding_token_id").unwrap_or(248044) as u32;
     let codec = Arc::new(TextCodec { tok, bos: pad, style: ChatStyle::Qwen4, stops: vec![eos, pad] });
     let vocab = model.cfg.vocab;
-    Ok((Qwen4Dev { model, st: RefCell::new(model.new_state()), cap, bos: pad, vocab, hub: Mutex::new(None) }, codec, cap))
+    #[cfg(feature = "qwen4-gpu")]
+    let dev = if gpu {
+        let card = lb_qwen4::dev::open_gpu()?;
+        Some(RefCell::new((lb_qwen4::dev::DevModel::new(model, card, cap, budget_mb)?, Vec::new())))
+    } else {
+        None
+    };
+    #[cfg(not(feature = "qwen4-gpu"))]
+    if gpu {
+        anyhow::bail!("this build has no device path: build lb-server with --features qwen4-cuda or qwen4-vulkan");
+    }
+    let _ = budget_mb;
+    Ok((Qwen4Dev { model, st: RefCell::new(model.new_state()), #[cfg(feature = "qwen4-gpu")] dev, cap, bos: pad, vocab, hub: Mutex::new(None) }, codec, cap))
 }
 
 impl Qwen4Dev {
     fn run(&self, tokens: &[u32], cache: &mut QCache, want_last: bool) -> Option<Vec<f32>> {
         assert!(cache.len + tokens.len() <= self.cap, "sequence exceeds the context {}", self.cap);
+        #[cfg(feature = "qwen4-gpu")]
+        if let Some(d) = &self.dev {
+            let mut d = d.borrow_mut();
+            let (dm, hist) = &mut *d;
+            if cache.len == 0 {
+                hist.clear();
+            }
+            assert_eq!(hist.len(), cache.len, "device decoder and cache disagree");
+            let mut last = None;
+            for (i, &t) in tokens.iter().enumerate() {
+                hist.push(t);
+                let l = dm.forward(t, cache.len, hist).expect("device forward");
+                cache.len += 1;
+                if want_last && i + 1 == tokens.len() {
+                    last = Some(l);
+                }
+            }
+            return last;
+        }
         let mut st = self.st.borrow_mut();
         if cache.len == 0 {
             *st = self.model.new_state();
@@ -81,9 +116,17 @@ impl Decoder for Qwen4Dev {
         QCache { len: 0 }
     }
     fn checkpoint(&self, cache: &mut QCache) -> Option<QSnap> {
+        #[cfg(feature = "qwen4-gpu")]
+        if self.dev.is_some() {
+            return None; // the device state cannot be snapshotted; a request reuses the kept conversation only when it extends it
+        }
         Some(QSnap { len: cache.len, state: self.st.borrow().clone() })
     }
     fn rewind(&self, cache: &mut QCache, cp: &QSnap) -> bool {
+        #[cfg(feature = "qwen4-gpu")]
+        if self.dev.is_some() {
+            return false;
+        }
         *self.st.borrow_mut() = cp.state.clone();
         cache.len = cp.len;
         true
@@ -103,11 +146,19 @@ impl Decoder for Qwen4Dev {
         self.bos
     }
     fn kernel_name(&self) -> &'static str {
+        #[cfg(feature = "qwen4-gpu")]
+        if self.dev.is_some() {
+            return "qwen4exp device forward (CubeCL), experts cached from the host";
+        }
         "qwen4exp CPU reference (f32 activations, quantised weights from the mmap)"
     }
     fn attach_capture(&mut self, hub: Arc<lb_capture::Hub>) -> bool {
         let c = &self.model.cfg;
         // capture rows are hc * n_embd wide (the whole stream state, or what a block added to each stream)
+        #[cfg(feature = "qwen4-gpu")]
+        if self.dev.is_some() {
+            return false; // no taps on the device path: capture requests are refused
+        }
         hub.set_model("qwen4exp", "qwen4exp", lb_capture::Shape { n_layer: c.n_layer as u32, n_embd: c.hc_dim() as u32, n_expert: c.n_expert as u32, top_k: c.n_used as u32 }, None);
         *self.hub.lock().unwrap() = Some(hub);
         true
