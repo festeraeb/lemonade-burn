@@ -8,6 +8,7 @@ description = "mimo2 (Xiaomi MiMo-V2 Flash MoE: hybrid full / sliding-window att
 
 [dependencies]
 lb-gguf.workspace = true
+lb-capture.workspace = true
 rayon.workspace = true
 half = "2"
 anyhow.workspace = true
