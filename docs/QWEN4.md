@@ -196,5 +196,31 @@ reset failed (PSP resume timeout) and c1 needed a cold cycle. Findings, all with
 * no resident layers (budget 1500, slot path syncs every layer): runs; sync after every resident layer (`LB_Q4_SYNC_EVERY=1`), every 4th, every 9th: run;
 * 18 resident layers chained with no wait: hang. So it is not a wrong kernel but the length of an unsynchronised chain of resident-layer dispatches
   (cause not pinned down: command buffer length or in-flight temporaries, on RADV Vega only; the P100 runs the same chain).
-Workaround in the code: `sync_every` = 4 by default (`LB_Q4_SYNC_EVERY=0` disables); `LB_Q4_TRACE=1` with `LB_Q4_PROF=1` prints each phase as it completes.
-After that, a full 871 run on the MI25 was started; c1 stopped answering (no ping) during it, so no 871 or speed number on the MI25 exists yet.
+Follow-up (after c1 was recovered; its previous-boot journal shows the full run with sync every 4 hung the new MI25 at seq 1808 and the box reset
+54 s later, so a longer chain than 1 layer is not safe on this stack): hypothesis "amdgpu 10 s job timeout" tested by timing every wait-to-wait
+span (`LB_Q4_SPANS=1`, per token; `job_max`). Result: at steady state the longest span is 15-22 ms, the first token 2.3-3.6 s (shader pipeline compile),
+never near 10 s. So GPU time is not the cause; the cause of the chain hang is still unknown. `sync_every` now defaults to 1 (a wait after every
+resident layer; `LB_Q4_SYNC_EVERY=N` changes it, 0 = never). With it: no ring timeout over 871 + 32 + several shorter runs.
+
+MI25 results (c1, new MI25 23:00.0, RADV, `--budget-mb 10000` = 24 of 40 layers resident + 2128 slots, model on c1-local disk, max junction
+reading 39 C by `temp2_input` at 44 W package power (the card is not heat-limited in these runs; power stays low because the work is latency bound)):
+
+| sequence | top-1 vs CPU path | max / mean abs logit diff | teacher-forced tok/s |
+|---|---|---|---|
+| p3 (144) | 144/144 | 1e-4 / <1e-5 | 4.0 (+ greedy decode 32 tokens: **6.48 tok/s**) |
+| p1 (201) | 201/201 | 1e-4 | 5.3 |
+| p2 (258) | 258/258 | 1e-4 | 5.1 |
+| p4 (268) | 268/268 | 0 / <1e-5 | 5.2 |
+| total | **871/871** | | |
+
+(CPU path vs llama.cpp is 817/871, unchanged: the device path equals the CPU path.) Later runs: decode 6.85 tok/s (p3, 64 tokens). Target 20 tok/s, llama.cpp
+HIP baseline on the same card 38.7 tok/s: not reached.
+
+MI25 decode profile (`LB_Q4_PROF=1`, a wait after every phase, so each phase carries its own sync cost; ms/token over 49 tokens, 258 total vs ~150 unsynchronised):
+mixer_delta 52 (30 layers, 1.75 ms each), moe_resident 38, hc_ffn 36, hc_attn 31, experts (slot path) 26, mixer_attn 18, head 14, route+shared 14,
+moe_combine 8, ple 7, readback 7, slot_fill 4, embed 2, host PLE gather 0.02 (table read through in 0.1 s on c1: local disk, page cache warm).
+Rewriting the delta-net state to a coalesced layout (`[head][j][i]`) changed nothing (55 vs 52 ms): the phases are launch/latency bound, not
+bandwidth bound. The process uses ~35% of one core while decoding and the card draws 44 W, i.e. neither side is saturated; roughly 1600 dispatches per token,
+each a few tens of microseconds of dependent small kernels (HC mixer = 6 dispatches x 2 per layer, delta-net 8, router 4, shared 3, experts 5).
+Next: fewer dispatches (fuse rms+down, silu+up, mix+inject; fuse the delta-net conv+head+norm; router top-k + weights; one batched launch for shared+routed
+experts), find why a chain of more than one layer in one submission hangs on RADV Vega (then wait once per token instead of per layer), batched prefill.

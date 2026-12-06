@@ -87,19 +87,20 @@ fn dn_head_kernel(conv: &[f32], z: &[f32], ba: &[f32], a: &[f32], dt: &[f32], nw
         sp = Log1p::log1p(Exp::exp(xg));
     }
     let decay = Exp::exp(sp * a[hh]);
-    let base = hh * 128usize * 128usize + t * 128usize;
+    // state layout [head][j][i] (unit i = row i): neighbouring units touch neighbouring words (coalesced); the sums run over j in the same order as before
+    let base = hh * 128usize * 128usize + t;
     let vi = conv[2usize * nk as usize * 128usize + hh * 128usize + t];
     let mut skv = 0.0f32;
     for j in 0..128usize {
-        let r = s[base + j] * decay;
-        s[base + j] = r;
+        let r = s[base + j * 128usize] * decay;
+        s[base + j * 128usize] = r;
         skv += r * ks[j];
     }
     let d = (vi - skv) * beta;
     let mut o = 0.0f32;
     for j in 0..128usize {
-        let r = s[base + j] + ks[j] * d;
-        s[base + j] = r;
+        let r = s[base + j * 128usize] + ks[j] * d;
+        s[base + j * 128usize] = r;
         o += r * qs[j];
     }
     let ov = o / Sqrt::sqrt(128.0f32);

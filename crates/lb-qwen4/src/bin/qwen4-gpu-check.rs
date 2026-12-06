@@ -47,6 +47,10 @@ fn main() -> Result<()> {
     let decode_only = std::env::var("LB_Q4_PROF_DECODE").is_ok();
     for (i, &t) in seq.iter().enumerate() {
         let l = dev.forward(t, i, &seq[..=i])?;
+        if std::env::var_os("LB_Q4_SPANS").is_some() {
+            eprintln!("pos {i}: longest span {:.0} ms", dev.job_max.get() * 1e3);
+            dev.job_max.set(0.0);
+        }
         for x in &l {
             f.write_all(&x.to_le_bytes())?;
         }
@@ -58,6 +62,7 @@ fn main() -> Result<()> {
     let dt = t1.elapsed().as_secs_f64();
     let (h, mi) = dev.expert_stats();
     println!("teacher-forced {} positions in {:.1}s = {:.2} tok/s (expert slots: {h} hits, {mi} misses)", seq.len(), dt, seq.len() as f64 / dt);
+    println!("longest wait-to-wait span so far: {:.0} ms (amdgpu kills a gfx job at 10000 ms)", dev.job_max.get() * 1e3);
     if a.gen > 0 {
         let mut toks = seq.clone();
         let mut logits = dev.forward(*toks.last().unwrap(), toks.len() - 1, &toks)?;
@@ -70,6 +75,7 @@ fn main() -> Result<()> {
         }
         let dt = t2.elapsed().as_secs_f64();
         println!("greedy decode {} tokens in {:.1}s = {:.2} tok/s", a.gen, dt, a.gen as f64 / dt);
+        println!("longest wait-to-wait span: {:.0} ms", dev.job_max.get() * 1e3);
         if dev.prof.on {
             print!("{}", dev.prof.report(a.gen + 1));
         }

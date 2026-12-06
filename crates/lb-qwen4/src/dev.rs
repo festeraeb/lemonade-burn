@@ -167,6 +167,9 @@ pub struct DevModel<'m, 'a> {
     /// wait for the card after every n-th resident layer: a chain of all 18 unsynchronised resident layers hangs a gfx job on the MI25 (RADV, both
     /// cards), 9 or fewer is fine; `LB_Q4_SYNC_EVERY=0` turns it off
     sync_every: Option<usize>,
+    /// wall time between two waits on the card (the longest is what amdgpu's 10 s job timeout sees)
+    job_last: std::cell::Cell<Option<std::time::Instant>>,
+    pub job_max: std::cell::Cell<f64>,
     /// the first `res.len()` layers have every expert on the card; the rest use the slot cache
     res: Vec<ResLayer>,
     m: &'m Model<'a>,
@@ -394,7 +397,20 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let n_slots = if r_layers == c.n_layer { c.n_used } else { (slot_budget / slot_bytes).clamp(c.n_used, c.n_layer * c.n_expert) };
         let slots = Slots::new(&gpu, n_slots, slot_bytes);
         eprintln!("qwen4 device: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, c.n_layer * c.n_expert);
-        Ok(DevModel { sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, slots, simple_dn, cap, dense_bytes: bytes })
+        Ok(DevModel { job_last: Default::default(), job_max: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, slots, simple_dn, cap, dense_bytes: bytes })
+    }
+
+    fn job_mark(&self, record: bool) {
+        let now = std::time::Instant::now();
+        if record {
+            if let Some(l) = self.job_last.get() {
+                let d = (now - l).as_secs_f64();
+                if d > self.job_max.get() {
+                    self.job_max.set(d);
+                }
+            }
+        }
+        self.job_last.set(Some(now));
     }
 
     pub fn expert_stats(&self) -> (u64, u64) {
@@ -441,6 +457,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         if pos == 0 {
             self.reset();
         }
+        self.job_mark(false);
         let mut emb = vec![0f32; ne];
         m.tok_embd.dequant_row(tok as usize, &mut emb);
         self.gpu.write_f32(&self.ws.emb, &emb);
@@ -520,12 +537,14 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 if let Some(n) = self.sync_every {
                     if il % n == 0 {
                         let _ = g.sync();
+                        self.job_mark(true);
                     }
                 }
                 continue;
             }
             self.prof.mark(g, "route+shared");
             let r = g.read_u32(&routes, 2 * c.n_used).map_err(|e| anyhow::anyhow!(e))?;
+            self.job_mark(true);
             let ids: Vec<usize> = (0..c.n_used).map(|k| r[2 * k] as usize).collect();
             let ff = c.ff_exp;
             fn eb<'q>(q: &QuantMat<'q>, e: usize, n_expert: usize) -> (&'q [u8], usize) {
@@ -544,6 +563,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 slot_of.push(s);
             }
             self.prof.mark(&self.gpu, "slot_fill");
+            self.job_mark(false);
             let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
             let mk = |ty: GgmlType, rows: usize, cols: usize, off: usize, s: usize| -> IqMat {
                 let rb = ty.row_bytes(cols).unwrap();
@@ -570,6 +590,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         qmv(g, tab, &self.output, &w.cur, ne, 0, &w.logits, c.vocab, 0);
         self.prof.mark(g, "head");
         let l = g.read_all(vec![(w.logits.clone(), c.vocab)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
+        self.job_mark(true);
         Ok(l)
     }
 }
