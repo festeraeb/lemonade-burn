@@ -11,6 +11,8 @@ default = []
 # the device forward (CubeCL: wgpu/Vulkan, or CUDA with `cuda`)
 gpu = ["dep:lb-q4-gpu"]
 cuda = ["gpu", "lb-q4-gpu/cuda"]
+# wgpu on Vulkan with the SPIR-V compiler (the AMD cards of c1)
+vulkan = ["gpu", "lb-q4-gpu/vulkan"]
 
 [dependencies]
 lb-q4-gpu = { workspace = true, optional = true }
