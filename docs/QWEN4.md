@@ -156,3 +156,15 @@ Memory for a 16 GB card: the run above used 10.7 GB of the P100 at `--gpu-budget
 
 Next: batched prefill (the device path is one token at a time), device-side top-k so the per-layer read-back goes, QSA selection on the
 device for contexts over 2048, then the AMD-card run when c1 is awake.
+
+### Additions from the same day (cold-cache measurements, portable kernels, serve command)
+
+* Cold-cache speeds on P100 #1 (my runs; the figures above were measured with a partly warm cache): Vulkan `qwen4-gpu-check` on the 48-token p3 prompt then 96 greedy
+  tokens: prompt 1.26 tok/s, decode 1.96 tok/s (3866 expert fills in the prompt); server over Vulkan, first chat on a cold cache, 28-token prompt 0.61 tok/s, 48 new tokens 1.47 tok/s.
+* The default fused delta-net kernel (the qwen35 one) assumes 32-wide subgroups, which is not what Vega (MI25, 64) has. `Gpu::q4_delta_net_simple` (two kernels, no subgroup ops)
+  is selected automatically when the card does not report width 32, or with `LB_Q4_DN_SIMPLE=1`. With it and with `LB_QW_ATTN_OLD=1` (the generic attention kernel, also subgroup-free)
+  p3 (144 positions) agrees 144/144 with the CPU path, max abs logit diff 1e-4, on CUDA and on Vulkan, on the 32-wide P100. **Not run on a 64-wide card.**
+* Serve line for a 16 GB card (binary built with `CARGO_TARGET_DIR=/data/cargo-target-vk cargo build --release -p lb-server --features qwen4-vulkan`):
+  `LB_WGPU_DEVICE='name:MI25' lemonade-burn-server --model <shard 1 of UD-IQ2_M> --gpu --gpu-budget-mb 9000 --ctx 2048 --host 0.0.0.0 --port <p> --model-id qwen4-35b-a3b-iq2m`
+  (`bus:<pci id>` if two cards match the name; 9000 is the measured setting, 10.7 GB used).
+* Device path limits: no capture taps, no checkpoints (a request reuses the kept conversation only if it extends it), context <= 2048.
