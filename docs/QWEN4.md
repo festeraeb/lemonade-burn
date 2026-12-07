@@ -369,3 +369,62 @@ VRAM peak: RES=36 + MTP 15.6 GB (1.6 GB free, below the 2 GB rule), RES=34 + MTP
 `DevModel::checkpoint(len)` / `restore` (host copy of the 30 delta-net states, PLE history and the K/V cells 0..len; 89 MB at 487 tokens, 0.09 s to take, 0.14 s to restore), wired into the server `Decoder::checkpoint/rewind` for the device path (the server's existing prompt-cache logic then keeps checkpoints at the prompt end and 32 tokens before it); server prompts now run through `forward_batch`.
 `qwen4-prefix` (engine only, 487-token shared context + 48-token user turn, 32-token answer, then a 40-token second turn whose history was re-rendered): from position 0 14.43 s, from the checkpoint 1.36 s (10.6x), last-position logits bit-identical (max |dlogit| 0). Server on c1 (`lbs --gpu`, 250-token first prompt + 24 new tokens, turn 2 292 tokens): cache ON turn 2 1.88 s (extends the kept session), re-rendered history 1.91 s (rewind to checkpoint); `LB_PROMPT_CACHE=0` 8.79 s and 8.05 s (4.7x / 4.2x, decode of 24 tokens ~1.2 s included in all). Turn 1 8.8 s (first request compiles the batched kernels).
 
+
+## Round 7: per-expert residency, streaming, q8_0 KV (branch `fable/engine-qwen4-expert-stream-2026-12-07`, 2026-12-07)
+
+Prior art read, nothing copied: Strata (Niko1221/Strata, MIT) and PolyStrata / Nauti-Strata (VecSzn/PolyStrata, MIT, both "Copyright (c) 2026 Niko1221 and the Strata
+contributors" plus VecSzn): hot experts in VRAM by a routing profile, cold experts from host RAM, a CPU lane. MIT would allow copying with the notice; I wrote this
+from the idea alone (their code is C++/CUDA, ours is Rust/CubeCL), so no licence text is carried over. Lemonade-burn is dual MIT/Apache-2.0.
+
+### What was built (all in `crates/lb-qwen4/src/dev.rs`, `crates/lb-q4-gpu`; defaults unchanged)
+* `LB_Q4_PROFILE_OUT=file`: every run counts the router's picks of the slot-path layers (layer x expert u32 file, "LBQ4PRF1"); several runs add up. Record one with
+  `LB_Q4_RES=0 LB_Q4_SLOTS=8000 LB_Q4_PREFILL_ONLY=1 qwen4-gpu-check --tokens a.u32,b.u32 --batch 16 ...` (several token files = several sequences in one load).
+* `LB_Q4_EXPERT_MB=N` + `LB_Q4_PROFILE=file`: per-expert VRAM budget. The hottest experts by the profile are PINNED, one compact buffer per layer (+ `n_used` staging
+  slots for the token's misses, + a small LRU ring `LB_Q4_COLD_SLOTS` for the batched path). Misses are packed straight into the staging slots (one host copy) and
+  written asynchronously; the layer then runs the same three multi-expert launches as a resident layer (the host rewrites the id list with buffer positions).
+  Without these variables nothing changes. First version (commit bcf1de7) used one 1.25 MB slot per expert; second (1b79150) the per-layer buffer.
+* Slot ring: misses of a layer are packed on all cores (rayon) and queued together; `Gpu::write_u32_owned` and `pack_slot` remove two 1.25 MB host copies per miss.
+* `LB_Q4_KV=q8`: K and V of the attention layers as q8_0 (int8 x 32 with an f32 scale: 8.5 bits a value) with q8 prep / scores / softmax / output kernels
+  (`qw_attention_q8`; head_dim 256 only; checkpoints / prefix reuse / MTP rollback refuse it). `LB_Q4_KV_SELFTEST=1` (no model): attention output q8 vs f32 on random data.
+* `LB_Q4_BENCH_STREAM=1`: pack / copy / host-CPU-compute time of one cold expert on the machine at hand.
+* `qwen4-gpu-check --tokens a,b,c,d --refs ra,rb,rc,rd`: several sequences in one model load, with top-1 agreement and logit deltas printed against reference logits.
+
+### Measured: c1 MI25 (23:00.0, RADV, 170 W cap, DPM untouched, LB_Q4_PIPE=2, one card at a time, 0 ring timeouts in the journal after every run, no safety stop)
+Model UD-IQ2_M (experts 12.8 GB = 10240 x ~1.25 MB; dense + state 1.97 GB). Test prompts p1..p4 (871 positions), teacher-forced vs the CPU path, then 48 greedy tokens after each.
+"Expert MB" = card memory given to experts. Decode tok/s = the four 48-token runs (p1, p2, p3, p4). Every row below passed **871/871** top-1 vs the CPU path, max |dlogit| 4.8e-4
+(f32 KV). The routing profile (pins) was recorded on four other texts (docs, code, 2.4k tokens), not on p1..p4.
+
+| expert MB | config | decode tok/s | picks missed (of 341k) |
+|---|---|---|---|
+| ~12000 | whole layers: RES=38 + 130 slots | 22.4-24.2 | 3241 (0.9%) |
+| ~12000 | whole layers RES=34 + 1000-slot LRU ring | 20.1-21.9 | 2367 (0.7%) |
+| ~12000 | pinned per expert (v1, separate slots) | 8.0-9.2 | 1274 (0.4%) |
+| ~12000 | pinned per expert, per-layer buffer (v2) | 7.4-8.6 | 13604 (4.0%) |
+| ~8000 | whole layers RES=25 + 130 slots | 7.1-7.8 | 71788 |
+| ~8000 | **whole layers RES=19 + 1500-slot LRU ring** | **9.7-10.9** | 19462 (5.7%) |
+| ~8000 | RES=12 + 3400-slot ring | 8.5-9.7 | 14957 (4.4%) |
+| ~8000 | LRU ring only, 6400 slots, all 40 layers | 7.3-8.3 | 15465 (4.5%) |
+| ~8000 | pinned per expert (v1) | 4.8-5.7 | 72431 (21%) |
+| ~8000 | pinned per expert (v2) | 2.9-4.5 | 112454 (33%) |
+| ~6000 | **RES=10 + 2300-slot ring** | see table 2 | |
+| ~6000 | whole layers RES=19 + 130 slots | 4.1-5.6 | 179256 |
+| ~6000 | pinned per expert (v1) | 3.8-5.3 | 156534 (46%) |
+
+q8_0 KV (12 GB pinned v1 config, decode 8.5-9.6 tok/s): top-1 vs the f32-KV CPU path **844/871 (96.9%)** (p1 193/201, p2 256/258, p3 135/144, p4 260/268), mean |dlogit|
+0.12, max 24.8 (one position of p2; the CPU path vs llama.cpp has the same 5-24 max on p2). The attention kernel itself is right: `LB_Q4_KV_SELFTEST` gives 0.51% relative L2
+(worst 0.64%) over 96 positions on the MI25, the expected size of q8_0 noise, so the lost top-1 agreement is this model's sensitivity (near ties, 10 attention layers), not a bug.
+The reference here is f32 KV, not f16. **So q8 KV is a memory option, not free**: VRAM saved is 2 x cap x 2 x 256 x 4 B x 10 layers = 2 x 40 KB per position (f32) -> 21.8 KB
+per position at 8.5 bits, i.e. 59% (f32) or 31% (f16-equivalent bookkeeping) of the cache; at cap 2048 that is 84 MB -> 45 MB. At this model's 2048 context the KV is
+small against 12.8 GB of experts, so the saving only matters for long context, which the device path does not have yet (cap <= 2048).
+
+### What this says (MI25, measured)
+1. **Host round trips, not copy bandwidth or hit rate, set the speed.** A resident layer needs no read-back and is queued ahead of the card (PIPE=2). Any layer whose
+   experts are chosen by the host costs ~2-3 ms more (route read-back, then encode, then wait). 40 such layers = 8 tok/s however good the hit rate: pinned-per-expert at
+   12 GB (0.4% misses) is 8.5 tok/s against 23 for whole layers, with the same bytes on the card.
+2. **A static profile from other texts generalises badly**: it claimed 93-98% of its own picks at 6-8 GB, and held-out p1..p4 missed 21-46%. A plain LRU ring at the same
+   budget missed 4.5% (it adapts to the prompt). Pinned experts have no cache for their misses in v2 (33% vs 21% for v1, which had the ring).
+3. **Best use of a budget today: whole layers resident + an LRU ring for the rest** (9.7-10.9 tok/s at 8 GB, vs 7.3-8.3 ring only and 7.1-7.8 whole layers with a tiny ring).
+   The per-expert pin is correct (871/871) but is not a win on this engine as built; keep it off. What would make it win is a sync-free pinned layer: detect a miss on the device
+   (an id remap kernel + flag) and redo the token from the recurrent-state snapshot (`snap_save/snap_restore`, 0.1 ms of copying). That only pays if a token almost never
+   misses; at the measured 0.4% per pick, 320 picks a token give a miss in ~70% of tokens, so it needs near-complete coverage, i.e. the whole 12.8 GB. Not built.
+4. **The CPU lane does not pay on this host class** (`LB_Q4_BENCH_STREAM`): see below.
