@@ -33,3 +33,8 @@ path = "src/bin/qwen4-check.rs"
 name = "qwen4-gpu-check"
 path = "src/bin/qwen4-gpu-check.rs"
 required-features = ["gpu"]
+
+[[bin]]
+name = "qwen4-prefix"
+path = "src/bin/qwen4-prefix.rs"
+required-features = ["gpu"]
