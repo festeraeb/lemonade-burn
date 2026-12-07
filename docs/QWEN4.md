@@ -399,23 +399,23 @@ Model UD-IQ2_M (experts 12.8 GB = 10240 x ~1.25 MB; dense + state 1.97 GB). Test
 | ~12000 | whole layers: RES=38 + 130 slots | 22.4-24.2 | 3241 (0.9%) |
 | ~12000 | whole layers RES=34 + 1000-slot LRU ring | 20.1-21.9 | 2367 (0.7%) |
 | ~12000 | pinned per expert (v1, separate slots) | 8.0-9.2 | 1274 (0.4%) |
-| ~12000 | pinned per expert, per-layer buffer (v2) | 7.4-8.6 | 13604 (4.0%) |
+| ~12000 | pinned per expert, per-layer buffer (v2) | 7.4-8.6 (a 9.25 outlier in the p2-profile run, which overlapped a model load by mistake for ~1 min: do not cite) | 13604 (4.0%) |
 | ~8000 | whole layers RES=25 + 130 slots | 7.1-7.8 | 71788 |
 | ~8000 | **whole layers RES=19 + 1500-slot LRU ring** | **9.7-10.9** | 19462 (5.7%) |
 | ~8000 | RES=12 + 3400-slot ring | 8.5-9.7 | 14957 (4.4%) |
 | ~8000 | LRU ring only, 6400 slots, all 40 layers | 7.3-8.3 | 15465 (4.5%) |
 | ~8000 | pinned per expert (v1) | 4.8-5.7 | 72431 (21%) |
 | ~8000 | pinned per expert (v2) | 2.9-4.5 | 112454 (33%) |
-| ~6000 | **RES=10 + 2300-slot ring** | see table 2 | |
+| ~6000 | **RES=10 + 2300-slot ring** | **7.6-10.1** | 26437 (7.7%) |
 | ~6000 | whole layers RES=19 + 130 slots | 4.1-5.6 | 179256 |
 | ~6000 | pinned per expert (v1) | 3.8-5.3 | 156534 (46%) |
 
 q8_0 KV (12 GB pinned v1 config, decode 8.5-9.6 tok/s): top-1 vs the f32-KV CPU path **844/871 (96.9%)** (p1 193/201, p2 256/258, p3 135/144, p4 260/268), mean |dlogit|
 0.12, max 24.8 (one position of p2; the CPU path vs llama.cpp has the same 5-24 max on p2). The attention kernel itself is right: `LB_Q4_KV_SELFTEST` gives 0.51% relative L2
 (worst 0.64%) over 96 positions on the MI25, the expected size of q8_0 noise, so the lost top-1 agreement is this model's sensitivity (near ties, 10 attention layers), not a bug.
-The reference here is f32 KV, not f16. **So q8 KV is a memory option, not free**: VRAM saved is 2 x cap x 2 x 256 x 4 B x 10 layers = 2 x 40 KB per position (f32) -> 21.8 KB
-per position at 8.5 bits, i.e. 59% (f32) or 31% (f16-equivalent bookkeeping) of the cache; at cap 2048 that is 84 MB -> 45 MB. At this model's 2048 context the KV is
-small against 12.8 GB of experts, so the saving only matters for long context, which the device path does not have yet (cap <= 2048).
+The reference here is f32 KV, not f16 (not measured against f16). VRAM: per position and attention layer K+V is 2 x 2 heads x 256 = 1024 values: 4096 B in f32, 2048 B in f16,
+1152 B in q8_0 (72% less than f32, 44% less than f16). With 10 attention layers: 41 KB / 20 KB / 11.5 KB per position; at the device cap of 2048 that is 84 MB / 42 MB / 24 MB.
+Against 12.8 GB of experts this is small at 2048 context; it matters only once the device path gets long context (it is capped at 2048 today). **q8 KV is a memory option, not free.**
 
 ### What this says (MI25, measured)
 1. **Host round trips, not copy bandwidth or hit rate, set the speed.** A resident layer needs no read-back and is queued ahead of the card (PIPE=2). Any layer whose
@@ -428,3 +428,26 @@ small against 12.8 GB of experts, so the saving only matters for long context, w
    (an id remap kernel + flag) and redo the token from the recurrent-state snapshot (`snap_save/snap_restore`, 0.1 ms of copying). That only pays if a token almost never
    misses; at the measured 0.4% per pick, 320 picks a token give a miss in ~70% of tokens, so it needs near-complete coverage, i.e. the whole 12.8 GB. Not built.
 4. **The CPU lane does not pay on this host class** (`LB_Q4_BENCH_STREAM`): see below.
+
+### CPU lane and copy cost (`LB_Q4_BENCH_STREAM=1`, one 1.25 MB expert, layer 20)
+| host | pack into slot words | copy to the card (blocking) | 8 queued, one wait | host CPU computes the expert |
+|---|---|---|---|---|
+| t440 (P100 Vulkan, 48 threads) | 0.21 ms | 0.53 ms (2.4 GB/s) | 0.58 ms | 19.2 ms on 1 thread; 8 experts on 48 threads 3.7 ms each |
+| c1 (MI25, E5-2680 v2, 40 threads, no AVX2) | 0.28 ms | 1.01 ms (1.2 GB/s) | 0.93 ms (1.3 GB/s) | 16.6 ms on 1 thread; 8 experts on 40 threads 3.4 ms each |
+Computing a cold expert on the CPU is 3-30x slower than copying it, on both hosts. A CPU lane (Strata's) wins only where the host-to-card path is slower than ~0.1 GB/s
+per core of expert compute, e.g. a 1070 on a single-channel DDR3 box. Not built for this engine; the number says do not.
+The copy path is far below PCIe 3.0 x16 (~12 GB/s): one `write` of 1.25 MB per expert is latency-bound (c1 1.0 ms, 2 of those ms are not bandwidth). A batched / larger-chunk
+upload is the way to a faster ring; measured misses per token at 8 GB are ~22 experts (28 MB), i.e. ~20-30 ms of the ~95 ms token on c1.
+
+### c1 RAM bandwidth (ML350p Gen8, 2 x E5-2680 v2, 106 GB seen at 2026-12-07 10:00; STREAM-style triad / read-sum over 3 x 800 MB, OpenMP)
+Per NUMA node (10 threads): triad 11.1 GB/s, read 16.2-16.3 GB/s; one thread 9.3-9.9 triad / 12-13.7 read; both nodes at once or 40 threads: triad 22.0, read 31.9 GB/s;
+a node-1 CPU reading node-0 memory: the same 11.1 / 16.1 (the interconnect is not the limit). The card sits on node 1 (MI25s) or node 0 (6700 XT).
+Streaming floor if every expert came from host RAM (400 MB per token = 8 experts x 40 layers x 1.25 MB): 400 MB / 16 GB/s = 25 ms (40 tok/s) from one node; but the copy
+path measured above (1.3 GB/s) gives 310 ms (3.2 tok/s). So on c1 the card-copy path, not RAM, is the floor, by ~12x. The 40x gap of Nauti-Strata on the 1070 was not this.
+
+### 6700 XT (c1 0c:00.0, RADV, 203 W cap untouched, 12 GB; reported subgroup width 64 so the portable delta-net kernel runs), same checks
+| expert MB | config | decode tok/s | 871 top-1 |
+|---|---|---|---|
+| ~8000 | RES=19 + 1500-slot ring | 7.6-9.2 | 871/871, max dlogit 4.5e-4 |
+| ~5000 | RES=8 + 1800-slot ring | 6.3-8.6 | 871/871 |
+(MI25 at the same ~8 GB config: 9.7-10.9.) Junction max 28 C during these runs (short), MI25 50 C max on the 12 GB whole-layer run. No ring timeout in the journal at any point.
