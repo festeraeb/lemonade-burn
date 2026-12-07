@@ -172,6 +172,43 @@ impl DevCheckpoint {
     }
 }
 
+/// The model's own MTP (nextn) block on the card: one attention + MoE layer (all 256 experts resident), the `eh_proj` that merges the token
+/// embedding with the trunk's stream state, and its own output head mixer. Loaded with `LB_Q4_MTP=1`.
+struct DevMtp {
+    layer: DLayer,
+    /// the experts as two buffers (gate+up, down): one 450 MB buffer made the allocator keep a second 450 MB staging copy
+    res: ResLayer,
+    res_d: ResLayer,
+    eh: IqMat,
+    enorm: Handle,
+    hnorm: Handle,
+    head: DHc,
+    en: Handle,
+    hn: Handle,
+    inp: Handle,
+    hsrc: Handle,
+    /// trunk stream state `h` of the last committed token (what the next draft pairs with)
+    hprev: Handle,
+    /// the MTP block's own output state of the last draft step (what the next chained draft pairs with)
+    hout: Handle,
+}
+
+/// Counters of [`DevModel::spec_decode`].
+#[derive(Default, Debug, Clone)]
+pub struct SpecStats {
+    pub cycles: usize,
+    pub drafted: usize,
+    pub accepted: usize,
+    pub replays: usize,
+    /// per draft position j (0-based): (accepted, tried) given the earlier drafts were accepted
+    pub per_pos: Vec<(usize, usize)>,
+    pub t_draft: f64,
+    pub t_verify: f64,
+    pub t_catchup: f64,
+    pub t_snap: f64,
+    pub t_replay: f64,
+}
+
 /// What a batched forward returns.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Want {
@@ -309,6 +346,9 @@ pub struct DevModel<'m, 'a> {
     output: IqMat,
     ws: Ws,
     wb: WsB,
+    mtp: Option<DevMtp>,
+    /// device copies of the recurrent state, for rolling back a rejected speculation: (live, saved, floats)
+    snap: std::cell::RefCell<Vec<(Handle, Handle, usize)>>,
     slots: Slots,
     simple_dn: bool,
     cap: usize,
@@ -412,46 +452,26 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let mut layers = Vec::new();
         let (nkv, hd, ch) = (c.n_head_kv, c.head_dim, c.conv_channels());
         for (il, l) in m.layers.iter().enumerate() {
-            let mixer = match &l.mixer {
-                Mixer::Attn(w) => {
-                    if w.idx.is_some() && cap > c.idx_top_k {
-                        bail!("layer {il}: QSA needs the indexer beyond {} tokens", c.idx_top_k);
-                    }
-                    bytes += (w.q_norm.len() + w.k_norm.len()) * 4 + 2 * cap * nkv * hd * 4;
-                    DMixer::Attn { q: up(&gpu, &w.q, &mut bytes)?, k: up(&gpu, &w.k, &mut bytes)?, v: up(&gpu, &w.v, &mut bytes)?, o: up(&gpu, &w.o, &mut bytes)?, qn: f32h(&gpu, &w.q_norm), kn: f32h(&gpu, &w.k_norm), kc: zeros(&gpu, cap * nkv * hd), vc: zeros(&gpu, cap * nkv * hd) }
-                }
-                Mixer::Lin(w) => {
-                    let qz = up(&gpu, &w.qkv_z, &mut bytes)?;
-                    bytes += (w.conv.len() + w.a.len() + w.dt_bias.len() + w.norm.len()) * 4 + (2 * 3 * ch + c.n_v_heads * c.head_k * c.head_k) * 4;
-                    DMixer::Lin { qkv: view(&qz, 0, ch), z: view(&qz, ch, c.d_inner), qz: qz.clone(), ba: up(&gpu, &w.beta_alpha, &mut bytes)?, conv: f32h(&gpu, &w.conv), a: f32h(&gpu, &w.a), dt: f32h(&gpu, &w.dt_bias), norm: f32h(&gpu, &w.norm), out: up(&gpu, &w.out, &mut bytes)?, st2: zeros(&gpu, 2 * 3 * ch), s: zeros(&gpu, c.n_v_heads * c.head_k * c.head_k) }
-                }
-            };
-            let ple = match (&l.ple, &c.ple) {
-                (Some(w), Some(p)) => Some(up_ple(&gpu, w, p.hist(), c.hc_dim(), &mut bytes)?),
-                _ => None,
-            };
-            bytes += l.router.len() * 4;
-            layers.push(DLayer {
-                hc_attn: up_hc(&gpu, &l.hc_attn, &mut bytes)?,
-                hc_ffn: up_hc(&gpu, &l.hc_ffn, &mut bytes)?,
-                mixer,
-                ple,
-                rt: f32mat(&gpu, &[&l.router[..], &l.sh_gate_inp[..]].concat(), c.n_expert + 1, c.n_embd)?,
-                shgu: {
-                    let b = [l.sh_gate.bytes, l.sh_up.bytes].concat();
-                    IqMat::upload(&gpu, l.sh_gate.ty, l.sh_gate.rows + l.sh_up.rows, l.sh_gate.cols, &b).map_err(|e| anyhow::anyhow!(e))?
-                },
-                router: f32mat(&gpu, &l.router, c.n_expert, c.n_embd)?,
-                sh_gate: up(&gpu, &l.sh_gate, &mut bytes)?,
-                sh_up: up(&gpu, &l.sh_up, &mut bytes)?,
-                sh_down: up(&gpu, &l.sh_down, &mut bytes)?,
-                sh_gate_inp: f32mat(&gpu, &l.sh_gate_inp, 1, c.n_embd)?,
-            });
-            let _ = il;
+            layers.push(build_dlayer(&gpu, c, l, il, cap, &mut bytes)?);
         }
         let head = up_hc(&gpu, &m.head, &mut bytes)?;
         let output = up(&gpu, &m.output, &mut bytes)?;
         let (ne, hcd) = (c.n_embd, c.hc_dim());
+        let nb0: usize = std::env::var("LB_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize).clamp(1, 64);
+        let mtp = match &m.mtp {
+            Some(mm) if std::env::var("LB_Q4_MTP").is_ok_and(|v| v != "0") => {
+                let t0 = std::time::Instant::now();
+                let b0 = bytes;
+                let layer = build_dlayer(&gpu, c, &mm.layer, c.n_layer, cap, &mut bytes)?;
+                let (res, res_d) = build_res_split(&gpu, c, &mm.layer);
+                let _ = gpu.sync();
+                let eh = up(&gpu, &mm.eh, &mut bytes)?;
+                let head = up_hc(&gpu, &mm.head, &mut bytes)?;
+                eprintln!("qwen4 device: MTP block loaded ({:.0} MB dense + {:.0} MB experts) in {:.1}s", (bytes - b0) as f64 / 1e6, (res.words + res_d.words) as f64 * 4.0 / 1e6, t0.elapsed().as_secs_f64());
+                Some(DevMtp { layer, res, res_d, eh, enorm: f32h(&gpu, &mm.enorm), hnorm: f32h(&gpu, &mm.hnorm), head, en: zeros(&gpu, nb0 * ne), hn: zeros(&gpu, nb0 * hcd), inp: zeros(&gpu, nb0 * c.hc * 2 * ne), hsrc: zeros(&gpu, nb0 * hcd), hprev: zeros(&gpu, hcd), hout: zeros(&gpu, hcd) })
+            }
+            _ => None,
+        };
         assert!((c.hc_lr * 4) % 256 == 0, "inject view needs a 256-byte aligned offset");
         let lo = zeros(&gpu, c.hc_lr + c.hc);
         assert!((ch * 4) % 256 == 0 && (c.n_expert * 4) % 256 == 0 && (c.ff_shexp * 4) % 256 == 0);
@@ -601,7 +621,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let n_slots = if let Some(n) = std::env::var("LB_Q4_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) { n.max(c.n_used) } else if r_layers == c.n_layer { c.n_used } else { (slot_budget / slot_bytes).clamp(c.n_used, c.n_layer * c.n_expert) };
         let slots = Slots::new(&gpu, n_slots, slot_bytes);
         eprintln!("qwen4 device: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, c.n_layer * c.n_expert);
-        Ok(DevModel { job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var_os("LB_Q4_FLUSH").is_some(), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, wb, slots, simple_dn, cap, dense_bytes: bytes, bprof: Default::default() })
+        Ok(DevModel { job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var_os("LB_Q4_FLUSH").is_some(), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, wb, mtp, snap: Default::default(), slots, simple_dn, cap, dense_bytes: bytes, bprof: Default::default() })
     }
 
     fn job_mark(&self, record: bool) {
@@ -865,6 +885,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
     /// Zero the recurrent state and the PLE history (a new sequence); the K/V caches need no clearing.
     pub fn reset(&mut self) {
         let c = &self.m.cfg;
+        if let Some(mt) = &self.mtp {
+            self.gpu.write_f32(&mt.hprev, &vec![0f32; c.hc_dim()]);
+        }
         let ch = c.conv_channels();
         for l in &self.layers {
             if let DMixer::Lin { st2, s, .. } = &l.mixer {
@@ -1302,6 +1325,284 @@ impl<'m, 'a> DevModel<'m, 'a> {
         self.job_mark(true);
         Ok(l)
     }
+
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// The MTP block over `toks.len()` tokens at positions `pos0..`; `mtp.hsrc` rows `0..n` hold the trunk stream state each token is paired with.
+    /// Fills the block's K/V cells for those positions. Leaves the last row's output state in `mtp.hout`.
+    fn mtp_batch(&self, toks: &[u32], pos0: usize, want: Want) -> Result<Vec<f32>> {
+        let mt = self.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no MTP block loaded (LB_Q4_MTP=1)"))?;
+        let mm = self.m.mtp.as_ref().unwrap();
+        let m = self.m;
+        let c = &m.cfg;
+        let n = toks.len();
+        let (g, wb, tab) = (&self.gpu, &self.wb, &self.tab);
+        let (ne, hc, hcd, nb) = (c.n_embd, c.hc, c.hc_dim(), wb.cap);
+        let (nh, nkv, hd, kk, ff) = (c.n_head, c.n_head_kv, c.head_dim, c.n_used, c.ff_exp);
+        let vw = |h: &Handle, i: usize, st: usize| h.clone().offset_start((i * st * 4) as u64);
+        let mut emb = vec![0f32; nb * ne];
+        for (i, &t) in toks.iter().enumerate() {
+            m.tok_embd.dequant_row(t as usize, &mut emb[i * ne..(i + 1) * ne]);
+        }
+        g.write_f32(&wb.emb, &emb);
+        for i in 0..n {
+            g.qw_write_u32(&wb.pos[i], &[(pos0 + i) as u32]);
+        }
+        g.q4_rms_rows_b(&wb.emb, &mt.enorm, &mt.en, n, ne, ne, 0, 1, c.eps);
+        g.q4_rms_rows_b(&mt.hsrc, &mt.hnorm, &mt.hn, n * hc, ne, hcd, ne, hc, c.eps);
+        g.q4_mtp_cat(&mt.en, &mt.hn, &mt.inp, ne, hc, n);
+        qmvn(g, tab, &mt.eh, n * hc, &mt.inp, nb * hc * 2 * ne, 0, 2 * ne, &wb.res, nb * hcd, 0, ne);
+        let ts = c.rope_base.powf(-2.0 / c.n_rot as f32);
+        let (dl, hl) = (&mt.layer, &mm.layer);
+        self.hc_block_b(&dl.hc_attn, &wb.res, 0, n);
+        match &dl.mixer {
+            DMixer::Attn { q, k, v, o, qn, kn, kc, vc } => {
+                qmvn(g, tab, q, n, &wb.cur, nb * ne, 0, ne, &wb.qf, nb * wb.s_qf, 0, wb.s_qf);
+                qmvn(g, tab, k, n, &wb.cur, nb * ne, 0, ne, &wb.kraw, nb * wb.s_kv, 0, wb.s_kv);
+                qmvn(g, tab, v, n, &wb.cur, nb * ne, 0, ne, &wb.vraw, nb * wb.s_kv, 0, wb.s_kv);
+                for i in 0..n {
+                    let a = g.qw_attention(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, kc, vc, &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts);
+                    g.q4_copy(&a, &wb.att, nh * hd, nb * wb.s_att, i * wb.s_att);
+                }
+                qmvn(g, tab, o, n, &wb.att, nb * wb.s_att, 0, wb.s_att, &wb.aout, nb * ne, 0, ne);
+            }
+            DMixer::Lin { .. } => unreachable!("the MTP block is an attention layer"),
+        }
+        g.q4_b_hc_combine(&wb.res, &wb.aout, nb * ne, &wb.lo, nb * wb.s_lo, ne, hc, n, c.hc_lr, wb.s_lo, ne);
+        self.hc_block_b(&dl.hc_ffn, &wb.res, 0, n);
+        qmvn(g, tab, &dl.rt, n, &wb.cur, nb * ne, 0, ne, &wb.logits_r, nb * wb.s_rt, 0, wb.s_rt);
+        qmvn(g, tab, &dl.shgu, n, &wb.cur, nb * ne, 0, ne, &wb.sh_g, nb * wb.s_shg, 0, wb.s_shg);
+        g.qw_route_into(&wb.logits_r, nb * wb.s_rt, &wb.routes, nb * 64, &wb.weights, nb * 64, n, wb.s_rt, 64, 64, c.n_expert, kk);
+        g.q4_b_silu_gu(&wb.sh_g, nb * wb.s_shg, &wb.sh_h, nb * wb.s_shh, c.ff_shexp, 1, wb.s_shg, wb.s_shh, n);
+        qmvn(g, tab, &dl.sh_down, n, &wb.sh_h, nb * wb.s_shh, 0, wb.s_shh, &wb.sh_o, nb * ne, 0, ne);
+        let r = &mt.res;
+        let mkm = |ty: GgmlType, rows: usize, cols: usize, off: usize| IqMat { w: r.h.clone(), w_words: r.words, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols, row_bytes: ty.row_bytes(cols).unwrap(), w_off: off };
+        let per_g = hl.gate_exps.row_bytes() * hl.gate_exps.rows / c.n_expert;
+        if !(hl.gate_exps.ty == hl.up_exps.ty && per_g % 4 == 0 && r.off[1] == per_g) {
+            bail!("MTP experts: gate and up must be one type, adjacent");
+        }
+        qmv_pairs(g, tab, &mkm(hl.gate_exps.ty, 2 * ff, ne, r.off[0]), &wb.cur, nb * ne, 0, &wb.eg, nb * wb.s_eg, 0, n * kk, r.stride, ne, kk, &wb.routes, nb * 64, kk, 64);
+        g.q4_b_silu_gu(&wb.eg, nb * wb.s_eg, &wb.eh, nb * wb.s_eh, ff, kk, wb.s_eg, wb.s_eh, n);
+        let rd = &mt.res_d;
+        let mkd = IqMat { w: rd.h.clone(), w_words: rd.words, kind: lb_q4_gpu::iq::kind_of(hl.down_exps.ty).unwrap(), rows: ne, cols: ff, row_bytes: hl.down_exps.ty.row_bytes(ff).unwrap(), w_off: 0 };
+        qmv_pairs(g, tab, &mkd, &wb.eh, nb * wb.s_eh, 0, &wb.ey, nb * wb.s_ey, 0, n * kk, rd.stride, ff, 1, &wb.routes, nb * 64, kk, 64);
+        g.q4_b_moe_combine(&wb.ey, nb * wb.s_ey, &wb.weights, nb * 64, &wb.sh_o, nb * ne, &wb.logits_r, nb * wb.s_rt, &wb.fo, ne, kk, n, 64, wb.s_ey, ne, wb.s_rt, c.n_expert);
+        g.q4_b_hc_combine(&wb.res, &wb.fo, nb * ne, &wb.lo, nb * wb.s_lo, ne, hc, n, c.hc_lr, wb.s_lo, ne);
+        g.q4_copy(&vw(&wb.res, n - 1, hcd), &mt.hout, hcd, hcd, 0);
+        if want == Want::None {
+            let _ = g.sync_recycle();
+            return Ok(Vec::new());
+        }
+        let t0 = if want == Want::Last { n - 1 } else { 0 };
+        self.hc_block_b(&mt.head, &wb.res, t0, n);
+        qmvn(g, tab, &self.output, n - t0, &wb.cur, nb * ne, t0 * ne, ne, &wb.logits, nb * c.vocab, 0, c.vocab);
+        let l = g.read_all(vec![(wb.logits.clone(), (n - t0) * c.vocab)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
+        Ok(l)
+    }
+
+    /// After a trunk batch over `toks` at `pos0..` (its `wb.res` rows are the streams `h_k`): fill the MTP block's cells for those positions
+    /// (token k with `h_{k-1}`, the row before the batch from `hprev`) and keep the last row as the new `hprev`.
+    pub fn mtp_catchup(&self, toks: &[u32], pos0: usize) -> Result<()> {
+        let mt = self.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no MTP block loaded (LB_Q4_MTP=1)"))?;
+        let (g, wb) = (&self.gpu, &self.wb);
+        let hcd = self.m.cfg.hc_dim();
+        let n = toks.len();
+        let vw = |h: &Handle, i: usize| h.clone().offset_start((i * hcd * 4) as u64);
+        g.q4_copy(&mt.hprev, &mt.hsrc, hcd, wb.cap * hcd, 0);
+        for j in 1..n {
+            g.q4_copy(&vw(&wb.res, j - 1), &mt.hsrc, hcd, wb.cap * hcd, j * hcd);
+        }
+        g.q4_copy(&vw(&wb.res, n - 1), &mt.hprev, hcd, hcd, 0);
+        self.mtp_batch(toks, pos0, Want::None)?;
+        Ok(())
+    }
+
+    /// One draft step: `tok` at `pos`, paired with `hprev` (`first`) or the previous draft step's output. Returns the MTP block's greedy token.
+    pub fn mtp_draft(&self, tok: u32, pos: usize, first: bool) -> Result<u32> {
+        let mt = self.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no MTP block loaded (LB_Q4_MTP=1)"))?;
+        let hcd = self.m.cfg.hc_dim();
+        let src = if first { &mt.hprev } else { &mt.hout };
+        self.gpu.q4_copy(src, &mt.hsrc, hcd, self.wb.cap * hcd, 0);
+        let l = self.mtp_batch(&[tok], pos, Want::Last)?;
+        Ok(crate::argmax(&l) as u32)
+    }
+
+    /// Save the recurrent state (delta-net conv + state, PLE history) into device copies (made on first use).
+    pub fn snap_save(&self) {
+        let c = &self.m.cfg;
+        let mut sn = self.snap.borrow_mut();
+        if sn.is_empty() {
+            let ch = c.conv_channels();
+            for l in &self.layers {
+                if let DMixer::Lin { st2, s, .. } = &l.mixer {
+                    sn.push((st2.clone(), zeros(&self.gpu, 2 * 3 * ch), 2 * 3 * ch));
+                    sn.push((s.clone(), zeros(&self.gpu, c.n_v_heads * c.head_k * c.head_k), c.n_v_heads * c.head_k * c.head_k));
+                }
+                if let (Some(p), Some(pc)) = (&l.ple, &c.ple) {
+                    sn.push((p.hist.clone(), zeros(&self.gpu, pc.hist() * c.hc_dim()), pc.hist() * c.hc_dim()));
+                }
+            }
+        }
+        for (live, saved, n) in sn.iter() {
+            self.gpu.q4_copy(live, saved, *n, *n, 0);
+        }
+    }
+
+    pub fn snap_restore(&self) {
+        for (live, saved, n) in self.snap.borrow().iter() {
+            self.gpu.q4_copy(saved, live, *n, *n, 0);
+        }
+    }
+
+    /// Greedy speculative decoding with the MTP block, `k` drafts per verify step. `seq` = the tokens the trunk has processed (their MTP cells
+    /// filled by [`mtp_catchup`](Self::mtp_catchup)), `last_logits` = the trunk's logits after `seq`. Appends `n_new` greedy tokens to `seq`
+    /// (the last one is returned unprocessed in the second slot of the result: `seq` + that token = the full greedy continuation).
+    pub fn spec_decode(&mut self, seq: &mut Vec<u32>, last_logits: &[f32], n_new: usize, k: usize, st: &mut SpecStats) -> Result<u32> {
+        let v = self.m.cfg.vocab;
+        let len0 = seq.len();
+        let mut x = crate::argmax(last_logits) as u32;
+        if st.per_pos.len() < k {
+            st.per_pos.resize(k, (0, 0));
+        }
+        // generated so far = (seq.len() - len0) processed + the pending x
+        while seq.len() - len0 + 1 < n_new {
+            let p1 = seq.len();
+            let kk = k.min(n_new - (seq.len() - len0 + 1)).min(self.cap - p1 - 1);
+            let t = std::time::Instant::now();
+            let mut drafts = Vec::with_capacity(kk);
+            let mut tok = x;
+            for j in 0..kk {
+                let d = self.mtp_draft(tok, p1 + j, j == 0)?;
+                drafts.push(d);
+                tok = d;
+            }
+            st.t_draft += t.elapsed().as_secs_f64();
+            let t = std::time::Instant::now();
+            if kk > 0 {
+                self.snap_save();
+            }
+            st.t_snap += t.elapsed().as_secs_f64();
+            let t = std::time::Instant::now();
+            let mut batch = vec![x];
+            batch.extend_from_slice(&drafts);
+            let mut hist = seq.clone();
+            hist.extend_from_slice(&batch);
+            let logits = self.forward_batch(&batch, p1, &hist, Want::All)?;
+            st.t_verify += t.elapsed().as_secs_f64();
+            let g: Vec<u32> = (0..=kk).map(|j| crate::argmax(&logits[j * v..(j + 1) * v]) as u32).collect();
+            let mut a = 0;
+            while a < kk && drafts[a] == g[a] {
+                a += 1;
+            }
+            let t = std::time::Instant::now();
+            self.mtp_catchup(&batch[..=a], p1)?;
+            st.t_catchup += t.elapsed().as_secs_f64();
+            seq.extend_from_slice(&batch[..=a]);
+            x = g[a];
+            st.cycles += 1;
+            st.drafted += kk;
+            st.accepted += a;
+            for j in 0..kk {
+                st.per_pos[j].1 += 1;
+                if j < a {
+                    st.per_pos[j].0 += 1;
+                }
+            }
+            if a < kk {
+                let t = std::time::Instant::now();
+                self.snap_restore();
+                let hist = seq.clone();
+                self.forward_batch(&batch[..=a], p1, &hist, Want::None)?;
+                st.replays += 1;
+                st.t_replay += t.elapsed().as_secs_f64();
+            }
+        }
+        Ok(x)
+    }
+}
+
+/// The experts of a layer as two device buffers: gate+up of every expert (stride `pg + pu`), and down (stride `pd`).
+fn build_res_split(gpu: &Gpu, c: &Config, l: &Layer<'_>) -> (ResLayer, ResLayer) {
+    let per_part = |q: &QuantMat<'_>| (q.row_bytes() * q.rows / c.n_expert).div_ceil(4) * 4;
+    let (pg, pu, pd) = (per_part(&l.gate_exps), per_part(&l.up_exps), per_part(&l.down_exps));
+    let mut gu = vec![0u8; (pg + pu) * c.n_expert];
+    let mut dn = vec![0u8; pd * c.n_expert];
+    for e in 0..c.n_expert {
+        let per = |q: &QuantMat<'_>| q.row_bytes() * q.rows / c.n_expert;
+        let (g, u, d) = (per(&l.gate_exps), per(&l.up_exps), per(&l.down_exps));
+        gu[e * (pg + pu)..e * (pg + pu) + g].copy_from_slice(&l.gate_exps.bytes[e * g..(e + 1) * g]);
+        gu[e * (pg + pu) + pg..e * (pg + pu) + pg + u].copy_from_slice(&l.up_exps.bytes[e * u..(e + 1) * u]);
+        dn[e * pd..e * pd + d].copy_from_slice(&l.down_exps.bytes[e * d..(e + 1) * d]);
+    }
+    let up = |b: Vec<u8>, stride: usize, off: [usize; 3]| {
+        let words: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let n = words.len();
+        ResLayer { h: gpu.upload_u32(words), words: n, stride, off }
+    };
+    let r1 = up(gu, pg + pu, [0, pg, 0]);
+    let _ = gpu.sync();
+    let r2 = up(dn, pd, [0, 0, 0]);
+    (r1, r2)
+}
+
+/// All 256 experts of a layer on the card (see `ResLayer`).
+fn build_res(gpu: &Gpu, c: &Config, l: &Layer<'_>) -> ResLayer {
+    let per_part = |q: &QuantMat<'_>| (q.row_bytes() * q.rows / c.n_expert).div_ceil(4) * 4;
+    let (pg, pu, pd) = (per_part(&l.gate_exps), per_part(&l.up_exps), per_part(&l.down_exps));
+    let stride = pg + pu + pd;
+    let mut buf = vec![0u8; stride * c.n_expert];
+    for e in 0..c.n_expert {
+        let o = e * stride;
+        for (q, off) in [(&l.gate_exps, 0), (&l.up_exps, pg), (&l.down_exps, pg + pu)] {
+            let per = q.row_bytes() * q.rows / c.n_expert;
+            buf[o + off..o + off + per].copy_from_slice(&q.bytes[e * per..(e + 1) * per]);
+        }
+    }
+    let words: Vec<u32> = buf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let n = words.len();
+    ResLayer { h: gpu.upload_u32(words), words: n, stride, off: [0, pg, pg + pu] }
+}
+
+/// Upload one layer's dense weights (the experts stay with the caller) and its state buffers.
+fn build_dlayer(gpu: &Gpu, c: &Config, l: &Layer<'_>, il: usize, cap: usize, bytes: &mut usize) -> Result<DLayer> {
+    let (nkv, hd, ch) = (c.n_head_kv, c.head_dim, c.conv_channels());
+            let mixer = match &l.mixer {
+                Mixer::Attn(w) => {
+                    if w.idx.is_some() && cap > c.idx_top_k {
+                        bail!("layer {il}: QSA needs the indexer beyond {} tokens", c.idx_top_k);
+                    }
+                    *bytes += (w.q_norm.len() + w.k_norm.len()) * 4 + 2 * cap * nkv * hd * 4;
+                    DMixer::Attn { q: up(gpu, &w.q, bytes)?, k: up(gpu, &w.k, bytes)?, v: up(gpu, &w.v, bytes)?, o: up(gpu, &w.o, bytes)?, qn: f32h(gpu, &w.q_norm), kn: f32h(gpu, &w.k_norm), kc: zeros(gpu, cap * nkv * hd), vc: zeros(gpu, cap * nkv * hd) }
+                }
+                Mixer::Lin(w) => {
+                    let qz = up(gpu, &w.qkv_z, bytes)?;
+                    *bytes += (w.conv.len() + w.a.len() + w.dt_bias.len() + w.norm.len()) * 4 + (2 * 3 * ch + c.n_v_heads * c.head_k * c.head_k) * 4;
+                    DMixer::Lin { qkv: view(&qz, 0, ch), z: view(&qz, ch, c.d_inner), qz: qz.clone(), ba: up(gpu, &w.beta_alpha, bytes)?, conv: f32h(gpu, &w.conv), a: f32h(gpu, &w.a), dt: f32h(gpu, &w.dt_bias), norm: f32h(gpu, &w.norm), out: up(gpu, &w.out, bytes)?, st2: zeros(gpu, 2 * 3 * ch), s: zeros(gpu, c.n_v_heads * c.head_k * c.head_k) }
+                }
+            };
+            let ple = match (&l.ple, &c.ple) {
+                (Some(w), Some(p)) => Some(up_ple(gpu, w, p.hist(), c.hc_dim(), bytes)?),
+                _ => None,
+            };
+            *bytes += l.router.len() * 4;
+            Ok(DLayer {
+                hc_attn: up_hc(gpu, &l.hc_attn, bytes)?,
+                hc_ffn: up_hc(gpu, &l.hc_ffn, bytes)?,
+                mixer,
+                ple,
+                rt: f32mat(gpu, &[&l.router[..], &l.sh_gate_inp[..]].concat(), c.n_expert + 1, c.n_embd)?,
+                shgu: {
+                    let b = [l.sh_gate.bytes, l.sh_up.bytes].concat();
+                    IqMat::upload(gpu, l.sh_gate.ty, l.sh_gate.rows + l.sh_up.rows, l.sh_gate.cols, &b).map_err(|e| anyhow::anyhow!(e))?
+                },
+                router: f32mat(gpu, &l.router, c.n_expert, c.n_embd)?,
+                sh_gate: up(gpu, &l.sh_gate, bytes)?,
+                sh_up: up(gpu, &l.sh_up, bytes)?,
+                sh_down: up(gpu, &l.sh_down, bytes)?,
+                sh_gate_inp: f32mat(gpu, &l.sh_gate_inp, 1, c.n_embd)?,
+            })
 }
 
 fn up_ple(gpu: &Gpu, w: &PleW<'_>, hist_cols: usize, hcd: usize, bytes: &mut usize) -> Result<DPle> {

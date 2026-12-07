@@ -250,6 +250,24 @@ fn b_moe_combine_kernel(down: &[f32], weights: &[f32], shared: &[f32], sgate: &[
     }
 }
 
+/// MTP input: `out[(t*hc + s)*2ne + e] = en[t*ne + e]` for `e < ne`, `hn[t*hc*ne + s*ne + (e - ne)]` otherwise.
+#[cube(launch)]
+fn b_mtp_cat_kernel(en: &[f32], hn: &[f32], out: &mut [f32], ne: u32, hc: u32, n: u32) {
+    let i = ABSOLUTE_POS;
+    let per = 2usize * ne as usize;
+    if i < n as usize * hc as usize * per {
+        let row = i / per;
+        let e = i % per;
+        let t = row / hc as usize;
+        let s = row % hc as usize;
+        if e < ne as usize {
+            out[i] = en[t * ne as usize + e];
+        } else {
+            out[i] = hn[t * hc as usize * ne as usize + s * ne as usize + (e - ne as usize)];
+        }
+    }
+}
+
 /// `dst[o + i] = src[i]`
 #[cube(launch)]
 fn copy_kernel(src: &[f32], dst: &mut [f32], n: u32, o: u32) {
@@ -396,6 +414,11 @@ impl Gpu {
     pub fn q4_b_moe_combine(&self, down: &Handle, d_len: usize, weights: &Handle, w_len: usize, shared: &Handle, sh_len: usize, sgate: &Handle, sg_len: usize, out: &Handle, ne: usize, k: usize, n: usize, w_stride: usize, d_stride: usize, sh_stride: usize, sg_stride: usize, sg_off: usize) {
         unsafe {
             b_moe_combine_kernel::launch(&self.client, blocks(ne * n), CubeDim::new_1d(256), BufferArg::from_raw_parts(down.clone(), d_len), BufferArg::from_raw_parts(weights.clone(), w_len), BufferArg::from_raw_parts(shared.clone(), sh_len), BufferArg::from_raw_parts(sgate.clone(), sg_len), BufferArg::from_raw_parts(out.clone(), ne * n), ne as u32, k as u32, n as u32, w_stride as u32, d_stride as u32, sh_stride as u32, sg_stride as u32, sg_off as u32);
+        }
+    }
+    pub fn q4_mtp_cat(&self, en: &Handle, hn: &Handle, out: &Handle, ne: usize, hc: usize, n: usize) {
+        unsafe {
+            b_mtp_cat_kernel::launch(&self.client, blocks(n * hc * 2 * ne), CubeDim::new_1d(256), BufferArg::from_raw_parts(en.clone(), n * ne), BufferArg::from_raw_parts(hn.clone(), n * hc * ne), BufferArg::from_raw_parts(out.clone(), n * hc * 2 * ne), ne as u32, hc as u32, n as u32);
         }
     }
     pub fn q4_silu_scale(&self, v: &Handle, n: usize, scale: f32) {

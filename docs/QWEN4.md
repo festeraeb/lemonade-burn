@@ -332,3 +332,40 @@ What transfers to lemonade-burn qwen4, in rough order of value for our agent wor
    one-token loop. Prerequisite for 2.
 4. **KV precision**: FP8 KV is not available on Vega/Pascal; a q8_0 or f16 KV with the same pool idea (fixed GPU
    pool sized for long context) is the analogue. Context beyond 2048 also needs QSA on the device.
+
+## Round 6: batched prefill, MTP speculative decoding, prefix reuse (c1 new MI25, 2026-12-07)
+
+Power cap: every run in rounds 1-5 and the step-1 / prefix-reuse / first spec runs below were at **170 W**; the operator raised the new MI25 to **185 W** (sysfs, runtime only) during this round, so runs logged `cap_uW=185000000` / "power cap 185 W" are at 185 W. Therm logs now carry `pw_uW` (power1_input) and `cap_uW`; the runner stops and drops the cap to 170 W at junction >= 85 C. Junction max over this round: 59 C (170 W runs), 52 C so far at 185 W; power peak 153 W.
+
+### Step 1: batched prefill (`DevModel::forward_batch`, `qwen4-gpu-check --batch N`)
+Layer-major over a batch of up to 16 tokens (`LB_Q4_BATCH`): dense matvecs go through `qmvn` (4 tokens per launch, the weight row decoded once into 32 registers, x tiles of 1024 columns in shared memory), the HC rms / mix / combine, router, shared-expert silu, MoE combine and the (token, expert) pair launches of resident layers are one launch for the whole batch; delta-net, attention, PLE and the 4 slot-path layers still go token after token. Submissions stay short (two layers in flight as before).
+Check: 871/871 top-1 vs the CPU path (p3 144, p1 201, p2 258, p4 268; max |dlogit| 5e-4), no ring timeout, junction max 51 C. (An 8-token / 1056-wide tile kernel made 1 workgroup per CU and was 3x slower than single tokens; a first bench without warm-up was dominated by shader compile; both fixed, see git log.)
+Prompt tok/s, prefill only (no logits but the last), steady state excluding the first call (shader compile), batch 16 vs one token at a time:
+
+| | p3 (144) | p1 (201) | p2 (258) | p4 (268) |
+|---|---|---|---|---|
+| one token at a time | 20.2 | 24.9 | 20.8 | 23.6 |
+| batch 16 | 34.0 | 33.4 | 33.0 | 34.9 |
+(whole run incl. first call: 19.0 / 23.6 / 20.0 / 22.8 -> 27.2 / 28.0 / 28.7 / 30.4). Teacher-forced with logits at every position: 19.3-22.8 -> 28-31 steady. Micro-bench (`LB_Q4_BENCHB=1`), 16 tokens through one matrix, 16 single launches vs batched: 1.0-1.5x only: the matvec kernels are bound by per-token dot work and latency, not by weight decoding, so sharing the decode buys little. A real GEMM-style tile (dequantised weight tile in shared memory, register-blocked outer product) is the next step for a large prefill gain.
+
+### Step 2: MTP (nextn) speculative decoding
+Block `blk.40` = attention + 256-expert MoE layer fed by `eh_proj([enorm(emb) ; hnorm(h_s)])` per hyper-connection stream, with its own head mixer, output matrix shared (math from qwen4exp.cpp `graph_mtp`; llama.cpp b12973 does run it: `common/speculative.cpp` draft-mtp, pairing (h_p, x_{p+1}) at position p+1).
+(a) CPU `Model::mtp_step`, `qwen4-check mtp`; llama.cpp reference `qwen4_ref mtp` (tools/qwen4-ref). p3, 144 positions, MTP logits vs llama.cpp: top-1 130/144, mean |dlogit| 0.287 (trunk vs llama.cpp is 0.22), all 14 disagreements are near ties (llama.cpp top1-top2 margin 0.2-1.7); MTP top-1 equals the actual next token 74/143 (ours) vs 75/143 (llama.cpp).
+Acceptance, simulated on the CPU path over the 4 x 96 generated tokens (cycle process: draft k, verify, advance by accepted + 1), P(draft j accepted | earlier ok): p1 0.58 / 0.19 / 0 / 0; p2 0.91 / 0.53 / 0.29 / 0.09; p3 0.67 / 0.20 / 0 / 0; p4 0.84 / 0.45 / 0.19 / 0.03. Tokens per verify step: k=1 1.58-1.90, k=2 1.79-2.44, k=3 1.79-2.74, k=4 1.79-2.82 (more drafts add little).
+(b) device `DevMtp` (`LB_Q4_MTP=1`; experts uploaded as two buffers, one 450 MB buffer made the allocator keep a second staging copy: +2.2 GB instead of +0.5), `mtp_batch / mtp_catchup / mtp_draft`, rollback by device copies of the recurrent state (`snap_save/restore`) plus a replay of the accepted tokens when a draft is rejected. Device acceptance on p3 k=1 (96 tokens) 38/57 = exactly the CPU simulation.
+(c) results, all at 185 W, greedy 64 tokens after p1..p4 (`qwen4-gpu-check --spec k --gen 64`, token stream compared with spec OFF): **output identical in all 20 runs**, no ring timeout, junction max 59 C, power peak 171 W. Decode tok/s spec OFF -> ON (acceptance of drafts, tokens per verify step):
+
+| config | p1 | p2 | p3 | p4 |
+|---|---|---|---|---|
+| RES=34 k=1 | 22.5 -> 14.6 (57%, 1.57) | 19.5 -> 17.3 (94%, 1.94) | 19.4 -> 15.6 (70%, 1.70) | 20.4 -> 16.1 (78%, 1.78) |
+| RES=34 k=2 | 21.3 -> 9.4 (38%, 1.75) | 21.1 -> 15.1 (76%, 2.52) | 19.8 -> 10.2 (40%, 1.80) | 19.8 -> 11.8 (58%, 2.13) |
+| RES=34 k=3 | 22.0 -> 8.1 (25%, 1.75) | 20.8 -> 12.5 (59%, 2.74) | 19.5 -> 8.5 (27%, 1.80) | 21.4 -> 10.0 (44%, 2.29) |
+| RES=36 k=1 | 21.3 -> 14.1 | 21.5 -> 19.1 | 20.0 -> 16.0 | 22.2 -> 17.0 |
+| RES=36 k=2 | 21.5 -> 10.0 | 22.5 -> 15.7 | 21.1 -> 10.2 | (run) |
+VRAM peak: RES=36 + MTP 15.6 GB (1.6 GB free, below the 2 GB rule), RES=34 + MTP 14.9 GB (2.3 GB free), no MTP RES=36 14.84 GB. Decode drops from ~21 to 15-24 tok/s without MTP ... (spec OFF column is the single-token path).
+**Speculation is a net loss on this engine at every k.** Why (p3 k=1, 96 tokens): verify of 2 tokens 80 ms (a 2-token batch costs ~2 single tokens since the MoE and most matvec work scale with tokens), draft 8 ms, replay after a rejected draft 44 ms x 19 of 57 cycles, snapshot 1 ms, MTP catch-up 3 ms. A step produces 1.6-1.9 tokens for ~2.1 token-times. It would pay only with a verify batch much cheaper than k+1 single steps (a real GEMM-style batched kernel, step-1 follow-up) and replay-free rollback (per-token state snapshots or a recurrent state that can step back).
+
+### Step 3: prefix reuse
+`DevModel::checkpoint(len)` / `restore` (host copy of the 30 delta-net states, PLE history and the K/V cells 0..len; 89 MB at 487 tokens, 0.09 s to take, 0.14 s to restore), wired into the server `Decoder::checkpoint/rewind` for the device path (the server's existing prompt-cache logic then keeps checkpoints at the prompt end and 32 tokens before it); server prompts now run through `forward_batch`.
+`qwen4-prefix` (engine only, 487-token shared context + 48-token user turn, 32-token answer, then a 40-token second turn whose history was re-rendered): from position 0 14.43 s, from the checkpoint 1.36 s (10.6x), last-position logits bit-identical (max |dlogit| 0). Server on c1 (`lbs --gpu`, 250-token first prompt + 24 new tokens, turn 2 292 tokens): cache ON turn 2 1.88 s (extends the kept session), re-rendered history 1.91 s (rewind to checkpoint); `LB_PROMPT_CACHE=0` 8.79 s and 8.05 s (4.7x / 4.2x, decode of 24 tokens ~1.2 s included in all). Turn 1 8.8 s (first request compiles the batched kernels).
+
