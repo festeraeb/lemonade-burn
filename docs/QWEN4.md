@@ -307,3 +307,28 @@ Full 871 with 36 resident + 1000 slots: p3 144/144, p1 201/201, p2 258/258 (max 
 Device time per call now (`LB_Q4_GPUPROF=1`, per-call numbers; the ms/token column of that report divides by the wrong token count when a teacher-forced run precedes decode, so per token I multiply by layers): HC attn 105 us x 40, HC ffn 108 us x 40, delta-net mixer 293 us x 30, attention mixer 344 us x 10, resident MoE 239 us x 36, slot-path experts 323 us x 4 (+ 91 us route+shared), PLE 609 us, head 2240 us: about 34 ms of device time per token against ~40 ms wall, so decode is now device-bound, not latency-bound. Biggest items: delta-net mixer 8.8 ms, resident MoE 8.6 ms, HC blocks 8.5 ms, attention 3.4 ms, head 2.2 ms.
 
 Not done: items 2 (batched prefill), 3 (chain-hang code review; PIPE stays 2), 4 (fusions), device-side expert lookup for the 4 remaining slot layers (they still wait for the router ids on the host, ~1.7 ms each, 6.8 ms/token); with the headroom rule they could not all be resident anyway unless the pool rounding (0.35 GB vs 0.31 GB per layer) is removed.
+
+## Outside idea pass-along (operator, 2026-12-07) - UNVERIFIED claims, for planning only
+
+Source: a Facebook post the operator screenshotted (author and hardware not visible in the screenshot). It claims
+Qwen4-35B-A3B served by an engine it calls "NInfer" (Docker on WSL2, OpenAI-compatible API into an agent harness):
+~42k tok/s prompt processing peak, ~970 tok/s short bursts, 400-550 tok/s sustained generation, 524,288-token
+context with an FP8 KV cache in a 6 GiB GPU pool, prefix-reuse caching hitting 88-97 % in agent sessions,
+single-stream, and "DFlash2" speculative decoding (draft window 7, drafts accepted 35-43 % of the time), which the
+author says is where the 400-550 tok/s comes from. Sampling: temp 1.0 / top-p 0.95 / top-k 20, up to 64K output.
+Nothing here is measured by us; the hardware is unknown (numbers like these imply a large modern GPU with FP8),
+so do not compare tok/s with the MI25.
+
+What transfers to lemonade-burn qwen4, in rough order of value for our agent workloads:
+1. **Prefix reuse / KV checkpoints on the device path.** Agent sessions resend long prefixes; their 88-97 % hit
+   rate says most prompt work is avoidable. Today the device path keeps only the one conversation it extends.
+   Note qwen4 mixes attention (KV cache, prefix-reusable) with delta-net layers (recurrent state: reuse needs a
+   state snapshot at the prefix boundary, like llama.cpp's checkpoints for hybrid models).
+2. **Speculative decoding with the model's own MTP/nextn block** (in the GGUF, not run by us yet). A draft window
+   of several tokens accepted ~35-45 % gives more tokens per verify step; verifying k drafts needs a batched
+   (k-token) forward, which is the same work as batched prefill. Measure acceptance on our prompts before
+   claiming a speed-up; greedy output must stay identical to non-speculative (871 check).
+3. **Batched prefill** (already open item): 42k tok/s prompt says prefill is a batched-matmul job, not a
+   one-token loop. Prerequisite for 2.
+4. **KV precision**: FP8 KV is not available on Vega/Pascal; a q8_0 or f16 KV with the same pool idea (fixed GPU
+   pool sized for long context) is the analogue. Context beyond 2048 also needs QSA on the device.
