@@ -22,7 +22,7 @@ struct DHc {
 }
 
 enum DMixer {
-    Attn { q: IqMat, k: IqMat, v: IqMat, o: IqMat, qn: Handle, kn: Handle, kc: Handle, vc: Handle },
+    Attn { q: IqMat, k: IqMat, v: IqMat, o: IqMat, qn: Handle, kn: Handle, kc: Handle, vc: Handle, ks: Option<Handle>, vs: Option<Handle> },
     Lin { qz: IqMat, qkv: IqMat, z: IqMat, ba: IqMat, conv: Handle, a: Handle, dt: Handle, norm: Handle, out: IqMat, st2: Handle, s: Handle },
 }
 
@@ -53,15 +53,40 @@ struct DLayer {
 }
 
 /// One expert slot: gate, up and down matrices back to back.
+///
+/// Per-expert residency (`LB_Q4_EXPERT_MB`): the pool is split into PINNED slots, filled once from a routing-frequency profile and never
+/// evicted (the hot experts), and a cold ring of LRU slots that misses stream through.
 struct Slots {
     handles: Vec<Handle>,
     slot_bytes: usize,
     map: HashMap<(usize, usize), usize>,
     owner: Vec<Option<(usize, usize)>>,
     used: Vec<u64>,
+    pinned: Vec<bool>,
     tick: u64,
     pub hits: u64,
     pub misses: u64,
+    /// hits on pinned slots (subset of `hits`)
+    pub pinned_hits: u64,
+    pub bytes_in: u64,
+    /// host seconds spent packing + queueing miss copies
+    pub fill_s: f64,
+}
+
+/// Where the bytes of one expert of one layer live on the host: gate, up, down.
+type ExpertSrc<'q> = [&'q [u8]; 3];
+
+/// Pack gate | up | down (each part padded to 4 bytes) into the words of one slot: one host copy.
+fn pack_slot(bytes: ExpertSrc<'_>, slot_bytes: usize) -> Vec<u32> {
+    let mut words = vec![0u32; slot_bytes / 4];
+    // SAFETY: a u32 slice viewed as bytes (every bit pattern valid, alignment only relaxes); x86-64 is little endian like the file and the shaders
+    let buf: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, slot_bytes) };
+    let mut o = 0usize;
+    for b in bytes {
+        buf[o..o + b.len()].copy_from_slice(b);
+        o = (o + b.len()).div_ceil(4) * 4;
+    }
+    words
 }
 
 struct Ws {
@@ -350,6 +375,9 @@ pub struct DevModel<'m, 'a> {
     /// device copies of the recurrent state, for rolling back a rejected speculation: (live, saved, floats)
     snap: std::cell::RefCell<Vec<(Handle, Handle, usize)>>,
     slots: Slots,
+    /// routing counts of the slot-path layers `[layer][expert]` (always on; saved to `LB_Q4_PROFILE_OUT` at drop)
+    counts: std::cell::RefCell<Vec<u32>>,
+    n_expert: usize,
     simple_dn: bool,
     cap: usize,
     pub dense_bytes: usize,
@@ -398,37 +426,74 @@ fn up_hc(gpu: &Gpu, h: &Hc<'_>, bytes: &mut usize) -> Result<DHc> {
 impl Slots {
     fn new(gpu: &Gpu, n: usize, slot_bytes: usize) -> Self {
         let handles = (0..n).map(|_| gpu.client.empty(slot_bytes)).collect();
-        Slots { handles, slot_bytes, map: HashMap::new(), owner: vec![None; n], used: vec![0; n], tick: 0, hits: 0, misses: 0 }
+        Slots { handles, slot_bytes, map: HashMap::new(), owner: vec![None; n], used: vec![0; n], pinned: vec![false; n], tick: 0, hits: 0, misses: 0, pinned_hits: 0, bytes_in: 0, fill_s: 0.0 }
     }
-    /// The slot holding (layer, expert), filling it from the host bytes when absent. `protect` slots are not evicted.
-    fn ensure(&mut self, gpu: &Gpu, key: (usize, usize), bytes: [&[u8]; 3], protect: &[usize]) -> usize {
-        self.tick += 1;
-        if let Some(&s) = self.map.get(&key) {
-            self.used[s] = self.tick;
-            self.hits += 1;
-            return s;
-        }
-        self.misses += 1;
-        let s = (0..self.handles.len()).filter(|i| !protect.contains(i)).min_by_key(|&i| (self.owner[i].is_some(), self.used[i])).expect("a free slot");
-        if let Some(old) = self.owner[s] {
-            self.map.remove(&old);
-        }
-        let total: usize = bytes.iter().map(|b| b.len()).sum();
-        // each matrix starts on a 4-byte boundary
-        let mut buf: Vec<u8> = Vec::with_capacity(self.slot_bytes);
-        for b in bytes {
-            buf.extend_from_slice(b);
-            buf.resize(buf.len().div_ceil(4) * 4, 0);
-        }
-        let off = buf.len();
-        buf.resize(self.slot_bytes, 0);
-        let words: Vec<u32> = buf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        debug_assert!(off <= self.slot_bytes && total <= off);
-        gpu.write_u32(&self.handles[s], &words);
+
+    /// Fill slot `s` with `key` and pin it (never evicted).
+    fn pin(&mut self, gpu: &Gpu, s: usize, key: (usize, usize), bytes: ExpertSrc<'_>) {
+        gpu.write_u32_owned(&self.handles[s], pack_slot(bytes, self.slot_bytes));
         self.owner[s] = Some(key);
         self.map.insert(key, s);
-        self.used[s] = self.tick;
-        s
+        self.pinned[s] = true;
+        self.bytes_in += self.slot_bytes as u64;
+    }
+
+    /// The slots holding the experts `ids` of layer `il` (in order, duplicates allowed), filling the missing ones from the host bytes
+    /// (`src(e)`). The slots of the set are not evicted by each other. The misses are packed on all cores, then queued together.
+    fn ensure_set<'q>(&mut self, gpu: &Gpu, il: usize, ids: &[usize], src: &(dyn Fn(usize) -> ExpertSrc<'q> + Sync)) -> Vec<usize> {
+        use rayon::prelude::*;
+        let t0 = std::time::Instant::now();
+        let mut out = vec![usize::MAX; ids.len()];
+        let mut protect: Vec<usize> = Vec::new();
+        let mut miss: Vec<usize> = Vec::new(); // distinct missing experts
+        for (i, &e) in ids.iter().enumerate() {
+            self.tick += 1;
+            if let Some(&s) = self.map.get(&(il, e)) {
+                self.used[s] = self.tick;
+                self.hits += 1;
+                if self.pinned[s] {
+                    self.pinned_hits += 1;
+                }
+                out[i] = s;
+                if !protect.contains(&s) {
+                    protect.push(s);
+                }
+            } else if !miss.contains(&e) {
+                self.misses += 1;
+                miss.push(e);
+            } else {
+                self.hits += 1;
+            }
+        }
+        let mut victim_of: Vec<(usize, usize)> = Vec::new(); // (expert, slot)
+        for &e in &miss {
+            let s = (0..self.handles.len())
+                .filter(|i| !self.pinned[*i] && !protect.contains(i))
+                .min_by_key(|&i| (self.owner[i].is_some(), self.used[i]))
+                .expect("a free cold slot: raise LB_Q4_COLD_SLOTS");
+            if let Some(old) = self.owner[s] {
+                self.map.remove(&old);
+            }
+            self.owner[s] = Some((il, e));
+            self.map.insert((il, e), s);
+            self.tick += 1;
+            self.used[s] = self.tick;
+            protect.push(s);
+            victim_of.push((e, s));
+        }
+        let sb = self.slot_bytes;
+        let packed: Vec<Vec<u32>> = victim_of.par_iter().map(|&(e, _)| pack_slot(src(e), sb)).collect();
+        for ((_, s), w) in victim_of.iter().zip(packed) {
+            gpu.write_u32_owned(&self.handles[*s], w);
+            self.bytes_in += sb as u64;
+        }
+        for (i, &e) in ids.iter().enumerate() {
+            if out[i] == usize::MAX {
+                out[i] = self.map[&(il, e)];
+            }
+        }
+        self.fill_s += t0.elapsed().as_secs_f64();
+        out
     }
 }
 
@@ -618,10 +683,50 @@ impl<'m, 'a> DevModel<'m, 'a> {
             }
             eprintln!("qwen4 device: experts of the first {r_layers} of {} layers resident, {:.0} MB uploaded in {:.1}s", c.n_layer, prefix[r_layers] as f64 / 1e6, t0.elapsed().as_secs_f64());
         }
-        let n_slots = if let Some(n) = std::env::var("LB_Q4_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) { n.max(c.n_used) } else if r_layers == c.n_layer { c.n_used } else { (slot_budget / slot_bytes).clamp(c.n_used, c.n_layer * c.n_expert) };
-        let slots = Slots::new(&gpu, n_slots, slot_bytes);
+        // Per-expert residency: `LB_Q4_EXPERT_MB=N` gives the slot-path layers N MB of experts on the card: the hottest experts by the routing profile
+        // (`LB_Q4_PROFILE=file`) are PINNED, the rest of the pool is a cold LRU ring (`LB_Q4_COLD_SLOTS`, at least a batch's worth of picks).
+        let expert_mb: Option<usize> = std::env::var("LB_Q4_EXPERT_MB").ok().and_then(|v| v.parse().ok());
+        let mut n_pinned = 0usize;
+        let n_slots = if let Some(mb) = expert_mb {
+            let kk = c.n_used;
+            let cold_min = std::env::var("LB_Q4_COLD_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64).max(nb0 * kk);
+            let total = (mb * 1_000_000 / slot_bytes).max(cold_min);
+            n_pinned = total - cold_min;
+            total
+        } else if let Some(n) = std::env::var("LB_Q4_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) { n.max(c.n_used) } else if r_layers == c.n_layer { c.n_used } else { (slot_budget / slot_bytes).clamp(c.n_used, c.n_layer * c.n_expert) };
+        let mut slots = Slots::new(&gpu, n_slots, slot_bytes);
+        if n_pinned > 0 {
+            let t0 = std::time::Instant::now();
+            let prof: Vec<u32> = match std::env::var("LB_Q4_PROFILE") {
+                Ok(f) => load_profile(std::path::Path::new(&f), c.n_layer, c.n_expert)?,
+                Err(_) => bail!("LB_Q4_EXPERT_MB pins experts from a routing profile: set LB_Q4_PROFILE=<file> (record one with LB_Q4_PROFILE_OUT, or give LB_Q4_COLD_SLOTS=<all> for a pure LRU pool)"),
+            };
+            let mut cand: Vec<(u32, usize, usize)> = Vec::new();
+            for il in r_layers..c.n_layer {
+                for e in 0..c.n_expert {
+                    cand.push((prof[il * c.n_expert + e], il, e));
+                }
+            }
+            // the hottest first; equal counts: lower layer, lower expert (deterministic)
+            cand.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            cand.truncate(n_pinned);
+            n_pinned = cand.len();
+            let covered: u64 = cand.iter().map(|x| x.0 as u64).sum();
+            let tot: u64 = (r_layers..c.n_layer).map(|il| (0..c.n_expert).map(|e| prof[il * c.n_expert + e] as u64).sum::<u64>()).sum();
+            for (i, &(_, il, e)) in cand.iter().enumerate() {
+                let l = &m.layers[il];
+                let per = |q: &QuantMat<'_>| q.row_bytes() * q.rows / c.n_expert;
+                let part = |q: &'m QuantMat<'a>| -> &'m [u8] { &q.bytes[e * per(q)..(e + 1) * per(q)] };
+                slots.pin(&gpu, i, (il, e), [part(&l.gate_exps), part(&l.up_exps), part(&l.down_exps)]);
+                if i % 48 == 47 {
+                    let _ = gpu.sync();
+                }
+            }
+            let _ = gpu.sync();
+            eprintln!("qwen4 device: pinned {n_pinned} hot experts ({:.0} MB) from the profile in {:.1}s; they carry {:.1}% of the profile's routing picks; cold ring {} slots", (n_pinned * slot_bytes) as f64 / 1e6, t0.elapsed().as_secs_f64(), 100.0 * covered as f64 / tot.max(1) as f64, n_slots - n_pinned);
+        }
         eprintln!("qwen4 device: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, c.n_layer * c.n_expert);
-        Ok(DevModel { job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var_os("LB_Q4_FLUSH").is_some(), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, wb, mtp, snap: Default::default(), slots, simple_dn, cap, dense_bytes: bytes, bprof: Default::default() })
+        Ok(DevModel { counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var_os("LB_Q4_FLUSH").is_some(), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, wb, mtp, snap: Default::default(), slots, simple_dn, cap, dense_bytes: bytes, bprof: Default::default() })
     }
 
     fn job_mark(&self, record: bool) {
@@ -690,6 +795,61 @@ impl<'m, 'a> DevModel<'m, 'a> {
             let dt = t0.elapsed().as_secs_f64() / 4.0;
             eprintln!("bench: cold {n}: {} matrices {:.1} MB in {:.0} us = {:.0} us each, {:.1} GB/s", ms.len(), mb as f64 / 1e6, dt * 1e6, dt * 1e6 / ms.len() as f64, mb as f64 / dt / 1e9);
         }
+    }
+
+    /// `LB_Q4_BENCH_STREAM=1`: what one cold expert costs by each route, on this host and card: packing its 1.25 MB, copying it to the card
+    /// (blocking, and 8 queued then one wait), and computing it on the host CPU (one thread, and 8 experts on 8 threads).
+    pub fn bench_stream(&self) {
+        use rayon::prelude::*;
+        let c = &self.m.cfg;
+        let il = c.n_layer / 2;
+        let lw = &self.m.layers[il];
+        let sb = self.slots.slot_bytes;
+        let src = |e: usize| -> ExpertSrc<'m> {
+            let per = |q: &'m QuantMat<'a>| q.row_bytes() * q.rows / c.n_expert;
+            [&lw.gate_exps.bytes[e * per(&lw.gate_exps)..(e + 1) * per(&lw.gate_exps)], &lw.up_exps.bytes[e * per(&lw.up_exps)..(e + 1) * per(&lw.up_exps)], &lw.down_exps.bytes[e * per(&lw.down_exps)..(e + 1) * per(&lw.down_exps)]]
+        };
+        let n = 64usize;
+        for e in 0..n {
+            std::hint::black_box(pack_slot(src(e), sb)); // touch the pages: the file is read from the page cache, not the disk
+        }
+        let t = std::time::Instant::now();
+        for e in 0..n {
+            std::hint::black_box(pack_slot(src(e), sb));
+        }
+        let pack = t.elapsed().as_secs_f64() / n as f64;
+        let t = std::time::Instant::now();
+        let _: Vec<Vec<u32>> = (0..8).into_par_iter().map(|e| pack_slot(src(e), sb)).collect();
+        let pack8 = t.elapsed().as_secs_f64() / 8.0;
+        let words = pack_slot(src(0), sb);
+        let dst = &self.slots.handles[0];
+        let _ = self.gpu.sync();
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            self.gpu.write_u32_owned(dst, words.clone());
+            let _ = self.gpu.sync();
+        }
+        let copy1 = t.elapsed().as_secs_f64() / n as f64;
+        let t = std::time::Instant::now();
+        for _ in 0..n / 8 {
+            for k in 0..8 {
+                self.gpu.write_u32_owned(&self.slots.handles[k.min(self.slots.handles.len() - 1)], words.clone());
+            }
+            let _ = self.gpu.sync();
+        }
+        let copy8 = t.elapsed().as_secs_f64() / n as f64;
+        let h: Vec<f32> = (0..c.n_embd).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
+        std::hint::black_box(self.m.expert_cpu(il, 0, &h));
+        let t = std::time::Instant::now();
+        for e in 0..8 {
+            std::hint::black_box(self.m.expert_cpu(il, e, &h));
+        }
+        let cpu1 = t.elapsed().as_secs_f64() / 8.0;
+        let t = std::time::Instant::now();
+        let _: Vec<Vec<f32>> = (8..16).into_par_iter().map(|e| self.m.expert_cpu(il, e, &h)).collect();
+        let cpu8 = t.elapsed().as_secs_f64();
+        eprintln!("bench stream (layer {il}, expert {:.2} MB, {} threads): pack {:.2} ms/expert (1 thread), {:.2} ms/expert (8 in parallel); copy+wait {:.2} ms/expert ({:.1} GB/s), 8 queued + one wait {:.2} ms/expert ({:.1} GB/s)", sb as f64 / 1e6, rayon::current_num_threads(), pack * 1e3, pack8 * 1e3, copy1 * 1e3, sb as f64 / copy1 / 1e9, copy8 * 1e3, sb as f64 / copy8 / 1e9);
+        eprintln!("bench stream: host CPU lane {:.2} ms/expert on 1 thread, 8 experts on {} threads in {:.2} ms ({:.2} ms/expert)", cpu1 * 1e3, rayon::current_num_threads(), cpu8 * 1e3, cpu8 * 1e3 / 8.0);
     }
 
     /// sustained back-to-back load (no waits): does the card's clock governor ramp up and what bandwidth does the kernel then reach?
@@ -817,9 +977,30 @@ impl<'m, 'a> DevModel<'m, 'a> {
         (self.slots.hits, self.slots.misses)
     }
 
+    /// (hits on pinned slots, bytes copied to the card for misses, host seconds packing + queueing the copies)
+    pub fn stream_stats(&self) -> (u64, u64, f64) {
+        (self.slots.pinned_hits, self.slots.bytes_in, self.slots.fill_s)
+    }
+
+    fn count_route(&self, il: usize, e: usize) {
+        self.counts.borrow_mut()[il * self.n_expert + e] += 1;
+    }
+
+    /// Reset the hit / miss / byte counters (not the routing profile).
+    pub fn reset_stream_stats(&mut self) {
+        self.slots.hits = 0;
+        self.slots.misses = 0;
+        self.slots.pinned_hits = 0;
+        self.slots.bytes_in = 0;
+        self.slots.fill_s = 0.0;
+    }
+
 
     /// Copy the sequence state after `len` tokens to the host (waits for the card).
     pub fn checkpoint(&self, len: usize) -> Result<DevCheckpoint> {
+        if kv_q8() {
+            bail!("checkpoints (prefix reuse, MTP rollback) copy the f32 KV cache; LB_Q4_KV=q8 does not support them yet");
+        }
         let c = &self.m.cfg;
         let (ch, cell) = (c.conv_channels(), c.n_head_kv * c.head_dim);
         let mut hs: Vec<(Handle, usize)> = Vec::new();
@@ -854,6 +1035,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
 
     /// Put a checkpoint back on the card. K/V cells beyond `cp.len` are left as they are (never read: attention stops at the position).
     pub fn restore(&mut self, cp: &DevCheckpoint) {
+        assert!(!kv_q8(), "restore with a q8 KV cache");
         let c = &self.m.cfg;
         let (mut li, mut pi, mut ki) = (0usize, 0usize, 0usize);
         for l in &self.layers {
@@ -971,12 +1153,12 @@ impl<'m, 'a> DevModel<'m, 'a> {
             self.hc_block(&dl.hc_attn, &w.res);
             self.prof.mark(g, "hc_attn");
             match &dl.mixer {
-                DMixer::Attn { q, k, v, o, qn, kn, kc, vc } => {
+                DMixer::Attn { q, k, v, o, qn, kn, kc, vc, ks, vs } => {
                     let (nh, nkv, hd) = (c.n_head, c.n_head_kv, c.head_dim);
                     qmv(g, tab, q, &w.cur, ne, 0, &w.qf, nh * hd * 2, 0);
                     qmv(g, tab, k, &w.cur, ne, 0, &w.kraw, nkv * hd, 0);
                     qmv(g, tab, v, &w.cur, ne, 0, &w.vraw, nkv * hd, 0);
-                    let a = g.qw_attention(&w.qf, &w.kraw, &w.vraw, qn, kn, kc, vc, &w.pos, (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts);
+                    let a = if let (Some(ks), Some(vs)) = (ks, vs) { g.qw_attention_q8(&w.qf, &w.kraw, &w.vraw, qn, kn, (kc, ks, vc, vs), &w.pos, (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) } else { g.qw_attention(&w.qf, &w.kraw, &w.vraw, qn, kn, kc, vc, &w.pos, (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) };
                     qmv(g, tab, o, &a, nh * hd, 0, &w.aout, ne, 0);
                 }
                 DMixer::Lin { qz, qkv: _, z: _, ba, conv, a, dt, norm, out, st2, s } => {
@@ -1057,16 +1239,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 (&q.bytes[e * per..(e + 1) * per], per)
             }
             self.prof.mark(g, "readback");
-            let mut prot: Vec<usize> = Vec::new();
-            let mut slot_of = Vec::new();
             for &e in &ids {
-                let (gb, _) = eb(&hl.gate_exps, e, c.n_expert);
-                let (ub, _) = eb(&hl.up_exps, e, c.n_expert);
-                let (db, _) = eb(&hl.down_exps, e, c.n_expert);
-                let s = self.slots.ensure(&self.gpu, (il, e), [gb, ub, db], &prot);
-                prot.push(s);
-                slot_of.push(s);
+                self.count_route(il, e);
             }
+            let slot_of = self.slots.ensure_set(&self.gpu, il, &ids, &|e| [eb(&hl.gate_exps, e, c.n_expert).0, eb(&hl.up_exps, e, c.n_expert).0, eb(&hl.down_exps, e, c.n_expert).0]);
             self.prof.mark(&self.gpu, "slot_fill");
             self.job_mark(false);
             let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
@@ -1196,12 +1372,12 @@ impl<'m, 'a> DevModel<'m, 'a> {
             self.hc_block_b(&dl.hc_attn, &wb.res, 0, n);
             lap(1);
             match &dl.mixer {
-                DMixer::Attn { q, k, v, o, qn, kn, kc, vc } => {
+                DMixer::Attn { q, k, v, o, qn, kn, kc, vc, ks, vs } => {
                     qmvn(g, tab, q, n, &wb.cur, nb * ne, 0, ne, &wb.qf, nb * wb.s_qf, 0, wb.s_qf);
                     qmvn(g, tab, k, n, &wb.cur, nb * ne, 0, ne, &wb.kraw, nb * wb.s_kv, 0, wb.s_kv);
                     qmvn(g, tab, v, n, &wb.cur, nb * ne, 0, ne, &wb.vraw, nb * wb.s_kv, 0, wb.s_kv);
                     for i in 0..n {
-                        let a = g.qw_attention(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, kc, vc, &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts);
+                        let a = if let (Some(ks), Some(vs)) = (ks, vs) { g.qw_attention_q8(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, (kc, ks, vc, vs), &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) } else { g.qw_attention(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, kc, vc, &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) };
                         g.q4_copy(&a, &wb.att, nh * hd, nb * wb.s_att, i * wb.s_att);
                     }
                     qmvn(g, tab, o, n, &wb.att, nb * wb.s_att, 0, wb.s_att, &wb.aout, nb * ne, 0, ne);
@@ -1274,20 +1450,16 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 &q.bytes[e * per..(e + 1) * per]
             }
             // every expert any token of the batch uses is slot-resident (and protected) before the batch's expert kernels are queued
-            let mut prot: Vec<usize> = Vec::new();
-            let mut slot_of: Vec<Vec<usize>> = Vec::new();
+            let mut all: Vec<usize> = Vec::with_capacity(n * kk);
             for i in 0..n {
-                let mut so = Vec::new();
                 for k in 0..kk {
                     let e = r[i * 64 + 2 * k] as usize;
-                    let s = self.slots.ensure(&self.gpu, (il, e), [eb(&hl.gate_exps, e, c.n_expert), eb(&hl.up_exps, e, c.n_expert), eb(&hl.down_exps, e, c.n_expert)], &prot);
-                    if !prot.contains(&s) {
-                        prot.push(s);
-                    }
-                    so.push(s);
+                    self.count_route(il, e);
+                    all.push(e);
                 }
-                slot_of.push(so);
             }
+            let flat = self.slots.ensure_set(&self.gpu, il, &all, &|e| [eb(&hl.gate_exps, e, c.n_expert), eb(&hl.up_exps, e, c.n_expert), eb(&hl.down_exps, e, c.n_expert)]);
+            let slot_of: Vec<Vec<usize>> = flat.chunks(kk).map(|c| c.to_vec()).collect();
             self.job_mark(false);
             let mk = |ty: GgmlType, rows: usize, cols: usize, off: usize, s: usize| -> IqMat {
                 let rb = ty.row_bytes(cols).unwrap();
@@ -1358,12 +1530,12 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let (dl, hl) = (&mt.layer, &mm.layer);
         self.hc_block_b(&dl.hc_attn, &wb.res, 0, n);
         match &dl.mixer {
-            DMixer::Attn { q, k, v, o, qn, kn, kc, vc } => {
+            DMixer::Attn { q, k, v, o, qn, kn, kc, vc, ks, vs } => {
                 qmvn(g, tab, q, n, &wb.cur, nb * ne, 0, ne, &wb.qf, nb * wb.s_qf, 0, wb.s_qf);
                 qmvn(g, tab, k, n, &wb.cur, nb * ne, 0, ne, &wb.kraw, nb * wb.s_kv, 0, wb.s_kv);
                 qmvn(g, tab, v, n, &wb.cur, nb * ne, 0, ne, &wb.vraw, nb * wb.s_kv, 0, wb.s_kv);
                 for i in 0..n {
-                    let a = g.qw_attention(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, kc, vc, &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts);
+                    let a = if let (Some(ks), Some(vs)) = (ks, vs) { g.qw_attention_q8(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, (kc, ks, vc, vs), &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) } else { g.qw_attention(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, kc, vc, &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) };
                     g.q4_copy(&a, &wb.att, nh * hd, nb * wb.s_att, i * wb.s_att);
                 }
                 qmvn(g, tab, o, n, &wb.att, nb * wb.s_att, 0, wb.s_att, &wb.aout, nb * ne, 0, ne);
@@ -1574,7 +1746,7 @@ fn build_dlayer(gpu: &Gpu, c: &Config, l: &Layer<'_>, il: usize, cap: usize, byt
                         bail!("layer {il}: QSA needs the indexer beyond {} tokens", c.idx_top_k);
                     }
                     *bytes += (w.q_norm.len() + w.k_norm.len()) * 4 + 2 * cap * nkv * hd * 4;
-                    DMixer::Attn { q: up(gpu, &w.q, bytes)?, k: up(gpu, &w.k, bytes)?, v: up(gpu, &w.v, bytes)?, o: up(gpu, &w.o, bytes)?, qn: f32h(gpu, &w.q_norm), kn: f32h(gpu, &w.k_norm), kc: zeros(gpu, cap * nkv * hd), vc: zeros(gpu, cap * nkv * hd) }
+                    DMixer::Attn { q: up(gpu, &w.q, bytes)?, k: up(gpu, &w.k, bytes)?, v: up(gpu, &w.v, bytes)?, o: up(gpu, &w.o, bytes)?, qn: f32h(gpu, &w.q_norm), kn: f32h(gpu, &w.k_norm), kc: zeros(gpu, if kv_q8() { cap * nkv * hd / 4 } else { cap * nkv * hd }), vc: zeros(gpu, if kv_q8() { cap * nkv * hd / 4 } else { cap * nkv * hd }), ks: kv_q8().then(|| zeros(gpu, cap * nkv * hd / 32)), vs: kv_q8().then(|| zeros(gpu, cap * nkv * hd / 32)) }
                 }
                 Mixer::Lin(w) => {
                     let qz = up(gpu, &w.qkv_z, bytes)?;
@@ -1611,9 +1783,57 @@ fn up_ple(gpu: &Gpu, w: &PleW<'_>, hist_cols: usize, hcd: usize, bytes: &mut usi
 }
 
 #[allow(dead_code)]
+/// `LB_Q4_KV=q8`: K and V of the attention layers are kept as q8_0 (8.5 bits a value) instead of f32.
+pub fn kv_q8() -> bool {
+    std::env::var("LB_Q4_KV").is_ok_and(|v| v == "q8" || v == "q8_0")
+}
+
 fn _unused(_: &Config, _: &Layer<'_>) {}
 
 /// Open the card named by `LB_CUDA_DEVICE` (CUDA build) or `LB_WGPU_DEVICE` (wgpu / Vulkan), as every engine here does.
 pub fn open_gpu() -> Result<Gpu> {
     Gpu::open().map_err(|e| anyhow::anyhow!(e))
+}
+
+/// Routing profile file: "LBQ4PRF1", n_layer u32, n_expert u32, then `[layer][expert]` u32 counts (little endian).
+pub fn load_profile(path: &std::path::Path, n_layer: usize, n_expert: usize) -> Result<Vec<u32>> {
+    let b = std::fs::read(path).map_err(|e| anyhow::anyhow!("profile {}: {e}", path.display()))?;
+    if b.len() < 16 || &b[..8] != b"LBQ4PRF1" {
+        bail!("{} is not a routing profile", path.display());
+    }
+    let (nl, ne) = (u32::from_le_bytes(b[8..12].try_into()?) as usize, u32::from_le_bytes(b[12..16].try_into()?) as usize);
+    if nl != n_layer || ne != n_expert || b.len() != 16 + 4 * nl * ne {
+        bail!("profile is {nl} layers x {ne} experts, the model has {n_layer} x {n_expert}");
+    }
+    Ok(b[16..].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+}
+
+pub fn save_profile(path: &std::path::Path, n_layer: usize, n_expert: usize, counts: &[u32]) -> Result<()> {
+    let mut b = b"LBQ4PRF1".to_vec();
+    b.extend_from_slice(&(n_layer as u32).to_le_bytes());
+    b.extend_from_slice(&(n_expert as u32).to_le_bytes());
+    for c in counts {
+        b.extend_from_slice(&c.to_le_bytes());
+    }
+    std::fs::write(path, b)?;
+    Ok(())
+}
+
+impl Drop for DevModel<'_, '_> {
+    fn drop(&mut self) {
+        if let Ok(f) = std::env::var("LB_Q4_PROFILE_OUT") {
+            let mut c = self.counts.borrow().clone();
+            let n = c.len() / self.n_expert;
+            // accumulate onto an existing profile of the same shape (several runs make one profile)
+            if let Ok(old) = load_profile(std::path::Path::new(&f), n, self.n_expert) {
+                for (a, b) in c.iter_mut().zip(old) {
+                    *a += b;
+                }
+            }
+            match save_profile(std::path::Path::new(&f), n, self.n_expert, &c) {
+                Ok(()) => eprintln!("qwen4 device: routing profile of {} picks written to {f}", c.iter().map(|&x| x as u64).sum::<u64>()),
+                Err(e) => eprintln!("qwen4 device: profile not written: {e}"),
+            }
+        }
+    }
 }

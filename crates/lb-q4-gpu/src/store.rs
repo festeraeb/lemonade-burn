@@ -1433,6 +1433,11 @@ impl Gpu {
         self.client.write(h, Bytes::from_elems(v.to_vec()));
     }
 
+    /// [`Gpu::write_u32`] taking the words by value: no second host copy (an expert slot is 1.25 MB, so the copy is as slow as the PCIe transfer).
+    pub fn write_u32_owned(&self, h: &Handle, v: Vec<u32>) {
+        self.client.write(h, Bytes::from_elems(v));
+    }
+
     /// Read buffers of any element type back in **one** synchronisation, then recycle this
     /// round's scratch (as [`Gpu::read_all`]). `want` is the byte count to keep from each.
     pub fn read_raw(&self, handles: Vec<(Handle, usize)>) -> Result<Vec<Vec<u8>>, String> {

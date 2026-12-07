@@ -640,6 +640,30 @@ impl<'a> Model<'a> {
         y
     }
 
+    /// One routed expert of layer `il` on the host for one token: `down(silu(gate h) * up h)`, `n_embd` floats, single thread (the CPU lane
+    /// of the expert streamer computes cold experts with this while the card works on the hot ones).
+    pub fn expert_cpu(&self, il: usize, e: usize, h: &[f32]) -> Vec<f32> {
+        let c = &self.cfg;
+        let (ne, ff) = (c.n_embd, c.ff_exp);
+        let lw = &self.layers[il];
+        let (rb_gu, rb_up, rb_dn) = (lw.gate_exps.ty.row_bytes(ne).unwrap(), lw.up_exps.ty.row_bytes(ne).unwrap(), lw.down_exps.ty.row_bytes(ff).unwrap());
+        let mut buf = vec![0f32; ne.max(ff)];
+        let mut hidden = vec![0f32; ff];
+        for (r, o) in hidden.iter_mut().enumerate() {
+            lw.gate_exps.ty.dequant_row(&lw.gate_exps.bytes[(e * ff + r) * rb_gu..(e * ff + r + 1) * rb_gu], &mut buf[..ne]);
+            let g = dot(&buf[..ne], h);
+            lw.up_exps.ty.dequant_row(&lw.up_exps.bytes[(e * ff + r) * rb_up..(e * ff + r + 1) * rb_up], &mut buf[..ne]);
+            let u = dot(&buf[..ne], h);
+            *o = silu(g) * u;
+        }
+        let mut y = vec![0f32; ne];
+        for (r, o) in y.iter_mut().enumerate() {
+            lw.down_exps.ty.dequant_row(&lw.down_exps.bytes[(e * ne + r) * rb_dn..(e * ne + r + 1) * rb_dn], &mut buf[..ff]);
+            *o = dot(&buf[..ff], &hidden);
+        }
+        y
+    }
+
     fn moe(&self, il: usize, lw: &Layer<'_>, h: &[f32], taps: &mut Option<&mut Taps>) -> Vec<f32> {
         let c = &self.cfg;
         let (ids, ws) = route(c, &lw.router, h);

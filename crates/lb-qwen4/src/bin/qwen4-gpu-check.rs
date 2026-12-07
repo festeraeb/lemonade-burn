@@ -14,10 +14,15 @@ use std::time::Instant;
 struct Args {
     #[arg(long)]
     model: PathBuf,
+    /// token file(s), comma separated: each one is a fresh sequence (state reset), run in turn in this process (one model load)
     #[arg(long)]
     tokens: PathBuf,
+    /// logits file; with several token files `OUT.<i>`
     #[arg(long)]
     out: PathBuf,
+    /// reference logits (f32 `[pos][vocab]`), one per token file, comma separated: top-1 agreement and logit deltas are printed
+    #[arg(long)]
+    refs: Option<String>,
     #[arg(long)]
     limit: Option<usize>,
     #[arg(long, default_value_t = 9000)]
@@ -54,6 +59,10 @@ fn main() -> Result<()> {
     eprintln!("device model ready in {:.1}s", t0.elapsed().as_secs_f64());
     if std::env::var_os("LB_Q4_BENCHB").is_some() {
         dev.bench_batch();
+        return Ok(());
+    }
+    if std::env::var_os("LB_Q4_BENCH_STREAM").is_some() {
+        dev.bench_stream();
         return Ok(());
     }
     if std::env::var_os("LB_Q4_BENCH").is_some() {
@@ -117,12 +126,20 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let b = std::fs::read(&a.tokens).context("tokens")?;
+    let tfs: Vec<String> = a.tokens.to_string_lossy().split(',').map(|x| x.to_string()).collect();
+    let refs: Vec<String> = a.refs.as_deref().map(|r| r.split(',').map(|x| x.to_string()).collect()).unwrap_or_default();
+    let mut tot = (0usize, 0usize, 0f64, 0f64);
+    for (fi, tf) in tfs.iter().enumerate() {
+    let outp = if tfs.len() > 1 { PathBuf::from(format!("{}.{}", a.out.display(), fi)) } else { a.out.clone() };
+    if tfs.len() > 1 {
+        println!("== {tf}");
+    }
+    let b = std::fs::read(tf).context("tokens")?;
     let mut seq: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     if let Some(l) = a.limit {
         seq.truncate(l);
     }
-    let mut f = std::io::BufWriter::new(std::fs::File::create(&a.out)?);
+    let mut f = std::io::BufWriter::new(std::fs::File::create(&outp)?);
     let t1 = Instant::now();
     let prefill_only = std::env::var_os("LB_Q4_PREFILL_ONLY").is_some();
     let decode_only = std::env::var("LB_Q4_PROF_DECODE").is_ok();
@@ -202,5 +219,34 @@ fn main() -> Result<()> {
             print!("{}", dev.prof.gpu_report(a.gen + 1));
         }
     }
+    drop(f);
+    if let Some(r) = refs.get(fi) {
+        let (x, y) = (std::fs::read(&outp)?, std::fs::read(r)?);
+        let vocab = m.cfg.vocab;
+        let n = (x.len() / 4 / vocab).min(y.len() / 4 / vocab);
+        let fl = |b: &[u8], i: usize| f32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+        let (mut agree, mut sum, mut mx) = (0usize, 0f64, 0f64);
+        for p in 0..n {
+            let (mut ai, mut bi) = (0usize, 0usize);
+            for v in 0..vocab {
+                let (xv, yv) = (fl(&x, p * vocab + v), fl(&y, p * vocab + v));
+                if xv > fl(&x, p * vocab + ai) { ai = v; }
+                if yv > fl(&y, p * vocab + bi) { bi = v; }
+                let d = (xv - yv).abs() as f64;
+                sum += d;
+                if d > mx { mx = d; }
+            }
+            if ai == bi { agree += 1; }
+        }
+        println!("top-1 vs {r}: {agree}/{n}, mean |dlogit| {:.2e}, max |dlogit| {:.2e}", sum / (n * vocab) as f64, mx);
+        tot = (tot.0 + agree, tot.1 + n, tot.2 + sum, tot.3.max(mx));
+    }
+    }
+    if tot.1 > 0 {
+        println!("TOTAL top-1 {}/{} , mean |dlogit| {:.2e}, max |dlogit| {:.2e}", tot.0, tot.1, tot.2 / (tot.1 * m.cfg.vocab) as f64, tot.3);
+    }
+    let (ph, pb, pf) = dev.stream_stats();
+    let (h, mi) = dev.expert_stats();
+    println!("expert stream totals: {h} hits ({ph} on pinned slots), {mi} misses, {:.1} MB copied to the card, {:.2}s host time packing and queueing copies", pb as f64 / 1e6, pf);
     Ok(())
 }
