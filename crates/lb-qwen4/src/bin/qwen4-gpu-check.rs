@@ -49,7 +49,57 @@ fn vram(tag: &str) {
     }
 }
 
+/// `LB_Q4_KV_SELFTEST=1`: the f32-cache attention against the q8_0-cache attention on random inputs (no model): relative error per position.
+fn kv_selftest() -> Result<()> {
+    let gpu = lb_q4_gpu::Gpu::open().map_err(|e| anyhow::anyhow!(e))?;
+    let (nh, nkv, hd, half, cap) = (16usize, 2usize, 256usize, 32usize, 96usize);
+    let mut st = 0x1234_5678_9abc_def0u64;
+    let mut rnd = move || {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        (st >> 40) as f32 / 16777216.0 * 2.0 - 1.0
+    };
+    let mk = |n: usize, r: &mut dyn FnMut() -> f32| -> Vec<f32> { (0..n).map(|_| r()).collect() };
+    let qn = gpu.upload_f32(&vec![1.0f32; hd]);
+    let kn = gpu.upload_f32(&vec![1.0f32; hd]);
+    let kc = gpu.upload_f32(&vec![0.0f32; cap * nkv * hd]);
+    let vc = gpu.upload_f32(&vec![0.0f32; cap * nkv * hd]);
+    let kq = gpu.upload_u32(vec![0u32; cap * nkv * hd / 4]);
+    let vq = gpu.upload_u32(vec![0u32; cap * nkv * hd / 4]);
+    let ks = gpu.upload_f32(&vec![0.0f32; cap * nkv * hd / 32]);
+    let vs = gpu.upload_f32(&vec![0.0f32; cap * nkv * hd / 32]);
+    let pos = gpu.upload_u32(vec![0u32; 1]);
+    let (mut worst, mut sum_rel, mut n_rel) = (0f64, 0f64, 0usize);
+    for p in 0..cap {
+        let qf = gpu.upload_f32(&mk(nh * 2 * hd, &mut rnd));
+        let kraw = gpu.upload_f32(&mk(nkv * hd, &mut rnd));
+        let vraw = gpu.upload_f32(&mk(nkv * hd, &mut rnd));
+        gpu.qw_write_u32(&pos, &[p as u32]);
+        let a = gpu.qw_attention(&qf, &kraw, &vraw, &qn, &kn, &kc, &vc, &pos, (nh, nkv, hd, half, cap), 1e-6, 0.8);
+        let b = gpu.qw_attention_q8(&qf, &kraw, &vraw, &qn, &kn, (&kq, &ks, &vq, &vs), &pos, (nh, nkv, hd, half, cap), 1e-6, 0.8);
+        let r = gpu.read_all(vec![(a, nh * hd), (b, nh * hd)]).map_err(|e| anyhow::anyhow!(e))?;
+        let (mut num, mut den) = (0f64, 0f64);
+        for (x, y) in r[0].iter().zip(&r[1]) {
+            num += ((x - y) as f64).powi(2);
+            den += (*x as f64).powi(2);
+        }
+        let rel = (num / den.max(1e-30)).sqrt();
+        worst = worst.max(rel);
+        sum_rel += rel;
+        n_rel += 1;
+        if p % 16 == 0 || p == cap - 1 {
+            println!("pos {p}: relative L2 error of the attention output, q8_0 cache vs f32 cache: {rel:.3e}");
+        }
+    }
+    println!("q8_0 KV self-test: mean {:.3e}, worst {:.3e} over {n_rel} positions", sum_rel / n_rel as f64, worst);
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    if std::env::var_os("LB_Q4_KV_SELFTEST").is_some() {
+        return kv_selftest();
+    }
     let a = Args::parse();
     let g = GgufSet::open(&a.model).map_err(|e| anyhow::anyhow!("{e}"))?;
     let m = Model::load(&g)?;

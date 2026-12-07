@@ -73,6 +73,17 @@ struct Slots {
     pub fill_s: f64,
 }
 
+/// The pinned experts of one slot-path layer, packed `[expert][gate | up | down]` in one buffer, followed by `n_used` staging expert slots
+/// for the token's misses. `idx[e]` = position of expert `e` in the buffer (`u32::MAX` = not pinned). One buffer a layer means the layer's
+/// experts run in the same three launches as a resident layer (the host rewrites the id list with positions in this buffer).
+struct PinLayer {
+    h: Handle,
+    words: usize,
+    stride: usize,
+    n: usize,
+    idx: Vec<u32>,
+}
+
 /// Where the bytes of one expert of one layer live on the host: gate, up, down.
 type ExpertSrc<'q> = [&'q [u8]; 3];
 
@@ -375,6 +386,8 @@ pub struct DevModel<'m, 'a> {
     /// device copies of the recurrent state, for rolling back a rejected speculation: (live, saved, floats)
     snap: std::cell::RefCell<Vec<(Handle, Handle, usize)>>,
     slots: Slots,
+    pins: Vec<Option<PinLayer>>,
+    pin_routes: Handle,
     /// routing counts of the slot-path layers `[layer][expert]` (always on; saved to `LB_Q4_PROFILE_OUT` at drop)
     counts: std::cell::RefCell<Vec<u32>>,
     n_expert: usize,
@@ -383,6 +396,10 @@ pub struct DevModel<'m, 'a> {
     pub dense_bytes: usize,
     /// host seconds per phase of `forward_batch` (ple, hc blocks, mixers, route+shared, resident experts, slot layers, waits, head)
     pub bprof: [std::cell::Cell<f64>; 8],
+}
+
+fn per_part_b(q: &QuantMat<'_>, n_expert: usize) -> usize {
+    (q.row_bytes() * q.rows / n_expert).div_ceil(4) * 4
 }
 
 fn lb_q4_gpu_zeros(gpu: &Gpu, n: usize) -> Handle {
@@ -684,23 +701,24 @@ impl<'m, 'a> DevModel<'m, 'a> {
             eprintln!("qwen4 device: experts of the first {r_layers} of {} layers resident, {:.0} MB uploaded in {:.1}s", c.n_layer, prefix[r_layers] as f64 / 1e6, t0.elapsed().as_secs_f64());
         }
         // Per-expert residency: `LB_Q4_EXPERT_MB=N` gives the slot-path layers N MB of experts on the card: the hottest experts by the routing profile
-        // (`LB_Q4_PROFILE=file`) are PINNED, the rest of the pool is a cold LRU ring (`LB_Q4_COLD_SLOTS`, at least a batch's worth of picks).
+        // (`LB_Q4_PROFILE=file`) are PINNED, in one compact buffer per layer plus `n_used` staging slots for that token's misses; a small LRU ring
+        // (`LB_Q4_COLD_SLOTS`, at least a batch's worth of picks) serves the batched path.
         let expert_mb: Option<usize> = std::env::var("LB_Q4_EXPERT_MB").ok().and_then(|v| v.parse().ok());
-        let mut n_pinned = 0usize;
-        let n_slots = if let Some(mb) = expert_mb {
-            let kk = c.n_used;
-            let cold_min = std::env::var("LB_Q4_COLD_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64).max(nb0 * kk);
-            let total = (mb * 1_000_000 / slot_bytes).max(cold_min);
-            n_pinned = total - cold_min;
-            total
+        let mut pins: Vec<Option<PinLayer>> = (0..c.n_layer).map(|_| None).collect();
+        let n_slots = if let Some(_) = expert_mb {
+            std::env::var("LB_Q4_COLD_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64).max(nb0 * c.n_used)
         } else if let Some(n) = std::env::var("LB_Q4_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) { n.max(c.n_used) } else if r_layers == c.n_layer { c.n_used } else { (slot_budget / slot_bytes).clamp(c.n_used, c.n_layer * c.n_expert) };
-        let mut slots = Slots::new(&gpu, n_slots, slot_bytes);
-        if n_pinned > 0 {
+        let slots = Slots::new(&gpu, n_slots, slot_bytes);
+        if let Some(mb) = expert_mb {
             let t0 = std::time::Instant::now();
             let prof: Vec<u32> = match std::env::var("LB_Q4_PROFILE") {
                 Ok(f) => load_profile(std::path::Path::new(&f), c.n_layer, c.n_expert)?,
-                Err(_) => bail!("LB_Q4_EXPERT_MB pins experts from a routing profile: set LB_Q4_PROFILE=<file> (record one with LB_Q4_PROFILE_OUT, or give LB_Q4_COLD_SLOTS=<all> for a pure LRU pool)"),
+                Err(_) => bail!("LB_Q4_EXPERT_MB pins experts from a routing profile: set LB_Q4_PROFILE=<file> (record one with LB_Q4_PROFILE_OUT)"),
             };
+            let kk = c.n_used;
+            // bytes available for pinned experts: the budget minus the cold ring and the staging slots of every pinned layer
+            let staging: usize = (r_layers..c.n_layer).map(|il| kk * strides[il]).sum();
+            let avail = (mb * 1_000_000).saturating_sub(n_slots * slot_bytes + staging);
             let mut cand: Vec<(u32, usize, usize)> = Vec::new();
             for il in r_layers..c.n_layer {
                 for e in 0..c.n_expert {
@@ -709,24 +727,44 @@ impl<'m, 'a> DevModel<'m, 'a> {
             }
             // the hottest first; equal counts: lower layer, lower expert (deterministic)
             cand.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-            cand.truncate(n_pinned);
-            n_pinned = cand.len();
-            let covered: u64 = cand.iter().map(|x| x.0 as u64).sum();
-            let tot: u64 = (r_layers..c.n_layer).map(|il| (0..c.n_expert).map(|e| prof[il * c.n_expert + e] as u64).sum::<u64>()).sum();
-            for (i, &(_, il, e)) in cand.iter().enumerate() {
-                let l = &m.layers[il];
-                let per = |q: &QuantMat<'_>| q.row_bytes() * q.rows / c.n_expert;
-                let part = |q: &'m QuantMat<'a>| -> &'m [u8] { &q.bytes[e * per(q)..(e + 1) * per(q)] };
-                slots.pin(&gpu, i, (il, e), [part(&l.gate_exps), part(&l.up_exps), part(&l.down_exps)]);
-                if i % 48 == 47 {
-                    let _ = gpu.sync();
+            let (mut used, mut covered, mut npin) = (0usize, 0u64, 0usize);
+            let mut chosen: Vec<Vec<usize>> = vec![Vec::new(); c.n_layer];
+            for &(cnt, il, e) in &cand {
+                if used + strides[il] > avail {
+                    break;
                 }
+                used += strides[il];
+                covered += cnt as u64;
+                npin += 1;
+                chosen[il].push(e);
             }
-            let _ = gpu.sync();
-            eprintln!("qwen4 device: pinned {n_pinned} hot experts ({:.0} MB) from the profile in {:.1}s; they carry {:.1}% of the profile's routing picks; cold ring {} slots", (n_pinned * slot_bytes) as f64 / 1e6, t0.elapsed().as_secs_f64(), 100.0 * covered as f64 / tot.max(1) as f64, n_slots - n_pinned);
+            let tot: u64 = cand.iter().map(|x| x.0 as u64).sum();
+            for il in r_layers..c.n_layer {
+                chosen[il].sort_unstable();
+                let l = &m.layers[il];
+                let stride = strides[il];
+                let (pg, pu, pd) = (per_part(&l.gate_exps), per_part(&l.up_exps), per_part(&l.down_exps));
+                let np = chosen[il].len();
+                let mut buf = vec![0u8; stride * (np + kk)];
+                let mut idx = vec![u32::MAX; c.n_expert];
+                for (j, &e) in chosen[il].iter().enumerate() {
+                    idx[e] = j as u32;
+                    for (q, off) in [(&l.gate_exps, 0), (&l.up_exps, pg), (&l.down_exps, pg + pu)] {
+                        let per = q.row_bytes() * q.rows / c.n_expert;
+                        buf[j * stride + off..j * stride + off + per].copy_from_slice(&q.bytes[e * per..(e + 1) * per]);
+                    }
+                }
+                let _ = pd;
+                let words: Vec<u32> = buf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                let nw = words.len();
+                pins[il] = Some(PinLayer { h: gpu.upload_u32(words), words: nw, stride, n: np, idx });
+                let _ = gpu.sync();
+            }
+            eprintln!("qwen4 device: pinned {npin} hot experts ({:.0} MB + {:.0} MB staging) in {} layer buffers from the profile in {:.1}s; they carry {:.1}% of the profile's routing picks; LRU ring {} slots", used as f64 / 1e6, staging as f64 / 1e6, c.n_layer - r_layers, t0.elapsed().as_secs_f64(), 100.0 * covered as f64 / tot.max(1) as f64, n_slots);
         }
+        let pin_routes = gpu.upload_u32(vec![0u32; 2 * c.n_used]);
         eprintln!("qwen4 device: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, c.n_layer * c.n_expert);
-        Ok(DevModel { counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var_os("LB_Q4_FLUSH").is_some(), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, wb, mtp, snap: Default::default(), slots, simple_dn, cap, dense_bytes: bytes, bprof: Default::default() })
+        Ok(DevModel { pins, pin_routes, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var_os("LB_Q4_FLUSH").is_some(), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, wb, mtp, snap: Default::default(), slots, simple_dn, cap, dense_bytes: bytes, bprof: Default::default() })
     }
 
     fn job_mark(&self, record: bool) {
@@ -1241,6 +1279,53 @@ impl<'m, 'a> DevModel<'m, 'a> {
             self.prof.mark(g, "readback");
             for &e in &ids {
                 self.count_route(il, e);
+            }
+            if let Some(pl) = &self.pins[il] {
+                // pinned layer: misses go to the staging slots at the end of the layer buffer, then the same three launches as a resident layer
+                let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
+                let kk = c.n_used;
+                let mut pos_ids = vec![0u32; 2 * kk];
+                let mut nmiss = 0usize;
+                for (k, &e) in ids.iter().enumerate() {
+                    let ix = pl.idx[e];
+                    if ix != u32::MAX {
+                        pos_ids[2 * k] = ix;
+                        self.slots.pinned_hits += 1;
+                        self.slots.hits += 1;
+                    } else {
+                        let t0 = std::time::Instant::now();
+                        let src = [eb(&hl.gate_exps, e, c.n_expert).0, eb(&hl.up_exps, e, c.n_expert).0, eb(&hl.down_exps, e, c.n_expert).0];
+                        let words = pack_slot(src, pl.stride);
+                        let view = pl.h.clone().offset_start(((pl.n + nmiss) * pl.stride) as u64);
+                        g.write_u32_owned(&view, words);
+                        pos_ids[2 * k] = (pl.n + nmiss) as u32;
+                        nmiss += 1;
+                        self.slots.misses += 1;
+                        self.slots.bytes_in += pl.stride as u64;
+                        self.slots.fill_s += t0.elapsed().as_secs_f64();
+                    }
+                }
+                g.write_u32(&self.pin_routes, &pos_ids);
+                self.prof.mark(g, "slot_fill");
+                self.job_mark(false);
+                let r = ResLayer { h: pl.h.clone(), words: pl.words, stride: pl.stride, off: [0, per_part_b(&hl.gate_exps, c.n_expert), per_part_b(&hl.gate_exps, c.n_expert) + per_part_b(&hl.up_exps, c.n_expert)] };
+                let ff = c.ff_exp;
+                let mkm = |ty: GgmlType, rows: usize, cols: usize, off: usize| IqMat { w: r.h.clone(), w_words: r.words, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols, row_bytes: ty.row_bytes(cols).unwrap(), w_off: off };
+                let pr = &self.pin_routes;
+                let per_g = hl.gate_exps.row_bytes() * hl.gate_exps.rows / c.n_expert;
+                if hl.gate_exps.ty == hl.up_exps.ty && per_g % 4 == 0 && r.off[1] == per_g {
+                    qmv_multi(g, tab, &mkm(hl.gate_exps.ty, 2 * ff, ne, r.off[0]), &w.cur, ne, 0, &w.eg, 2 * kk * ff, 0, kk, r.stride, 0, pr, 2 * kk);
+                    g.q4_silu_mul_gu(&w.eg, &w.eh, ff, kk);
+                } else {
+                    qmv_multi(g, tab, &mkm(hl.gate_exps.ty, ff, ne, r.off[0]), &w.cur, ne, 0, &w.eg, kk * ff, 0, kk, r.stride, 0, pr, 2 * kk);
+                    qmv_multi(g, tab, &mkm(hl.up_exps.ty, ff, ne, r.off[1]), &w.cur, ne, 0, &w.eu, kk * ff, 0, kk, r.stride, 0, pr, 2 * kk);
+                    g.q4_silu_mul(&w.eg, &w.eu, &w.eh, kk * ff);
+                }
+                qmv_multi(g, tab, &mkm(hl.down_exps.ty, ne, ff, r.off[2]), &w.eh, kk * ff, 0, &w.ey, kk * ne, 0, kk, r.stride, ff, pr, 2 * kk);
+                let f = g.qw_moe_combine(&w.zeros, &w.ey, &w.w8, &w.sh_o, &w.sg, 1, 0, ne, kk);
+                g.q4_hc_combine(&w.res, &f, &w.inj, ne, hc);
+                self.prof.mark(g, "moe_pinned");
+                continue;
             }
             let slot_of = self.slots.ensure_set(&self.gpu, il, &ids, &|e| [eb(&hl.gate_exps, e, c.n_expert).0, eb(&hl.up_exps, e, c.n_expert).0, eb(&hl.down_exps, e, c.n_expert).0]);
             self.prof.mark(&self.gpu, "slot_fill");
