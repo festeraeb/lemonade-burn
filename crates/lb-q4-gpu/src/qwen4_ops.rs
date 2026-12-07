@@ -111,7 +111,7 @@ fn dn_head_kernel(conv: &[f32], z: &[f32], ba: &[f32], a: &[f32], dt: &[f32], nw
 
 /// `out[row*n + e] = x[row*n + e] * rsqrt(mean(x[row]^2) + eps) * w[row*w_stride + e]`; one cube of 256 per row.
 #[cube(launch)]
-fn rms_rows_kernel(x: &[f32], w: &[f32], out: &mut [f32], n: u32, w_stride: u32, eps: f32) {
+fn rms_rows_kernel(x: &[f32], w: &[f32], out: &mut [f32], n: u32, w_stride: u32, w_rows: u32, eps: f32) {
     let mut sm = Shared::<[f32]>::new_slice(256usize);
     let row = CUBE_POS_X as usize;
     let nn = n as usize;
@@ -126,7 +126,7 @@ fn rms_rows_kernel(x: &[f32], w: &[f32], out: &mut [f32], n: u32, w_stride: u32,
     let r = 1.0f32 / Sqrt::sqrt(tot / (nn as f32) + eps);
     let mut e = UNIT_POS as usize;
     while e < nn {
-        out[row * nn + e] = x[row * nn + e] * r * w[row * w_stride as usize + e];
+        out[row * nn + e] = x[row * nn + e] * r * w[(row % w_rows as usize) * w_stride as usize + e];
         e += 256usize;
     }
 }
@@ -184,6 +184,69 @@ fn hc_combine_kernel(res: &mut [f32], block: &[f32], inject: &[f32], ne: u32, hc
         let s = i / ne as usize;
         let e = i % ne as usize;
         res[i] += block[e] * 2.0f32 * sigmoid_f(inject[s] * inv);
+    }
+}
+
+
+/// Batched `hc_mix_kernel`: token `t` of `n`, `xn` / `gate` are `[t][hc*ne]`, `mixed` is `[t][ne]`.
+#[cube(launch)]
+fn b_hc_mix_kernel(xn: &[f32], gate: &[f32], mixed: &mut [f32], ne: u32, hc: u32, inv: f32, n: u32) {
+    let i = ABSOLUTE_POS;
+    if i < (n * ne) as usize {
+        let t = i / ne as usize;
+        let e = i % ne as usize;
+        let mut acc = 0.0f32;
+        for s in 0..hc as usize {
+            let o = t * hc as usize * ne as usize + s * ne as usize + e;
+            acc += xn[o] * sigmoid_f(gate[o]);
+        }
+        mixed[i] = acc * inv;
+    }
+}
+
+/// Batched `hc_combine_kernel`: `res[t][s*ne + e] += block[t*blk_stride + e] * 2 sigmoid(inject[inj_off + t*inj_stride + s] * inv)`.
+#[cube(launch)]
+fn b_hc_combine_kernel(res: &mut [f32], block: &[f32], inject: &[f32], ne: u32, hc: u32, inv: f32, n: u32, inj_off: u32, inj_stride: u32, blk_stride: u32) {
+    let i = ABSOLUTE_POS;
+    let per = (ne * hc) as usize;
+    if i < n as usize * per {
+        let t = i / per;
+        let r = i % per;
+        let s = r / ne as usize;
+        let e = r % ne as usize;
+        res[i] += block[t * blk_stride as usize + e] * 2.0f32 * sigmoid_f(inject[inj_off as usize + t * inj_stride as usize + s] * inv);
+    }
+}
+
+/// `out[t*s_out + k*ff + r] = silu(gu[t*s_in + k*2ff + r]) * gu[t*s_in + k*2ff + ff + r]` for `t < n`, `k < kk`.
+#[cube(launch)]
+fn b_silu_gu_kernel(gu: &[f32], out: &mut [f32], ff: u32, kk: u32, s_in: u32, s_out: u32, n: u32) {
+    let i = ABSOLUTE_POS;
+    let per = (kk * ff) as usize;
+    if i < n as usize * per {
+        let t = i / per;
+        let j = i % per;
+        let k = j / ff as usize;
+        let r = j % ff as usize;
+        let o = t * s_in as usize + k * 2usize * ff as usize + r;
+        let a = gu[o];
+        out[t * s_out as usize + j] = a / (1.0f32 + Exp::exp(-a)) * gu[o + ff as usize];
+    }
+}
+
+/// Batched `qw_moe_combine_kernel` (without the zero `x`): `out[t*ne + e] = sum_r w[t*w_stride + r] * down[t*d_stride + r*ne + e] + sigmoid(sgate[t*sg_stride + sg_off]) * shared[t*sh_stride + e]`.
+#[cube(launch)]
+fn b_moe_combine_kernel(down: &[f32], weights: &[f32], shared: &[f32], sgate: &[f32], out: &mut [f32], ne: u32, k: u32, n: u32, w_stride: u32, d_stride: u32, sh_stride: u32, sg_stride: u32, sg_off: u32) {
+    let i = ABSOLUTE_POS;
+    if i < (n * ne) as usize {
+        let t = i / ne as usize;
+        let e = i % ne as usize;
+        let mut acc = 0.0f32;
+        for r in 0..k as usize {
+            acc += weights[t * w_stride as usize + r] * down[t * d_stride as usize + r * ne as usize + e];
+        }
+        acc += sigmoid_f(sgate[t * sg_stride as usize + sg_off as usize]) * shared[t * sh_stride as usize + e];
+        out[i] = acc;
     }
 }
 
@@ -302,8 +365,37 @@ impl Gpu {
         }
     }
     pub fn q4_rms_rows(&self, x: &Handle, w: &Handle, out: &Handle, rows: usize, n: usize, w_len: usize, w_stride: usize, eps: f32) {
+        self.q4_rms_rows_b(x, w, out, rows, n, w_len, w_stride, rows, eps)
+    }
+    /// `rows` rows, row `r` scaled by gamma row `r % w_rows` (a batch of tokens x `w_rows` streams).
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4_rms_rows_b(&self, x: &Handle, w: &Handle, out: &Handle, rows: usize, n: usize, w_len: usize, w_stride: usize, w_rows: usize, eps: f32) {
         unsafe {
-            rms_rows_kernel::launch(&self.client, CubeCount::Static(rows as u32, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(x.clone(), rows * n), BufferArg::from_raw_parts(w.clone(), w_len), BufferArg::from_raw_parts(out.clone(), rows * n), n as u32, w_stride as u32, eps);
+            rms_rows_kernel::launch(&self.client, CubeCount::Static(rows as u32, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(x.clone(), rows * n), BufferArg::from_raw_parts(w.clone(), w_len), BufferArg::from_raw_parts(out.clone(), rows * n), n as u32, w_stride as u32, w_rows as u32, eps);
+        }
+    }
+
+    pub fn q4_b_hc_mix(&self, xn: &Handle, gate: &Handle, mixed: &Handle, ne: usize, hc: usize, n: usize) {
+        unsafe {
+            b_hc_mix_kernel::launch(&self.client, blocks(ne * n), CubeDim::new_1d(256), BufferArg::from_raw_parts(xn.clone(), ne * hc * n), BufferArg::from_raw_parts(gate.clone(), ne * hc * n), BufferArg::from_raw_parts(mixed.clone(), ne * n), ne as u32, hc as u32, 1.0 / hc as f32, n as u32);
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4_b_hc_combine(&self, res: &Handle, block: &Handle, blk_len: usize, inject: &Handle, inj_len: usize, ne: usize, hc: usize, n: usize, inj_off: usize, inj_stride: usize, blk_stride: usize) {
+        unsafe {
+            b_hc_combine_kernel::launch(&self.client, blocks(ne * hc * n), CubeDim::new_1d(256), BufferArg::from_raw_parts(res.clone(), ne * hc * n), BufferArg::from_raw_parts(block.clone(), blk_len), BufferArg::from_raw_parts(inject.clone(), inj_len), ne as u32, hc as u32, 1.0 / hc as f32, n as u32, inj_off as u32, inj_stride as u32, blk_stride as u32);
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4_b_silu_gu(&self, gu: &Handle, gu_len: usize, out: &Handle, out_len: usize, ff: usize, kk: usize, s_in: usize, s_out: usize, n: usize) {
+        unsafe {
+            b_silu_gu_kernel::launch(&self.client, blocks(ff * kk * n), CubeDim::new_1d(256), BufferArg::from_raw_parts(gu.clone(), gu_len), BufferArg::from_raw_parts(out.clone(), out_len), ff as u32, kk as u32, s_in as u32, s_out as u32, n as u32);
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4_b_moe_combine(&self, down: &Handle, d_len: usize, weights: &Handle, w_len: usize, shared: &Handle, sh_len: usize, sgate: &Handle, sg_len: usize, out: &Handle, ne: usize, k: usize, n: usize, w_stride: usize, d_stride: usize, sh_stride: usize, sg_stride: usize, sg_off: usize) {
+        unsafe {
+            b_moe_combine_kernel::launch(&self.client, blocks(ne * n), CubeDim::new_1d(256), BufferArg::from_raw_parts(down.clone(), d_len), BufferArg::from_raw_parts(weights.clone(), w_len), BufferArg::from_raw_parts(shared.clone(), sh_len), BufferArg::from_raw_parts(sgate.clone(), sg_len), BufferArg::from_raw_parts(out.clone(), ne * n), ne as u32, k as u32, n as u32, w_stride as u32, d_stride as u32, sh_stride as u32, sg_stride as u32, sg_off as u32);
         }
     }
     pub fn q4_silu_scale(&self, v: &Handle, n: usize, scale: f32) {

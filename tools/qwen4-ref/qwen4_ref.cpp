@@ -1,6 +1,8 @@
 // Reference harness around llama.cpp b12973 (libllama), used ONLY to produce reference tokens/logits/taps for the
 // lb-qwen4 checks. It is not part of the engine.
 //   qwen4_ref tokenize <model> <in1> <out1> [<in2> <out2> ...]
+//   qwen4_ref mtp      <model> <tokens.u32> <out.f32> [ubatch=32]   MTP (nextn) block logits for every position k: token k paired with the target's
+//                      h_nextn row of position k-1 (zeros for k = 0), as common/speculative.cpp does; f32 [n_tokens][n_vocab]
 //   qwen4_ref logits   <model> <tokens.u32> <out.f32> [ubatch=32] [tapdir] [tappos...]
 // logits: decodes the whole token list as ONE sequence from position 0 (teacher forcing), writes logits for every
 // position as f32 [n_tokens][n_vocab]. If tapdir is given, tensors named l_last-<il>, result_norm, hc_mixed-<il>,
@@ -75,6 +77,7 @@ int main(int argc, char ** argv) {
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
+    mp.load_mtp = (mode == "mtp");
     llama_model * model = llama_model_load_from_file(argv[2], mp);
     if (!model) { fprintf(stderr, "load failed\n"); return 2; }
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -89,6 +92,53 @@ int main(int argc, char ** argv) {
             FILE * f = fopen(argv[a+1], "wb"); fwrite(toks.data(), 4, n, f); fclose(f);
             printf("%s: %d tokens\n", argv[a], n);
         }
+    } else if (mode == "mtp") {
+        std::vector<llama_token> toks;
+        { FILE * f = fopen(argv[3], "rb"); uint32_t v; while (fread(&v, 4, 1, f) == 1) toks.push_back((llama_token) v); fclose(f); }
+        int ub = argc > 5 ? atoi(argv[5]) : 32;
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = toks.size() + 64; cp.n_batch = ub; cp.n_ubatch = ub;
+        cp.n_threads = 24; cp.n_threads_batch = 24;
+        cp.offload_kqv = false; cp.op_offload = false;
+        llama_context * tgt = llama_init_from_model(model, cp);
+        if (!tgt) { fprintf(stderr, "tgt ctx failed\n"); return 4; }
+        llama_set_embeddings_nextn(tgt, true, false);
+        llama_context_params cm = cp;
+        cm.ctx_type = LLAMA_CONTEXT_TYPE_MTP; cm.ctx_other = tgt;
+        llama_context * mtp = llama_init_from_model(model, cm);
+        if (!mtp) { fprintf(stderr, "mtp ctx failed\n"); return 4; }
+        const int nh = llama_model_n_embd_out(model);
+        fprintf(stderr, "n_embd_out %d\n", nh);
+        FILE * out = fopen(argv[4], "wb");
+        std::vector<float> pending(nh, 0.0f);
+        for (size_t s0 = 0; s0 < toks.size(); s0 += ub) {
+            int n = (int) std::min<size_t>(ub, toks.size() - s0);
+            llama_batch b = llama_batch_init(n, 0, 1);
+            b.n_tokens = n;
+            for (int i = 0; i < n; ++i) { b.token[i] = toks[s0+i]; b.pos[i] = (llama_pos)(s0+i); b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = 1; }
+            if (llama_decode(tgt, b) != 0) { fprintf(stderr, "tgt decode failed\n"); return 5; }
+            const float * h = llama_get_embeddings_nextn(tgt);
+            if (!h) { fprintf(stderr, "no nextn embeddings\n"); return 6; }
+            std::vector<float> hcopy(h, h + (size_t) n * nh);
+            llama_batch_ext * be = llama_batch_ext_init(mtp);
+            for (int i = 0; i < n; ++i) {
+                int32_t idx = llama_batch_ext_add_token(be, 0, toks[s0+i]);
+                llama_pos ps = (llama_pos)(s0+i);
+                llama_batch_ext_set_pos(be, idx, &ps);
+                const float * row = i == 0 ? pending.data() : hcopy.data() + (size_t)(i-1) * nh;
+                llama_batch_ext_set_embd_state(be, idx, { row, 1, (size_t) nh });
+                llama_batch_ext_set_output_logits(be, idx, true);
+            }
+            if (llama_process(mtp, LLAMA_PROCESS_TYPE_DECODE, be) != 0) { fprintf(stderr, "mtp process failed\n"); return 7; }
+            for (int i = 0; i < n; ++i) fwrite(llama_get_logits_ith(mtp, i), 4, n_vocab, out);
+            std::memcpy(pending.data(), hcopy.data() + (size_t)(n-1) * nh, nh * sizeof(float));
+            llama_batch_ext_free(be);
+            llama_batch_free(b);
+            fprintf(stderr, "\r%zu/%zu", s0+n, toks.size());
+        }
+        fclose(out);
+        fprintf(stderr, "\n");
+        llama_free(mtp); llama_free(tgt);
     } else {
         std::vector<llama_token> toks;
         { FILE * f = fopen(argv[3], "rb"); uint32_t v; while (fread(&v, 4, 1, f) == 1) toks.push_back((llama_token) v); fclose(f); }

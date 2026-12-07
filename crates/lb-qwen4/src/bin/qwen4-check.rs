@@ -35,6 +35,9 @@ enum Cmd {
     Refcmp { #[arg(long)] a: PathBuf, #[arg(long)] b: PathBuf, #[arg(long, value_delimiter = ',')] pos: Vec<usize> },
     /// lb-gguf dequantisation of tensor rows against ggml's `to_float` dumps (tools/qwen4-ref/ggml_dequant)
     DequantCmp { #[arg(long)] tensor: String, #[arg(long = "ref")] refdir: PathBuf, #[arg(long, value_delimiter = ',')] rows: Vec<usize> },
+    /// teacher-forced MTP block logits: for every position k the MTP step (token k, trunk state of k-1), f32 `[n][vocab]`
+    Mtp { #[arg(long)] tokens: PathBuf, #[arg(long)] out: PathBuf, #[arg(long)] limit: Option<usize>, /// with --kmax: first generated position (= prompt length); acceptance of k-token draft chains is simulated from there
+        #[arg(long, default_value_t = 0)] prompt_len: usize, #[arg(long, default_value_t = 0)] kmax: usize },
     Taps { #[arg(long)] tokens: PathBuf, #[arg(long = "ref")] refdir: PathBuf, #[arg(long, value_delimiter = ',')] pos: Vec<usize> },
 }
 
@@ -105,6 +108,83 @@ fn main() -> Result<()> {
     let path = a.model.clone().context("--model is required")?;
     let g = GgufSet::open(&path).map_err(|e| anyhow::anyhow!("{e}"))?;
     match a.cmd {
+        Cmd::Mtp { tokens, out, limit, prompt_len, kmax } => {
+            let mut seq = read_u32(&tokens)?;
+            if let Some(l) = limit {
+                seq.truncate(l);
+            }
+            let m = Model::load(&g)?;
+            let mut st = m.new_state();
+            let mut ms = lb_qwen4::MtpState::default();
+            let mut f = std::io::BufWriter::new(std::fs::File::create(&out)?);
+            let mut prev_h: Vec<f32> = Vec::new();
+            let mut hs: Vec<Vec<f32>> = Vec::new();
+            let mut agree = 0usize;
+            let t0 = Instant::now();
+            for (k, &t) in seq.iter().enumerate() {
+                let (l, _) = m.mtp_step(&mut ms, t, &prev_h, k);
+                if k + 1 < seq.len() && argmax(&l) as u32 == seq[k + 1] {
+                    agree += 1;
+                }
+                for x in &l {
+                    f.write_all(&x.to_le_bytes())?;
+                }
+                m.forward(&mut st, t, false, None);
+                prev_h = st.last_h.clone();
+                if kmax > 0 {
+                    hs.push(prev_h.clone());
+                }
+                if k % 16 == 15 {
+                    eprint!("\r{}/{}", k + 1, seq.len());
+                }
+            }
+            if kmax > 0 {
+                // drafts[p][j-1] = j-th token of the chain started at p: (x_{p+1}, h_p) -> d_1, then (d_1, h of the MTP step) -> d_2, ...
+                let n = seq.len();
+                let mut drafts: Vec<Vec<u32>> = vec![Vec::new(); n];
+                for p in prompt_len.saturating_sub(1)..n.saturating_sub(1) {
+                    let mut m2 = ms.clone();
+                    let (mut tok, mut h) = (seq[p + 1], hs[p].clone());
+                    for j in 1..=kmax {
+                        if p + 1 + j >= n {
+                            break;
+                        }
+                        let (l, hn) = m.mtp_step(&mut m2, tok, &h, p + j);
+                        let d = argmax(&l) as u32;
+                        drafts[p].push(d);
+                        tok = d;
+                        h = hn;
+                    }
+                }
+                println!("positions {}..{} generated; draft chains up to {kmax}", prompt_len, n);
+                for k in 1..=kmax {
+                    let (mut cycles, mut drafted, mut accepted, mut produced) = (0usize, 0usize, 0usize, 0usize);
+                    let mut per = vec![(0usize, 0usize); k];
+                    let mut p = prompt_len - 1;
+                    while p + 2 < n {
+                        let kk = k.min(n - 2 - p).min(drafts[p].len());
+                        let mut a = 0;
+                        while a < kk && drafts[p][a] == seq[p + 2 + a] {
+                            a += 1;
+                        }
+                        for j in 0..kk {
+                            per[j].1 += 1;
+                            if j < a {
+                                per[j].0 += 1;
+                            }
+                        }
+                        cycles += 1;
+                        drafted += kk;
+                        accepted += a;
+                        produced += a + 1;
+                        p += a + 1;
+                    }
+                    let pj: Vec<String> = per.iter().map(|(a, t)| format!("{:.2}", *a as f64 / (*t).max(1) as f64)).collect();
+                    println!("k={k}: {cycles} cycles, drafted {drafted}, accepted {accepted} ({:.1}%), tokens per verify step {:.2}; P(draft j accepted | j-1 ok) = {}", 100.0 * accepted as f64 / drafted.max(1) as f64, produced as f64 / cycles as f64, pj.join(" "));
+                }
+            }
+            println!("MTP teacher-forced {} positions in {:.1}s; MTP top-1 equals the actual next token at {}/{} positions", seq.len(), t0.elapsed().as_secs_f64(), agree, seq.len() - 1);
+        }
         Cmd::Info => {
             let cfg = lb_qwen4::Config::from_gguf(&g)?;
             println!("{cfg:#?}");

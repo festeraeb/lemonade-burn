@@ -259,6 +259,31 @@ pub struct Model<'a> {
     head: Hc<'a>,
     ple_table: Option<QuantMat<'a>>,
     layers: Vec<Layer<'a>>,
+    /// the model's own multi-token-prediction (nextn) block, when the file has it
+    pub mtp: Option<Mtp<'a>>,
+}
+
+/// The nextn / MTP block (`blk.<n_layer>.*`): one attention + MoE layer fed by `eh_proj([enorm(emb) ; hnorm(h_s)])` per stream, with its own
+/// output head mixer. Math from llama.cpp b12973 `qwen4exp.cpp` `graph_mtp`. Its indexer is not loaded: attention is dense (contexts up to 2048).
+pub struct Mtp<'a> {
+    layer: Layer<'a>,
+    eh: QuantMat<'a>,
+    enorm: Vec<f32>,
+    hnorm: Vec<f32>,
+    head: Hc<'a>,
+}
+
+/// K/V cache of the MTP layer, one cell per position.
+#[derive(Clone, Default)]
+pub struct MtpState {
+    k: Vec<f32>,
+    v: Vec<f32>,
+}
+
+impl MtpState {
+    pub fn len_cells(&self, c: &Config) -> usize {
+        self.k.len() / (c.n_head_kv * c.head_dim)
+    }
 }
 
 #[derive(Clone)]
@@ -274,6 +299,8 @@ pub struct State {
     pub(crate) layers: Vec<LayerState>,
     /// PLE conv history: the last `(kernel - 1) * ngram` normalised columns of `hc_dim` values, oldest first
     pub(crate) ple_hist: Vec<f32>,
+    /// the `hc * n_embd` stream state after the last trunk layer of the last token (what the MTP block reads as `h`)
+    pub last_h: Vec<f32>,
 }
 
 impl<'a> Model<'a> {
@@ -297,7 +324,24 @@ impl<'a> Model<'a> {
         for il in 0..c.n_layer {
             layers.push(load_layer(g, c, il)?);
         }
-        Ok(Model { cfg, tok_embd, output, head, ple_table, layers })
+        let mtp = if c.n_nextn >= 1 && g.tensor(&format!("blk.{}.nextn.eh_proj.weight", c.n_layer)).is_some() {
+            let il = c.n_layer;
+            let mut layer = load_layer(g, c, il)?;
+            if let Mixer::Attn(a) = &mut layer.mixer {
+                a.idx = None;
+            }
+            let p = format!("blk.{il}.nextn.");
+            Some(Mtp {
+                layer,
+                eh: qmat_shape(g, &format!("{p}eh_proj.weight"), c.n_embd, 2 * c.n_embd)?,
+                enorm: vecf(g, &format!("{p}enorm.weight"), c.n_embd)?,
+                hnorm: vecf(g, &format!("{p}hnorm.weight"), c.hc_dim())?,
+                head: load_hc(g, c, &p, "hc_head_down_inject", "hc_head_down", None, "hc_head_up", "hc_head_norm")?,
+            })
+        } else {
+            None
+        };
+        Ok(Model { cfg, tok_embd, output, head, ple_table, layers, mtp })
     }
 
     pub fn new_state(&self) -> State {
@@ -312,7 +356,7 @@ impl<'a> Model<'a> {
             })
             .collect();
         let hist = c.ple.as_ref().map(|p| p.hist() * c.hc_dim()).unwrap_or(0);
-        State { pos: 0, tokens: Vec::new(), layers, ple_hist: vec![0.0; hist] }
+        State { pos: 0, tokens: Vec::new(), layers, ple_hist: vec![0.0; hist], last_h: Vec::new() }
     }
 
     /// One token. Returns the logits when `want_logits`. `taps`, when given, receives llama.cpp-named intermediates
@@ -388,6 +432,7 @@ impl<'a> Model<'a> {
             put(il, Tap::LOut, hcd, &res);
         }
         st.pos += 1;
+        st.last_h = res.clone();
         if let Some(h) = hub {
             h.commit();
         }
@@ -399,6 +444,48 @@ impl<'a> Model<'a> {
         let mut logits = vec![0f32; c.vocab];
         matvec(&self.output, &h, &mut logits);
         Some(logits)
+    }
+
+    /// One step of the MTP block: the token `tok` at position `pos` paired with the trunk stream state `h` of position `pos - 1` (zeros for
+    /// position 0, or the previous MTP step's `h_next` when drafting several steps). Returns the logits (the prediction for position
+    /// `pos + 1`, like the trunk's logits at `pos`) and the block's own output stream state. The cache is cut back to `pos` first, so a
+    /// speculative cell is simply overwritten.
+    pub fn mtp_step(&self, ms: &mut MtpState, tok: u32, h: &[f32], pos: usize) -> (Vec<f32>, Vec<f32>) {
+        let m = self.mtp.as_ref().expect("this file has no MTP block");
+        let c = &self.cfg;
+        let (ne, hc, hcd) = (c.n_embd, c.hc, c.hc_dim());
+        let cell = c.n_head_kv * c.head_dim;
+        ms.k.truncate(pos * cell);
+        ms.v.truncate(pos * cell);
+        assert_eq!(ms.k.len(), pos * cell, "MTP cache must hold every earlier position");
+        let mut emb = vec![0f32; ne];
+        self.tok_embd.dequant_row(tok as usize, &mut emb);
+        let en = rms_norm(&emb, &m.enorm, c.eps);
+        let mut res = vec![0f32; hcd];
+        let zeros = vec![0f32; hcd];
+        let h = if h.len() == hcd { h } else { &zeros[..] };
+        let mut inp = vec![0f32; 2 * ne];
+        inp[..ne].copy_from_slice(&en);
+        for s in 0..hc {
+            let hn = rms_norm(&h[s * ne..(s + 1) * ne], &m.hnorm[s * ne..(s + 1) * ne], c.eps);
+            inp[ne..].copy_from_slice(&hn);
+            matvec(&m.eh, &inp, &mut res[s * ne..(s + 1) * ne]);
+        }
+        let l = &m.layer;
+        let (cur, inj) = hc_mix(c, &l.hc_attn, &res);
+        let (mut idx_raw, mut idx_pool) = (Vec::new(), Vec::new());
+        let a = match &l.mixer {
+            Mixer::Attn(w) => self.attention(c.n_layer, w, &cur, pos, &mut ms.k, &mut ms.v, &mut idx_raw, &mut idx_pool),
+            Mixer::Lin(_) => unreachable!("the MTP block is an attention layer"),
+        };
+        hc_combine(c, &mut res, &a, &inj);
+        let (cur2, inj2) = hc_mix(c, &l.hc_ffn, &res);
+        let f = self.moe(c.n_layer, l, &cur2, &mut None);
+        hc_combine(c, &mut res, &f, &inj2);
+        let (hh, _) = hc_mix(c, &m.head, &res);
+        let mut logits = vec![0f32; c.vocab];
+        matvec(&self.output, &hh, &mut logits);
+        (logits, res)
     }
 
     fn ple_block(&self, w: &PleW<'_>, emb: &[f32], res: &mut [f32], hist: &mut Vec<f32>, il: usize, taps: &mut Option<&mut Taps>) {
@@ -721,7 +808,7 @@ fn load_layer<'a>(g: &'a GgufSet, c: &Config, il: usize) -> Result<Layer<'a>> {
     let (ne, hcd) = (c.n_embd, c.hc_dim());
     let hc_attn = load_hc(g, c, &p, "hc_attn_down_inject", "hc_attn_down", Some("hc_attn_inject"), "hc_attn_up", "hc_attn_norm")?;
     let hc_ffn = load_hc(g, c, &p, "hc_ffn_down_inject", "hc_ffn_down", Some("hc_ffn_inject"), "hc_ffn_up", "hc_ffn_norm")?;
-    let mixer = if c.recurrent[il] {
+    let mixer = if c.recurrent.get(il).copied().unwrap_or(false) {
         let ch = c.conv_channels();
         let qkv_z = if g.tensor(&format!("{p}attn_qkv_gate.weight")).is_some() {
             qmat_shape(g, &format!("{p}attn_qkv_gate.weight"), ch + c.d_inner, ne)?

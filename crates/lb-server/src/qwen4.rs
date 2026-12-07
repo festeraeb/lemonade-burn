@@ -33,7 +33,10 @@ pub struct QCache {
 
 pub struct QSnap {
     len: usize,
-    state: State,
+    state: Option<State>,
+    /// device path: the card's sequence state and the token ids it covers (the n-gram hash needs them)
+    #[cfg(feature = "qwen4-gpu")]
+    dev: Option<(lb_qwen4::dev::DevCheckpoint, Vec<u32>)>,
 }
 
 pub fn is_qwen4(p: &Path) -> bool {
@@ -83,14 +86,29 @@ impl Qwen4Dev {
                 hist.clear();
             }
             assert_eq!(hist.len(), cache.len, "device decoder and cache disagree");
+            // prompt chunks run as batches (layer by layer, dense matvecs shared); a single token takes the one-token pass
             let mut last = None;
-            for (i, &t) in tokens.iter().enumerate() {
-                hist.push(t);
-                let l = dm.forward_opt(t, cache.len, hist, want_last && i + 1 == tokens.len()).expect("device forward");
-                cache.len += 1;
-                if want_last && i + 1 == tokens.len() {
-                    last = Some(l);
+            let nb = dm.batch_cap();
+            let mut done = 0usize;
+            while done < tokens.len() {
+                let e = (done + nb).min(tokens.len());
+                let chunk = &tokens[done..e];
+                hist.extend_from_slice(chunk);
+                let want = want_last && e == tokens.len();
+                if chunk.len() == 1 {
+                    let l = dm.forward_opt(chunk[0], cache.len, hist, want).expect("device forward");
+                    if want {
+                        last = Some(l);
+                    }
+                } else {
+                    let w = if want { lb_qwen4::dev::Want::Last } else { lb_qwen4::dev::Want::None };
+                    let l = dm.forward_batch(chunk, cache.len, hist, w).expect("device forward");
+                    if want {
+                        last = Some(l);
+                    }
                 }
+                cache.len += chunk.len();
+                done = e;
             }
             return last;
         }
@@ -117,17 +135,25 @@ impl Decoder for Qwen4Dev {
     }
     fn checkpoint(&self, cache: &mut QCache) -> Option<QSnap> {
         #[cfg(feature = "qwen4-gpu")]
-        if self.dev.is_some() {
-            return None; // the device state cannot be snapshotted; a request reuses the kept conversation only when it extends it
+        if let Some(d) = &self.dev {
+            let d = d.borrow();
+            let cp = d.0.checkpoint(cache.len).ok()?;
+            return Some(QSnap { len: cache.len, state: None, dev: Some((cp, d.1[..cache.len].to_vec())) });
         }
-        Some(QSnap { len: cache.len, state: self.st.borrow().clone() })
+        Some(QSnap { len: cache.len, state: Some(self.st.borrow().clone()), #[cfg(feature = "qwen4-gpu")] dev: None })
     }
     fn rewind(&self, cache: &mut QCache, cp: &QSnap) -> bool {
         #[cfg(feature = "qwen4-gpu")]
-        if self.dev.is_some() {
-            return false;
+        if let Some(d) = &self.dev {
+            let Some((dc, toks)) = &cp.dev else { return false };
+            let mut d = d.borrow_mut();
+            d.0.restore(dc);
+            d.1 = toks.clone();
+            cache.len = cp.len;
+            return true;
         }
-        *self.st.borrow_mut() = cp.state.clone();
+        let Some(state) = &cp.state else { return false };
+        *self.st.borrow_mut() = state.clone();
         cache.len = cp.len;
         true
     }

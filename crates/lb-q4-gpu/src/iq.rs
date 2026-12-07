@@ -301,7 +301,7 @@ fn sub_dot(w: &[u32], tab: &[u32], xl: &Shared<[f32]>, base: usize, sb: usize, #
 
 /// `out[o_off + r] = W[r, :] . x[x_off ..]` for `r < rows`. `w_off` = byte offset of row 0 inside `w`.
 #[cube(launch)]
-fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, nk: u32, e_stride: u32, x_stride: u32, xscale: f32, #[comptime] kind: u32, #[comptime] xlen: u32, #[comptime] act: u32) {
+fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, nk: u32, e_stride: u32, x_stride: u32, xscale: f32, x_div: u32, id_div: u32, id_stride: u32, #[comptime] kind: u32, #[comptime] xlen: u32, #[comptime] act: u32) {
     let mut sm = Shared::<[f32]>::new_slice(128usize);
     let mut xl = Shared::<[f32]>::new_slice(xlen as usize);
     let lane = (UNIT_POS % 32u32) as usize;
@@ -315,7 +315,7 @@ fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], r
     let nsb = cols as usize / 32usize;
     // the cube's x vector into shared memory (all rows of a cube use the same batch: rows % 4 == 0 whenever nk > 1)
     let kb0 = (cube * 4usize) / rows as usize;
-    let xb = x_off as usize + kb0 * x_stride as usize;
+    let xb = x_off as usize + (kb0 / x_div as usize) * x_stride as usize;
     // four independent loads in flight per unit, then the stores (a load-store loop would pay the memory latency once per 128 floats)
     let nfull = (cols as usize / 512usize) * 512usize;
     let mut c = UNIT_POS as usize - UNIT_POS as usize;
@@ -339,7 +339,7 @@ fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], r
     sync_cube();
     let mut acc = 0.0f32;
     if gr < total {
-        let base = w_off as usize + ids[2usize * kb] as usize * e_stride as usize + row * row_bytes as usize;
+        let base = w_off as usize + ids[(kb / id_div as usize) * id_stride as usize + 2usize * (kb % id_div as usize)] as usize * e_stride as usize + row * row_bytes as usize;
         let mut sb = lane;
         while sb < nsb {
             acc += sub_dot(w, tab, &xl, base, sb, kind);
@@ -364,7 +364,7 @@ fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], r
 /// Same product as `qmv_kernel` for few rows with long columns (HC down / inject, ...): one row per cube, all 128 units split the row
 /// (the 4-rows-per-cube kernel leaves most of the card idle when there are only 4-256 rows).
 #[cube(launch)]
-fn qmv_wide_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, nk: u32, e_stride: u32, x_stride: u32, xscale: f32, #[comptime] kind: u32, #[comptime] xlen: u32, #[comptime] act: u32) {
+fn qmv_wide_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, nk: u32, e_stride: u32, x_stride: u32, xscale: f32, x_div: u32, id_div: u32, id_stride: u32, #[comptime] kind: u32, #[comptime] xlen: u32, #[comptime] act: u32) {
     let mut sm = Shared::<[f32]>::new_slice(128usize);
     let mut xl = Shared::<[f32]>::new_slice(xlen as usize);
     let t = UNIT_POS as usize;
@@ -418,6 +418,319 @@ fn qmv_wide_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u3
     }
     if t == 0usize && gr < total {
         out[o_off as usize + gr] = sm[0usize];
+    }
+}
+
+/// Dequantise the 32 values of sub-block `sb` of the row whose bytes start at `base` into `wv` (same arithmetic as `sub_dot`, scales folded in).
+#[cube]
+fn dec_sub(w: &[u32], tab: &[u32], base: usize, sb: usize, wv: &mut Array<f32>, #[comptime] kind: u32) {
+    if kind == 0u32 {
+        let o = (base >> 2usize) + sb * 32usize;
+        #[unroll]
+        for j in 0..32usize {
+            wv[j] = f32::reinterpret(w[o + j]);
+        }
+    } else if kind == 1u32 {
+        let blk = base + sb * 34usize;
+        let d = f16_to_f32(b16(w, blk));
+        #[unroll]
+        for k in 0..8usize {
+            let v = ld32u(w, blk + 2usize + 4usize * k);
+            #[unroll]
+            for i in 0..4usize {
+                wv[4usize * k + i] = s8((v >> (8u32 * i as u32)) & 255u32) * d;
+            }
+        }
+    } else if kind == 2u32 || kind == 3u32 {
+        let bsz = if kind == 2u32 { 144usize } else { 176usize };
+        let blk = base + (sb / 8usize) * bsz;
+        let s = sb % 8usize;
+        let j = s / 2usize;
+        let hi = (s % 2usize) as u32;
+        let d = f16_to_f32(b16(w, blk));
+        let dmin = f16_to_f32(b16(w, blk + 2usize));
+        let sc = blk + 4usize;
+        let mut scale = 0u32;
+        let mut mn = 0u32;
+        if s < 4usize {
+            scale = b8(w, sc + s) & 63u32;
+            mn = b8(w, sc + s + 4usize) & 63u32;
+        } else {
+            scale = (b8(w, sc + s + 4usize) & 15u32) | ((b8(w, sc + s - 4usize) >> 6u32) << 4u32);
+            mn = (b8(w, sc + s + 4usize) >> 4u32) | ((b8(w, sc + s) >> 6u32) << 4u32);
+        }
+        let mut qs = blk + 16usize + 32usize * j;
+        let mut qh = 0usize;
+        if kind == 3u32 {
+            qh = blk + 16usize;
+            qs = blk + 48usize + 32usize * j;
+        }
+        let dsc = d * scale as f32;
+        let dmn = dmin * mn as f32;
+        #[unroll]
+        for k in 0..8usize {
+            let wd = w[(qs >> 2usize) + k];
+            let mut hw = 0u32;
+            if kind == 3u32 {
+                hw = w[(qh >> 2usize) + k];
+            }
+            #[unroll]
+            for i in 0..4usize {
+                let sh = 8u32 * i as u32;
+                let mut q = (wd >> (sh + 4u32 * hi)) & 15u32;
+                if kind == 3u32 {
+                    q += ((hw >> (sh + s as u32)) & 1u32) * 16u32;
+                }
+                wv[4usize * k + i] = dsc * q as f32 - dmn;
+            }
+        }
+    } else if kind == 4u32 {
+        let blk = base + (sb / 8usize) * 210usize;
+        let s = sb % 8usize;
+        let h = s / 4usize;
+        let g = (s % 4usize) as u32;
+        let d = f16_to_f32(b16(w, blk + 208usize));
+        let qlo = blk + 64usize * h + ((g % 2u32) as usize) * 32usize;
+        let hbo = blk + 128usize + 32usize * h;
+        let sco = blk + 192usize + 8usize * h + 2usize * (g as usize);
+        let sc0 = d * s8(b8(w, sco));
+        let sc1 = d * s8(b8(w, sco + 1usize));
+        #[unroll]
+        for k in 0..8usize {
+            let ql = ld32u(w, qlo + 4usize * k);
+            let hb = ld32u(w, hbo + 4usize * k);
+            let mut scv = sc0;
+            if k >= 4usize {
+                scv = sc1;
+            }
+            #[unroll]
+            for i in 0..4usize {
+                let sh = 8u32 * i as u32;
+                let nib = (ql >> (sh + 4u32 * (g / 2u32))) & 15u32;
+                let hh = (hb >> (sh + 2u32 * g)) & 3u32;
+                wv[4usize * k + i] = scv * ((nib | (hh << 4u32)) as f32 - 32.0f32);
+            }
+        }
+    } else if kind == 5u32 {
+        let blk = base + (sb / 8usize) * 82usize;
+        let ib = sb % 8usize;
+        let d = f16_to_f32(b16(w, blk));
+        let sc = b8(w, blk + 74usize + ib);
+        let qhb = b8(w, blk + 66usize + ib);
+        let qsw = ld32u(w, blk + 2usize + 4usize * ib);
+        let sgw = ld32u(w, blk + 34usize + 4usize * ib);
+        #[unroll]
+        for l in 0..4usize {
+            let sv = if l < 2usize { sc & 15u32 } else { sc >> 4u32 };
+            let db = d * (0.5f32 + sv as f32) * 0.25f32;
+            let hi = (qhb << (8u32 - 2u32 * (l as u32))) & 768u32;
+            let gi = (((qsw >> (8u32 * l as u32)) & 255u32) | hi) as usize;
+            let sg = (sgw >> (8u32 * l as u32)) & 255u32;
+            let lo = tab[896usize + 2usize * gi];
+            let hw = tab[896usize + 2usize * gi + 1usize];
+            #[unroll]
+            for j in 0..4u32 {
+                wv[8usize * l + j as usize] = db * byte_of(lo, j) * sign_of(sg, j);
+                wv[8usize * l + 4usize + j as usize] = db * byte_of(hw, j) * sign_of(sg, j + 4u32);
+            }
+        }
+    } else if kind == 6u32 {
+        let blk = base + (sb / 8usize) * 98usize;
+        let ib = sb % 8usize;
+        let d = f16_to_f32(b16(w, blk));
+        let ss = b32(w, blk + 66usize + 4usize * ib);
+        let db = d * (0.5f32 + (ss >> 28u32) as f32) * 0.5f32;
+        let q0 = ld32u(w, blk + 2usize + 8usize * ib);
+        let q1 = ld32u(w, blk + 6usize + 8usize * ib);
+        #[unroll]
+        for l in 0..4usize {
+            let sg = tab[((ss >> (7u32 * (l as u32))) & 127u32) as usize];
+            let qa = if l < 2usize { q0 } else { q1 };
+            let sh = 16u32 * ((l % 2usize) as u32);
+            let g1 = tab[128usize + ((qa >> sh) & 255u32) as usize];
+            let g2 = tab[128usize + ((qa >> (sh + 8u32)) & 255u32) as usize];
+            #[unroll]
+            for j in 0..4u32 {
+                wv[8usize * l + j as usize] = db * byte_of(g1, j) * sign_of(sg, j);
+                wv[8usize * l + 4usize + j as usize] = db * byte_of(g2, j) * sign_of(sg, j + 4u32);
+            }
+        }
+    } else if kind == 7u32 {
+        let blk = base + (sb / 8usize) * 110usize;
+        let ib = sb % 8usize;
+        let d = f16_to_f32(b16(w, blk));
+        let sb4 = b8(w, blk + 106usize + ib / 2usize);
+        let s4 = if ib % 2usize == 0usize { sb4 & 15u32 } else { sb4 >> 4u32 };
+        let db = d * (1.0f32 + 2.0f32 * s4 as f32);
+        let h = b8(w, blk + 66usize + ib);
+        let q0 = ld32u(w, blk + 2usize + 8usize * ib);
+        let q1 = ld32u(w, blk + 6usize + 8usize * ib);
+        let sgw = ld32u(w, blk + 74usize + 4usize * ib);
+        #[unroll]
+        for l in 0..4usize {
+            let lu = l as u32;
+            let qa = if l < 2usize { q0 } else { q1 };
+            let sh = 16u32 * ((l % 2usize) as u32);
+            let i1 = (((qa >> sh) & 255u32) | ((h << (8u32 - 2u32 * lu)) & 256u32)) as usize;
+            let i2 = (((qa >> (sh + 8u32)) & 255u32) | ((h << (7u32 - 2u32 * lu)) & 256u32)) as usize;
+            let g1 = tab[384usize + i1];
+            let g2 = tab[384usize + i2];
+            let sg = (sgw >> (8u32 * lu)) & 255u32;
+            #[unroll]
+            for j in 0..4u32 {
+                wv[8usize * l + j as usize] = db * byte_of(g1, j) * sign_of(sg, j);
+                wv[8usize * l + 4usize + j as usize] = db * byte_of(g2, j) * sign_of(sg, j + 4u32);
+            }
+        }
+    } else if kind == 8u32 {
+        let o = base + sb * 64usize;
+        #[unroll]
+        for j in 0..32usize {
+            wv[j] = f32::reinterpret(b16(w, o + 2usize * j) << 16u32);
+        }
+    } else {
+        let o = base + sb * 64usize;
+        #[unroll]
+        for j in 0..32usize {
+            wv[j] = f16_to_f32(b16(w, o + 2usize * j));
+        }
+    }
+}
+
+/// Tokens per launch of the batched matvec.
+pub const NTB: usize = 4;
+const NT4: usize = NTB;
+
+/// `out[o_off + t*o_stride + r] = W[r, :] . act(x[x_off + t*x_stride ..])` for `t < nt <= 8`, `r < rows`: the weights of a row are decoded once and
+/// used for all `nt` tokens. The columns are walked in tiles of 1024 (32 sub-blocks, one per lane) so that 8 x-tiles fit shared memory.
+#[cube(launch)]
+fn qmvn_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, x_stride: u32, o_stride: u32, nt: u32, xscale: f32, #[comptime] kind: u32, #[comptime] act: u32) {
+    let mut sm = Shared::<[f32]>::new_slice(NT4 * 128usize);
+    let mut xl = Shared::<[f32]>::new_slice(NT4 * 1056usize);
+    let u = UNIT_POS as usize;
+    let lane = u % 32usize;
+    let rl = u / 32usize;
+    let cube = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
+    let gr = cube * 4usize + rl;
+    let nsb = cols as usize / 32usize;
+    let ntiles = (nsb + 31usize) / 32usize;
+    let mut acc = Array::<f32>::new(NT4);
+    #[unroll]
+    for t in 0..NT4 {
+        acc[t] = 0.0f32;
+    }
+    let mut wv = Array::<f32>::new(32usize);
+    let base = w_off as usize + gr * row_bytes as usize;
+    let ok = gr < rows as usize;
+    let mut tl = 0usize;
+    while tl < ntiles {
+        let c0 = tl * 1024usize;
+        for t in 0..NT4 {
+            if (t as u32) < nt {
+                let xb = x_off as usize + t * x_stride as usize + c0;
+                #[unroll]
+                for q in 0..8usize {
+                    let i = u + 128usize * q;
+                    if c0 + i < cols as usize {
+                        xl[t * 1056usize + (i / 32usize) * 33usize + i % 32usize] = x_act(x[xb + i], xscale, act);
+                    }
+                }
+            }
+        }
+        sync_cube();
+        let sb = tl * 32usize + lane;
+        if ok && sb < nsb {
+            dec_sub(w, tab, base, sb, &mut wv, kind);
+            #[unroll]
+            for t in 0..NT4 {
+                let xo = t * 1056usize + lane * 33usize;
+                let mut a = 0.0f32;
+                #[unroll]
+                for j in 0..32usize {
+                    a += wv[j] * xl[xo + j];
+                }
+                acc[t] += a;
+            }
+        }
+        sync_cube();
+        tl += 1usize;
+    }
+    #[unroll]
+    for t in 0..NT4 {
+        sm[t * 128usize + u] = acc[t];
+    }
+    sync_cube();
+    let mut s = 16usize;
+    while s > 0usize {
+        if lane < s {
+            #[unroll]
+            for t in 0..NT4 {
+                sm[t * 128usize + u] += sm[t * 128usize + u + s];
+            }
+        }
+        sync_cube();
+        s = s / 2usize;
+    }
+    if lane == 0usize && ok {
+        for t in 0..NT4 {
+            if (t as u32) < nt {
+                out[o_off as usize + t * o_stride as usize + gr] = sm[t * 128usize + u];
+            }
+        }
+    }
+}
+
+/// `n` tokens (x `[t][..]` at `x_off + t * x_stride`) through matrix `m` into `out[o_off + t * o_stride + r]`, in groups of 8 tokens per launch.
+#[allow(clippy::too_many_arguments)]
+pub fn qmvn(gpu: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize) {
+    qmvn_act(gpu, tab, m, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, 0, 1.0);
+}
+
+/// As [`qmvn`] with `silu(x * scale)` applied to the activations.
+#[allow(clippy::too_many_arguments)]
+pub fn qmvn_silu(gpu: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize, scale: f32) {
+    qmvn_act(gpu, tab, m, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, 1, scale);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn qmvn_act(gpu: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize, act: u32, xscale: f32) {
+    assert!(m.cols % 32 == 0);
+    let groups = m.rows.div_ceil(4);
+    let gx = groups.clamp(1, 32768);
+    let gy = groups.div_ceil(gx).max(1);
+    let mut t0 = 0usize;
+    while t0 < n {
+        let nt = (n - t0).min(NTB);
+        if nt == 1 && act == 0 {
+            qmv(gpu, tab, m, x, x_len, x_off + t0 * x_stride, out, out_len, o_off + t0 * o_stride);
+        } else if nt == 1 {
+            qmv_multi_act(gpu, tab, m, x, x_len, x_off + t0 * x_stride, out, out_len, o_off + t0 * o_stride, 1, 0, 0, tab, 2944, act, xscale);
+        } else {
+            unsafe {
+                qmvn_kernel::launch(
+                    &gpu.client,
+                    CubeCount::Static(gx as u32, gy as u32, 1),
+                    CubeDim::new_1d(128),
+                    BufferArg::from_raw_parts(m.w.clone(), m.w_words),
+                    BufferArg::from_raw_parts(tab.clone(), 2944),
+                    BufferArg::from_raw_parts(x.clone(), x_len),
+                    BufferArg::from_raw_parts(out.clone(), out_len),
+                    m.rows as u32,
+                    m.cols as u32,
+                    m.row_bytes as u32,
+                    m.w_off as u32,
+                    (x_off + t0 * x_stride) as u32,
+                    (o_off + t0 * o_stride) as u32,
+                    x_stride as u32,
+                    o_stride as u32,
+                    nt as u32,
+                    xscale,
+                    m.kind,
+                    act,
+                );
+            }
+        }
+        t0 += nt;
     }
 }
 
@@ -477,6 +790,17 @@ pub fn qmv_silu(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_
 
 #[allow(clippy::too_many_arguments)]
 fn qmv_multi_act(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize, nk: usize, e_stride: usize, x_stride: usize, ids: &Handle, ids_len: usize, act: u32, xscale: f32) {
+    qmv_multi_gen(gpu, tab, m, x, x_len, x_off, out, out_len, o_off, nk, e_stride, x_stride, ids, ids_len, act, xscale, 1, 1 << 30, 0)
+}
+
+/// `nk` = `n_tok * per_tok` (token, expert) pairs: pair `p` uses x at `x_off + (p / x_div) * x_stride`, expert `ids[(p / per_tok) * id_stride + 2 * (p % per_tok)]`, output block `p`.
+#[allow(clippy::too_many_arguments)]
+pub fn qmv_pairs(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize, nk: usize, e_stride: usize, x_stride: usize, x_div: usize, ids: &Handle, ids_len: usize, per_tok: usize, id_stride: usize) {
+    qmv_multi_gen(gpu, tab, m, x, x_len, x_off, out, out_len, o_off, nk, e_stride, x_stride, ids, ids_len, 0, 1.0, x_div, per_tok, id_stride)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn qmv_multi_gen(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize, nk: usize, e_stride: usize, x_stride: usize, ids: &Handle, ids_len: usize, act: u32, xscale: f32, x_div: usize, id_div: usize, id_stride: usize) {
     // a 2-D grid because wgpu limits one dispatch dimension to 65535 groups
     let wide = m.rows * nk <= 512 && m.cols >= 2048 && std::env::var_os("LB_Q4_WIDE").is_some();
     let groups = if wide { m.rows * nk } else { (m.rows * nk).div_ceil(4) };
@@ -508,6 +832,9 @@ fn qmv_multi_act(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x
                     e_stride as u32,
                     x_stride as u32,
                     xscale,
+                    x_div as u32,
+                    id_div as u32,
+                    id_stride as u32,
                     m.kind,
                     xlen as u32,
                     act,

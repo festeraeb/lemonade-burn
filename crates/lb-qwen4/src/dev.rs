@@ -7,7 +7,7 @@
 use crate::{Config, Hc, Layer, Mixer, Model, PleW};
 use anyhow::{bail, Result};
 use lb_gguf::{GgmlType, QuantMat};
-use lb_q4_gpu::iq::{qmv, qmv_multi, qmv_silu, tables, IqMat};
+use lb_q4_gpu::iq::{qmv, qmv_multi, qmv_pairs, qmv_silu, qmvn, qmvn_silu, tables, IqMat};
 use lb_q4_gpu::Gpu;
 use lb_q4_gpu::cubecl_server::Handle;
 use std::collections::HashMap;
@@ -100,6 +100,91 @@ struct Ws {
     pos: Handle,
     conv: Handle,
     dn_out: Handle,
+}
+
+/// Per-token workspace of the batched forward: every buffer is `[token][stride]` with strides padded to 64 floats (256 bytes), so a
+/// per-token view (`offset_start`) is a legal binding offset.
+struct WsB {
+    cap: usize,
+    emb: Handle,
+    res: Handle,
+    xn: Handle,
+    lo: Handle,
+    gate: Handle,
+    cur: Handle,
+    qf: Handle,
+    kraw: Handle,
+    vraw: Handle,
+    att: Handle,
+    aout: Handle,
+    qkv: Handle,
+    ba: Handle,
+    logits_r: Handle,
+    sh_g: Handle,
+    sh_h: Handle,
+    sh_o: Handle,
+    eg: Handle,
+    eu: Handle,
+    eh: Handle,
+    ey: Handle,
+    routes: Handle,
+    weights: Handle,
+    ple_emb: Handle,
+    pkey: Handle,
+    pval: Handle,
+    pgated: Handle,
+    pnorm: Handle,
+    dn_out: Handle,
+    logits: Handle,
+    zeros: Handle,
+    fo: Handle,
+    conv: Handle,
+    pos: Vec<Handle>,
+    // strides in floats
+    s_lo: usize,
+    s_qf: usize,
+    s_kv: usize,
+    s_att: usize,
+    s_qkv: usize,
+    s_ba: usize,
+    s_rt: usize,
+    s_shg: usize,
+    s_shh: usize,
+    s_eg: usize,
+    s_eh: usize,
+    s_ey: usize,
+    s_dn: usize,
+}
+
+/// A snapshot of the sequence state on the card, kept in host memory: the delta-net conv / recurrent state of the 30 linear layers, the PLE
+/// conv history, and the K/V cells `0..len` of the 10 attention layers. Restoring it makes the device behave as if exactly the first `len`
+/// tokens had been run (the caller keeps the token ids).
+pub struct DevCheckpoint {
+    pub len: usize,
+    lin: Vec<(Vec<f32>, Vec<f32>)>,
+    ple: Vec<Vec<f32>>,
+    kv: Vec<(Vec<f32>, Vec<f32>)>,
+}
+
+impl DevCheckpoint {
+    pub fn bytes(&self) -> usize {
+        4 * (self.lin.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>() + self.ple.iter().map(|a| a.len()).sum::<usize>() + self.kv.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>())
+    }
+}
+
+/// What a batched forward returns.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Want {
+    /// no logits (prompt tokens nobody reads)
+    None,
+    /// the logits of the last token of the batch
+    Last,
+    /// the logits of every token of the batch, `[token][vocab]`
+    All,
+}
+
+fn pad64(n: usize) -> usize {
+    n.div_ceil(64) * 64
 }
 
 /// `LB_Q4_PROF=1`: synchronise after every phase and add up the wall time per phase (distorts the total, shows where it goes).
@@ -223,10 +308,17 @@ pub struct DevModel<'m, 'a> {
     head: DHc,
     output: IqMat,
     ws: Ws,
+    wb: WsB,
     slots: Slots,
     simple_dn: bool,
     cap: usize,
     pub dense_bytes: usize,
+    /// host seconds per phase of `forward_batch` (ple, hc blocks, mixers, route+shared, resident experts, slot layers, waits, head)
+    pub bprof: [std::cell::Cell<f64>; 8],
+}
+
+fn lb_q4_gpu_zeros(gpu: &Gpu, n: usize) -> Handle {
+    zeros(gpu, n)
 }
 
 fn zeros(gpu: &Gpu, n: usize) -> Handle {
@@ -403,6 +495,50 @@ impl<'m, 'a> DevModel<'m, 'a> {
             conv: zeros(&gpu, ch),
             dn_out: zeros(&gpu, c.d_inner),
         };
+        let nb: usize = std::env::var("LB_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize).clamp(1, 64);
+        let wb = {
+            let (nh, hd2) = (c.n_head, c.head_dim);
+            let (s_lo, s_qf, s_kv, s_att, s_qkv, s_ba, s_rt) = (pad64(c.hc_lr + c.hc), pad64(nh * hd2 * 2), pad64(nkv * hd), pad64(nh * hd2), pad64(ch + c.d_inner), pad64(2 * c.n_v_heads), pad64(c.n_expert + 1));
+            let (s_shg, s_shh, s_eg, s_eh, s_ey, s_dn) = (pad64(2 * c.ff_shexp), pad64(c.ff_shexp), pad64(2 * c.n_used * c.ff_exp), pad64(c.n_used * c.ff_exp), pad64(c.n_used * ne), pad64(c.d_inner));
+            WsB {
+                cap: nb,
+                emb: zeros(&gpu, nb * ne),
+                res: zeros(&gpu, nb * hcd),
+                xn: zeros(&gpu, nb * hcd),
+                lo: zeros(&gpu, nb * s_lo),
+                gate: zeros(&gpu, nb * hcd),
+                cur: zeros(&gpu, nb * ne),
+                qf: zeros(&gpu, nb * s_qf),
+                kraw: zeros(&gpu, nb * s_kv),
+                vraw: zeros(&gpu, nb * s_kv),
+                att: zeros(&gpu, nb * s_att),
+                aout: zeros(&gpu, nb * ne),
+                qkv: zeros(&gpu, nb * s_qkv),
+                ba: zeros(&gpu, nb * s_ba),
+                logits_r: zeros(&gpu, nb * s_rt),
+                sh_g: zeros(&gpu, nb * s_shg),
+                sh_h: zeros(&gpu, nb * s_shh),
+                sh_o: zeros(&gpu, nb * ne),
+                eg: zeros(&gpu, nb * s_eg),
+                eu: zeros(&gpu, nb * s_eh),
+                eh: zeros(&gpu, nb * s_eh),
+                ey: zeros(&gpu, nb * s_ey),
+                routes: gpu.upload_u32(vec![0u32; nb * 64]),
+                weights: zeros(&gpu, nb * 64),
+                ple_emb: zeros(&gpu, nb * 4096),
+                pkey: zeros(&gpu, nb * hcd),
+                pval: zeros(&gpu, nb * ne),
+                pgated: zeros(&gpu, nb * hcd),
+                pnorm: zeros(&gpu, nb * hcd),
+                dn_out: zeros(&gpu, nb * s_dn),
+                logits: zeros(&gpu, nb * c.vocab),
+                zeros: zeros(&gpu, ne),
+                fo: zeros(&gpu, nb * ne),
+                conv: zeros(&gpu, ch),
+                pos: (0..nb).map(|_| gpu.upload_u32(vec![0u32; 1])).collect(),
+                s_lo, s_qf, s_kv, s_att, s_qkv, s_ba, s_rt, s_shg, s_shh, s_eg, s_eh, s_ey, s_dn,
+            }
+        };
         // the fused qwen35 delta-net kernel is written for 32-wide subgroups; other widths (Vega: 64) and LB_Q4_DN_SIMPLE=1 take the portable kernels
         let simple_dn = std::env::var("LB_Q4_DN_SIMPLE").is_ok_and(|v| v != "0") || !gpu.use_plane || gpu.plane_size.1 != 32;
         eprintln!("qwen4 device: delta-net kernel = {} (subgroup width {})", if simple_dn { "portable" } else { "fused" }, gpu.plane_size.1);
@@ -465,7 +601,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let n_slots = if let Some(n) = std::env::var("LB_Q4_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) { n.max(c.n_used) } else if r_layers == c.n_layer { c.n_used } else { (slot_budget / slot_bytes).clamp(c.n_used, c.n_layer * c.n_expert) };
         let slots = Slots::new(&gpu, n_slots, slot_bytes);
         eprintln!("qwen4 device: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, c.n_layer * c.n_expert);
-        Ok(DevModel { job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var_os("LB_Q4_FLUSH").is_some(), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, slots, simple_dn, cap, dense_bytes: bytes })
+        Ok(DevModel { job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var_os("LB_Q4_FLUSH").is_some(), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, wb, slots, simple_dn, cap, dense_bytes: bytes, bprof: Default::default() })
     }
 
     fn job_mark(&self, record: bool) {
@@ -611,8 +747,119 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
     }
 
+
+    /// `LB_Q4_BENCHB=1`: n tokens through one matrix, n single-token launches against the batched kernel (device-bound: one wait per rep).
+    pub fn bench_batch(&self) {
+        let (g, wb, tab) = (&self.gpu, &self.wb, &self.tab);
+        let c = &self.m.cfg;
+        let (ne, hcd) = (c.n_embd, c.hc_dim());
+        let dl = &self.layers[0];
+        let attn = self.layers.iter().find_map(|l| if let DMixer::Attn { q, .. } = &l.mixer { Some(q) } else { None }).unwrap();
+        let list: Vec<(&str, &IqMat, usize)> = vec![
+            ("hc.down+inject", dl.hc_attn.dn_inj.as_ref().unwrap(), hcd),
+            ("hc.up", &dl.hc_attn.up, 256),
+            ("lin.qkv+z", if let DMixer::Lin { qz, .. } = &dl.mixer { qz } else { unreachable!() }, ne),
+            ("attn.q", attn, ne),
+            ("shared gu", &dl.shgu, ne),
+            ("router", &dl.rt, ne),
+            ("output head", &self.output, ne),
+        ];
+        let n = wb.cap.min(16);
+        for (name, m, cols) in list {
+            let reps = if m.rows > 100000 { 3 } else { 20 };
+            let sx = cols.max(64).div_ceil(64) * 64;
+            let so = m.rows.div_ceil(64) * 64;
+            let (xb, ob) = (lb_q4_gpu_zeros(g, n * sx), lb_q4_gpu_zeros(g, n * so));
+            for i in 0..n {
+                qmv(g, tab, m, &xb, n * sx, i * sx, &ob, n * so, i * so);
+            }
+            qmvn(g, tab, m, n, &xb, n * sx, 0, sx, &ob, n * so, 0, so);
+            let _ = g.sync();
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                for i in 0..n {
+                    qmv(g, tab, m, &xb, n * sx, i * sx, &ob, n * so, i * so);
+                }
+                let _ = g.sync();
+            }
+            let t_single = t0.elapsed().as_secs_f64() / reps as f64;
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                qmvn(g, tab, m, n, &xb, n * sx, 0, sx, &ob, n * so, 0, so);
+                let _ = g.sync();
+            }
+            let t_batch = t0.elapsed().as_secs_f64() / reps as f64;
+            eprintln!("benchb: {name} {} rows x {} cols kind {}: {n} single launches {:.0} us, batched {:.0} us ({:.2}x)", m.rows, m.cols, m.kind, t_single * 1e6, t_batch * 1e6, t_single / t_batch);
+        }
+    }
+
     pub fn expert_stats(&self) -> (u64, u64) {
         (self.slots.hits, self.slots.misses)
+    }
+
+
+    /// Copy the sequence state after `len` tokens to the host (waits for the card).
+    pub fn checkpoint(&self, len: usize) -> Result<DevCheckpoint> {
+        let c = &self.m.cfg;
+        let (ch, cell) = (c.conv_channels(), c.n_head_kv * c.head_dim);
+        let mut hs: Vec<(Handle, usize)> = Vec::new();
+        for l in &self.layers {
+            match &l.mixer {
+                DMixer::Lin { st2, s, .. } => {
+                    hs.push((st2.clone(), 2 * 3 * ch));
+                    hs.push((s.clone(), c.n_v_heads * c.head_k * c.head_k));
+                }
+                DMixer::Attn { kc, vc, .. } => {
+                    hs.push((kc.clone(), len * cell));
+                    hs.push((vc.clone(), len * cell));
+                }
+            }
+            if let (Some(p), Some(pc)) = (&l.ple, &c.ple) {
+                hs.push((p.hist.clone(), pc.hist() * c.hc_dim()));
+            }
+        }
+        let mut out = self.gpu.read_all(hs).map_err(|e| anyhow::anyhow!(e))?.into_iter();
+        let (mut lin, mut ple, mut kv) = (Vec::new(), Vec::new(), Vec::new());
+        for l in &self.layers {
+            match &l.mixer {
+                DMixer::Lin { .. } => lin.push((out.next().unwrap(), out.next().unwrap())),
+                DMixer::Attn { .. } => kv.push((out.next().unwrap(), out.next().unwrap())),
+            }
+            if l.ple.is_some() {
+                ple.push(out.next().unwrap());
+            }
+        }
+        Ok(DevCheckpoint { len, lin, ple, kv })
+    }
+
+    /// Put a checkpoint back on the card. K/V cells beyond `cp.len` are left as they are (never read: attention stops at the position).
+    pub fn restore(&mut self, cp: &DevCheckpoint) {
+        let c = &self.m.cfg;
+        let (mut li, mut pi, mut ki) = (0usize, 0usize, 0usize);
+        for l in &self.layers {
+            match &l.mixer {
+                DMixer::Lin { st2, s, .. } => {
+                    self.gpu.write_f32(st2, &cp.lin[li].0);
+                    self.gpu.write_f32(s, &cp.lin[li].1);
+                    li += 1;
+                }
+                DMixer::Attn { kc, vc, .. } => {
+                    // a write of fewer floats than the buffer holds is a prefix write
+                    let cell = c.n_head_kv * c.head_dim;
+                    let mut kb = vec![0f32; self.cap * cell];
+                    kb[..cp.kv[ki].0.len()].copy_from_slice(&cp.kv[ki].0);
+                    self.gpu.write_f32(kc, &kb);
+                    kb[..cp.kv[ki].1.len()].copy_from_slice(&cp.kv[ki].1);
+                    self.gpu.write_f32(vc, &kb);
+                    ki += 1;
+                }
+            }
+            if l.ple.is_some() {
+                self.gpu.write_f32(&l.ple.as_ref().unwrap().hist, &cp.ple[pi]);
+                pi += 1;
+            }
+        }
+        let _ = self.gpu.sync();
     }
 
     /// Zero the recurrent state and the PLE history (a new sequence); the K/V caches need no clearing.
@@ -833,6 +1080,225 @@ impl<'m, 'a> DevModel<'m, 'a> {
         qmv(g, tab, &self.output, &w.cur, ne, 0, &w.logits, c.vocab, 0);
         self.prof.mark(g, "head");
         let l = g.read_all(vec![(w.logits.clone(), c.vocab)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
+        self.job_mark(true);
+        Ok(l)
+    }
+
+    /// Batch capacity (`LB_Q4_BATCH`, default 16, at most 64).
+    pub fn batch_cap(&self) -> usize {
+        self.wb.cap
+    }
+
+    fn hc_block_b(&self, h: &DHc, x: &Handle, t0: usize, t1: usize) {
+        let c = &self.m.cfg;
+        let (g, wb, tab) = (&self.gpu, &self.wb, &self.tab);
+        let (ne, hc, hcd) = (c.n_embd, c.hc, c.hc_dim());
+        let n = t1 - t0;
+        let vw = |h: &Handle, i: usize, st: usize| h.clone().offset_start((i * st * 4) as u64);
+        g.q4_rms_rows_b(&vw(x, t0, hcd), &h.norm, &vw(&wb.xn, t0, hcd), n * hc, ne, hcd, ne, hc, c.eps);
+        let dn = h.dn_inj.as_ref().unwrap_or(&h.down);
+        qmvn(g, tab, dn, n, &wb.xn, wb.cap * hcd, t0 * hcd, hcd, &wb.lo, wb.cap * wb.s_lo, t0 * wb.s_lo, wb.s_lo);
+        qmvn_silu(g, tab, &h.up, n, &wb.lo, wb.cap * wb.s_lo, t0 * wb.s_lo, wb.s_lo, &wb.gate, wb.cap * hcd, t0 * hcd, hcd, 1.0 / hc as f32);
+        g.q4_b_hc_mix(&vw(&wb.xn, t0, hcd), &vw(&wb.gate, t0, hcd), &vw(&wb.cur, t0, ne), ne, hc, n);
+    }
+
+    /// `toks.len()` consecutive tokens at positions `pos0..` through the whole model, layer by layer: the dense matvecs run once for the whole
+    /// batch (the weights of a row are decoded once for up to 8 tokens), the order-dependent parts (delta-net state, attention, PLE history) run
+    /// token after token on the same queue. `tokens` is the sequence up to and including the last token of the batch (for the n-gram hash).
+    pub fn forward_batch(&mut self, toks: &[u32], pos0: usize, tokens: &[u32], want: Want) -> Result<Vec<f32>> {
+        let n = toks.len();
+        if n == 0 || n > self.wb.cap {
+            bail!("batch of {n} tokens: capacity {}", self.wb.cap);
+        }
+        if pos0 + n > self.cap {
+            bail!("position {} beyond the device context {}", pos0 + n, self.cap);
+        }
+        if pos0 == 0 {
+            self.reset();
+        }
+        self.job_mark(false);
+        let m = self.m;
+        let c = &m.cfg;
+        let (ne, hc, hcd) = (c.n_embd, c.hc, c.hc_dim());
+        let (g, wb, tab) = (&self.gpu, &self.wb, &self.tab);
+        let gref: &Gpu = &self.gpu;
+        let nb = wb.cap;
+        let vw = |h: &Handle, i: usize, st: usize| h.clone().offset_start((i * st * 4) as u64);
+        let mut emb = vec![0f32; nb * ne];
+        for (i, &t) in toks.iter().enumerate() {
+            m.tok_embd.dequant_row(t as usize, &mut emb[i * ne..(i + 1) * ne]);
+        }
+        g.write_f32(&wb.emb, &emb);
+        for i in 0..n {
+            g.qw_write_u32(&wb.pos[i], &[(pos0 + i) as u32]);
+        }
+        if let (Some(p), Some(t)) = (&c.ple, &m.ple_table) {
+            let mut e = vec![0f32; nb * 4096];
+            for i in 0..n {
+                let r = crate::ple::gather(p, t, &tokens[..=pos0 + i]);
+                e[i * 4096..i * 4096 + r.len()].copy_from_slice(&r);
+            }
+            g.write_f32(&wb.ple_emb, &e);
+        }
+        for i in 0..n {
+            g.q4_hc_init(&vw(&wb.emb, i, ne), &vw(&wb.res, i, hcd), ne, hc);
+        }
+        let ts = c.rope_base.powf(-2.0 / c.n_rot as f32);
+        let pipe_depth: usize = std::env::var("LB_Q4_PIPE").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+        let mut pend: std::collections::VecDeque<lb_q4_gpu::PendingRead<'_>> = std::collections::VecDeque::new();
+        let (nh, nkv, hd) = (c.n_head, c.n_head_kv, c.head_dim);
+        let ch = c.conv_channels();
+        let mut tlap = std::time::Instant::now();
+        let bp = &self.bprof;
+        let mut lap = |k: usize| {
+            let now = std::time::Instant::now();
+            bp[k].set(bp[k].get() + (now - tlap).as_secs_f64());
+            tlap = now;
+        };
+        let (ff, kk) = (c.ff_exp, c.n_used);
+        let inj = |i: usize| wb.lo.clone().offset_start(((i * wb.s_lo + c.hc_lr) * 4) as u64);
+        for il in 0..c.n_layer {
+            let (dl, hl) = (&self.layers[il], &m.layers[il]);
+            if let Some(p) = &dl.ple {
+                let pc = c.ple.as_ref().unwrap();
+                qmvn(g, tab, &p.key, n, &wb.ple_emb, nb * 4096, 0, 4096, &wb.pkey, nb * hcd, 0, hcd);
+                qmvn(g, tab, &p.value, n, &wb.ple_emb, nb * 4096, 0, 4096, &wb.pval, nb * ne, 0, ne);
+                for i in 0..n {
+                    let (pk, pv, rs, pg, pn) = (vw(&wb.pkey, i, hcd), vw(&wb.pval, i, ne), vw(&wb.res, i, hcd), vw(&wb.pgated, i, hcd), vw(&wb.pnorm, i, hcd));
+                    g.q4_ple_a(&pk, &pv, &rs, &p.nk, &p.nq, &p.nc, &pg, &pn, ne, hc, c.eps);
+                    g.q4_ple_b(&rs, &pg, &pn, &p.cw, &p.hist, hcd, pos0 + i, pc.conv_kernel, pc.ngram);
+                }
+            }
+            lap(0);
+            self.hc_block_b(&dl.hc_attn, &wb.res, 0, n);
+            lap(1);
+            match &dl.mixer {
+                DMixer::Attn { q, k, v, o, qn, kn, kc, vc } => {
+                    qmvn(g, tab, q, n, &wb.cur, nb * ne, 0, ne, &wb.qf, nb * wb.s_qf, 0, wb.s_qf);
+                    qmvn(g, tab, k, n, &wb.cur, nb * ne, 0, ne, &wb.kraw, nb * wb.s_kv, 0, wb.s_kv);
+                    qmvn(g, tab, v, n, &wb.cur, nb * ne, 0, ne, &wb.vraw, nb * wb.s_kv, 0, wb.s_kv);
+                    for i in 0..n {
+                        let a = g.qw_attention(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, kc, vc, &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts);
+                        g.q4_copy(&a, &wb.att, nh * hd, nb * wb.s_att, i * wb.s_att);
+                    }
+                    qmvn(g, tab, o, n, &wb.att, nb * wb.s_att, 0, wb.s_att, &wb.aout, nb * ne, 0, ne);
+                }
+                DMixer::Lin { qz, qkv: _, z: _, ba, conv, a, dt, norm, out, st2, s } => {
+                    qmvn(g, tab, qz, n, &wb.cur, nb * ne, 0, ne, &wb.qkv, nb * wb.s_qkv, 0, wb.s_qkv);
+                    qmvn(g, tab, ba, n, &wb.cur, nb * ne, 0, ne, &wb.ba, nb * wb.s_ba, 0, wb.s_ba);
+                    for i in 0..n {
+                        let qkv_i = vw(&wb.qkv, i, wb.s_qkv);
+                        let z_i = wb.qkv.clone().offset_start(((i * wb.s_qkv + ch) * 4) as u64);
+                        let ba_i = vw(&wb.ba, i, wb.s_ba);
+                        if self.simple_dn {
+                            g.q4_delta_net_simple(&qkv_i, &z_i, &ba_i, conv, dt, a, norm, st2, s, &wb.conv, &vw(&wb.dn_out, i, wb.s_dn), ch, c.n_k_heads, c.n_v_heads, c.eps);
+                        } else {
+                            let (o, _) = g.qw_delta_net_gate(&qkv_i, &z_i, &ba_i, conv, dt, a, norm, st2, s, &wb.pos[i], (ch, c.d_conv, c.n_k_heads, c.n_v_heads, c.head_k, c.head_k), c.eps, true);
+                            g.q4_copy(&o, &wb.dn_out, c.d_inner, nb * wb.s_dn, i * wb.s_dn);
+                        }
+                    }
+                    qmvn(g, tab, out, n, &wb.dn_out, nb * wb.s_dn, 0, wb.s_dn, &wb.aout, nb * ne, 0, ne);
+                }
+            }
+            lap(2);
+            g.q4_b_hc_combine(&wb.res, &wb.aout, nb * ne, &wb.lo, nb * wb.s_lo, ne, hc, n, c.hc_lr, wb.s_lo, ne);
+            self.hc_block_b(&dl.hc_ffn, &wb.res, 0, n);
+            lap(1);
+            qmvn(g, tab, &dl.rt, n, &wb.cur, nb * ne, 0, ne, &wb.logits_r, nb * wb.s_rt, 0, wb.s_rt);
+            qmvn(g, tab, &dl.shgu, n, &wb.cur, nb * ne, 0, ne, &wb.sh_g, nb * wb.s_shg, 0, wb.s_shg);
+            g.qw_route_into(&wb.logits_r, nb * wb.s_rt, &wb.routes, nb * 64, &wb.weights, nb * 64, n, wb.s_rt, 64, 64, c.n_expert, kk);
+            g.q4_b_silu_gu(&wb.sh_g, nb * wb.s_shg, &wb.sh_h, nb * wb.s_shh, c.ff_shexp, 1, wb.s_shg, wb.s_shh, n);
+            qmvn(g, tab, &dl.sh_down, n, &wb.sh_h, nb * wb.s_shh, 0, wb.s_shh, &wb.sh_o, nb * ne, 0, ne);
+            lap(3);
+            if il < self.res.len() {
+                let r = &self.res[il];
+                let mkm = |ty: GgmlType, rows: usize, cols: usize, off: usize| IqMat { w: r.h.clone(), w_words: r.words, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols, row_bytes: ty.row_bytes(cols).unwrap(), w_off: off };
+                let per_g = hl.gate_exps.row_bytes() * hl.gate_exps.rows / c.n_expert;
+                if !(hl.gate_exps.ty == hl.up_exps.ty && per_g % 4 == 0 && r.off[1] == per_g) {
+                    bail!("batched forward needs gate and up experts of one type, adjacent");
+                }
+                assert!(wb.s_eg == 2 * kk * ff && wb.s_eh == kk * ff && wb.s_ey == kk * ne, "expert buffer strides");
+                // gate+up of every (token, expert) pair in one launch, outputs [token][k][gate | up]
+                qmv_pairs(g, tab, &mkm(hl.gate_exps.ty, 2 * ff, ne, r.off[0]), &wb.cur, nb * ne, 0, &wb.eg, nb * wb.s_eg, 0, n * kk, r.stride, ne, kk, &wb.routes, nb * 64, kk, 64);
+                g.q4_b_silu_gu(&wb.eg, nb * wb.s_eg, &wb.eh, nb * wb.s_eh, ff, kk, wb.s_eg, wb.s_eh, n);
+                qmv_pairs(g, tab, &mkm(hl.down_exps.ty, ne, ff, r.off[2]), &wb.eh, nb * wb.s_eh, 0, &wb.ey, nb * wb.s_ey, 0, n * kk, r.stride, ff, 1, &wb.routes, nb * 64, kk, 64);
+                g.q4_b_moe_combine(&wb.ey, nb * wb.s_ey, &wb.weights, nb * 64, &wb.sh_o, nb * ne, &wb.logits_r, nb * wb.s_rt, &wb.fo, ne, kk, n, 64, wb.s_ey, ne, wb.s_rt, c.n_expert);
+                g.q4_b_hc_combine(&wb.res, &wb.fo, nb * ne, &wb.lo, nb * wb.s_lo, ne, hc, n, c.hc_lr, wb.s_lo, ne);
+                lap(4);
+                if pipe_depth > 0 {
+                    if pend.len() >= pipe_depth {
+                        let p = pend.pop_front().unwrap();
+                        let tw = std::time::Instant::now();
+                        let _ = gref.read_finish(p);
+                        self.wait_s.set(self.wait_s.get() + tw.elapsed().as_secs_f64());
+                        self.job_mark(true);
+                    }
+                    pend.push_back(gref.read_begin(vec![(wb.logits_r.clone(), 1)]));
+                    lap(6);
+                } else {
+                    let _ = g.sync();
+                    self.job_mark(true);
+                }
+                continue;
+            }
+            while let Some(p) = pend.pop_front() {
+                let _ = gref.read_finish(p);
+            }
+            let r = g.read_u32(&wb.routes, nb * 64).map_err(|e| anyhow::anyhow!(e))?;
+            self.job_mark(true);
+            fn eb<'q>(q: &QuantMat<'q>, e: usize, n_expert: usize) -> &'q [u8] {
+                let per = q.row_bytes() * q.rows / n_expert;
+                &q.bytes[e * per..(e + 1) * per]
+            }
+            // every expert any token of the batch uses is slot-resident (and protected) before the batch's expert kernels are queued
+            let mut prot: Vec<usize> = Vec::new();
+            let mut slot_of: Vec<Vec<usize>> = Vec::new();
+            for i in 0..n {
+                let mut so = Vec::new();
+                for k in 0..kk {
+                    let e = r[i * 64 + 2 * k] as usize;
+                    let s = self.slots.ensure(&self.gpu, (il, e), [eb(&hl.gate_exps, e, c.n_expert), eb(&hl.up_exps, e, c.n_expert), eb(&hl.down_exps, e, c.n_expert)], &prot);
+                    if !prot.contains(&s) {
+                        prot.push(s);
+                    }
+                    so.push(s);
+                }
+                slot_of.push(so);
+            }
+            self.job_mark(false);
+            let mk = |ty: GgmlType, rows: usize, cols: usize, off: usize, s: usize| -> IqMat {
+                let rb = ty.row_bytes(cols).unwrap();
+                IqMat { w: self.slots.handles[s].clone(), w_words: self.slots.slot_bytes / 4, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols, row_bytes: rb, w_off: off }
+            };
+            let per_g = hl.gate_exps.row_bytes() * hl.gate_exps.rows / c.n_expert;
+            let per_u = hl.up_exps.row_bytes() * hl.up_exps.rows / c.n_expert;
+            let (og, ou, od) = (0usize, per_g.div_ceil(4) * 4, per_g.div_ceil(4) * 4 + per_u.div_ceil(4) * 4);
+            for i in 0..n {
+                for (k, &s) in slot_of[i].iter().enumerate() {
+                    qmv(g, tab, &mk(hl.gate_exps.ty, ff, ne, og, s), &wb.cur, nb * ne, i * ne, &wb.eg, nb * wb.s_eg, i * wb.s_eg + k * ff);
+                    qmv(g, tab, &mk(hl.up_exps.ty, ff, ne, ou, s), &wb.cur, nb * ne, i * ne, &wb.eu, nb * wb.s_eh, i * wb.s_eh + k * ff);
+                }
+                g.q4_silu_mul(&vw(&wb.eg, i, wb.s_eg), &vw(&wb.eu, i, wb.s_eh), &vw(&wb.eh, i, wb.s_eh), kk * ff);
+                for (k, &s) in slot_of[i].iter().enumerate() {
+                    qmv(g, tab, &mk(hl.down_exps.ty, ne, ff, od, s), &wb.eh, nb * wb.s_eh, i * wb.s_eh + k * ff, &wb.ey, nb * wb.s_ey, i * wb.s_ey + k * ne);
+                }
+            }
+            g.q4_b_moe_combine(&wb.ey, nb * wb.s_ey, &wb.weights, nb * 64, &wb.sh_o, nb * ne, &wb.logits_r, nb * wb.s_rt, &wb.fo, ne, kk, n, 64, wb.s_ey, ne, wb.s_rt, c.n_expert);
+            g.q4_b_hc_combine(&wb.res, &wb.fo, nb * ne, &wb.lo, nb * wb.s_lo, ne, hc, n, c.hc_lr, wb.s_lo, ne);
+            lap(5);
+        }
+        while let Some(p) = pend.pop_front() {
+            let _ = gref.read_finish(p);
+        }
+        if want == Want::None {
+            let _ = self.gpu.sync_recycle();
+            self.job_mark(true);
+            return Ok(Vec::new());
+        }
+        let t0 = if want == Want::Last { n - 1 } else { 0 };
+        self.hc_block_b(&self.head, &wb.res, t0, n);
+        qmvn(g, tab, &self.output, n - t0, &wb.cur, nb * ne, t0 * ne, ne, &wb.logits, nb * c.vocab, 0, c.vocab);
+        let l = g.read_all(vec![(wb.logits.clone(), (n - t0) * c.vocab)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
         self.job_mark(true);
         Ok(l)
     }

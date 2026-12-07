@@ -4,7 +4,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use lb_gguf::GgufSet;
-use lb_qwen4::dev::DevModel;
+use lb_qwen4::dev::{DevModel, Want};
 use lb_qwen4::{argmax, Model};
 use std::io::Write;
 use std::path::PathBuf;
@@ -27,6 +27,9 @@ struct Args {
     /// after the teacher-forced pass, greedy-decode this many tokens and report tok/s
     #[arg(long, default_value_t = 0)]
     gen: usize,
+    /// teacher-forced pass in batches of this many tokens (0 = one token at a time)
+    #[arg(long, default_value_t = 0)]
+    batch: usize,
 }
 
 fn main() -> Result<()> {
@@ -37,6 +40,10 @@ fn main() -> Result<()> {
     let t0 = Instant::now();
     let mut dev = DevModel::new(&m, gpu, a.cap, a.budget_mb)?;
     eprintln!("device model ready in {:.1}s", t0.elapsed().as_secs_f64());
+    if std::env::var_os("LB_Q4_BENCHB").is_some() {
+        dev.bench_batch();
+        return Ok(());
+    }
     if std::env::var_os("LB_Q4_BENCH").is_some() {
         dev.bench_launch();
         return Ok(());
@@ -50,7 +57,39 @@ fn main() -> Result<()> {
     let t1 = Instant::now();
     let prefill_only = std::env::var_os("LB_Q4_PREFILL_ONLY").is_some();
     let decode_only = std::env::var("LB_Q4_PROF_DECODE").is_ok();
+    if a.batch > 0 {
+        let nb = a.batch.min(dev.batch_cap());
+        let mut s0 = 0usize;
+        let mut t_first = None;
+        while s0 < seq.len() {
+            let e = (s0 + nb).min(seq.len());
+            let l = dev.forward_batch(&seq[s0..e], s0, &seq[..e], if prefill_only { if e == seq.len() { Want::Last } else { Want::None } } else { Want::All })?;
+            for x in &l {
+                f.write_all(&x.to_le_bytes())?;
+            }
+            s0 = e;
+            if t_first.is_none() {
+                t_first = Some((t1.elapsed().as_secs_f64(), s0));
+            }
+            eprint!("\r{}/{} {:.2} tok/s", s0, seq.len(), s0 as f64 / t1.elapsed().as_secs_f64());
+        }
+        eprintln!();
+        if let Some((tf, nf)) = t_first {
+            println!("host seconds per phase: ple {:.2}, hc blocks {:.2}, mixers {:.2}, route+shared {:.2}, resident experts {:.2}, slot layers {:.2}, waits {:.2}", dev.bprof[0].get(), dev.bprof[1].get(), dev.bprof[2].get(), dev.bprof[3].get(), dev.bprof[4].get(), dev.bprof[5].get(), dev.bprof[6].get());
+            println!("time inside pipeline waits {:.2}s of {:.2}s", dev.wait_s.get(), t1.elapsed().as_secs_f64());
+            if seq.len() > nf {
+                println!("first batch of {nf}: {tf:.2}s (includes shader compile); the other {} tokens: {:.2} tok/s", seq.len() - nf, (seq.len() - nf) as f64 / (t1.elapsed().as_secs_f64() - tf));
+            }
+        }
+    }
+    let mut t_one = None;
     for (i, &t) in seq.iter().enumerate() {
+        if a.batch > 0 {
+            break;
+        }
+        if i == 1 {
+            t_one = Some(t1.elapsed().as_secs_f64());
+        }
         let l = dev.forward_opt(t, i, &seq[..=i], !prefill_only || i + 1 == seq.len())?;
         if std::env::var_os("LB_Q4_SPANS").is_some() {
             eprintln!("pos {i}: longest span {:.0} ms", dev.job_max.get() * 1e3);
@@ -65,6 +104,11 @@ fn main() -> Result<()> {
     }
     eprintln!();
     let dt = t1.elapsed().as_secs_f64();
+    if let Some(t) = t_one {
+        if seq.len() > 1 && a.batch == 0 {
+            println!("first token {t:.2}s (includes shader compile); the other {} tokens: {:.2} tok/s", seq.len() - 1, (seq.len() - 1) as f64 / (dt - t));
+        }
+    }
     let (h, mi) = dev.expert_stats();
     println!("teacher-forced {} positions in {:.1}s = {:.2} tok/s (expert slots: {h} hits, {mi} misses)", seq.len(), dt, seq.len() as f64 / dt);
     println!("longest wait-to-wait span so far: {:.0} ms (amdgpu kills a gfx job at 10000 ms)", dev.job_max.get() * 1e3);

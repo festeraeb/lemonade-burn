@@ -841,15 +841,18 @@ fn qw_argmax_rows_kernel(x: &[f32], out: &mut [f32], #[comptime] n: usize) {
 /// Softmax over `ne` (<= 512) router logits, top `k` by probability (ties: lowest index), weights renormalised; writes `[expert, 0]`
 /// pairs. One cube of 256 units (`ne` <= 256): max and sum reductions, then every expert counts how many outrank it.
 #[cube(launch)]
-fn qw_route_kernel(logits: &[f32], routes: &mut [u32], weights: &mut [f32], #[comptime] ne: usize, #[comptime] k: usize) {
+fn qw_route_kernel(logits: &[f32], routes: &mut [u32], weights: &mut [f32], l_stride: u32, r_stride: u32, w_stride: u32, #[comptime] ne: usize, #[comptime] k: usize) {
+    let lb = CUBE_POS_X as usize * l_stride as usize;
+    let rbs = CUBE_POS_X as usize * r_stride as usize;
+    let wbs = CUBE_POS_X as usize * w_stride as usize;
     let t = UNIT_POS as usize;
     let mut sm = Shared::<[f32]>::new_slice(256usize);
     let mut p = Shared::<[f32]>::new_slice(512usize);
-    let mut mx = logits[0usize] * 0.0f32 - 3.0e38f32;
+    let mut mx = logits[lb + 0usize] * 0.0f32 - 3.0e38f32;
     let mut i = t;
     while i < ne {
-        if logits[i] > mx {
-            mx = logits[i];
+        if logits[lb + i] > mx {
+            mx = logits[lb + i];
         }
         i += 256usize;
     }
@@ -871,7 +874,7 @@ fn qw_route_kernel(logits: &[f32], routes: &mut [u32], weights: &mut [f32], #[co
     let mut ss = 0.0f32;
     let mut i = t;
     while i < ne {
-        let e = Exp::exp(logits[i] - m);
+        let e = Exp::exp(logits[lb + i] - m);
         p[i] = e;
         ss += e;
         i += 256usize;
@@ -896,9 +899,9 @@ fn qw_route_kernel(logits: &[f32], routes: &mut [u32], weights: &mut [f32], #[co
             j += 1usize;
         }
         if rank < k {
-            routes[2usize * rank] = t as u32;
-            routes[2usize * rank + 1usize] = 0u32;
-            weights[rank] = pt;
+            routes[rbs + 2usize * rank] = t as u32;
+            routes[rbs + 2usize * rank + 1usize] = 0u32;
+            weights[wbs + rank] = pt;
         }
     }
     sync_cube();
@@ -906,12 +909,12 @@ fn qw_route_kernel(logits: &[f32], routes: &mut [u32], weights: &mut [f32], #[co
         let mut sel_sum = 0.0f32;
         let mut r = 0usize;
         while r < k {
-            sel_sum += weights[r];
+            sel_sum += weights[wbs + r];
             r += 1usize;
         }
         let mut r = 0usize;
         while r < k {
-            weights[r] = weights[r] / sel_sum;
+            weights[wbs + r] = weights[wbs + r] / sel_sum;
             r += 1usize;
         }
     }
@@ -1090,9 +1093,18 @@ impl Gpu {
         let routes = self.scratch(2 * k * 4);
         let weights = self.scratch(k * 4);
         unsafe {
-            qw_route_kernel::launch(&self.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(logits.clone(), ne), BufferArg::from_raw_parts(routes.clone(), 2 * k), BufferArg::from_raw_parts(weights.clone(), k), ne, k);
+            qw_route_kernel::launch(&self.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(logits.clone(), ne), BufferArg::from_raw_parts(routes.clone(), 2 * k), BufferArg::from_raw_parts(weights.clone(), k), 0, 0, 0, ne, k);
         }
         (routes, weights)
+    }
+
+    /// As [`qw_route`](Self::qw_route) for `n` tokens into caller-owned buffers: token `t` reads `logits[t*l_stride ..]` and writes
+    /// `routes[t*r_stride ..]` / `weights[t*w_stride ..]`. The `*_len` arguments are the buffer lengths.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qw_route_into(&self, logits: &Handle, l_len: usize, routes: &Handle, r_len: usize, weights: &Handle, w_len: usize, n: usize, l_stride: usize, r_stride: usize, w_stride: usize, ne: usize, k: usize) {
+        unsafe {
+            qw_route_kernel::launch(&self.client, CubeCount::Static(n as u32, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(logits.clone(), l_len), BufferArg::from_raw_parts(routes.clone(), r_len), BufferArg::from_raw_parts(weights.clone(), w_len), l_stride as u32, r_stride as u32, w_stride as u32, ne, k);
+        }
     }
 
     /// `sgate` is a buffer whose element `sg_off` is the shared-expert gate logit (the router matvec's extra row).
