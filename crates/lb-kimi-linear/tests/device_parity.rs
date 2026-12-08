@@ -56,7 +56,7 @@ fn device_matches_cpu_on_fixture_tokens() {
     let mean = sumd / cnt as f64;
     eprintln!("device vs CPU over {n} positions: top-1 {agree}/{n}, max |d| {maxd:.4}, mean |d| {mean:.5}");
     // Bounds taken from docs/KIMI_LINEAR.md ("device path parity": 932/932 top-1, max 2e-4, mean < 5e-6 against the CPU path with an f32 cache,
-    // measured on the Q8_0 file). They are loosened ~100x for float noise and NOT yet confirmed on the Q4_K_M file: this test has not been run.
+    // measured on this same Q4_K_M file, 932 positions). Loosened ~100x for float noise; this test itself has not been run.
     assert_eq!(agree, n, "top-1 agreement {agree}/{n}");
     assert!(maxd < 0.1, "max |dlogit| {maxd}");
     assert!(mean < 1e-3, "mean |dlogit| {mean}");
