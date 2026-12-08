@@ -9,6 +9,7 @@ pub enum GgmlType {
     /// bfloat16: the top 16 bits of an f32 (GGML type id 30).
     BF16,
     Q4_0,
+    Q5_0,
     Q8_0,
     Q2K,
     Q3K,
@@ -46,6 +47,7 @@ impl GgmlType {
             0 => GgmlType::F32,
             1 => GgmlType::F16,
             2 => GgmlType::Q4_0,
+            6 => GgmlType::Q5_0,
             8 => GgmlType::Q8_0,
             10 => GgmlType::Q2K,
             11 => GgmlType::Q3K,
@@ -74,6 +76,7 @@ impl GgmlType {
             GgmlType::F16 => "F16".into(),
             GgmlType::BF16 => "BF16".into(),
             GgmlType::Q4_0 => "Q4_0".into(),
+            GgmlType::Q5_0 => "Q5_0".into(),
             GgmlType::Q8_0 => "Q8_0".into(),
             GgmlType::Q2K => "Q2_K".into(),
             GgmlType::Q3K => "Q3_K".into(),
@@ -102,6 +105,7 @@ impl GgmlType {
             GgmlType::F16 => (1, 2),
             GgmlType::BF16 => (1, 2),
             GgmlType::Q4_0 => (32, 18),
+            GgmlType::Q5_0 => (32, 22),
             GgmlType::Q8_0 => (32, 34),
             // K-quants: 256 values a block. d/dmin are f16; the 12-byte `scales` of Q4_K/Q5_K
             // pack eight 6-bit scales and eight 6-bit mins (see `k4_scale_min`).
@@ -171,6 +175,11 @@ impl GgmlType {
             GgmlType::Q4_0 => {
                 for (o, b) in dst.chunks_exact_mut(32).zip(src.chunks_exact(18)) {
                     dequant_q4_0_block(b, o);
+                }
+            }
+            GgmlType::Q5_0 => {
+                for (o, b) in dst.chunks_exact_mut(32).zip(src.chunks_exact(22)) {
+                    dequant_q5_0_block(b, o);
                 }
             }
             GgmlType::Q2K => {
@@ -256,6 +265,19 @@ pub fn dequant_q4_0_block(b: &[u8], out: &mut [f32]) {
         let byte = b[2 + j];
         out[j] = d * ((byte & 0x0f) as i32 - 8) as f32;
         out[j + 16] = d * ((byte >> 4) as i32 - 8) as f32;
+    }
+}
+
+/// Q5_0 block: `d` (f16), `qh` (u32, the 5th bits), 16 nibble bytes; value `j` = low nibble | bit `j` of qh, value `j + 16` = high nibble | bit `j + 16`, minus 16.
+pub fn dequant_q5_0_block(b: &[u8], out: &mut [f32]) {
+    let d = f16_at(b, 0);
+    let qh = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
+    for j in 0..16 {
+        let byte = b[6 + j];
+        let x0 = ((byte & 0x0f) as u32 | (((qh >> j) & 1) << 4)) as i32 - 16;
+        let x1 = ((byte >> 4) as u32 | (((qh >> (j + 16)) & 1) << 4)) as i32 - 16;
+        out[j] = d * x0 as f32;
+        out[j + 16] = d * x1 as f32;
     }
 }
 
