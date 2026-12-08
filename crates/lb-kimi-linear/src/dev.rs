@@ -290,6 +290,28 @@ pub struct DevModel<'m, 'a> {
     pub readback_s: std::cell::Cell<f64>,
     /// seconds moving the hidden state between devices
     pub xfer_s: std::cell::Cell<f64>,
+    /// timing aid: stop after this many layers (no logits)
+    pub stop_after: Option<usize>,
+    /// `LB_KIMI_TRACE=file`: (layer, picked experts) of every ring-path layer, written at drop (text, one line a token-layer)
+    trace: std::cell::RefCell<Vec<(usize, Vec<usize>)>>,
+    trace_path: Option<String>,
+}
+
+impl Drop for DevModel<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(p) = &self.trace_path {
+            let t = self.trace.borrow();
+            let mut out = String::new();
+            for (il, ids) in t.iter() {
+                out.push_str(&format!("{il}"));
+                for e in ids {
+                    out.push_str(&format!(" {e}"));
+                }
+                out.push('\n');
+            }
+            let _ = std::fs::write(p, out);
+        }
+    }
 }
 
 fn build_ws(gpu: &Gpu, c: &Config, cap: usize) -> Ws {
@@ -460,7 +482,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let pipe_depth = std::env::var("LB_KIMI_PIPE").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
         let dense_bytes = shards.iter().map(|s| s.dense_bytes).sum();
         let res_layers = shards.iter().map(|s| s.res_layers).sum();
-        Ok(Self { m, layers, shards, cap, dense_bytes, res_layers, pipe_depth, wait_s: Default::default(), readback_s: Default::default(), xfer_s: Default::default() })
+        Ok(Self { m, layers, shards, cap, dense_bytes, res_layers, pipe_depth, wait_s: Default::default(), readback_s: Default::default(), xfer_s: Default::default(), stop_after: None, trace: Default::default(), trace_path: std::env::var("LB_KIMI_TRACE").ok() })
     }
 
     pub fn expert_stats(&self) -> (u64, u64, u64, f64) {
@@ -521,6 +543,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
             let mut h = w.h.clone();
             let mut pend: std::collections::VecDeque<lb_q4_gpu::PendingRead<'_>> = std::collections::VecDeque::new();
             for il in sh.range.clone() {
+                if self.stop_after.is_some_and(|n| il >= n) {
+                    break;
+                }
                 let (dl, hl) = (&self.layers[il], &m.layers[il]);
                 let (xn, _) = g.qw_rms(&h, &dl.attn_norm, 1, ne, c.eps);
                 match &dl.mixer {
@@ -613,6 +638,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
                         let r = g.read_u32(&w.routes, 2 * kk).map_err(|e| anyhow::anyhow!(e))?;
                         self.readback_s.set(self.readback_s.get() + t0.elapsed().as_secs_f64());
                         let ids: Vec<usize> = (0..kk).map(|k| r[2 * k] as usize).collect();
+                        if self.trace_path.is_some() {
+                            self.trace.borrow_mut().push((il, ids.clone()));
+                        }
                         let slot_of = sh.slots.ensure_set(g, il, &ids, &|e| expert_parts(hl, e, c.n_expert).unwrap());
                         let mk = |ty: GgmlType, rows: usize, cols: usize, off: usize, s: usize| -> IqMat {
                             IqMat { w: sh.slots.handles[s].clone(), w_words: sh.slots.slot_bytes / 4, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols, row_bytes: ty.row_bytes(cols).unwrap(), w_off: off }
@@ -634,6 +662,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
             }
             while let Some(p) = pend.pop_front() {
                 let _ = g.read_finish(p);
+            }
+            if self.stop_after.is_some_and(|n| sh.range.end > n || si + 1 == n_shards) {
+                let _ = g.sync_recycle();
+                return Ok(Vec::new());
             }
             if si + 1 == n_shards {
                 if !want_logits {

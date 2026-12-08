@@ -64,6 +64,7 @@ fn main() -> Result<()> {
     let cfg: Vec<ShardCfg> = (0..nd).map(|i| ShardCfg { layers: bounds[i]..bounds[i + 1], expert_mb: pick(&a.expert_mb, i), ring_mb: pick(&a.ring_mb, i), res_override: a.res.get(i).copied() }).collect();
     let gpus = a.devices.iter().map(|d| open_device(d)).collect::<Result<Vec<_>>>()?;
     let mut dm = DevModel::new_sharded(&m, gpus, a.cap, &cfg)?;
+    dm.stop_after = a.only_layers;
     eprintln!("device model ready in {:.1}s", t0.elapsed().as_secs_f64());
     let vocab = m.cfg.vocab;
     let (mut tot_pos, mut tot_agree, mut maxd, mut sumd, mut cnt) = (0usize, 0usize, 0f32, 0f64, 0usize);
