@@ -6,7 +6,15 @@ license.workspace = true
 publish.workspace = true
 description = "kimi-linear (Kimi-Linear-48B-A3B: KDA gated delta-net layers + NoPE MLA layers + sigmoid-router MoE with a shared expert) CPU reference forward and teacher-forced check against llama.cpp"
 
+[features]
+default = []
+# the device forward (CubeCL: wgpu/Vulkan, or CUDA with `cuda`)
+gpu = ["dep:lb-q4-gpu"]
+cuda = ["gpu", "lb-q4-gpu/cuda"]
+vulkan = ["gpu", "lb-q4-gpu/vulkan"]
+
 [dependencies]
+lb-q4-gpu = { workspace = true, optional = true }
 lb-gguf.workspace = true
 lb-qwen35 = { path = "../lb-qwen35" }
 rayon.workspace = true
@@ -17,3 +25,8 @@ clap.workspace = true
 [[bin]]
 name = "kimi-check"
 path = "src/bin/kimi-check.rs"
+
+[[bin]]
+name = "kimi-gpu-check"
+path = "src/bin/kimi-gpu-check.rs"
+required-features = ["gpu"]

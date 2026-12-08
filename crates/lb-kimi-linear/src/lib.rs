@@ -13,6 +13,9 @@
 //! * FFN: layer 0 dense SwiGLU (9216); layers 1.. a 256-expert MoE (sigmoid router, selection on `sigmoid + exp_probs_b`,
 //!   weights = the unbiased sigmoids of the 8 picked, renormalised to sum 1 and times 2.446) plus one shared SwiGLU expert.
 
+#[cfg(feature = "gpu")]
+pub mod dev;
+
 use anyhow::{anyhow, bail, Result};
 use lb_gguf::{GgmlType, GgufSet, QuantMat};
 use lb_qwen35::{act_quant_enabled, act_quant_roundtrip, dot, matvec, rms_norm, sigmoid, silu, softplus};
