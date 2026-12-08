@@ -1,0 +1,19 @@
+[package]
+name = "lb-kimi-linear"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "kimi-linear (Kimi-Linear-48B-A3B: KDA gated delta-net layers + NoPE MLA layers + sigmoid-router MoE with a shared expert) CPU reference forward and teacher-forced check against llama.cpp"
+
+[dependencies]
+lb-gguf.workspace = true
+lb-qwen35 = { path = "../lb-qwen35" }
+rayon.workspace = true
+half = "2"
+anyhow.workspace = true
+clap.workspace = true
+
+[[bin]]
+name = "kimi-check"
+path = "src/bin/kimi-check.rs"

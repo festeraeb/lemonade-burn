@@ -3986,6 +3986,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lb-kimi-linear"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "half",
+ "lb-gguf",
+ "lb-qwen35",
+ "rayon",
+]
+
+[[package]]
 name = "lb-lfm2"
 version = "0.1.0"
 dependencies = [
