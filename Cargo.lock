@@ -3990,6 +3990,7 @@ name = "lb-kimi-linear"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "clap",
  "half",
  "lb-gguf",

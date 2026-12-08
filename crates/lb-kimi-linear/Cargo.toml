@@ -19,6 +19,7 @@ lb-gguf.workspace = true
 lb-qwen35 = { path = "../lb-qwen35" }
 rayon.workspace = true
 half = "2"
+bytemuck = "1"
 anyhow.workspace = true
 clap.workspace = true
 
