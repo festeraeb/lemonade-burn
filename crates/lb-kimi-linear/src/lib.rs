@@ -201,6 +201,23 @@ fn kv16_on() -> bool {
     *ON.get_or_init(|| std::env::var("LB_KIMI_KV16").map(|v| v != "0").unwrap_or(true))
 }
 
+/// `LB_KIMI_KV=q8`: the MLA cache is stored as q8_0 (blocks of 32, scale `amax / 127`, value `floor(x * 127 / amax + 0.5)`), as on the device
+pub fn kv_q8() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LB_KIMI_KV").map(|v| v == "q8").unwrap_or(false))
+}
+
+fn q8_roundtrip(x: &mut [f32]) {
+    for blk in x.chunks_exact_mut(32) {
+        let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let sc = amax / 127.0;
+        let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        for v in blk.iter_mut() {
+            *v = (*v * inv + 0.5).floor() * sc;
+        }
+    }
+}
+
 fn f16r(x: f32) -> f32 {
     half::f16::from_f32(x).to_f32()
 }
@@ -431,9 +448,15 @@ impl<'a> Model<'a> {
         let mut kvp = vec![0f32; cell];
         matvec(&w.kv_a, x, &mut kvp);
         let cmpr = rms_norm(&kvp[..lora], &w.kv_a_norm, c.eps);
-        let r = |v: f32| if kv16_on() { f16r(v) } else { v };
-        kv.extend(cmpr.iter().map(|&v| r(v)));
-        kv.extend(kvp[lora..].iter().map(|&v| r(v)));
+        if kv_q8() {
+            let mut cell_v: Vec<f32> = cmpr.iter().copied().chain(kvp[lora..].iter().copied()).collect();
+            q8_roundtrip(&mut cell_v);
+            kv.extend(cell_v);
+        } else {
+            let r = |v: f32| if kv16_on() { f16r(v) } else { v };
+            kv.extend(cmpr.iter().map(|&v| r(v)));
+            kv.extend(kvp[lora..].iter().map(|&v| r(v)));
+        }
         let n = kv.len() / cell;
         // absorb wk_b into q_nope: q_abs[h][r] = wk_b[h*lora + r, :] . q_nope[h]
         let mut qa = vec![0f32; nh * lora];

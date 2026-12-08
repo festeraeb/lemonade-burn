@@ -4,7 +4,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use lb_gguf::GgufSet;
-use lb_kimi_linear::dev::{open_gpu, DevModel};
+use lb_kimi_linear::dev::{open_device, DevModel, ShardCfg};
 use lb_kimi_linear::{argmax, Model};
 use std::io::Write;
 use std::path::PathBuf;
@@ -23,12 +23,22 @@ struct Args {
     out: Option<PathBuf>,
     #[arg(long, default_value_t = 0)]
     gen: usize,
-    #[arg(long, default_value_t = 11000)]
-    expert_mb: usize,
-    #[arg(long, default_value_t = 1500)]
-    ring_mb: usize,
+    /// one device per entry: `cuda:N`, `wgpu:SPEC`, or empty for the env default (one entry = the whole model on one device)
+    #[arg(long, value_delimiter = ',', default_value = "")]
+    devices: Vec<String>,
+    /// first layer of every device after the first (e.g. `13` for two devices); default: split by layer count
+    #[arg(long, value_delimiter = ',')]
+    split: Vec<usize>,
+    /// per device (one value = every device)
+    #[arg(long, value_delimiter = ',', default_value = "11000")]
+    expert_mb: Vec<usize>,
+    #[arg(long, value_delimiter = ',', default_value = "1500")]
+    ring_mb: Vec<usize>,
+    #[arg(long, value_delimiter = ',')]
+    res: Vec<usize>,
+    /// run only the first N layers (timing of resident layers; the logits are meaningless then)
     #[arg(long)]
-    res: Option<usize>,
+    only_layers: Option<usize>,
     #[arg(long, default_value_t = 2048)]
     cap: usize,
 }
@@ -43,7 +53,17 @@ fn main() -> Result<()> {
     let g = GgufSet::open(&a.model).map_err(|e| anyhow::anyhow!("{e}"))?;
     let m = Model::load(&g)?;
     let t0 = Instant::now();
-    let mut dm = DevModel::new(&m, open_gpu()?, a.cap, a.expert_mb, a.ring_mb, a.res)?;
+    let nl = m.cfg.n_layer;
+    let nd = a.devices.len();
+    let mut bounds = vec![0usize];
+    for i in 1..nd {
+        bounds.push(a.split.get(i - 1).copied().unwrap_or(nl * i / nd));
+    }
+    bounds.push(nl);
+    let pick = |v: &Vec<usize>, i: usize| *v.get(i).or(v.first()).unwrap();
+    let cfg: Vec<ShardCfg> = (0..nd).map(|i| ShardCfg { layers: bounds[i]..bounds[i + 1], expert_mb: pick(&a.expert_mb, i), ring_mb: pick(&a.ring_mb, i), res_override: a.res.get(i).copied() }).collect();
+    let gpus = a.devices.iter().map(|d| open_device(d)).collect::<Result<Vec<_>>>()?;
+    let mut dm = DevModel::new_sharded(&m, gpus, a.cap, &cfg)?;
     eprintln!("device model ready in {:.1}s", t0.elapsed().as_secs_f64());
     let vocab = m.cfg.vocab;
     let (mut tot_pos, mut tot_agree, mut maxd, mut sumd, mut cnt) = (0usize, 0usize, 0f32, 0f64, 0usize);

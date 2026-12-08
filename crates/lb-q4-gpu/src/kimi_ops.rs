@@ -247,6 +247,126 @@ fn km_mla_out_kernel(p: &[f32], cache: &[f32], ctx: &mut [f32], pp: &[u32], #[co
     }
 }
 
+
+/// q8_0 byte `idx` of a row of int8 words, times its block scale (32 values a block).
+#[cube]
+fn q8v(words: &[u32], scales: &[f32], idx: usize) -> f32 {
+    let w = words[idx / 4usize];
+    let sh = ((idx % 4usize) * 8usize) as u32;
+    let b = ((w >> sh) & 255u32) as f32;
+    let mut v = b;
+    if b >= 128.0f32 {
+        v = b - 256.0f32;
+    }
+    v * scales[idx / 32usize]
+}
+
+/// `km_mla_prep_kernel` with a q8_0 cache: the 576 values of the new cell (rms-normed latent, k_pe as stored) are quantised in blocks of 32
+/// (scale `amax / 127`, value `floor(x * 127 / amax + 0.5)`) into `kq` (int8 packed in words, `cell / 4` words a cell) and `ks` (`cell / 32` scales a cell).
+#[cube(launch)]
+fn km_mla_prep_q8_kernel(kvp: &[f32], w: &[f32], kq: &mut [u32], ks: &mut [f32], pp: &[u32], eps: &[f32], #[comptime] lora: usize, #[comptime] cell: usize) {
+    let mut sm = Shared::<[f32]>::new_slice(256usize);
+    let mut sv = Shared::<[f32]>::new_slice(576usize);
+    let mut sinv = Shared::<[f32]>::new_slice(32usize);
+    let pos = pp[0] as usize;
+    let u = UNIT_POS as usize;
+    let mut ss = 0.0f32;
+    let mut i = u;
+    while i < lora {
+        let v = kvp[i];
+        ss += v * v;
+        i += 256usize;
+    }
+    let tot = lane_sum(&mut sm, ss, false);
+    let r = 1.0f32 / Sqrt::sqrt(tot / (lora as f32) + eps[0]);
+    let mut i = u;
+    while i < lora {
+        sv[i] = kvp[i] * r * w[i];
+        i += 256usize;
+    }
+    let mut j = lora + u;
+    while j < cell {
+        sv[j] = kvp[j];
+        j += 256usize;
+    }
+    sync_cube();
+    if u < cell / 32usize {
+        let mut amax = 0.0f32;
+        let mut i = 0usize;
+        while i < 32usize {
+            let a = Abs::abs(sv[u * 32usize + i]);
+            if a > amax {
+                amax = a;
+            }
+            i += 1usize;
+        }
+        let mut inv = 0.0f32;
+        if amax > 0.0f32 {
+            inv = 127.0f32 / amax;
+        }
+        sinv[u] = inv;
+        ks[pos * (cell / 32usize) + u] = amax / 127.0f32;
+    }
+    sync_cube();
+    if u < cell / 4usize {
+        let inv = sinv[u / 8usize];
+        let mut word = 0u32;
+        let mut i = 0usize;
+        while i < 4usize {
+            let rr = Floor::floor(sv[u * 4usize + i] * inv + 0.5f32);
+            let mut b = rr;
+            if rr < 0.0f32 {
+                b = rr + 256.0f32;
+            }
+            word = word | ((b as u32) << ((i * 8usize) as u32));
+            i += 1usize;
+        }
+        kq[pos * (cell / 4usize) + u] = word;
+    }
+}
+
+#[cube(launch)]
+fn km_mla_scores_q8_kernel(qa: &[f32], q: &[f32], kq: &[u32], ks: &[f32], scores: &mut [f32], pp: &[u32], sc: &[f32], #[comptime] lora: usize, #[comptime] rope: usize, #[comptime] kdim: usize, #[comptime] cap: usize) {
+    let hh = CUBE_POS as usize;
+    let n = pp[0] as usize + 1usize;
+    let cell = lora + rope;
+    let nope = kdim - rope;
+    let mut t = UNIT_POS as usize;
+    while t < n {
+        let mut a = 0.0f32;
+        let mut d = 0usize;
+        while d < lora {
+            a += qa[hh * lora + d] * q8v(kq, ks, t * cell + d);
+            d += 1usize;
+        }
+        let mut b = 0.0f32;
+        let mut d = 0usize;
+        while d < rope {
+            b += q[hh * kdim + nope + d] * q8v(kq, ks, t * cell + lora + d);
+            d += 1usize;
+        }
+        scores[hh * cap + t] = (a + b) * sc[0];
+        t += 256usize;
+    }
+}
+
+#[cube(launch)]
+fn km_mla_out_q8_kernel(p: &[f32], kq: &[u32], ks: &[f32], ctx: &mut [f32], pp: &[u32], #[comptime] lora: usize, #[comptime] cell: usize, #[comptime] cap: usize) {
+    let hh = CUBE_POS as usize;
+    let n = pp[0] as usize + 1usize;
+    let mut d = UNIT_POS as usize;
+    while d < lora {
+        let mut acc = 0.0f32;
+        let mut t = 0usize;
+        while t < n {
+            acc += p[hh * cap + t] * q8v(kq, ks, t * cell + d);
+            t += 1usize;
+        }
+        ctx[hh * lora + d] = acc;
+        d += 256usize;
+    }
+}
+
 /// Sigmoid router: probabilities `sigmoid(logits)`, pick the `k` largest of `p + bias` (ties: lower index), weights = the unbiased `p` of
 /// the picked, divided by their sum (at least 6.1035e-5) and times `sc[0]`. One cube of 256 units, `ne` = 256.
 #[cube(launch)]
@@ -347,6 +467,33 @@ impl Gpu {
             km_mla_softmax_kernel::launch(&self.client, CubeCount::Static(nh as u32, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(scores.clone(), nh * cap), BufferArg::from_raw_parts(pp.clone(), 1), cap);
             km_mla_out_kernel::launch(&self.client, CubeCount::Static(nh as u32, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(scores.clone(), nh * cap), BufferArg::from_raw_parts(cache.clone(), cache_len), BufferArg::from_raw_parts(ctx.clone(), nh * lora), BufferArg::from_raw_parts(pp.clone(), 1), lora, cell, cap);
         }
+    }
+
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn km_mla_prep_q8(&self, kvp: &Handle, w: &Handle, kq: &Handle, ks: &Handle, cap: usize, pp: &Handle, lora: usize, rope: usize, eps: f32) {
+        let e = self.const_f32(&[eps]);
+        let cell = lora + rope;
+        unsafe {
+            km_mla_prep_q8_kernel::launch(&self.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(kvp.clone(), cell), BufferArg::from_raw_parts(w.clone(), lora), BufferArg::from_raw_parts(kq.clone(), cap * cell / 4), BufferArg::from_raw_parts(ks.clone(), cap * cell / 32), BufferArg::from_raw_parts(pp.clone(), 1), BufferArg::from_raw_parts(e, 1), lora, cell);
+        }
+    }
+
+    /// [`km_mla_attend`](Self::km_mla_attend) over the q8_0 cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn km_mla_attend_q8(&self, qa: &Handle, q: &Handle, kq: &Handle, ks: &Handle, scores: &Handle, ctx: &Handle, pp: &Handle, nh: usize, lora: usize, rope: usize, kdim: usize, cap: usize, scale: f32) {
+        let sc = self.const_f32(&[scale]);
+        let cell = lora + rope;
+        unsafe {
+            km_mla_scores_q8_kernel::launch(&self.client, CubeCount::Static(nh as u32, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(qa.clone(), nh * lora), BufferArg::from_raw_parts(q.clone(), nh * kdim), BufferArg::from_raw_parts(kq.clone(), cap * cell / 4), BufferArg::from_raw_parts(ks.clone(), cap * cell / 32), BufferArg::from_raw_parts(scores.clone(), nh * cap), BufferArg::from_raw_parts(pp.clone(), 1), BufferArg::from_raw_parts(sc, 1), lora, rope, kdim, cap);
+            km_mla_softmax_kernel::launch(&self.client, CubeCount::Static(nh as u32, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(scores.clone(), nh * cap), BufferArg::from_raw_parts(pp.clone(), 1), cap);
+            km_mla_out_q8_kernel::launch(&self.client, CubeCount::Static(nh as u32, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(scores.clone(), nh * cap), BufferArg::from_raw_parts(kq.clone(), cap * cell / 4), BufferArg::from_raw_parts(ks.clone(), cap * cell / 32), BufferArg::from_raw_parts(ctx.clone(), nh * lora), BufferArg::from_raw_parts(pp.clone(), 1), lora, cell, cap);
+        }
+    }
+
+    /// Bytes of the q8_0 cache of one layer at `cap` positions.
+    pub fn km_q8_cache_bytes(cap: usize, cell: usize) -> usize {
+        cap * cell + cap * cell / 32 * 4
     }
 
     /// Writes `routes` (`[id, 0]` pairs, `k` of them) and `weights` (`k`).
