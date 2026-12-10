@@ -609,3 +609,8 @@ below 2,048 (activation rounding in llama.cpp, see "Measured results"). 552 posi
 idle and during the RX 6700 XT run, and 865-1,402 a minute during the three minutes the MI25 ran (EDAC mc1 0 -> 251 corrected). About
 five minutes after the MI25 run ended the iLO logged "Uncorrectable Memory Error (Processor 2, Memory Module 1)" and c1 reset. It came
 back with 106 GB instead of 149 GB and no machine checks. No MI25 run was repeated.
+Correction (same day, after a second test): the MI25 was not the cause. With all DIMMs in use c1's corrected-error storm starts about
+ten minutes after every boot, load or no load (an idle boot at 05:05Z shows the same 850-1,500 lines a minute from minute 10); the MI25
+run above simply began at that minute. A repeat with the full 149 GB (12:12Z, two runs: prefill 24.9 and 28.0 tok/s, decode 13.4,
+junction max 56 C) saw the same storm start at minute 10 and continue ten minutes after the load ended, with no reset. The boot with
+the firmware's map-out (106 GB) logged no machine check in 70 minutes.
