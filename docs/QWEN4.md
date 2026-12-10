@@ -451,3 +451,89 @@ path measured above (1.3 GB/s) gives 310 ms (3.2 tok/s). So on c1 the card-copy 
 | ~8000 | RES=19 + 1500-slot ring | 7.6-9.2 | 871/871, max dlogit 4.5e-4 |
 | ~5000 | RES=8 + 1800-slot ring | 6.3-8.6 | 871/871 |
 (MI25 at the same ~8 GB config: 9.7-10.9.) Junction max 28 C during these runs (short), MI25 50 C max on the 12 GB whole-layer run. No ring timeout in the journal at any point.
+
+## Round 8: checkpoint to a file, hand-off between cards and machines (branch `fable/engine-qwen4-handoff-2026-12-10`, 2026-12-10)
+
+Operator questions behind it: can the prompt be read on one card and decoded on another, does passing that state over the network cost
+much, and can long reads be saved to disk and reused. Everything in the tables is measured; figures marked "estimate" are arithmetic on
+the measured bytes per token and are not runs.
+
+### What was built
+* `DevCheckpoint::write_to` / `read_from` (`crates/lb-qwen4/src/dev.rs`): "LBQ4CKP1", then the delta-net state and PLE history as f32 and
+  the K/V cells in the encoding asked for. `KvEnc`: `F32` (as on the card), `F16`, `Q8` (ggml q8_0: blocks of 32, f16 scale + 32 int8,
+  8.5 bits a value). f16 and q8 are file encodings only: the restored cache on the card is f32 holding the rounded values. The on-card
+  q8 cache (`LB_Q4_KV=q8`) still refuses checkpoints.
+* `DevModel::check_fits`: a checkpoint from another model shape or a longer context is refused before `restore` writes anything.
+* `qwen4-handoff --mode prefill | resume | local` (`src/bin/qwen4-handoff.rs`). `prefill` runs the first N-1 prompt tokens (batch 16),
+  takes the checkpoint and writes "LBQ4HND1" + the N token ids + the checkpoint, one file per `--kv` value. `resume` restores it on any
+  card, runs the last prompt token and greedy-decodes. `local` is the same work on one card with no checkpoint: the reference.
+* Unit tests `dev::ckp_tests` (4): f32 file bit-exact, f16 / q8 bounds with the fixed state untouched, ggml q8_0 rounding on a known
+  block, foreign and cut files refused. `cargo test --release --features cuda -p lb-qwen4 --lib ckp_tests`.
+
+### Runs (UD-IQ2_M, prompt = the first 1,984 tokens of docs/WORK_TO_WEIGHTS.md, 48 greedy tokens, CUDA build, f32 K/V on the card)
+Scripts and logs: `/data/builds/lb-qwen4-handoff-run/` (`run_t440b.sh`, `run_node.sh`, `t440_run2.log`, `c2_run1.log`, `c2_run2.log`,
+`c4_run1.log`, `c4_run2.log`). `LB_Q4_RES` = expert layers resident on the card; the rest go through the slot ring.
+
+| card (host) | RES + ring | prefill tok/s (1,983 tokens) | decode tok/s (48) | expert misses in the run | host load |
+|---|---|---|---|---|---|
+| Tesla P100 16 GB (t440, AF:00.0) | 36 + 652 slots | 54.8 and 61.3 | 27.1 | 1,400 of 66,272 picks | 28-30 (other jobs) |
+| Tesla P100 16 GB (c4, AF:00.0, model over NFS / 25G) | 36 + 689 slots | 49.2 (first process, cold page cache) and 60.5 | 25.6 | 1,234 | 2-5 |
+| RTX 2060 12 GB (c2, 03:00.0, PCIe Gen3 x4; 728 MiB held by another process) | 26 + 768 slots | 26.2 and 27.8 | 13.3 | 43,898 of 231,952 | 3-8 (a Strata seat on the T10 shares the 8 cores) |
+
+The three `local` runs give **bit-identical logits on all 48 positions** (P100 t440 = P100 c4 = RTX 2060): the CUDA device path is
+deterministic across sm_60 and sm_75 and across hosts.
+
+The 12 GB card reads the prompt at half the P100's rate here. With 10 fewer resident layers it misses 31 times as often (19 % of picks
+against 2 %), on a host with 8 AVX-only cores and a x4 link. Which of the three costs most was not separated. It is not evidence about
+the card's arithmetic: no run had all experts resident on it (IQ2_M experts are 12.8 GB).
+
+State size (all three cards wrote byte-identical files for each encoding):
+
+| K/V in the file | file for 1,983 tokens | per token | resumed run vs the same card's `local` run (48 tokens) |
+|---|---|---|---|
+| f32 | 150,340,020 B | 40,960 B | 48/48 ids, logits bit-identical |
+| f16 | 109,728,180 B | 20,480 B | 48/48 ids, max abs logit diff 0.253, mean 0.0012 |
+| q8_0 | 90,691,380 B | 10,880 B | 48/48 ids, max abs logit diff 1.44, mean 0.053 |
+
+Fixed part: 69.11 MB (30 delta-net states + PLE history), whatever the length. The agreement row is the same to the printed digit for
+the same-card hand-off on the t440 P100 and for the cross-machine one (prefill on c2's RTX 2060, resume on c4's P100). The reverse
+(P100 state resumed on the RTX 2060, f32) is also bit-identical. 48 tokens after one prompt is a small sample: it shows the state
+moves intact, not how often q8_0 flips a token over long generations (round 7 measured the on-card q8 cache at 96.9 % top-1 against f32).
+
+Times for the 1,983-token state:
+
+| step | time |
+|---|---|
+| read the state back from the card (`checkpoint`) | 0.10-0.15 s |
+| encode + write + sync, local disk (t440) | 0.11 s f32, 0.17 s f16, 0.22 s q8 |
+| encode + write + sync from c2 to t440 over NFS on 1 GbE | 1.41 s f32, 1.15 s f16, 0.96 s q8 |
+| read the file on c2 from t440 over NFS on 1 GbE (uncached copy, t440 side in RAM) | 1.31 s f32, 0.97 s f16, 0.78 s q8 (113-116 MB/s) |
+| read + decode the file, local or 25G | 0.18-0.64 s f32, 0.50-0.51 s f16, 0.41-0.42 s q8 |
+| `restore` to the card | 0.09-0.18 s |
+
+So a hand-off of this prompt over 1 GbE costs about 1.3-2.2 s end to end with f16, against 32-40 s to read the prompt on a P100 with
+this engine (4-7 %). The 25G path was only exercised as c4's NFS mount (the file read is inside the 0.42-0.64 s row); it was not timed
+on its own.
+
+A resumed process starts with an empty expert ring: decode over the first 48 tokens was 23.4-24.8 tok/s on the P100 (25.6 `local`) and
+5.0 tok/s on the RTX 2060 (13.3 `local`).
+
+One failure worth recording: two `qwen4-handoff` processes on one P100 (two sessions, same minute) both died with "out of device memory
+allocating 351272960 bytes" during the first batched pass. Alone, the same setting (RES 36, 12 GB of experts) fits. The scripts now
+wait while another `qwen4-handoff` is alive.
+
+### What this says
+1. Moving the read costs little: the state is 69 MB + 20.5 KB a token at f16, and 1 GbE moves it at about 115 MB/s. Estimates from the
+   measured bytes: 8k tokens 233 MB (about 2 s on 1 GbE), 32k tokens 724 MB (about 6.3 s). Not runs: the device path stops at 2,048.
+2. A prefill split only pays when the reading card is much faster than the decoding card. On this engine today the 12 GB RTX is the
+   slower reader, so the split is a loss here until (a) the prefill is a real batched GEMM (round 6, step 1 note) and (b) the reading
+   card holds the experts it needs.
+3. A saved read is reusable only as the exact start of a prompt (the delta-net state is a function of the whole prefix); two saved
+   reads cannot be joined.
+4. Long context. The GGUF says `context_length = 1048576`; the indexer keeps 512 blocks of 4 cells per attention layer. Estimates for
+   1,048,576 tokens from the measured per-token bytes: K/V 21.5 GB f16 or 11.4 GB q8_0, pooled indexer keys 128 values per 4 tokens per
+   attention layer = 1.34 GB f32 for the 10 layers. None of it is built on the device: `cap` is 2,048 and attention is dense.
+   **Operator rule (2026-12-10): the long-context attention over a quantized K/V must gather the selected cells, not run the whole cache
+   through a mask.** llama.cpp b12973 does the second (`build_qsa_sel` result passed to `build_attn_mha` as `kq_mask_qsa` over the full
+   K/V view); `qsa.rs` on our CPU path already returns the cell list. The device version is to be index-list kernels over a q8_0 cache,
+   compared with f16 / f32 caches and with llama.cpp's masked path for agreement.
