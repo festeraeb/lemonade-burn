@@ -38,3 +38,8 @@ required-features = ["gpu"]
 name = "qwen4-prefix"
 path = "src/bin/qwen4-prefix.rs"
 required-features = ["gpu"]
+
+[[bin]]
+name = "qwen4-handoff"
+path = "src/bin/qwen4-handoff.rs"
+required-features = ["gpu"]

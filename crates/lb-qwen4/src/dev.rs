@@ -206,6 +206,191 @@ impl DevCheckpoint {
     pub fn bytes(&self) -> usize {
         4 * (self.lin.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>() + self.ple.iter().map(|a| a.len()).sum::<usize>() + self.kv.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>())
     }
+
+    /// Bytes of the part that does not grow with the sequence (delta-net state + PLE history, always f32) and of the K/V cells as f32.
+    pub fn bytes_split(&self) -> (usize, usize) {
+        let fixed = 4 * (self.lin.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>() + self.ple.iter().map(|a| a.len()).sum::<usize>());
+        (fixed, self.bytes() - fixed)
+    }
+
+    /// Write the checkpoint to a stream (a file, a socket): "LBQ4CKP1", the K/V encoding, the three section counts, `len`, then every
+    /// vector as a u64 value count plus its data. The delta-net state and the PLE history are always f32 (they do not grow with the
+    /// sequence); the K/V cells go out as `enc` says. Little endian, as every file format here. Returns the bytes written.
+    pub fn write_to<W: std::io::Write>(&self, w: &mut W, enc: KvEnc) -> Result<u64> {
+        let mut n = 0u64;
+        let mut put = |w: &mut W, b: &[u8]| -> Result<()> {
+            w.write_all(b)?;
+            n += b.len() as u64;
+            Ok(())
+        };
+        put(w, b"LBQ4CKP1")?;
+        for v in [enc as u32, self.lin.len() as u32, self.ple.len() as u32, self.kv.len() as u32] {
+            put(w, &v.to_le_bytes())?;
+        }
+        put(w, &(self.len as u64).to_le_bytes())?;
+        for (a, b) in &self.lin {
+            for v in [a, b] {
+                put(w, &(v.len() as u64).to_le_bytes())?;
+                put(w, f32_bytes(v))?;
+            }
+        }
+        for v in &self.ple {
+            put(w, &(v.len() as u64).to_le_bytes())?;
+            put(w, f32_bytes(v))?;
+        }
+        for (k, v) in &self.kv {
+            for x in [k, v] {
+                put(w, &(x.len() as u64).to_le_bytes())?;
+                put(w, &enc.encode(x)?)?;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Read a checkpoint written by [`DevCheckpoint::write_to`]; the K/V cells come back as f32 whatever the file's encoding was.
+    pub fn read_from<R: std::io::Read>(r: &mut R) -> Result<(Self, KvEnc)> {
+        let mut m = [0u8; 8];
+        r.read_exact(&mut m)?;
+        if &m != b"LBQ4CKP1" {
+            bail!("not a qwen4 device checkpoint (magic {:?})", m);
+        }
+        let u32r = |r: &mut R| -> Result<u32> {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b)?;
+            Ok(u32::from_le_bytes(b))
+        };
+        let enc = KvEnc::from_u32(u32r(r)?)?;
+        let (nl, np, nk) = (u32r(r)? as usize, u32r(r)? as usize, u32r(r)? as usize);
+        let u64r = |r: &mut R| -> Result<usize> {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b)?;
+            let v = u64::from_le_bytes(b);
+            // a count far beyond any real state (the largest K/V vector is 2048 x 512 values) means a damaged or foreign file
+            if v > 1 << 32 {
+                bail!("checkpoint vector of {v} values: damaged file");
+            }
+            Ok(v as usize)
+        };
+        let len = u64r(r)?;
+        let f32v = |r: &mut R| -> Result<Vec<f32>> {
+            let n = u64r(r)?;
+            let mut v = vec![0f32; n];
+            r.read_exact(f32_bytes_mut(&mut v))?;
+            Ok(v)
+        };
+        let (mut lin, mut ple, mut kv) = (Vec::with_capacity(nl), Vec::with_capacity(np), Vec::with_capacity(nk));
+        for _ in 0..nl {
+            lin.push((f32v(r)?, f32v(r)?));
+        }
+        for _ in 0..np {
+            ple.push(f32v(r)?);
+        }
+        let kvv = |r: &mut R| -> Result<Vec<f32>> {
+            let n = u64r(r)?;
+            let mut raw = vec![0u8; enc.encoded_len(n)?];
+            r.read_exact(&mut raw)?;
+            Ok(enc.decode(&raw, n))
+        };
+        for _ in 0..nk {
+            kv.push((kvv(r)?, kvv(r)?));
+        }
+        Ok((DevCheckpoint { len, lin, ple, kv }, enc))
+    }
+}
+
+/// How the K/V cells of a checkpoint travel in a file: as they are on the card (f32), as f16 (half the bytes), or as q8_0 (blocks of 32
+/// values: an f16 scale + 32 int8, 8.5 bits a value, ggml's rounding). f16 and q8_0 are lossy: the restored cache is the rounded one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KvEnc {
+    F32 = 0,
+    F16 = 1,
+    Q8 = 2,
+}
+
+impl KvEnc {
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(match s {
+            "f32" => KvEnc::F32,
+            "f16" => KvEnc::F16,
+            "q8" | "q8_0" => KvEnc::Q8,
+            _ => bail!("K/V encoding {s:?}: f32, f16 or q8"),
+        })
+    }
+
+    fn from_u32(v: u32) -> Result<Self> {
+        Ok(match v {
+            0 => KvEnc::F32,
+            1 => KvEnc::F16,
+            2 => KvEnc::Q8,
+            _ => bail!("checkpoint K/V encoding {v}: unknown"),
+        })
+    }
+
+    /// Bytes of `n` values in this encoding.
+    pub fn encoded_len(self, n: usize) -> Result<usize> {
+        Ok(match self {
+            KvEnc::F32 => 4 * n,
+            KvEnc::F16 => 2 * n,
+            KvEnc::Q8 => {
+                if n % 32 != 0 {
+                    bail!("q8_0 needs a multiple of 32 values, got {n}");
+                }
+                n / 32 * 34
+            }
+        })
+    }
+
+    fn encode(self, x: &[f32]) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(self.encoded_len(x.len())?);
+        match self {
+            KvEnc::F32 => out.extend_from_slice(f32_bytes(x)),
+            KvEnc::F16 => {
+                for &v in x {
+                    out.extend_from_slice(&half::f16::from_f32(v).to_bits().to_le_bytes());
+                }
+            }
+            KvEnc::Q8 => {
+                for blk in x.chunks_exact(32) {
+                    let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    let d = amax / 127.0;
+                    let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+                    out.extend_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+                    for &v in blk {
+                        out.push((v * id).round() as i8 as u8);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn decode(self, raw: &[u8], n: usize) -> Vec<f32> {
+        match self {
+            KvEnc::F32 => {
+                let mut v = vec![0f32; n];
+                f32_bytes_mut(&mut v).copy_from_slice(raw);
+                v
+            }
+            KvEnc::F16 => raw.chunks_exact(2).map(|b| half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32()).collect(),
+            KvEnc::Q8 => {
+                let mut v = Vec::with_capacity(n);
+                for blk in raw.chunks_exact(34) {
+                    let d = half::f16::from_bits(u16::from_le_bytes([blk[0], blk[1]])).to_f32();
+                    v.extend(blk[2..].iter().map(|&q| q as i8 as f32 * d));
+                }
+                v
+            }
+        }
+    }
+}
+
+// f32 slices as bytes for the checkpoint file (the hosts are little endian, like every file format here)
+fn f32_bytes(v: &[f32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+}
+
+fn f32_bytes_mut(v: &mut [f32]) -> &mut [u8] {
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, v.len() * 4) }
 }
 
 /// The model's own MTP (nextn) block on the card: one attention + MoE layer (all 256 experts resident), the `eh_proj` that merges the token
@@ -1071,6 +1256,47 @@ impl<'m, 'a> DevModel<'m, 'a> {
         Ok(DevCheckpoint { len, lin, ple, kv })
     }
 
+    /// Does this checkpoint belong to a model of this shape and fit this context? A checkpoint read from a file may come from another
+    /// model, another build or a longer context; [`DevModel::restore`] itself does not look.
+    pub fn check_fits(&self, cp: &DevCheckpoint) -> Result<()> {
+        let c = &self.m.cfg;
+        let (ch, cell) = (c.conv_channels(), c.n_head_kv * c.head_dim);
+        if cp.len > self.cap {
+            bail!("checkpoint of {} tokens, this context holds {}", cp.len, self.cap);
+        }
+        let (mut li, mut pi, mut ki) = (0usize, 0usize, 0usize);
+        for (il, l) in self.layers.iter().enumerate() {
+            match &l.mixer {
+                DMixer::Lin { .. } => {
+                    let want = (2 * 3 * ch, c.n_v_heads * c.head_k * c.head_k);
+                    match cp.lin.get(li) {
+                        Some((a, b)) if (a.len(), b.len()) == want => {}
+                        other => bail!("checkpoint: delta-net state of layer {il} is {:?}, this model needs {:?}", other.map(|(a, b)| (a.len(), b.len())), want),
+                    }
+                    li += 1;
+                }
+                DMixer::Attn { .. } => {
+                    match cp.kv.get(ki) {
+                        Some((k, v)) if k.len() == cp.len * cell && v.len() == cp.len * cell => {}
+                        other => bail!("checkpoint: K/V of layer {il} is {:?} values, {} tokens of this model need {}", other.map(|(k, v)| (k.len(), v.len())), cp.len, cp.len * cell),
+                    }
+                    ki += 1;
+                }
+            }
+            if let (Some(_), Some(pc)) = (&l.ple, &c.ple) {
+                match cp.ple.get(pi) {
+                    Some(h) if h.len() == pc.hist() * c.hc_dim() => {}
+                    other => bail!("checkpoint: PLE history of layer {il} is {:?} values, this model needs {}", other.map(|h| h.len()), pc.hist() * c.hc_dim()),
+                }
+                pi += 1;
+            }
+        }
+        if (li, pi, ki) != (cp.lin.len(), cp.ple.len(), cp.kv.len()) {
+            bail!("checkpoint has {}/{}/{} delta-net / PLE / attention sections, this model has {li}/{pi}/{ki}", cp.lin.len(), cp.ple.len(), cp.kv.len());
+        }
+        Ok(())
+    }
+
     /// Put a checkpoint back on the card. K/V cells beyond `cp.len` are left as they are (never read: attention stops at the position).
     pub fn restore(&mut self, cp: &DevCheckpoint) {
         assert!(!kv_q8(), "restore with a q8 KV cache");
@@ -1920,5 +2146,108 @@ impl Drop for DevModel<'_, '_> {
                 Err(e) => eprintln!("qwen4 device: profile not written: {e}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ckp_tests {
+    use super::*;
+
+    fn rnd(n: usize, seed: u64) -> Vec<f32> {
+        let mut st = seed | 1;
+        (0..n)
+            .map(|_| {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                ((st >> 40) as f32 / 16777216.0 * 2.0 - 1.0) * 3.0
+            })
+            .collect()
+    }
+
+    fn sample(len: usize) -> DevCheckpoint {
+        let cell = 512;
+        DevCheckpoint {
+            len,
+            lin: (0..3).map(|i| (rnd(96, 10 + i), rnd(640, 20 + i))).collect(),
+            ple: vec![rnd(72, 30)],
+            kv: (0..2).map(|i| (rnd(len * cell, 40 + i), rnd(len * cell, 50 + i))).collect(),
+        }
+    }
+
+    fn round_trip(cp: &DevCheckpoint, enc: KvEnc) -> (DevCheckpoint, usize) {
+        let mut buf = Vec::new();
+        let n = cp.write_to(&mut buf, enc).unwrap();
+        assert_eq!(n as usize, buf.len());
+        let (back, e) = DevCheckpoint::read_from(&mut &buf[..]).unwrap();
+        assert_eq!(e, enc);
+        (back, buf.len())
+    }
+
+    #[test]
+    fn f32_file_is_bit_exact() {
+        let cp = sample(7);
+        let (b, n) = round_trip(&cp, KvEnc::F32);
+        assert_eq!(b.len, 7);
+        let bits = |v: &Vec<f32>| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for (x, y) in cp.lin.iter().zip(&b.lin) {
+            assert_eq!((bits(&x.0), bits(&x.1)), (bits(&y.0), bits(&y.1)));
+        }
+        assert_eq!(bits(&cp.ple[0]), bits(&b.ple[0]));
+        for (x, y) in cp.kv.iter().zip(&b.kv) {
+            assert_eq!((bits(&x.0), bits(&x.1)), (bits(&y.0), bits(&y.1)));
+        }
+        // header 8 + 4*4 + 8, one u64 count per vector, then the data
+        assert_eq!(n, 32 + 8 * (3 * 2 + 1 + 2 * 2) + cp.bytes());
+    }
+
+    #[test]
+    fn f16_and_q8_keep_the_fixed_state_exact_and_round_only_kv() {
+        let cp = sample(5);
+        let (fixed, kvb) = cp.bytes_split();
+        for (enc, kv_bytes) in [(KvEnc::F16, kvb / 2), (KvEnc::Q8, kvb / 4 / 32 * 34)] {
+            let (b, n) = round_trip(&cp, enc);
+            assert_eq!(n, 32 + 8 * 11 + fixed + kv_bytes);
+            assert_eq!(cp.lin[2].1.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), b.lin[2].1.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+            for (x, y) in cp.kv.iter().zip(&b.kv) {
+                for (orig, got) in [(&x.0, &y.0), (&x.1, &y.1)] {
+                    assert_eq!(orig.len(), got.len());
+                    for (blk_o, blk_g) in orig.chunks(32).zip(got.chunks(32)) {
+                        let amax = blk_o.iter().fold(0f32, |m, v| m.max(v.abs()));
+                        // f16: relative rounding 2^-11. q8_0 (ggml's): the value is rounded with the exact step d = amax/127 (half a step
+                        // at most) but decoded with d stored as f16, which is off by up to d * 2^-11; times |q| <= 127 that adds
+                        // 127 / 2048 = 0.062 of a step. Bound: 0.562 d, taken as 0.57.
+                        let tol = if enc == KvEnc::F16 { amax * 6e-4 } else { amax / 127.0 * 0.57 };
+                        for (o, g) in blk_o.iter().zip(blk_g) {
+                            assert!((o - g).abs() <= tol, "{enc:?}: {o} vs {g}, tol {tol}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn q8_matches_ggml_rounding_on_a_known_block() {
+        let mut x = vec![0f32; 32];
+        x[0] = 1.27;
+        x[1] = -0.635;
+        x[2] = 0.004; // below half a step (0.01 / 2): rounds to 0
+        let raw = KvEnc::Q8.encode(&x).unwrap();
+        assert_eq!(raw.len(), 34);
+        assert_eq!((raw[2] as i8, raw[3] as i8, raw[4] as i8), (127, -64, 0));
+        let back = KvEnc::Q8.decode(&raw, 32);
+        assert!((back[0] - 1.27).abs() < 1e-3 && (back[1] + 0.64).abs() < 1e-3 && back[2] == 0.0);
+    }
+
+    #[test]
+    fn foreign_and_cut_files_are_refused() {
+        assert!(DevCheckpoint::read_from(&mut &b"GGUF\0\0\0\0rest"[..]).is_err());
+        let mut buf = Vec::new();
+        sample(4).write_to(&mut buf, KvEnc::F16).unwrap();
+        buf.truncate(buf.len() - 9);
+        assert!(DevCheckpoint::read_from(&mut &buf[..]).is_err());
+        assert!(KvEnc::Q8.encoded_len(33).is_err());
+        assert!(KvEnc::parse("q4").is_err());
     }
 }
