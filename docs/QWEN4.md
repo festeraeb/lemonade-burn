@@ -676,7 +676,23 @@ State at 2,499 tokens: 69.13 MB fixed + 42,238 B a token as f32 (40,960 K/V + 1,
   layer (10 per token); its work does not grow with the context, the block scoring grows by 128 values per 4 tokens.
 * Next for speed: pick the blocks on the card (no read-back), and a split version of the gather kernel.
 
+### 8,000 tokens (`--cap 8192`, T10, batches of 16, teacher-forced; reference llama.cpp b12973 on the CPU; `dev8k_run1.log`, `run_ref8k.sh`)
+Same document as the 2,600-token runs, continued (the first 2,600 tokens are identical). Only the top-1 id and its logit per position
+were kept (`long8000.*.top1.*`); the 8 GB logit files were removed. No CPU-path run at this length (about 1 token/s).
+
+| positions | f32 K/V device vs llama.cpp, same top token | q8_0 K/V device vs llama.cpp | q8_0 device vs f32 device |
+|---|---|---|---|
+| 0..2047 (dense) | 1899 / 2048 = 92.7 % | - | - |
+| 2,048..3,999 | 92.9 % | - | - |
+| 4,000..5,999 | 92.8 % | - | - |
+| 6,000..7,999 | 94.7 % | - | - |
+| 2,048..7,999 (all gathered, up to 2,000 blocks to choose 512 from) | 5562 / 5952 = 93.4 % | 93.2 % | 96.7 % |
+
+The agreement with llama.cpp does not fall as the context grows. Speed: 39.97 tok/s (f32) and 39.57 tok/s (q8_0) over the 8,000
+tokens, 59,490 gathered attention steps; peak card memory 14.4 GB (f32) and 14.6 GB (q8_0) with 36 resident expert layers (the
+samples are 5 s apart, so the two are not distinguishable; the K/V itself is 0.33 GB at f32 and 0.09 GB at q8_0 at this length).
+
 ### What this opens
 A saved read longer than 2,048 tokens can now be made, saved, moved and resumed on the device. Not measured yet: anything longer than
-2,600 tokens (memory: K/V at f32 is 41 KB a token, so 32k tokens is 1.34 GB; the q8_0 cache is 11.5 KB a token, 0.38 GB), and the
-AMD cards themselves (only the Vulkan build on an NVIDIA card).
+8,000 tokens (memory: K/V at f32 is 41 KB a token, so 32k tokens is 1.34 GB; the q8_0 cache is 11.5 KB a token, 0.38 GB), decode
+speed at that length, and the AMD cards themselves (only the Vulkan build on an NVIDIA card).
