@@ -434,6 +434,12 @@ impl KvEnc {
     }
 }
 
+/// Where the QSA block pick runs: on the card unless `LB_Q4_QSA_PICK=host`.
+fn qsa_pick_on_card() -> bool {
+    static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("LB_Q4_QSA_PICK").map(|v| v != "host").unwrap_or(true))
+}
+
 fn sel_trace_margin() -> Option<f32> {
     static M: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     *M.get_or_init(|| std::env::var("LB_Q4_TRACE_SEL").ok().and_then(|v| v.parse().ok()))
@@ -1306,8 +1312,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
 
     /// One token's attention in a layer with QSA on the card. `cur` = the layer input `[n_embd]`; the caller has run the q / k / v
     /// projections (`proj`). The token's indexer key is stored (and its block's pooled key, when it completes one). While the complete
-    /// blocks fit the budget the attention is the dense one. Beyond that: block scores on the card, one read-back, the host picks the
-    /// blocks with the same function the CPU path uses, and the attention kernel gathers only the selected cells.
+    /// blocks fit the budget the attention is the dense one. Beyond that: block scores on the card, the block pick on the card
+    /// (or on the host with the function the CPU path uses: the reference), and the attention kernel gathers only the selected cells.
     #[allow(clippy::too_many_arguments)]
     fn attn_qsa(&self, ix: &DIdx, cur: &Handle, proj: (&Handle, &Handle, &Handle), kv: (&Handle, &Handle, &Handle, &Handle), q8: (Option<&Handle>, Option<&Handle>), pos_h: &Handle, cnt: &Handle, pos: usize) -> Result<Handle> {
         let c = &self.m.cfg;
@@ -1342,6 +1348,17 @@ impl<'m, 'a> DevModel<'m, 'a> {
             Some(kv8) => g.qsa_attn_prep_q8(qf, kraw, vraw, qn, kn, kv8, pos_h, (nh, nkv, hd, half, self.cap), c.eps, ts),
             None => g.qsa_attn_prep(qf, kraw, vraw, qn, kn, kc, vc, pos_h, (nh, nkv, hd, half, self.cap), c.eps, ts),
         };
+        // The block pick. On the card (the default): no read-back, so the token's layers queue without waiting for the card.
+        // `LB_Q4_QSA_PICK=host`, or a selection trace, takes the reference path: scores to the host, `qsa::cells_from_scores`,
+        // the list written back. Both give the same list (checked by `qwen4-gpu-check --pick-check`).
+        if qsa_pick_on_card() && sel_trace_margin().is_none() {
+            g.qsa_select(&sc, &ix.sel, cnt, (kp, c.idx_top_k / kp, blocks, smax));
+            self.qsa_tokens.set(self.qsa_tokens.get() + 1);
+            return Ok(match q8kv {
+                Some(kv8) => g.qsa_attention_sel_q8(&qo, &gate, kv8, &ix.sel, cnt, (nh, nkv, hd, self.cap, smax)),
+                None => g.qsa_attention_sel(&qo, &gate, kc, vc, &ix.sel, cnt, (nh, nkv, hd, self.cap, smax)),
+            });
+        }
         let scores = g.read_all(vec![(sc, nv)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
         // LB_Q4_TRACE_SEL=<margin>: print every selection whose last kept and first dropped block score closer than the margin
         // (a near tie: float noise of another path or engine can keep the other block there)

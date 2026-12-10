@@ -58,8 +58,13 @@ pub(crate) fn select(c: &Config, w: &IdxW<'_>, h: &[f32], pos: usize, raw: &mut 
 /// `idx_top_k / kpool` best blocks (ties: the earlier block), in position order, plus the incomplete tail. `None` = every cell
 /// (no more blocks than the budget). Shared by the CPU path above and the device path, which computes the scores on the card.
 pub fn cells_from_scores(c: &Config, scores: &[f32], n: usize) -> Option<Vec<usize>> {
-    let kp = c.kpool;
-    let n_top = c.idx_top_k / kp;
+    pick_cells(c.kpool, c.idx_top_k, scores, n)
+}
+
+/// [`cells_from_scores`] from the two numbers of the geometry alone (`kp` = tokens a block, `top_k` = the cell budget): the
+/// reference the card's block pick (`lb_q4_gpu` `qsa_select_kernel`) is checked against.
+pub fn pick_cells(kp: usize, top_k: usize, scores: &[f32], n: usize) -> Option<Vec<usize>> {
+    let n_top = top_k / kp;
     let nv = n / kp;
     assert_eq!(scores.len(), nv);
     if nv <= n_top {
