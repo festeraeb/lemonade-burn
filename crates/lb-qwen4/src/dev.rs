@@ -213,7 +213,7 @@ impl DevCheckpoint {
         (fixed, self.bytes() - fixed)
     }
 
-    /// Write the checkpoint to a stream (a file, a socket): "LBQ4CKP1", the K/V encoding, the three section counts, `len`, then every
+    /// Write the checkpoint to a stream (a file, a socket): "LBQ4CKP2", the K/V encoding, the three section counts, `len`, then every
     /// vector as a u64 value count plus its data. The delta-net state and the PLE history are always f32 (they do not grow with the
     /// sequence); the K/V cells go out as `enc` says. Little endian, as every file format here. Returns the bytes written.
     pub fn write_to<W: std::io::Write>(&self, w: &mut W, enc: KvEnc) -> Result<u64> {
@@ -223,7 +223,7 @@ impl DevCheckpoint {
             n += b.len() as u64;
             Ok(())
         };
-        put(w, b"LBQ4CKP1")?;
+        put(w, b"LBQ4CKP2")?;
         for v in [enc as u32, self.lin.len() as u32, self.ple.len() as u32, self.kv.len() as u32] {
             put(w, &v.to_le_bytes())?;
         }
@@ -251,7 +251,10 @@ impl DevCheckpoint {
     pub fn read_from<R: std::io::Read>(r: &mut R) -> Result<(Self, KvEnc)> {
         let mut m = [0u8; 8];
         r.read_exact(&mut m)?;
-        if &m != b"LBQ4CKP1" {
+        // "LBQ4CKP2": the conv state is canonical (live copy in both halves). "LBQ4CKP1" (first day of the format, written only by the
+        // fused-kernel path) has it in half len % 2; it is made canonical here.
+        let v1 = &m == b"LBQ4CKP1";
+        if !v1 && &m != b"LBQ4CKP2" {
             bail!("not a qwen4 device checkpoint (magic {:?})", m);
         }
         let u32r = |r: &mut R| -> Result<u32> {
@@ -280,7 +283,11 @@ impl DevCheckpoint {
         };
         let (mut lin, mut ple, mut kv) = (Vec::with_capacity(nl), Vec::with_capacity(np), Vec::with_capacity(nk));
         for _ in 0..nl {
-            lin.push((f32v(r)?, f32v(r)?));
+            let (mut st, s) = (f32v(r)?, f32v(r)?);
+            if v1 {
+                canon_conv(&mut st, len % 2);
+            }
+            lin.push((st, s));
         }
         for _ in 0..np {
             ple.push(f32v(r)?);
@@ -379,6 +386,30 @@ impl KvEnc {
                     v.extend(blk[2..].iter().map(|&q| q as i8 as f32 * d));
                 }
                 v
+            }
+        }
+    }
+}
+
+/// Make both halves of a double-buffered conv state (`[2][3][ch]`) equal to the live one.
+fn canon_conv(st2: &mut [f32], live: usize) {
+    let h = st2.len() / 2;
+    let (a, b) = st2.split_at_mut(h);
+    if live == 0 {
+        b.copy_from_slice(a);
+    } else {
+        a.copy_from_slice(b);
+    }
+}
+
+/// Transpose each head's square `[k][k]` block of `[heads][k][k]` in place.
+fn transpose_heads(s: &mut [f32], heads: usize, k: usize) {
+    assert_eq!(s.len(), heads * k * k);
+    for h in 0..heads {
+        let b = h * k * k;
+        for i in 0..k {
+            for j in i + 1..k {
+                s.swap(b + i * k + j, b + j * k + i);
             }
         }
     }
@@ -1246,7 +1277,23 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let (mut lin, mut ple, mut kv) = (Vec::new(), Vec::new(), Vec::new());
         for l in &self.layers {
             match &l.mixer {
-                DMixer::Lin { .. } => lin.push((out.next().unwrap(), out.next().unwrap())),
+                DMixer::Lin { .. } => {
+                    let (mut st, s) = (out.next().unwrap(), out.next().unwrap());
+                    // the two delta-net kernels keep the conv state in different halves of `st2`: the fused one double-buffers (the token
+                    // at position p reads half p % 2 and writes the other, so after `len` tokens the live copy is half len % 2), the
+                    // portable one shifts in place in half 0. A checkpoint carries the live copy in both halves, which either kernel
+                    // reads correctly; without this a state saved on one path resumed wrong on the other (found 2026-12-10: P100 state
+                    // on an AMD card gave a different first token).
+                    canon_conv(&mut st, if self.simple_dn { 0 } else { len % 2 });
+                    // ... and the recurrent state `[head][128][128]` is stored transposed by the portable kernel (`[head][j][i]`, so that
+                    // neighbouring units touch neighbouring words) against the fused kernel's `[head][i][j]`. A checkpoint carries the
+                    // fused layout. (The conv-state fix alone still resumed wrong across the two paths; this was the second difference.)
+                    let mut s = s;
+                    if self.simple_dn {
+                        transpose_heads(&mut s, c.n_v_heads, c.head_k);
+                    }
+                    lin.push((st, s));
+                }
                 DMixer::Attn { .. } => kv.push((out.next().unwrap(), out.next().unwrap())),
             }
             if l.ple.is_some() {
@@ -1306,7 +1353,14 @@ impl<'m, 'a> DevModel<'m, 'a> {
             match &l.mixer {
                 DMixer::Lin { st2, s, .. } => {
                     self.gpu.write_f32(st2, &cp.lin[li].0);
-                    self.gpu.write_f32(s, &cp.lin[li].1);
+                    if self.simple_dn {
+                        // the checkpoint holds the fused kernel's `[head][i][j]`; the portable kernel reads `[head][j][i]`
+                        let mut t = cp.lin[li].1.clone();
+                        transpose_heads(&mut t, c.n_v_heads, c.head_k);
+                        self.gpu.write_f32(s, &t);
+                    } else {
+                        self.gpu.write_f32(s, &cp.lin[li].1);
+                    }
                     li += 1;
                 }
                 DMixer::Attn { kc, vc, .. } => {
@@ -2238,6 +2292,39 @@ mod ckp_tests {
         assert_eq!((raw[2] as i8, raw[3] as i8, raw[4] as i8), (127, -64, 0));
         let back = KvEnc::Q8.decode(&raw, 32);
         assert!((back[0] - 1.27).abs() < 1e-3 && (back[1] + 0.64).abs() < 1e-3 && back[2] == 0.0);
+    }
+
+    #[test]
+    fn conv_state_is_made_canonical() {
+        // 2 x 3 x ch with ch = 2: half 0 = 1..6, half 1 = 7..12
+        let st: Vec<f32> = (1..=12).map(|v| v as f32).collect();
+        let (mut a, mut b) = (st.clone(), st.clone());
+        canon_conv(&mut a, 0);
+        canon_conv(&mut b, 1);
+        assert_eq!(a, [1., 2., 3., 4., 5., 6., 1., 2., 3., 4., 5., 6.]);
+        assert_eq!(b, [7., 8., 9., 10., 11., 12., 7., 8., 9., 10., 11., 12.]);
+        // a version-1 file (fused path: live half = len % 2) comes back canonical; a version-2 file is taken as it is
+        let mut cp = sample(5);
+        cp.lin[0].0 = (1..=96).map(|v| v as f32).collect();
+        let mut buf = Vec::new();
+        cp.write_to(&mut buf, KvEnc::F32).unwrap();
+        let (v2, _) = DevCheckpoint::read_from(&mut &buf[..]).unwrap();
+        assert_eq!(v2.lin[0].0, cp.lin[0].0);
+        buf[7] = b'1';
+        let (v1, _) = DevCheckpoint::read_from(&mut &buf[..]).unwrap();
+        assert_eq!(v1.lin[0].0[..48], cp.lin[0].0[48..]); // len 5 is odd: half 1 is live
+        assert_eq!(v1.lin[0].0[48..], cp.lin[0].0[48..]);
+    }
+
+    #[test]
+    fn head_blocks_transpose_in_place() {
+        // two heads of 3 x 3
+        let mut s: Vec<f32> = (0..18).map(|v| v as f32).collect();
+        let orig = s.clone();
+        transpose_heads(&mut s, 2, 3);
+        assert_eq!(s, [0., 3., 6., 1., 4., 7., 2., 5., 8., 9., 12., 15., 10., 13., 16., 11., 14., 17.]);
+        transpose_heads(&mut s, 2, 3);
+        assert_eq!(s, orig);
     }
 
     #[test]

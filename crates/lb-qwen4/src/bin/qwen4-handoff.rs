@@ -95,14 +95,19 @@ fn decode(dev: &mut DevModel, seq: &mut Vec<u32>, gen: usize, logits_out: &Optio
     }
     let t_dec = t.elapsed().as_secs_f64();
     if let Some(mut f) = lf {
+        // sync and report: on a network share a failed write only shows at sync / close, and a dropped File swallows it
+        // (a logits file written from another node came out 13 rows short on 2026-12-10 with no error printed)
         f.flush()?;
+        f.get_ref().sync_all().context("logits file: sync")?;
     }
     Ok((ids, t_first, t_dec))
 }
 
 fn wr_ids(p: &Option<PathBuf>, ids: &[u32]) -> Result<()> {
     if let Some(p) = p {
-        std::fs::write(p, ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+        let mut f = std::fs::File::create(p)?;
+        f.write_all(&ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+        f.sync_all().context("ids file: sync")?;
     }
     Ok(())
 }

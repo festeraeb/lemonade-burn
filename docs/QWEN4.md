@@ -537,3 +537,75 @@ wait while another `qwen4-handoff` is alive.
    through a mask.** llama.cpp b12973 does the second (`build_qsa_sel` result passed to `build_attn_mha` as `kq_mask_qsa` over the full
    K/V view); `qsa.rs` on our CPU path already returns the cell list. The device version is to be index-list kernels over a q8_0 cache,
    compared with f16 / f32 caches and with llama.cpp's masked path for agreement.
+
+### Round 8, later the same day: T10, AMD cards, read on one card and decode on another, a portability fault, the long-context CPU check
+
+Same prompt, same tool. Operator asks: numbers for the T10 ("T4") and the AMD cards, and "just the read on it, the rest on a P100 or
+another card". Logs in the same folder: `c2_t10_run1.log`, `c2_run3.log`, `c1_run1.log`, `c1_run2.log`, `c4_run3.log`,
+`xpath_run1.log` .. `xpath_run3.log`.
+
+| card (host, backend) | RES + ring | prefill tok/s | decode tok/s (48) | note |
+|---|---|---|---|---|
+| Tesla T10 16 GB (c2, CUDA) | 36 + 689 | 82.8, 83.2, 86.5 | 40.0 | c2 = 8 AVX-only cores; the card is on a x16 link |
+| RTX 2060 12 GB (c2, CUDA), host CPU free | 26 + 768 | 35.1 | 25.3 | the earlier 26-28 / 13.3 shared the 8 cores with a Strata seat |
+| Instinct MI25 16 GB (c1, wgpu / RADV, 170 W cap) | 36 + 689 | 27.7 | 13.4 | host threads on node 0, card on node 1; junction max 55 C, 149 W |
+| RX 6700 XT 12 GB (c1, wgpu / RADV) | 26 + 768 | 12.5 | 8.0 | junction max 33 C, 78 W |
+
+T10 against a P100 at the same setting: 1.4-1.7x on prefill, 1.5x on decode, and the T10's logits and hand-off files are bit-identical to
+the P100's. The 12 GB cards (26 resident layers) miss about 43,900 picks during the prompt against about 1,200 with 36 layers.
+The AMD cards give the same 48 ids as the CUDA cards; logits differ (max abs 0.032 on the 6700 XT, 1.60 on the MI25, mean 0.0006 and
+0.062). The MI25's larger difference is unexplained. Its decode here (13.4) is below round 7's 22-24 tok/s, which was measured after
+prompts of 144-268 tokens; this run decodes at position 1,984 with dense attention. Not separated.
+
+**Read on the T10, decode on a P100** (c2 -> file on t440 over 1 GbE NFS -> c4 over 25G NFS), 1,983 prompt tokens + 48 decoded, model
+load excluded from every row:
+
+| layout | read | hand-off | first logits + 48 tokens | total |
+|---|---|---|---|---|
+| P100 does everything (c4) | 32.8 s | - | 1.7 + 1.9 s | 36.4 s |
+| T10 reads, P100 decodes (f32 file) | 23.8 s | 0.08 + 1.38 + 0.70 + 0.16 = 2.3 s | 2.0 + 1.9 s | 30.1 s |
+| T10 does everything (c2) | 24.0 s | - | 1.0 + 1.2 s | 26.1 s |
+
+The split is 1.21x the P100 alone; the P100's 48 ids and logits are bit-identical to its own `local` run (f16 file: 48/48 ids, max abs
+logit diff 0.25). The T10 alone is faster than the split for one request because it also decodes faster. The split is for the case
+where the reading card is the scarce one. (One f16 read on c4 took 2.9 s against 0.5 s before; not investigated.)
+
+**Fault found and fixed: a state saved on the fused-kernel path resumed wrong on the portable path.** A P100 state resumed on either
+AMD card gave a different first token (max abs logit diff 19.5). It reproduces on one NVIDIA card with `LB_Q4_DN_SIMPLE=1` (17.8),
+so no AMD card is needed to test it. Two layout differences between the delta-net kernels, both now removed in `checkpoint` / `restore`:
+1. conv state: the fused kernel double-buffers `st2` (after `len` tokens the live copy is half `len % 2`), the portable kernel shifts in
+   place in half 0. A checkpoint now carries the live copy in both halves.
+2. recurrent state: fused `[head][i][j]`, portable `[head][j][i]`. A checkpoint now carries the fused layout; the portable path
+   transposes on the way out and in.
+The first fix alone was built, tested across the two paths and still failed (0/48 ids); only the cross-path run showed the second
+difference. File magic is now "LBQ4CKP2"; "LBQ4CKP1" files (fused path only, written on 2026-12-10) are made canonical when read.
+After both fixes, T10 with the two kernels: fused state -> portable resume 48/48 ids, max abs logit diff 2.0e-5; portable state -> fused
+resume 48/48, 1.9e-5 (the two kernels' own `local` runs differ by 1.7e-5); same-path resumes stay bit-identical.
+Unit tests: `conv_state_is_made_canonical`, `head_blocks_transpose_in_place` (6 in `ckp_tests` now).
+Checked on the real AMD case afterwards: a T10 state (CUDA, fused kernel) resumed on the RX 6700 XT (wgpu / RADV, portable kernel,
+subgroup width 64) gives 48/48 ids, max abs logit diff 1.6e-4 against the T10's own `local` run and 0.032 against the 6700 XT's
+(the 6700 XT's own `local` run differs from the T10's by the same 0.032, so the resumed run follows the card that read the prompt).
+Not rechecked: the MI25, and the AMD -> NVIDIA direction on real AMD hardware (covered only by the two-kernel run on the T10).
+
+A second, smaller fault: a logits file written from c2 to the NFS share came out 13 rows short (33 MiB exactly) with no error printed.
+`qwen4-handoff` now syncs the logits and ids files and fails loudly; the state file was already synced. The next run from c2 did fail
+that sync with "Input/output error (os error 5)": c2 mounts t440's `/data` as NFS v3 `soft,timeo=50,retrans=2`, so a slow answer from a
+loaded t440 becomes EIO on the client, and without a sync the data is dropped silently. For hand-off files over that mount: always sync
+(done), and retry or use a socket if this becomes a seat.
+
+**Long context, CPU path against llama.cpp (first run of the selection branch).** 2,600 tokens of the same document, llama.cpp b12973
+teacher-forced (ubatch 32) against `qwen4-check logits` (`run_qsa_cpu.sh`, logits `long2600.ref.f32` / `long2600.rs.f32`):
+
+| positions | top-1 agreement | mean abs logit diff | max |
+|---|---|---|---|
+| 0..2047 (attention dense in both) | 1899 / 2048 = 92.7 % | 0.214 | 7.4 |
+| 2048..2599 (ours gathers 512 blocks + tail; llama.cpp masks the whole cache) | 519 / 552 = 94.0 % | 0.219 | 10.9 |
+
+No step at the boundary: `qsa.rs` selects the same cells llama.cpp's mask keeps, to within the difference the two engines already have
+below 2,048 (activation rounding in llama.cpp, see "Measured results"). 552 positions and one document; nothing longer was run
+(the CPU path does about 1 token/s). This is the reference the device gather kernels will be checked against.
+
+**c1.** The machine logged corrected machine checks on Processor 2 at boot (as on earlier boots), about 25-40 kernel log lines a minute
+idle and during the RX 6700 XT run, and 865-1,402 a minute during the three minutes the MI25 ran (EDAC mc1 0 -> 251 corrected). About
+five minutes after the MI25 run ended the iLO logged "Uncorrectable Memory Error (Processor 2, Memory Module 1)" and c1 reset. It came
+back with 106 GB instead of 149 GB and no machine checks. No MI25 run was repeated.
