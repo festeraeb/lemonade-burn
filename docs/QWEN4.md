@@ -614,3 +614,69 @@ ten minutes after every boot, load or no load (an idle boot at 05:05Z shows the 
 run above simply began at that minute. A repeat with the full 149 GB (12:12Z, two runs: prefill 24.9 and 28.0 tok/s, decode 13.4,
 junction max 56 C) saw the same storm start at minute 10 and continue ten minutes after the load ended, with no reset. The boot with
 the firmware's map-out (106 GB) logged no machine check in 70 minutes.
+
+## Round 9: long context on the device, QSA as a gather (branch `fable/engine-qwen4-handoff-2026-12-10`, 2026-12-10)
+
+The device path was capped at 2,048 tokens because its attention was dense. It now runs any `--cap`: beyond the model's selection
+budget (2,048 cells) each attention layer attends to the selected cells only. Operator rule: gather, not a mask (round 8, point 4).
+
+### What was built
+* `lb-q4-gpu/src/qwen_ops.rs`, section "QSA": `qsa_key_kernel` (the token's indexer key into a ring of the current block; on the
+  block's last token the pooled key: mean in token order, RMS norm, NEOX rotation to the block's first position), `qsa_query_kernel`
+  + `qsa_score_kernel` (`sum_h relu(q_h . pool_j) / sqrt(128)` for every complete block), `qsa_attn_sel_kernel` and
+  `qsa_attn_sel_q8_kernel` (softmax attention over a LIST of cells; f32 and q8_0 caches). All portable (no plane ops); indexer key
+  length 128 only. The attention kernels read `sel[0..n]` cells and nothing else.
+* `lb-qwen4/src/dev.rs`: `DIdx` per attention layer when `cap` is above the budget (indexer weights, ring, pooled keys
+  `[cap / 4][128]`, the selection list); `DevModel::attn_qsa` used by the single-token and the batched forward. Dense attention while
+  the complete blocks fit the budget; beyond: scores on the card, ONE read-back per attention layer, the host picks the blocks with
+  `qsa::cells_from_scores` (the function the CPU path now calls too, so both select identically from equal scores), the list goes back
+  and the gather kernel runs. A model built with `cap` within the budget has none of this and runs exactly the old code.
+* Checkpoints carry the indexer state (file magic "LBQ4CKP3", fourth section; f32 always: it decides which cells are read and is 1/32
+  of the K/V bytes). `check_fits` refuses a long-context restore of a checkpoint without it.
+* Test and diagnostic switches (never set in service): `LB_Q4_QSA_TOPK=N` shrinks the selection budget so the sparse branch runs on
+  short sequences, on the CPU path and the device alike; `LB_Q4_TRACE_ROUTE=<gap>` (CPU) prints expert-routing decisions whose 8th and
+  9th router logits are closer than the gap; `LB_Q4_TRACE_SEL=<gap>` (device) the same for the block selection.
+* Not built: MTP with a long context (refused), checkpoints of an ON-CARD q8 cache (refused as before), top-k on the card (the
+  read-back), a plane-op version of the gather kernel.
+
+### Checks (c2 Tesla T10, CUDA unless stated; logs `qsa_dev_run1..4.log`, `dev_vs_cpu_run1..2.log`, `route_trace*.log` in the run folder)
+| check | result |
+|---|---|
+| budget cut to 64 cells, p1..p4 (871 positions, 6,030 gathered attention steps), one token at a time, vs the CPU path with the same budget | **871 / 871 top-1, max abs logit diff 2.1e-4**, mean 2.7e-6 |
+| the same in batches of 16 | 870 / 871; the one miss explained below (a routing tie, not the gather) |
+| the same through the wgpu / Vulkan build with the portable delta-net and the generic attention kernel (the code path AMD cards take), p3 | 144 / 144, max 1.5e-4 (single) and 1.6e-4 (batched) |
+| REAL budget, 2,600 tokens, `--cap 4096`, vs the CPU path: positions 0..2047 (dense) | 2,026 / 2,048 = 98.9 %, mean abs logit diff 0.04 from position 322 on (see below), bit-level equal before |
+| the same, positions 2,048..2,599 (gathered) | 545 / 552 = 98.7 %, mean 0.04: no change at the boundary |
+| the same run against llama.cpp b12973 | 92.7 % below 2,048 and 93.8 % above (the CPU path: 92.7 % and 94.0 %) |
+| q8_0 cache + gather, budget 64, p3, vs CPU (f32) with the same budget | 137 / 144, mean 0.147 |
+| q8_0 cache, dense, p3, vs CPU (f32) dense: the q8 noise level with no selection | 135 / 144, mean 0.142 (round 7 measured the same) |
+| q8_0 cache, real budget, 2,600 tokens, vs CPU (f32) | 2,503 / 2,600 = 96.3 %, mean 0.12 |
+| save and resume past the budget: 2,500-token prompt, `--cap 4096`, 48 tokens | f32 file: 48 / 48 ids, logits bit-identical. f16 file: 48 / 48 ids. q8 file: the first 37 tokens equal, then a different token |
+
+State at 2,499 tokens: 69.13 MB fixed + 42,238 B a token as f32 (40,960 K/V + 1,280 pooled indexer keys); files 174.7 MB (f32),
+123.5 MB (f16), 99.5 MB (q8).
+
+### Two things the comparisons showed that are NOT faults
+* Device and CPU logits agree to float noise (max 3.9e-4) up to position 321 of the long sequence and differ by about 0.04 from 322 on.
+  The same happens with the generic attention kernel, with the portable delta-net kernel, with 1,024 expert slots (no eviction) and
+  with 200 (4,110 misses): it is none of those. `LB_Q4_TRACE_ROUTE` on the CPU: token 322, layer 13, expert 38 (router logit
+  -4.599567) is in and expert 198 (-4.599573) is out, a gap of 5.2e-6. The device's rounding takes the other one, and the recurrent
+  state carries the difference from there. Two experts the router rates equal; neither run is wrong.
+* The single batched miss: p2 with budget 64 departs from the single-token run at token 95 when that token is the last of its batch
+  (batch 3, 8, 16) and not when it is the first (batch 5). No selection near-tie there (`LB_Q4_TRACE_SEL`). `LB_Q4_TRACE_ROUTE`:
+  token 95, layer 16, experts 241 and 36 at -4.649539 and -4.649541, gap 1.9e-6. The batched matvec rounds a token differently by its
+  place in the batch.
+  Consequence for testing: on long sequences device-vs-CPU agreement is bounded by these ties (about 99 %), so kernel checks belong on
+  sequences shorter than the first tie, or with the budget override, as above.
+
+### Speed (T10, IQ2_M, 36 resident layers; measured, nothing tuned in the gather)
+* teacher-forced 2,600 tokens, `--cap 4096`: 34.2 tok/s one token at a time, 53.6 tok/s in batches of 16.
+* 2,500-token prompt read in batches: 69 tok/s (the last 450 tokens gather). Decode after it: 25.2 tok/s, against 40.0 at 1,984 tokens
+  where attention is still dense and uses the tuned split kernels. The gather costs a read-back and a generic kernel per attention
+  layer (10 per token); its work does not grow with the context, the block scoring grows by 128 values per 4 tokens.
+* Next for speed: pick the blocks on the card (no read-back), and a split version of the gather kernel.
+
+### What this opens
+A saved read longer than 2,048 tokens can now be made, saved, moved and resumed on the device. Not measured yet: anything longer than
+2,600 tokens (memory: K/V at f32 is 41 KB a token, so 32k tokens is 1.34 GB; the q8_0 cache is 11.5 KB a token, 0.38 GB), and the
+AMD cards themselves (only the Vulkan build on an NVIDIA card).

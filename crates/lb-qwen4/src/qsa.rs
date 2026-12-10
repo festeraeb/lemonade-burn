@@ -45,17 +45,50 @@ pub(crate) fn select(c: &Config, w: &IdxW<'_>, h: &[f32], pos: usize, raw: &mut 
         rope_neox_raw(&mut q[hh * d..(hh + 1) * d], pos, c.n_rot, c.rope_base);
     }
     let sc = 1.0 / (d as f32).sqrt();
-    let mut scores: Vec<(f32, usize)> = (0..nv)
+    let scores: Vec<f32> = (0..nv)
         .map(|j| {
             let pk = &pool[j * d..(j + 1) * d];
-            let s: f32 = (0..c.idx_heads).map(|hh| dot(&q[hh * d..(hh + 1) * d], pk).max(0.0) * sc).sum();
-            (s, j)
+            (0..c.idx_heads).map(|hh| dot(&q[hh * d..(hh + 1) * d], pk).max(0.0) * sc).sum()
         })
         .collect();
-    scores.select_nth_unstable_by(n_top - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    let mut blocks: Vec<usize> = scores[..n_top].iter().map(|x| x.1).collect();
+    cells_from_scores(c, &scores, n)
+}
+
+/// The cells a token attends to, from the scores of the `n / kpool` complete blocks (`n` = the token's position + 1): the
+/// `idx_top_k / kpool` best blocks (ties: the earlier block), in position order, plus the incomplete tail. `None` = every cell
+/// (no more blocks than the budget). Shared by the CPU path above and the device path, which computes the scores on the card.
+pub fn cells_from_scores(c: &Config, scores: &[f32], n: usize) -> Option<Vec<usize>> {
+    let kp = c.kpool;
+    let n_top = c.idx_top_k / kp;
+    let nv = n / kp;
+    assert_eq!(scores.len(), nv);
+    if nv <= n_top {
+        return None;
+    }
+    let mut ranked: Vec<(f32, usize)> = scores.iter().cloned().zip(0..nv).collect();
+    ranked.select_nth_unstable_by(n_top - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut blocks: Vec<usize> = ranked[..n_top].iter().map(|x| x.1).collect();
     blocks.sort_unstable();
     let mut cells: Vec<usize> = blocks.iter().flat_map(|&j| j * kp..(j + 1) * kp).collect();
     cells.extend(nv * kp..n);
     Some(cells)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_the_best_blocks_in_position_order_plus_the_tail() {
+        // budget 8 cells = 2 blocks of 4; 5 complete blocks + a tail of 2
+        let c = Config::for_qsa_test(4, 8);
+        let got = cells_from_scores(&c, &[0.1, 0.9, 0.0, 0.5, 0.9], 22).unwrap();
+        // blocks 1 and 4 score 0.9; then the tail 20, 21
+        assert_eq!(got, [4, 5, 6, 7, 16, 17, 18, 19, 20, 21]);
+        // a tie at the cut goes to the earlier block
+        let got = cells_from_scores(&c, &[0.5, 0.9, 0.5, 0.5, 0.1], 20).unwrap();
+        assert_eq!(got, [0, 1, 2, 3, 4, 5, 6, 7]);
+        // no more blocks than the budget: every cell
+        assert!(cells_from_scores(&c, &[0.3, 0.2], 11).is_none());
+    }
 }

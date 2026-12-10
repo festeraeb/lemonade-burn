@@ -201,5 +201,8 @@ fn main() -> Result<()> {
     }
     let (hits, misses) = dev.expert_stats();
     println!("experts: {hits} hits, {misses} misses");
+    if dev.qsa_tokens.get() > 0 {
+        println!("QSA: {} attention steps (token x layer) gathered a selection instead of reading the whole cache", dev.qsa_tokens.get());
+    }
     Ok(())
 }

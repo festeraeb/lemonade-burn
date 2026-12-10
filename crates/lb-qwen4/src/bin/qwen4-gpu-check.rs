@@ -298,5 +298,6 @@ fn main() -> Result<()> {
     let (ph, pb, pf) = dev.stream_stats();
     let (h, mi) = dev.expert_stats();
     println!("expert stream totals: {h} hits ({ph} on pinned slots), {mi} misses, {:.1} MB copied to the card, {:.2}s host time packing and queueing copies", pb as f64 / 1e6, pf);
+    eprintln!("QSA: {} attention steps (token x layer) gathered a selection instead of reading the whole cache", dev.qsa_tokens.get());
     Ok(())
 }

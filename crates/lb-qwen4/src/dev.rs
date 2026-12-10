@@ -2,7 +2,9 @@
 //! pass in `lib.rs` op for op. Dense weights live on the card at file density; the 256 experts of each layer live in the host mmap and
 //! are copied on demand into a pool of fixed-size slots (an LRU cache sized by `budget_mb`); the router's choice is read back once per
 //! layer to decide which slots to fill. The n-gram table and the token embedding stay on the host (16 + 1 rows dequantised per token).
-//! Attention is dense (valid up to 2048 tokens, where QSA selects every cell): `cap` is at most 2048.
+//! Attention is dense while the complete blocks fit the QSA budget (2048 cells). With a longer context (`cap` above the budget) each
+//! attention layer keeps its indexer keys on the card, the block scores are read back, the host picks the blocks (`qsa::cells_from_scores`,
+//! the code the CPU path uses) and the attention kernel GATHERS the selected cells: it never reads the rest of the cache.
 
 use crate::{Config, Hc, Layer, Mixer, Model, PleW};
 use anyhow::{bail, Result};
@@ -21,8 +23,24 @@ struct DHc {
     up: IqMat,
 }
 
+/// QSA indexer state of one attention layer on the card; present only when the context is longer than the selection budget.
+struct DIdx {
+    /// `index_q_proj`, `[idx_heads * 128]` rows
+    kq: IqMat,
+    /// `index_k_proj`, `[128]` rows
+    kk: IqMat,
+    qn: Handle,
+    kn: Handle,
+    /// raw keys of the current block, `[kpool][128]`
+    ring: Handle,
+    /// pooled key of every complete block, `[cap / kpool][128]`
+    pool: Handle,
+    /// the cells the layer's current token attends to (u32, `idx_top_k + kpool` entries)
+    sel: Handle,
+}
+
 enum DMixer {
-    Attn { q: IqMat, k: IqMat, v: IqMat, o: IqMat, qn: Handle, kn: Handle, kc: Handle, vc: Handle, ks: Option<Handle>, vs: Option<Handle> },
+    Attn { q: IqMat, k: IqMat, v: IqMat, o: IqMat, qn: Handle, kn: Handle, kc: Handle, vc: Handle, ks: Option<Handle>, vs: Option<Handle>, idx: Option<DIdx> },
     Lin { qz: IqMat, qkv: IqMat, z: IqMat, ba: IqMat, conv: Handle, a: Handle, dt: Handle, norm: Handle, out: IqMat, st2: Handle, s: Handle },
 }
 
@@ -136,6 +154,10 @@ struct Ws {
     pos: Handle,
     conv: Handle,
     dn_out: Handle,
+    /// QSA: the token's raw indexer key `[128]` and queries `[idx_heads][128]`, and the counts `[complete blocks, selected cells]`
+    ikraw: Handle,
+    iq: Handle,
+    cnt: Handle,
 }
 
 /// Per-token workspace of the batched forward: every buffer is `[token][stride]` with strides padded to 64 floats (256 bytes), so a
@@ -176,6 +198,8 @@ struct WsB {
     fo: Handle,
     conv: Handle,
     pos: Vec<Handle>,
+    /// QSA counts `[complete blocks, selected cells]`, one buffer per token of the batch
+    cnt: Vec<Handle>,
     // strides in floats
     s_lo: usize,
     s_qf: usize,
@@ -200,20 +224,25 @@ pub struct DevCheckpoint {
     lin: Vec<(Vec<f32>, Vec<f32>)>,
     ple: Vec<Vec<f32>>,
     kv: Vec<(Vec<f32>, Vec<f32>)>,
+    /// QSA indexer state, one entry per attention layer when the model was built for a context beyond the selection budget (else
+    /// empty): the raw keys of the current block `[kpool][128]` and the pooled keys of the complete blocks `[len / kpool][128]`
+    /// (at least one block's worth). Both vectors are empty for an attention layer without an indexer.
+    idx: Vec<(Vec<f32>, Vec<f32>)>,
 }
 
 impl DevCheckpoint {
     pub fn bytes(&self) -> usize {
-        4 * (self.lin.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>() + self.ple.iter().map(|a| a.len()).sum::<usize>() + self.kv.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>())
+        4 * (self.lin.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>() + self.ple.iter().map(|a| a.len()).sum::<usize>() + self.kv.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>() + self.idx.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>())
     }
 
-    /// Bytes of the part that does not grow with the sequence (delta-net state + PLE history, always f32) and of the K/V cells as f32.
+    /// Bytes of the part that does not grow with the sequence (delta-net state, PLE history, the indexer's current block; always f32)
+    /// and of the part that does, as f32 (K/V cells and the indexer's pooled keys).
     pub fn bytes_split(&self) -> (usize, usize) {
-        let fixed = 4 * (self.lin.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>() + self.ple.iter().map(|a| a.len()).sum::<usize>());
+        let fixed = 4 * (self.lin.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>() + self.ple.iter().map(|a| a.len()).sum::<usize>() + self.idx.iter().map(|(a, _)| a.len()).sum::<usize>());
         (fixed, self.bytes() - fixed)
     }
 
-    /// Write the checkpoint to a stream (a file, a socket): "LBQ4CKP2", the K/V encoding, the three section counts, `len`, then every
+    /// Write the checkpoint to a stream (a file, a socket): "LBQ4CKP3", the K/V encoding, the four section counts, `len`, then every
     /// vector as a u64 value count plus its data. The delta-net state and the PLE history are always f32 (they do not grow with the
     /// sequence); the K/V cells go out as `enc` says. Little endian, as every file format here. Returns the bytes written.
     pub fn write_to<W: std::io::Write>(&self, w: &mut W, enc: KvEnc) -> Result<u64> {
@@ -223,8 +252,8 @@ impl DevCheckpoint {
             n += b.len() as u64;
             Ok(())
         };
-        put(w, b"LBQ4CKP2")?;
-        for v in [enc as u32, self.lin.len() as u32, self.ple.len() as u32, self.kv.len() as u32] {
+        put(w, b"LBQ4CKP3")?;
+        for v in [enc as u32, self.lin.len() as u32, self.ple.len() as u32, self.kv.len() as u32, self.idx.len() as u32] {
             put(w, &v.to_le_bytes())?;
         }
         put(w, &(self.len as u64).to_le_bytes())?;
@@ -244,6 +273,13 @@ impl DevCheckpoint {
                 put(w, &enc.encode(x)?)?;
             }
         }
+        // the indexer keys stay f32: they decide WHICH cells are read, and they are 1/32 of the K/V bytes
+        for (a, b) in &self.idx {
+            for v in [a, b] {
+                put(w, &(v.len() as u64).to_le_bytes())?;
+                put(w, f32_bytes(v))?;
+            }
+        }
         Ok(n)
     }
 
@@ -253,8 +289,10 @@ impl DevCheckpoint {
         r.read_exact(&mut m)?;
         // "LBQ4CKP2": the conv state is canonical (live copy in both halves). "LBQ4CKP1" (first day of the format, written only by the
         // fused-kernel path) has it in half len % 2; it is made canonical here.
+        // "LBQ4CKP3" adds a fourth section, the QSA indexer state (contexts beyond the selection budget).
         let v1 = &m == b"LBQ4CKP1";
-        if !v1 && &m != b"LBQ4CKP2" {
+        let v3 = &m == b"LBQ4CKP3";
+        if !v1 && !v3 && &m != b"LBQ4CKP2" {
             bail!("not a qwen4 device checkpoint (magic {:?})", m);
         }
         let u32r = |r: &mut R| -> Result<u32> {
@@ -264,6 +302,7 @@ impl DevCheckpoint {
         };
         let enc = KvEnc::from_u32(u32r(r)?)?;
         let (nl, np, nk) = (u32r(r)? as usize, u32r(r)? as usize, u32r(r)? as usize);
+        let ni = if v3 { u32r(r)? as usize } else { 0 };
         let u64r = |r: &mut R| -> Result<usize> {
             let mut b = [0u8; 8];
             r.read_exact(&mut b)?;
@@ -301,7 +340,11 @@ impl DevCheckpoint {
         for _ in 0..nk {
             kv.push((kvv(r)?, kvv(r)?));
         }
-        Ok((DevCheckpoint { len, lin, ple, kv }, enc))
+        let mut idx = Vec::with_capacity(ni);
+        for _ in 0..ni {
+            idx.push((f32v(r)?, f32v(r)?));
+        }
+        Ok((DevCheckpoint { len, lin, ple, kv, idx }, enc))
     }
 }
 
@@ -389,6 +432,11 @@ impl KvEnc {
             }
         }
     }
+}
+
+fn sel_trace_margin() -> Option<f32> {
+    static M: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("LB_Q4_TRACE_SEL").ok().and_then(|v| v.parse().ok()))
 }
 
 /// Make both halves of a double-buffered conv state (`[2][3][ch]`) equal to the live one.
@@ -608,6 +656,8 @@ pub struct DevModel<'m, 'a> {
     counts: std::cell::RefCell<Vec<u32>>,
     n_expert: usize,
     simple_dn: bool,
+    /// (token, layer) attention steps that went through the QSA selection (gather) so far
+    pub qsa_tokens: std::cell::Cell<u64>,
     cap: usize,
     pub dense_bytes: usize,
     /// host seconds per phase of `forward_batch` (ple, hc blocks, mixers, route+shared, resident experts, slot layers, waits, head)
@@ -734,8 +784,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
     /// Upload the dense weights and size the expert slot pool to `budget_mb` MB (at least 8 slots).
     pub fn new(m: &'m Model<'a>, gpu: Gpu, cap: usize, budget_mb: usize) -> Result<Self> {
         let c = &m.cfg;
-        if cap > 2048 {
-            bail!("the device path is dense attention: context is limited to 2048 tokens (QSA selection beyond that is CPU-only)");
+        if cap > c.idx_top_k && std::env::var("LB_Q4_MTP").is_ok_and(|v| v != "0") {
+            bail!("LB_Q4_MTP with a context beyond the QSA budget ({} cells): the MTP block's attention has no selection on the device yet", c.idx_top_k);
         }
         let tab = tables(&gpu);
         // the n-gram table is read at 16 random rows per token from an 11.5 GB mmap: cold, every row is a page fault that goes to the
@@ -812,6 +862,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
             pos: gpu.upload_u32(vec![0u32; 1]),
             conv: zeros(&gpu, ch),
             dn_out: zeros(&gpu, c.d_inner),
+            ikraw: zeros(&gpu, 128),
+            iq: zeros(&gpu, c.idx_heads.max(1) * 128),
+            cnt: gpu.upload_u32(vec![0u32; 2]),
         };
         let nb: usize = std::env::var("LB_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize).clamp(1, 64);
         let wb = {
@@ -854,6 +907,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 fo: zeros(&gpu, nb * ne),
                 conv: zeros(&gpu, ch),
                 pos: (0..nb).map(|_| gpu.upload_u32(vec![0u32; 1])).collect(),
+                cnt: (0..nb).map(|_| gpu.upload_u32(vec![0u32; 2])).collect(),
                 s_lo, s_qf, s_kv, s_att, s_qkv, s_ba, s_rt, s_shg, s_shh, s_eg, s_eh, s_ey, s_dn,
             }
         };
@@ -980,7 +1034,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         let pin_routes = gpu.upload_u32(vec![0u32; 2 * c.n_used]);
         eprintln!("qwen4 device: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, c.n_layer * c.n_expert);
-        Ok(DevModel { pins, pin_routes, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var_os("LB_Q4_FLUSH").is_some(), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, wb, mtp, snap: Default::default(), slots, simple_dn, cap, dense_bytes: bytes, bprof: Default::default() })
+        Ok(DevModel { pins, pin_routes, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var_os("LB_Q4_FLUSH").is_some(), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, wb, mtp, snap: Default::default(), slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
     }
 
     fn job_mark(&self, record: bool) {
@@ -1250,6 +1304,68 @@ impl<'m, 'a> DevModel<'m, 'a> {
     }
 
 
+    /// One token's attention in a layer with QSA on the card. `cur` = the layer input `[n_embd]`; the caller has run the q / k / v
+    /// projections (`proj`). The token's indexer key is stored (and its block's pooled key, when it completes one). While the complete
+    /// blocks fit the budget the attention is the dense one. Beyond that: block scores on the card, one read-back, the host picks the
+    /// blocks with the same function the CPU path uses, and the attention kernel gathers only the selected cells.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_qsa(&self, ix: &DIdx, cur: &Handle, proj: (&Handle, &Handle, &Handle), kv: (&Handle, &Handle, &Handle, &Handle), q8: (Option<&Handle>, Option<&Handle>), pos_h: &Handle, cnt: &Handle, pos: usize) -> Result<Handle> {
+        let c = &self.m.cfg;
+        let (g, tab, w) = (&self.gpu, &self.tab, &self.ws);
+        let (qf, kraw, vraw) = proj;
+        let (qn, kn, kc, vc) = kv;
+        let (nh, nkv, hd, ne, kp) = (c.n_head, c.n_head_kv, c.head_dim, c.n_embd, c.kpool);
+        let ts = c.rope_base.powf(-2.0 / c.n_rot as f32);
+        let half = c.n_rot / 2;
+        let blocks = (self.cap / kp).max(1);
+        qmv(g, tab, &ix.kk, cur, ne, 0, &w.ikraw, 128, 0);
+        g.qsa_key(&w.ikraw, &ix.kn, &ix.ring, &ix.pool, pos_h, (kp, half, blocks), c.eps, ts);
+        let n = pos + 1;
+        let nv = n / kp;
+        // q8_0 cache (`LB_Q4_KV=q8`): `kc` / `vc` hold the words, `q8` the scales
+        let q8kv = match q8 {
+            (Some(ks), Some(vs)) => Some((kc, ks, vc, vs)),
+            _ => None,
+        };
+        if nv <= c.idx_top_k / kp {
+            return Ok(match q8kv {
+                Some(kv8) => g.qw_attention_q8(qf, kraw, vraw, qn, kn, kv8, pos_h, (nh, nkv, hd, half, self.cap), c.eps, ts),
+                None => g.qw_attention(qf, kraw, vraw, qn, kn, kc, vc, pos_h, (nh, nkv, hd, half, self.cap), c.eps, ts),
+            });
+        }
+        let smax = c.idx_top_k + kp;
+        let n_sel = c.idx_top_k + (n - nv * kp);
+        g.qw_write_u32(cnt, &[nv as u32, n_sel as u32]);
+        qmv(g, tab, &ix.kq, cur, ne, 0, &w.iq, c.idx_heads * 128, 0);
+        let sc = g.qsa_scores(&w.iq, &ix.qn, &ix.pool, pos_h, cnt, nv, (c.idx_heads, half, blocks), c.eps, ts);
+        let (qo, gate) = match q8kv {
+            Some(kv8) => g.qsa_attn_prep_q8(qf, kraw, vraw, qn, kn, kv8, pos_h, (nh, nkv, hd, half, self.cap), c.eps, ts),
+            None => g.qsa_attn_prep(qf, kraw, vraw, qn, kn, kc, vc, pos_h, (nh, nkv, hd, half, self.cap), c.eps, ts),
+        };
+        let scores = g.read_all(vec![(sc, nv)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
+        // LB_Q4_TRACE_SEL=<margin>: print every selection whose last kept and first dropped block score closer than the margin
+        // (a near tie: float noise of another path or engine can keep the other block there)
+        if let Some(thr) = sel_trace_margin() {
+            let mut sorted = scores.clone();
+            sorted.sort_by(|a, b| b.total_cmp(a));
+            let n_top = c.idx_top_k / kp;
+            let gap = sorted[n_top - 1] - sorted[n_top];
+            if gap < thr {
+                eprintln!("selection near-tie: token {pos}: score of the last kept block {:.7}, of the first dropped {:.7}, gap {:.2e}", sorted[n_top - 1], sorted[n_top], gap);
+            }
+        }
+        let cells = crate::qsa::cells_from_scores(c, &scores, n).expect("more complete blocks than the budget");
+        assert_eq!(cells.len(), n_sel);
+        let mut sel: Vec<u32> = cells.iter().map(|&t| t as u32).collect();
+        sel.resize(smax, 0);
+        g.qw_write_u32(&ix.sel, &sel);
+        self.qsa_tokens.set(self.qsa_tokens.get() + 1);
+        Ok(match q8kv {
+            Some(kv8) => g.qsa_attention_sel_q8(&qo, &gate, kv8, &ix.sel, cnt, (nh, nkv, hd, self.cap, smax)),
+            None => g.qsa_attention_sel(&qo, &gate, kc, vc, &ix.sel, cnt, (nh, nkv, hd, self.cap, smax)),
+        })
+    }
+
     /// Copy the sequence state after `len` tokens to the host (waits for the card).
     pub fn checkpoint(&self, len: usize) -> Result<DevCheckpoint> {
         if kv_q8() {
@@ -1264,15 +1380,21 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     hs.push((st2.clone(), 2 * 3 * ch));
                     hs.push((s.clone(), c.n_v_heads * c.head_k * c.head_k));
                 }
-                DMixer::Attn { kc, vc, .. } => {
+                DMixer::Attn { kc, vc, idx, .. } => {
                     hs.push((kc.clone(), len * cell));
                     hs.push((vc.clone(), len * cell));
+                    if let Some(ix) = idx {
+                        hs.push((ix.ring.clone(), c.kpool * 128));
+                        hs.push((ix.pool.clone(), (len / c.kpool).max(1) * 128));
+                    }
                 }
             }
             if let (Some(p), Some(pc)) = (&l.ple, &c.ple) {
                 hs.push((p.hist.clone(), pc.hist() * c.hc_dim()));
             }
         }
+        let any_idx = self.layers.iter().any(|l| matches!(&l.mixer, DMixer::Attn { idx: Some(_), .. }));
+        let mut idx = Vec::new();
         let mut out = self.gpu.read_all(hs).map_err(|e| anyhow::anyhow!(e))?.into_iter();
         let (mut lin, mut ple, mut kv) = (Vec::new(), Vec::new(), Vec::new());
         for l in &self.layers {
@@ -1294,13 +1416,20 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     }
                     lin.push((st, s));
                 }
-                DMixer::Attn { .. } => kv.push((out.next().unwrap(), out.next().unwrap())),
+                DMixer::Attn { idx: ix, .. } => {
+                    kv.push((out.next().unwrap(), out.next().unwrap()));
+                    if ix.is_some() {
+                        idx.push((out.next().unwrap(), out.next().unwrap()));
+                    } else if any_idx {
+                        idx.push((Vec::new(), Vec::new()));
+                    }
+                }
             }
             if l.ple.is_some() {
                 ple.push(out.next().unwrap());
             }
         }
-        Ok(DevCheckpoint { len, lin, ple, kv })
+        Ok(DevCheckpoint { len, lin, ple, kv, idx })
     }
 
     /// Does this checkpoint belong to a model of this shape and fit this context? A checkpoint read from a file may come from another
@@ -1322,10 +1451,19 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     }
                     li += 1;
                 }
-                DMixer::Attn { .. } => {
+                DMixer::Attn { idx, .. } => {
                     match cp.kv.get(ki) {
                         Some((k, v)) if k.len() == cp.len * cell && v.len() == cp.len * cell => {}
                         other => bail!("checkpoint: K/V of layer {il} is {:?} values, {} tokens of this model need {}", other.map(|(k, v)| (k.len(), v.len())), cp.len, cp.len * cell),
+                    }
+                    if idx.is_some() {
+                        // a context beyond the selection budget needs the indexer keys of every block read so far; a checkpoint
+                        // taken by a model built for a short context (or an older file) does not have them and they cannot be rebuilt
+                        let want = (c.kpool * 128, (cp.len / c.kpool).max(1) * 128);
+                        match cp.idx.get(ki) {
+                            Some((a, b)) if (a.len(), b.len()) == want => {}
+                            other => bail!("checkpoint: QSA indexer state of layer {il} is {:?}, this context (beyond {} cells) needs {:?}; take the checkpoint with the same --cap", other.map(|(a, b)| (a.len(), b.len())), c.idx_top_k, want),
+                        }
                     }
                     ki += 1;
                 }
@@ -1363,7 +1501,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     }
                     li += 1;
                 }
-                DMixer::Attn { kc, vc, .. } => {
+                DMixer::Attn { kc, vc, idx, .. } => {
                     // a write of fewer floats than the buffer holds is a prefix write
                     let cell = c.n_head_kv * c.head_dim;
                     let mut kb = vec![0f32; self.cap * cell];
@@ -1371,6 +1509,12 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     self.gpu.write_f32(kc, &kb);
                     kb[..cp.kv[ki].1.len()].copy_from_slice(&cp.kv[ki].1);
                     self.gpu.write_f32(vc, &kb);
+                    if let (Some(ix), Some((ring, pool))) = (idx, cp.idx.get(ki)) {
+                        self.gpu.write_f32(&ix.ring, ring);
+                        let mut pb = vec![0f32; (self.cap / c.kpool).max(1) * 128];
+                        pb[..pool.len()].copy_from_slice(pool);
+                        self.gpu.write_f32(&ix.pool, &pb);
+                    }
                     ki += 1;
                 }
             }
@@ -1471,12 +1615,14 @@ impl<'m, 'a> DevModel<'m, 'a> {
             self.hc_block(&dl.hc_attn, &w.res);
             self.prof.mark(g, "hc_attn");
             match &dl.mixer {
-                DMixer::Attn { q, k, v, o, qn, kn, kc, vc, ks, vs } => {
+                DMixer::Attn { q, k, v, o, qn, kn, kc, vc, ks, vs, idx } => {
                     let (nh, nkv, hd) = (c.n_head, c.n_head_kv, c.head_dim);
                     qmv(g, tab, q, &w.cur, ne, 0, &w.qf, nh * hd * 2, 0);
                     qmv(g, tab, k, &w.cur, ne, 0, &w.kraw, nkv * hd, 0);
                     qmv(g, tab, v, &w.cur, ne, 0, &w.vraw, nkv * hd, 0);
-                    let a = if let (Some(ks), Some(vs)) = (ks, vs) { g.qw_attention_q8(&w.qf, &w.kraw, &w.vraw, qn, kn, (kc, ks, vc, vs), &w.pos, (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) } else { g.qw_attention(&w.qf, &w.kraw, &w.vraw, qn, kn, kc, vc, &w.pos, (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) };
+                    let a = if let Some(ix) = idx {
+                        self.attn_qsa(ix, &w.cur, (&w.qf, &w.kraw, &w.vraw), (qn, kn, kc, vc), (ks.as_ref(), vs.as_ref()), &w.pos, &w.cnt, pos)?
+                    } else if let (Some(ks), Some(vs)) = (ks, vs) { g.qw_attention_q8(&w.qf, &w.kraw, &w.vraw, qn, kn, (kc, ks, vc, vs), &w.pos, (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) } else { g.qw_attention(&w.qf, &w.kraw, &w.vraw, qn, kn, kc, vc, &w.pos, (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) };
                     qmv(g, tab, o, &a, nh * hd, 0, &w.aout, ne, 0);
                 }
                 DMixer::Lin { qz, qkv: _, z: _, ba, conv, a, dt, norm, out, st2, s } => {
@@ -1737,12 +1883,14 @@ impl<'m, 'a> DevModel<'m, 'a> {
             self.hc_block_b(&dl.hc_attn, &wb.res, 0, n);
             lap(1);
             match &dl.mixer {
-                DMixer::Attn { q, k, v, o, qn, kn, kc, vc, ks, vs } => {
+                DMixer::Attn { q, k, v, o, qn, kn, kc, vc, ks, vs, idx } => {
                     qmvn(g, tab, q, n, &wb.cur, nb * ne, 0, ne, &wb.qf, nb * wb.s_qf, 0, wb.s_qf);
                     qmvn(g, tab, k, n, &wb.cur, nb * ne, 0, ne, &wb.kraw, nb * wb.s_kv, 0, wb.s_kv);
                     qmvn(g, tab, v, n, &wb.cur, nb * ne, 0, ne, &wb.vraw, nb * wb.s_kv, 0, wb.s_kv);
                     for i in 0..n {
-                        let a = if let (Some(ks), Some(vs)) = (ks, vs) { g.qw_attention_q8(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, (kc, ks, vc, vs), &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) } else { g.qw_attention(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, kc, vc, &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) };
+                        let a = if let Some(ix) = idx {
+                            self.attn_qsa(ix, &vw(&wb.cur, i, ne), (&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv)), (qn, kn, kc, vc), (ks.as_ref(), vs.as_ref()), &wb.pos[i], &wb.cnt[i], pos0 + i)?
+                        } else if let (Some(ks), Some(vs)) = (ks, vs) { g.qw_attention_q8(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, (kc, ks, vc, vs), &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) } else { g.qw_attention(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, kc, vc, &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) };
                         g.q4_copy(&a, &wb.att, nh * hd, nb * wb.s_att, i * wb.s_att);
                     }
                     qmvn(g, tab, o, n, &wb.att, nb * wb.s_att, 0, wb.s_att, &wb.aout, nb * ne, 0, ne);
@@ -1895,7 +2043,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let (dl, hl) = (&mt.layer, &mm.layer);
         self.hc_block_b(&dl.hc_attn, &wb.res, 0, n);
         match &dl.mixer {
-            DMixer::Attn { q, k, v, o, qn, kn, kc, vc, ks, vs } => {
+            DMixer::Attn { q, k, v, o, qn, kn, kc, vc, ks, vs, idx: _ } => {
                 qmvn(g, tab, q, n, &wb.cur, nb * ne, 0, ne, &wb.qf, nb * wb.s_qf, 0, wb.s_qf);
                 qmvn(g, tab, k, n, &wb.cur, nb * ne, 0, ne, &wb.kraw, nb * wb.s_kv, 0, wb.s_kv);
                 qmvn(g, tab, v, n, &wb.cur, nb * ne, 0, ne, &wb.vraw, nb * wb.s_kv, 0, wb.s_kv);
@@ -2107,11 +2255,19 @@ fn build_dlayer(gpu: &Gpu, c: &Config, l: &Layer<'_>, il: usize, cap: usize, byt
     let (nkv, hd, ch) = (c.n_head_kv, c.head_dim, c.conv_channels());
             let mixer = match &l.mixer {
                 Mixer::Attn(w) => {
-                    if w.idx.is_some() && cap > c.idx_top_k {
-                        bail!("layer {il}: QSA needs the indexer beyond {} tokens", c.idx_top_k);
-                    }
+                    let idx = match &w.idx {
+                        Some(iw) if cap > c.idx_top_k && c.ratios[il] > 0 => {
+                            if c.idx_dim != 128 {
+                                bail!("QSA on the device handles an indexer key length of 128; this file has {}", c.idx_dim);
+                            }
+                            let blocks = (cap / c.kpool).max(1);
+                            *bytes += (iw.q_norm.len() + iw.k_norm.len() + c.kpool * 128 + blocks * 128 + c.idx_top_k + c.kpool) * 4;
+                            Some(DIdx { kq: up(gpu, &iw.q_proj, bytes)?, kk: up(gpu, &iw.k_proj, bytes)?, qn: f32h(gpu, &iw.q_norm), kn: f32h(gpu, &iw.k_norm), ring: zeros(gpu, c.kpool * 128), pool: zeros(gpu, blocks * 128), sel: gpu.upload_u32(vec![0u32; c.idx_top_k + c.kpool]) })
+                        }
+                        _ => None,
+                    };
                     *bytes += (w.q_norm.len() + w.k_norm.len()) * 4 + 2 * cap * nkv * hd * 4;
-                    DMixer::Attn { q: up(gpu, &w.q, bytes)?, k: up(gpu, &w.k, bytes)?, v: up(gpu, &w.v, bytes)?, o: up(gpu, &w.o, bytes)?, qn: f32h(gpu, &w.q_norm), kn: f32h(gpu, &w.k_norm), kc: zeros(gpu, if kv_q8() { cap * nkv * hd / 4 } else { cap * nkv * hd }), vc: zeros(gpu, if kv_q8() { cap * nkv * hd / 4 } else { cap * nkv * hd }), ks: kv_q8().then(|| zeros(gpu, cap * nkv * hd / 32)), vs: kv_q8().then(|| zeros(gpu, cap * nkv * hd / 32)) }
+                    DMixer::Attn { q: up(gpu, &w.q, bytes)?, k: up(gpu, &w.k, bytes)?, v: up(gpu, &w.v, bytes)?, o: up(gpu, &w.o, bytes)?, qn: f32h(gpu, &w.q_norm), kn: f32h(gpu, &w.k_norm), kc: zeros(gpu, if kv_q8() { cap * nkv * hd / 4 } else { cap * nkv * hd }), vc: zeros(gpu, if kv_q8() { cap * nkv * hd / 4 } else { cap * nkv * hd }), ks: kv_q8().then(|| zeros(gpu, cap * nkv * hd / 32)), vs: kv_q8().then(|| zeros(gpu, cap * nkv * hd / 32)), idx }
                 }
                 Mixer::Lin(w) => {
                     let qz = up(gpu, &w.qkv_z, bytes)?;
@@ -2226,6 +2382,7 @@ mod ckp_tests {
             lin: (0..3).map(|i| (rnd(96, 10 + i), rnd(640, 20 + i))).collect(),
             ple: vec![rnd(72, 30)],
             kv: (0..2).map(|i| (rnd(len * cell, 40 + i), rnd(len * cell, 50 + i))).collect(),
+            idx: Vec::new(),
         }
     }
 
@@ -2251,8 +2408,8 @@ mod ckp_tests {
         for (x, y) in cp.kv.iter().zip(&b.kv) {
             assert_eq!((bits(&x.0), bits(&x.1)), (bits(&y.0), bits(&y.1)));
         }
-        // header 8 + 4*4 + 8, one u64 count per vector, then the data
-        assert_eq!(n, 32 + 8 * (3 * 2 + 1 + 2 * 2) + cp.bytes());
+        // header 8 + 5*4 + 8, one u64 count per vector, then the data
+        assert_eq!(n, 36 + 8 * (3 * 2 + 1 + 2 * 2) + cp.bytes());
     }
 
     #[test]
@@ -2261,7 +2418,7 @@ mod ckp_tests {
         let (fixed, kvb) = cp.bytes_split();
         for (enc, kv_bytes) in [(KvEnc::F16, kvb / 2), (KvEnc::Q8, kvb / 4 / 32 * 34)] {
             let (b, n) = round_trip(&cp, enc);
-            assert_eq!(n, 32 + 8 * 11 + fixed + kv_bytes);
+            assert_eq!(n, 36 + 8 * 11 + fixed + kv_bytes);
             assert_eq!(cp.lin[2].1.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), b.lin[2].1.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
             for (x, y) in cp.kv.iter().zip(&b.kv) {
                 for (orig, got) in [(&x.0, &y.0), (&x.1, &y.1)] {
@@ -2310,10 +2467,29 @@ mod ckp_tests {
         cp.write_to(&mut buf, KvEnc::F32).unwrap();
         let (v2, _) = DevCheckpoint::read_from(&mut &buf[..]).unwrap();
         assert_eq!(v2.lin[0].0, cp.lin[0].0);
+        // the same bytes as a version-1 file: that header has three section counts (no indexer count at bytes 24..28)
         buf[7] = b'1';
+        buf.drain(24..28);
         let (v1, _) = DevCheckpoint::read_from(&mut &buf[..]).unwrap();
         assert_eq!(v1.lin[0].0[..48], cp.lin[0].0[48..]); // len 5 is odd: half 1 is live
         assert_eq!(v1.lin[0].0[48..], cp.lin[0].0[48..]);
+    }
+
+    #[test]
+    fn indexer_state_round_trips_and_stays_f32() {
+        let mut cp = sample(9);
+        cp.idx = vec![(rnd(4 * 128, 60), rnd(2 * 128, 61)), (Vec::new(), Vec::new())];
+        for enc in [KvEnc::F32, KvEnc::Q8] {
+            let (b, _) = round_trip(&cp, enc);
+            assert_eq!(b.idx.len(), 2);
+            let bits = |v: &Vec<f32>| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!((bits(&cp.idx[0].0), bits(&cp.idx[0].1)), (bits(&b.idx[0].0), bits(&b.idx[0].1)));
+            assert!(b.idx[1].0.is_empty() && b.idx[1].1.is_empty());
+        }
+        // the current block counts as fixed state, the pooled keys as growing state
+        let (fixed0, grow0) = sample(9).bytes_split();
+        let (fixed, grow) = cp.bytes_split();
+        assert_eq!((fixed - fixed0, grow - grow0), (4 * 4 * 128, 4 * 2 * 128));
     }
 
     #[test]

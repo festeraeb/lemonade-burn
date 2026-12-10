@@ -1458,3 +1458,394 @@ impl Gpu {
         GpuQ5KNative::permute_x(self, x, n)
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// QSA (qwen4exp sparse attention) on the device: the indexer keys, the block scores, and attention over a LIST of cells.
+//
+// llama.cpp applies the selection as a mask over the whole K/V cache (`kq_mask_qsa` in qwen4exp.cpp), so every token still reads
+// every cached cell. Here the selected cells are gathered: the attention kernel reads `sel[0..n]` cells and nothing else, so its cost
+// does not grow with the context (operator rule 2026-12-10). The selection itself (top blocks by score) is done on the host from the
+// scores this file computes; see `lb_qwen4::qsa`. All kernels here are portable (no plane / subgroup ops). Indexer key length 128 only.
+
+/// Sum over the 128 units of a cube; every unit gets the total.
+#[cube]
+fn qsa_sum128(sm: &mut Shared<[f32]>, v: f32) -> f32 {
+    let t = UNIT_POS as usize;
+    sm[t] = v;
+    sync_cube();
+    let mut s = 64usize;
+    while s > 0usize {
+        if t < s {
+            sm[t] += sm[t + s];
+        }
+        sync_cube();
+        s = s / 2usize;
+    }
+    let r = sm[0usize];
+    sync_cube();
+    r
+}
+
+/// One token's indexer key. `kraw` `[128]` = `index_k_proj` of the layer input. The key goes into `ring` `[kp][128]` at slot
+/// `pos % kp`; when the token completes a block (`pos % kp == kp - 1`) the block's pooled key is written to `pool[pos / kp]`: the mean
+/// of the block's raw keys in token order, RMS-normed with `kn`, NEOX-rotated (first `2 * half` values, pairs `(i, i + half)`) to the
+/// block's FIRST position. One cube of 128 units. `pp` = [pos]; `pf` = [eps, theta_scale]. The barriers run for every token; only the
+/// last write depends on the slot.
+#[cube(launch)]
+fn qsa_key_kernel(kraw: &[f32], kn: &[f32], ring: &mut [f32], pool: &mut [f32], pp: &[u32], pf: &[f32], #[comptime] kp: usize, #[comptime] half: usize) {
+    let u = UNIT_POS as usize;
+    let d = 128usize;
+    let pos = pp[0] as usize;
+    let slot = pos % kp;
+    let mut sm = Shared::<[f32]>::new_slice(128usize);
+    let mut sv = Shared::<[f32]>::new_slice(128usize);
+    ring[slot * d + u] = kraw[u];
+    let mut mean = 0.0f32;
+    let mut t = 0usize;
+    while t < kp {
+        let mut r = ring[t * d + u];
+        if t == slot {
+            r = kraw[u];
+        }
+        mean += r;
+        t += 1usize;
+    }
+    mean = mean / (kp as f32);
+    let tot = qsa_sum128(&mut sm, mean * mean);
+    let r = 1.0f32 / Sqrt::sqrt(tot / 128.0f32 + pf[0]);
+    sv[u] = mean * r * kn[u];
+    sync_cube();
+    let mut val = sv[u];
+    if u < 2usize * half {
+        let i = u % half;
+        let mut theta = (pos - slot) as f32;
+        let mut t2 = 0usize;
+        while t2 < i {
+            theta = theta * pf[1];
+            t2 += 1usize;
+        }
+        let cs = Cos::cos(theta);
+        let sn = Sin::sin(theta);
+        let x0 = sv[i];
+        let x1 = sv[i + half];
+        if u < half {
+            val = x0 * cs - x1 * sn;
+        } else {
+            val = x0 * sn + x1 * cs;
+        }
+    }
+    if slot == kp - 1usize {
+        pool[(pos / kp) * d + u] = val;
+    }
+}
+
+/// The token's indexer queries: `iq` `[nq][128]` = `index_q_proj` of the layer input; per head RMS norm with `qn` and NEOX rotation to
+/// the token's position, into `qo` `[nq][128]`. One cube of 128 units per head.
+#[cube(launch)]
+fn qsa_query_kernel(iq: &[f32], qn: &[f32], qo: &mut [f32], pp: &[u32], pf: &[f32], #[comptime] half: usize) {
+    let h = CUBE_POS as usize;
+    let u = UNIT_POS as usize;
+    let d = 128usize;
+    let pos = pp[0] as usize;
+    let mut sm = Shared::<[f32]>::new_slice(128usize);
+    let mut sv = Shared::<[f32]>::new_slice(128usize);
+    let x = iq[h * d + u];
+    let tot = qsa_sum128(&mut sm, x * x);
+    let r = 1.0f32 / Sqrt::sqrt(tot / 128.0f32 + pf[0]);
+    sv[u] = x * r * qn[u];
+    sync_cube();
+    let mut val = sv[u];
+    if u < 2usize * half {
+        let i = u % half;
+        let mut theta = pos as f32;
+        let mut t2 = 0usize;
+        while t2 < i {
+            theta = theta * pf[1];
+            t2 += 1usize;
+        }
+        let cs = Cos::cos(theta);
+        let sn = Sin::sin(theta);
+        let x0 = sv[i];
+        let x1 = sv[i + half];
+        if u < half {
+            val = x0 * cs - x1 * sn;
+        } else {
+            val = x0 * sn + x1 * cs;
+        }
+    }
+    qo[h * d + u] = val;
+}
+
+/// Block scores: `scores[j] = sum over the nq heads of relu(q_h . pool[j]) / sqrt(128)` for the `cnt[0]` complete blocks. One unit a block.
+#[cube(launch)]
+fn qsa_score_kernel(qo: &[f32], pool: &[f32], scores: &mut [f32], cnt: &[u32], #[comptime] nq: usize) {
+    let j = ABSOLUTE_POS;
+    let d = 128usize;
+    if j < cnt[0] as usize {
+        let sc = 1.0f32 / Sqrt::sqrt(128.0f32);
+        let mut s = 0.0f32;
+        let mut h = 0usize;
+        while h < nq {
+            let mut dt = 0.0f32;
+            let mut k = 0usize;
+            while k < d {
+                dt += qo[h * d + k] * pool[j * d + k];
+                k += 1usize;
+            }
+            if dt > 0.0f32 {
+                s += dt * sc;
+            }
+            h += 1usize;
+        }
+        scores[j] = s;
+    }
+}
+
+/// Softmax attention of one token over the `cnt[1]` cells listed in `sel` (cache positions, ascending), then `* sigmoid(gate)`.
+/// The gather twin of [`qw_attn_decode_kernel`]: one cube (256 units) per query head; `scores` is scratch `[nh][smax]`.
+#[cube(launch)]
+fn qsa_attn_sel_kernel(
+    q: &[f32], kc: &[f32], vc: &[f32], gate: &[f32], out: &mut [f32], scores: &mut [f32], sel: &[u32], cnt: &[u32],
+    #[comptime] nh: usize, #[comptime] nkv: usize, #[comptime] hd: usize, #[comptime] smax: usize,
+) {
+    let h = CUBE_POS as usize;
+    let u = UNIT_POS as usize;
+    let n = cnt[1] as usize;
+    let kvh = h / (nh / nkv);
+    let scale = 1.0f32 / Sqrt::sqrt(hd as f32);
+    let mut sm = Shared::<[f32]>::new_slice(256usize);
+    let mut mx = q[0usize] * 0.0f32 - 3.0e38f32;
+    let mut i = u;
+    while i < n {
+        let t = sel[i] as usize;
+        let mut s = 0.0f32;
+        let mut k = 0usize;
+        while k < hd {
+            s += q[h * hd + k] * kc[(t * nkv + kvh) * hd + k];
+            k += 1usize;
+        }
+        s = s * scale;
+        scores[h * smax + i] = s;
+        if s > mx {
+            mx = s;
+        }
+        i += CUBE_DIM_X as usize;
+    }
+    sm[u] = mx;
+    sync_cube();
+    let mut st = CUBE_DIM_X / 2u32;
+    while st > 0u32 {
+        if UNIT_POS < st {
+            let o2 = sm[u + st as usize];
+            if o2 > sm[u] {
+                sm[u] = o2;
+            }
+        }
+        sync_cube();
+        st = st / 2u32;
+    }
+    let m = sm[0usize];
+    sync_cube();
+    let mut sum = 0.0f32;
+    let mut i = u;
+    while i < n {
+        let e = Exp::exp(scores[h * smax + i] - m);
+        scores[h * smax + i] = e;
+        sum += e;
+        i += CUBE_DIM_X as usize;
+    }
+    let total = lane_sum(&mut sm, sum, false);
+    let mut d = u;
+    while d < hd {
+        let mut o = 0.0f32;
+        let mut i = 0usize;
+        while i < n {
+            let t = sel[i] as usize;
+            o += scores[h * smax + i] / total * vc[(t * nkv + kvh) * hd + d];
+            i += 1usize;
+        }
+        out[h * hd + d] = o * sigmoid_f(gate[h * hd + d]);
+        d += CUBE_DIM_X as usize;
+    }
+}
+
+/// [`qsa_attn_sel_kernel`] reading q8_0 K and V caches (see the q8_0 KV section above): the same gather, 8.5 bits a cached value.
+#[cube(launch)]
+fn qsa_attn_sel_q8_kernel(
+    q: &[f32], kq: &[u32], ks: &[f32], vq: &[u32], vs: &[f32], gate: &[f32], out: &mut [f32], scores: &mut [f32], sel: &[u32], cnt: &[u32],
+    #[comptime] nh: usize, #[comptime] nkv: usize, #[comptime] hd: usize, #[comptime] smax: usize,
+) {
+    let h = CUBE_POS as usize;
+    let u = UNIT_POS as usize;
+    let n = cnt[1] as usize;
+    let kvh = h / (nh / nkv);
+    let scale = 1.0f32 / Sqrt::sqrt(hd as f32);
+    let mut sm = Shared::<[f32]>::new_slice(256usize);
+    let mut mx = q[0usize] * 0.0f32 - 3.0e38f32;
+    let mut i = u;
+    while i < n {
+        let t = sel[i] as usize;
+        let mut s = 0.0f32;
+        let mut k = 0usize;
+        while k < hd {
+            s += q[h * hd + k] * q8_at(kq, ks, (t * nkv + kvh) * hd + k);
+            k += 1usize;
+        }
+        s = s * scale;
+        scores[h * smax + i] = s;
+        if s > mx {
+            mx = s;
+        }
+        i += CUBE_DIM_X as usize;
+    }
+    sm[u] = mx;
+    sync_cube();
+    let mut st = CUBE_DIM_X / 2u32;
+    while st > 0u32 {
+        if UNIT_POS < st {
+            let o2 = sm[u + st as usize];
+            if o2 > sm[u] {
+                sm[u] = o2;
+            }
+        }
+        sync_cube();
+        st = st / 2u32;
+    }
+    let m = sm[0usize];
+    sync_cube();
+    let mut sum = 0.0f32;
+    let mut i = u;
+    while i < n {
+        let e = Exp::exp(scores[h * smax + i] - m);
+        scores[h * smax + i] = e;
+        sum += e;
+        i += CUBE_DIM_X as usize;
+    }
+    let total = lane_sum(&mut sm, sum, false);
+    let mut d = u;
+    while d < hd {
+        let mut o = 0.0f32;
+        let mut i = 0usize;
+        while i < n {
+            let t = sel[i] as usize;
+            o += scores[h * smax + i] / total * q8_at(vq, vs, (t * nkv + kvh) * hd + d);
+            i += 1usize;
+        }
+        out[h * hd + d] = o * sigmoid_f(gate[h * hd + d]);
+        d += CUBE_DIM_X as usize;
+    }
+}
+
+impl Gpu {
+    /// [`Gpu::qsa_attn_prep`] with a q8_0 cache (`kv` = words and scales of K, then of V, as in [`Gpu::qw_attention_q8`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_attn_prep_q8(&self, qf: &Handle, kraw: &Handle, vraw: &Handle, qn: &Handle, kn: &Handle, kv: (&Handle, &Handle, &Handle, &Handle), pos_h: &Handle, (nh, nkv, hd, half, cap): (usize, usize, usize, usize, usize), eps: f32, theta_scale: f32) -> (Handle, Handle) {
+        let (kq, ks, vq, vs) = kv;
+        assert!(hd == 256, "q8_0 KV: head_dim 256 only");
+        let qo = self.scratch(nh * hd * 4);
+        let gate = self.scratch(nh * hd * 4);
+        let pf = self.const_f32(&[eps, theta_scale]);
+        let (nw, ns) = (cap * nkv * hd / 4, cap * nkv * hd / 32);
+        unsafe {
+            qw_attn_prep_q8_kernel::launch(
+                &self.client, CubeCount::Static((nh + nkv) as u32, 1, 1), CubeDim::new_1d(hd as u32),
+                BufferArg::from_raw_parts(qf.clone(), nh * 2 * hd), BufferArg::from_raw_parts(kraw.clone(), nkv * hd), BufferArg::from_raw_parts(vraw.clone(), nkv * hd),
+                BufferArg::from_raw_parts(qn.clone(), hd), BufferArg::from_raw_parts(kn.clone(), hd),
+                BufferArg::from_raw_parts(qo.clone(), nh * hd), BufferArg::from_raw_parts(gate.clone(), nh * hd),
+                BufferArg::from_raw_parts(kq.clone(), nw), BufferArg::from_raw_parts(ks.clone(), ns), BufferArg::from_raw_parts(vq.clone(), nw), BufferArg::from_raw_parts(vs.clone(), ns),
+                BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, 2), nh, nkv, hd, half,
+            );
+        }
+        (qo, gate)
+    }
+
+    /// [`Gpu::qsa_attention_sel`] over q8_0 caches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_attention_sel_q8(&self, qo: &Handle, gate: &Handle, kv: (&Handle, &Handle, &Handle, &Handle), sel: &Handle, cnt: &Handle, (nh, nkv, hd, cap, smax): (usize, usize, usize, usize, usize)) -> Handle {
+        let (kq, ks, vq, vs) = kv;
+        let scores = self.scratch(nh * smax * 4);
+        let out = self.scratch(nh * hd * 4);
+        let (nw, ns) = (cap * nkv * hd / 4, cap * nkv * hd / 32);
+        unsafe {
+            qsa_attn_sel_q8_kernel::launch(
+                &self.client, CubeCount::Static(nh as u32, 1, 1), CubeDim::new_1d(256),
+                BufferArg::from_raw_parts(qo.clone(), nh * hd), BufferArg::from_raw_parts(kq.clone(), nw), BufferArg::from_raw_parts(ks.clone(), ns), BufferArg::from_raw_parts(vq.clone(), nw), BufferArg::from_raw_parts(vs.clone(), ns),
+                BufferArg::from_raw_parts(gate.clone(), nh * hd), BufferArg::from_raw_parts(out.clone(), nh * hd), BufferArg::from_raw_parts(scores, nh * smax),
+                BufferArg::from_raw_parts(sel.clone(), smax), BufferArg::from_raw_parts(cnt.clone(), 2), nh, nkv, hd, smax,
+            );
+        }
+        out
+    }
+
+    /// One token's indexer key into `ring` / `pool` (see [`qsa_key_kernel`]). `kraw` `[128]`, `ring` `[kp][128]`, `pool` `[blocks][128]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_key(&self, kraw: &Handle, kn: &Handle, ring: &Handle, pool: &Handle, pos_h: &Handle, (kp, half, blocks): (usize, usize, usize), eps: f32, theta_scale: f32) {
+        let pf = self.const_f32(&[eps, theta_scale]);
+        unsafe {
+            qsa_key_kernel::launch(
+                &self.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(128),
+                BufferArg::from_raw_parts(kraw.clone(), 128), BufferArg::from_raw_parts(kn.clone(), 128), BufferArg::from_raw_parts(ring.clone(), kp * 128),
+                BufferArg::from_raw_parts(pool.clone(), blocks * 128), BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, 2), kp, half,
+            );
+        }
+    }
+
+    /// Scores of the `cnt[0]` complete blocks for the token at `pos_h` (see [`qsa_score_kernel`]); returns scratch `[blocks]`.
+    /// `iq` `[nq][128]`, `cnt` = [complete blocks, selected cells] (u32, written by the caller).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_scores(&self, iq: &Handle, qn: &Handle, pool: &Handle, pos_h: &Handle, cnt: &Handle, n_blocks: usize, (nq, half, blocks): (usize, usize, usize), eps: f32, theta_scale: f32) -> Handle {
+        let pf = self.const_f32(&[eps, theta_scale]);
+        let qo = self.scratch(nq * 128 * 4);
+        let scores = self.scratch(blocks * 4);
+        unsafe {
+            qsa_query_kernel::launch(
+                &self.client, CubeCount::Static(nq as u32, 1, 1), CubeDim::new_1d(128),
+                BufferArg::from_raw_parts(iq.clone(), nq * 128), BufferArg::from_raw_parts(qn.clone(), 128), BufferArg::from_raw_parts(qo.clone(), nq * 128),
+                BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, 2), half,
+            );
+            qsa_score_kernel::launch(
+                &self.client, CubeCount::Static(n_blocks.div_ceil(256).max(1) as u32, 1, 1), CubeDim::new_1d(256),
+                BufferArg::from_raw_parts(qo, nq * 128), BufferArg::from_raw_parts(pool.clone(), blocks * 128), BufferArg::from_raw_parts(scores.clone(), blocks),
+                BufferArg::from_raw_parts(cnt.clone(), 2), nq,
+            );
+        }
+        scores
+    }
+
+    /// The K/V append and query preparation of [`Gpu::qw_attention`] alone (f32 cache): returns (`q` normed and rotated `[nh][hd]`,
+    /// `gate` `[nh][hd]`). The token's K and V are in the cache at `pos` when this has run.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_attn_prep(&self, qf: &Handle, kraw: &Handle, vraw: &Handle, qn: &Handle, kn: &Handle, kc: &Handle, vc: &Handle, pos_h: &Handle, (nh, nkv, hd, half, cap): (usize, usize, usize, usize, usize), eps: f32, theta_scale: f32) -> (Handle, Handle) {
+        let qo = self.scratch(nh * hd * 4);
+        let gate = self.scratch(nh * hd * 4);
+        let pf = self.const_f32(&[eps, theta_scale]);
+        unsafe {
+            qw_attn_prep_kernel::launch(
+                &self.client, CubeCount::Static((nh + nkv) as u32, 1, 1), CubeDim::new_1d(hd as u32),
+                BufferArg::from_raw_parts(qf.clone(), nh * 2 * hd), BufferArg::from_raw_parts(kraw.clone(), nkv * hd), BufferArg::from_raw_parts(vraw.clone(), nkv * hd),
+                BufferArg::from_raw_parts(qn.clone(), hd), BufferArg::from_raw_parts(kn.clone(), hd),
+                BufferArg::from_raw_parts(qo.clone(), nh * hd), BufferArg::from_raw_parts(gate.clone(), nh * hd),
+                BufferArg::from_raw_parts(kc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(vc.clone(), cap * nkv * hd),
+                BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, 2), nh, nkv, hd, half,
+            );
+        }
+        (qo, gate)
+    }
+
+    /// Attention over the `cnt[1]` cells listed in `sel` (see [`qsa_attn_sel_kernel`]), after [`Gpu::qsa_attn_prep`]. Returns `[nh * hd]`
+    /// already multiplied by `sigmoid(gate)`. `sel` is a u32 buffer of `smax` entries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_attention_sel(&self, qo: &Handle, gate: &Handle, kc: &Handle, vc: &Handle, sel: &Handle, cnt: &Handle, (nh, nkv, hd, cap, smax): (usize, usize, usize, usize, usize)) -> Handle {
+        let scores = self.scratch(nh * smax * 4);
+        let out = self.scratch(nh * hd * 4);
+        unsafe {
+            qsa_attn_sel_kernel::launch(
+                &self.client, CubeCount::Static(nh as u32, 1, 1), CubeDim::new_1d(256),
+                BufferArg::from_raw_parts(qo.clone(), nh * hd), BufferArg::from_raw_parts(kc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(vc.clone(), cap * nkv * hd),
+                BufferArg::from_raw_parts(gate.clone(), nh * hd), BufferArg::from_raw_parts(out.clone(), nh * hd), BufferArg::from_raw_parts(scores, nh * smax),
+                BufferArg::from_raw_parts(sel.clone(), smax), BufferArg::from_raw_parts(cnt.clone(), 2), nh, nkv, hd, smax,
+            );
+        }
+        out
+    }
+}
