@@ -1,7 +1,9 @@
 //! The `qwen4exp` family behind the server: a [`Decoder`] over `lb_qwen4::Model`, the CPU reference forward pass (token at a time,
 //! f32 activations, quantised weights read from the mmap). One sequence lives in the model's state at a time: a `Cache` is just
 //! the position counter, a new one (position 0) resets the state, and rewinding to a checkpoint clones the state.
-//! The GPU path is not wired yet (docs/QWEN4.md).
+//! With `--gpu` the whole forward runs on a card (`lb_qwen4::dev::DevModel`): the context is whatever `--ctx` asks for (past 2,048
+//! tokens attention gathers the cells the indexer picks), and a checkpoint is the card's sequence state, which can be written to a
+//! file and loaded by another process, card or node (`saved.rs`, docs/QWEN4.md rounds 8 to 10).
 
 use crate::Decoder;
 use anyhow::Result;
@@ -22,6 +24,20 @@ pub struct Qwen4Dev {
     bos: u32,
     vocab: usize,
     hub: Mutex<Option<Arc<lb_capture::Hub>>>,
+    /// what identifies these weights for saved reads (device path only)
+    ident: Option<String>,
+}
+
+/// The identity of a model file for saved reads: the architecture, the name it gives itself, its size and a hash of its first
+/// 4 MiB (the header: every tensor's name, type, shape and offset), and the version of the state layout. The same file on another
+/// node gives the same string; another quantisation or another model does not.
+fn weights_identity(path: &Path, g: &GgufSet) -> Option<String> {
+    use std::io::Read;
+    let len = std::fs::metadata(path).ok()?.len();
+    let mut head = vec![0u8; (4usize << 20).min(len as usize)];
+    std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    let h = head.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01B3));
+    Some(format!("qwen4exp|{}|{len}|{h:016x}|LBQ4CKP3", g.first().meta_str("general.name").unwrap_or("?")))
 }
 
 // created on the main thread, then only ever used by the single model worker thread
@@ -52,8 +68,6 @@ pub fn load(path: &Path, ctx: usize, gpu: bool, budget_mb: usize) -> Result<(Qwe
     let model: &'static Model<'static> = Box::leak(Box::new(Model::load(g)?));
     let train_ctx = g.meta_u64("qwen4exp.context_length").unwrap_or(32768) as usize;
     let cap = if ctx == 0 { train_ctx.min(32768) } else { ctx.min(train_ctx) };
-    // the device path is dense attention (QSA selects every cell up to 2048 tokens)
-    let cap = if gpu { cap.min(2048) } else { cap };
     let tok = lb_qwen4::tokenizer::from_gguf(g.first())?;
     // the template adds no BOS; ids as in the GGUF: eos 248046 (<|im_end|>), padding / end of text 248044
     let eos = g.meta_u64("tokenizer.ggml.eos_token_id").unwrap_or(248046) as u32;
@@ -72,7 +86,9 @@ pub fn load(path: &Path, ctx: usize, gpu: bool, budget_mb: usize) -> Result<(Qwe
         anyhow::bail!("this build has no device path: build lb-server with --features qwen4-cuda or qwen4-vulkan");
     }
     let _ = budget_mb;
-    Ok((Qwen4Dev { model, st: RefCell::new(model.new_state()), #[cfg(feature = "qwen4-gpu")] dev, cap, bos: pad, vocab, hub: Mutex::new(None) }, codec, cap))
+    // saved reads: the device path only, and not with a q8_0 cache on the card (its checkpoints are not built)
+    let ident = if gpu && std::env::var("LB_Q4_KV").map(|v| v != "q8").unwrap_or(true) { weights_identity(path, g) } else { None };
+    Ok((Qwen4Dev { model, st: RefCell::new(model.new_state()), #[cfg(feature = "qwen4-gpu")] dev, cap, bos: pad, vocab, hub: Mutex::new(None), ident }, codec, cap))
 }
 
 impl Qwen4Dev {
@@ -156,6 +172,50 @@ impl Decoder for Qwen4Dev {
         *self.st.borrow_mut() = state.clone();
         cache.len = cp.len;
         true
+    }
+    fn checkpoint_bytes(&self, cp: &QSnap) -> usize {
+        #[cfg(feature = "qwen4-gpu")]
+        if let Some((dc, toks)) = &cp.dev {
+            return dc.bytes() + toks.len() * 4;
+        }
+        let _ = cp;
+        0
+    }
+    fn state_identity(&self) -> Option<String> {
+        #[cfg(feature = "qwen4-gpu")]
+        if self.dev.is_some() {
+            return self.ident.clone();
+        }
+        None
+    }
+    fn save_checkpoint(&self, cp: &QSnap, w: &mut dyn std::io::Write, enc: &str) -> std::io::Result<bool> {
+        #[cfg(feature = "qwen4-gpu")]
+        if let Some((dc, _)) = &cp.dev {
+            let e = match enc {
+                "f16" => lb_qwen4::dev::KvEnc::F16,
+                "q8" => lb_qwen4::dev::KvEnc::Q8,
+                _ => lb_qwen4::dev::KvEnc::F32,
+            };
+            let mut w = w;
+            dc.write_to(&mut w, e).map_err(|e| std::io::Error::other(e.to_string()))?;
+            return Ok(true);
+        }
+        let _ = (cp, w, enc);
+        Ok(false)
+    }
+    fn load_checkpoint(&self, r: &mut dyn std::io::Read, tokens: &[u32]) -> Option<QSnap> {
+        #[cfg(feature = "qwen4-gpu")]
+        if let Some(d) = &self.dev {
+            let mut r = r;
+            let (dc, _) = lb_qwen4::dev::DevCheckpoint::read_from(&mut r).ok()?;
+            if dc.len != tokens.len() || dc.len > self.cap {
+                return None;
+            }
+            d.borrow().0.check_fits(&dc).ok()?;
+            return Some(QSnap { len: dc.len, state: None, dev: Some((dc, tokens.to_vec())) });
+        }
+        let _ = (r, tokens);
+        None
     }
     fn forward(&self, tokens: &[u32], cache: &mut QCache, all_logits: bool) -> Tensor<2> {
         let v = self.forward_vec(tokens, cache, all_logits);

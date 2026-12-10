@@ -43,6 +43,7 @@ pub const RUNTIME_NAME: &str = "lemonade-burn";
 mod qwen;
 #[cfg(feature = "qwen4")]
 mod qwen4;
+pub mod saved;
 pub mod tunables;
 use tunables::{LiveTargets, Tunables};
 
@@ -124,6 +125,8 @@ enum Gen {
         completion_tokens: usize,
         prefill_s: f64,
         decode_s: f64,
+        /// What the request took from the saved reads on disk (`saved.rs`).
+        saved: saved::Used,
         /// The capture file written for this request, or why none was; `None` when none was asked for.
         capture: Option<Result<lb_capture::Written, String>>,
     },
@@ -194,6 +197,25 @@ pub trait Decoder: Send + 'static {
     /// Rewind `cache` to `cp`. False: the cache can no longer be used.
     fn rewind(&self, _cache: &mut Self::Cache, _cp: &Self::Checkpoint) -> bool {
         false
+    }
+    /// Host bytes a checkpoint holds (0: next to nothing). The checkpoints of a conversation are kept within `LB_PROMPT_CACHE_MB`.
+    fn checkpoint_bytes(&self, _cp: &Self::Checkpoint) -> usize {
+        0
+    }
+    /// Saved reads on disk (`saved.rs`). What identifies the weights and the layout of a written state: a state is loaded only
+    /// by a decoder whose identity is the same string. `None`: this decoder cannot write its state, so it has no saved reads.
+    fn state_identity(&self) -> Option<String> {
+        None
+    }
+    /// Write a checkpoint in a form another process, card or node can load; `enc` = how the K/V part is stored (f32, f16, q8).
+    /// `Ok(false)`: not supported.
+    fn save_checkpoint(&self, _cp: &Self::Checkpoint, _w: &mut dyn std::io::Write, _enc: &str) -> std::io::Result<bool> {
+        Ok(false)
+    }
+    /// Read what [`Decoder::save_checkpoint`] wrote for a sequence of exactly `tokens`. `None`: unreadable, or it does not fit
+    /// this decoder (context too small).
+    fn load_checkpoint(&self, _r: &mut dyn std::io::Read, _tokens: &[u32]) -> Option<Self::Checkpoint> {
+        None
     }
 }
 
@@ -285,6 +307,12 @@ struct Session<D: Decoder> {
 /// Checkpoints kept per conversation (the oldest go first).
 const MAX_CHECKPOINTS: usize = 16;
 
+/// Host memory the checkpoints of a conversation may hold (`LB_PROMPT_CACHE_MB`, default 8192): a decoder whose checkpoint is the
+/// whole sequence state (qwen4exp on a card: 41 kB a token) would hold 16 copies of a long context otherwise.
+fn prompt_cache_bytes() -> usize {
+    std::env::var("LB_PROMPT_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8192) << 20
+}
+
 fn prompt_cache_on() -> bool {
     std::env::var("LB_PROMPT_CACHE").map(|v| v != "0").unwrap_or(true)
 }
@@ -324,6 +352,8 @@ fn warm_up<D: Decoder>(model: &D) {
 fn worker<D: Decoder>(mut model: D, codec: Arc<TextCodec>, rx: std_mpsc::Receiver<Job>, hub: Arc<lb_capture::Hub>, capture_ok: Arc<std::sync::atomic::AtomicBool>) {
     let mut session: Option<Session<D>> = None;
     capture_ok.store(model.attach_capture(hub.clone()), Ordering::Release);
+    // saved reads on disk: only for a decoder that can write its state, and only when LB_SAVED_READS_DIR names a folder
+    let store = if prompt_cache_on() { saved::Store::from_env(model.state_identity()) } else { None };
     warm_up(&model);
     // the warm-up's routes are not a request's: without this they were written into the first request's scrape files
     // (measured on c1: a 22-token prompt's prefill file held 1672 rows, 836 of them the warm-up's)
@@ -335,7 +365,7 @@ fn worker<D: Decoder>(mut model: D, codec: Arc<TextCodec>, rx: std_mpsc::Receive
         let prev = if prompt_cache_on() && job.capture.is_none() { session.take() } else { None };
         session = None;
         let t_job = Instant::now();
-        let res = guarded(&model, || run_job(&model, &codec, &job, prev, &hub));
+        let res = guarded(&model, || run_job(&model, &codec, &job, prev, &hub, store.as_ref().filter(|_| job.capture.is_none())));
         hub.disarm(); // a no-op after a normal finish; a request that ended early must not leave a capture armed
         if std::env::var("LB_TRACE_REQ").is_ok() {
             eprintln!("lb-server: job of {} prompt tokens took {:.0} ms in the model thread", job.prompt.len(), t_job.elapsed().as_secs_f64() * 1e3);
@@ -356,7 +386,7 @@ fn guarded<D: Decoder, T>(model: &D, work: impl FnOnce() -> T) -> std::thread::R
     res
 }
 
-fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Session<D>>, hub: &lb_capture::Hub) -> Option<Session<D>> {
+fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Session<D>>, hub: &lb_capture::Hub, store: Option<&saved::Store>) -> Option<Session<D>> {
     let to_vec = |t: burn::tensor::Tensor<2>| t.into_data().try_to_vec::<f32>().expect("logits");
     if let Some(spec) = &job.capture {
         if let Err(e) = hub.arm_request(spec.clone(), job.prompt.len() as u32, job.max_tokens as u32) {
@@ -368,8 +398,11 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
     let t0 = Instant::now();
     // reuse the kept conversation's state for the part of the prompt it shares
     let mut reused: Option<(D::Cache, Vec<u32>, Vec<(usize, D::Checkpoint)>)> = None;
+    // tokens this prompt shares with the conversation in memory (where it parts from it)
+    let mut shared = 0usize;
     if let Some(mut s) = prev {
         let common = lb_lfm2::prefix::common_prefix(&s.seq, &job.prompt);
+        shared = common;
         let pos: Vec<usize> = s.cps.iter().map(|(p, _)| *p).collect();
         match lb_lfm2::prefix::reuse_point(&pos, s.seq.len(), job.prompt.len(), common) {
             Some((_, None)) => reused = Some((s.cache, s.seq, s.cps)),
@@ -384,6 +417,24 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
         }
     }
     let (mut cache, mut seq, mut cps) = reused.unwrap_or_else(|| (model.new_cache(), Vec::new(), Vec::new()));
+    // The disk tier under it: a saved read that covers more of this prompt than memory does, when loading it beats reading.
+    let mut used = saved::Used::default();
+    if let Some(st) = store {
+        if let Some(f) = st.find(&job.prompt, seq.len()).filter(|f| st.worth_loading(f.n - seq.len(), f.bytes)) {
+            let got = st.load(&f, &job.prompt, |r, toks| {
+                let cp = model.load_checkpoint(r, toks)?;
+                let mut c2 = model.new_cache();
+                model.rewind(&mut c2, &cp).then_some((c2, cp))
+            });
+            if let Some(((c2, cp), load_s)) = got {
+                cache = c2;
+                seq = job.prompt[..f.n].to_vec();
+                cps = vec![(f.n, cp)];
+                used.loaded_tokens = f.n;
+                used.load_s = load_s;
+            }
+        }
+    }
     let cached_tokens = seq.len();
     // The end of a chat prompt (the assistant header, a closed reasoning block) is often not
     // repeated verbatim in the next turn's history, so a checkpoint is also kept a little before
@@ -391,25 +442,61 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
     let cache_on = prompt_cache_on();
     let tail = prompt_cache_tail();
     let rest = job.prompt.len() - cached_tokens;
+    let budget = prompt_cache_bytes();
     let keep = |cache: &mut D::Cache, seq: &Vec<u32>, cps: &mut Vec<(usize, D::Checkpoint)>| {
         if cache_on && cps.last().is_none_or(|(p, _)| *p < seq.len()) {
             if let Some(cp) = model.checkpoint(cache) {
                 cps.push((seq.len(), cp));
-                if cps.len() > MAX_CHECKPOINTS {
+                while cps.len() > 1 && (cps.len() > MAX_CHECKPOINTS || cps.iter().map(|(_, c)| model.checkpoint_bytes(c)).sum::<usize>() > budget) {
                     cps.remove(0);
                 }
             }
         }
     };
-    if cache_on && tail > 0 && rest > 2 * tail {
-        let cut = job.prompt.len() - tail;
-        model.forward(&job.prompt[cached_tokens..cut], &mut cache, false);
-        seq.extend_from_slice(&job.prompt[cached_tokens..cut]);
-        keep(&mut cache, &seq, &mut cps);
+    // Where the read stops to keep a state. Without saved reads: once, `tail` tokens before the end (as before). With them, also
+    // where this prompt parts from one read earlier (the conversation in memory, or a saved read): the next prompt will
+    // probably part there too, and a state kept there is what it can start from. And resume points through a long read.
+    let cut = (cache_on && tail > 0 && rest > 2 * tail).then(|| job.prompt.len() - tail);
+    let stops: Vec<(usize, bool)> = match store {
+        Some(st) if cache_on => {
+            if rest >= 2 * st.min_tokens {
+                shared = shared.max(st.longest_shared_start(&job.prompt, 8));
+            }
+            saved::stops(cached_tokens, job.prompt.len(), cut, shared, st.resume_step(), st.min_tokens)
+        }
+        _ => cut.map(|c| vec![(c, false)]).unwrap_or_default(),
+    };
+    let mut read_s = 0.0f64;
+    // positions whose state goes to disk once the answer is out, and resume points already written during this read
+    let mut to_save: Vec<usize> = Vec::new();
+    let mut resume_points: Vec<usize> = Vec::new();
+    for &(stop, resume_only) in &stops {
+        let from = seq.len();
+        let t = Instant::now();
+        model.forward(&job.prompt[from..stop], &mut cache, false);
+        read_s += t.elapsed().as_secs_f64();
+        seq.extend_from_slice(&job.prompt[from..stop]);
+        if resume_only {
+            // a resume point of a long read is written now (a restart during the read is what it is for) and not kept in memory
+            if let (Some(st), Some(cp)) = (store, model.checkpoint(&mut cache)) {
+                match st.save(&seq, |w, enc| model.save_checkpoint(&cp, w, enc)) {
+                    Ok(Some((_, bytes))) => {
+                        eprintln!("lb-server: resume point at {} of {} prompt tokens saved ({:.0} MB)", seq.len(), job.prompt.len(), bytes as f64 / 1e6);
+                        resume_points.push(seq.len());
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("lb-server: resume point not saved: {e}"),
+                }
+            }
+        } else {
+            keep(&mut cache, &seq, &mut cps);
+            to_save.push(seq.len());
+        }
     }
     let done = seq.len();
     let greedy = job.params.temperature <= 0.0;
     let first = if greedy { model.forward_argmax(&job.prompt[done..], &mut cache) } else { None };
+    let t_last = Instant::now();
     let mut next = match first {
         Some(t) => t,
         None => {
@@ -417,9 +504,13 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
             sampler.sample(&logits)
         }
     };
+    read_s += t_last.elapsed().as_secs_f64();
     seq.extend_from_slice(&job.prompt[done..]);
     keep(&mut cache, &seq, &mut cps);
     let prefill_s = t0.elapsed().as_secs_f64();
+    if let Some(st) = store {
+        st.note_read(rest, read_s);
+    }
     let mut dec = StreamDecoder::new();
     let mut text = String::new();
     let mut sent = 0usize; // bytes of `text` already sent
@@ -488,8 +579,38 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
         completion_tokens: n,
         prefill_s,
         decode_s: t1.elapsed().as_secs_f64(),
+        saved: used,
         capture,
     });
+    // The answer is out: now write the states kept during the read (the client does not wait for the disk).
+    if let Some(st) = store {
+        let mut longest = 0usize;
+        for p in to_save {
+            // a state is worth a file when it covers at least `min_tokens` more than the longest state of this prompt already saved
+            let on_disk = st.find(&job.prompt[..(p + 1).min(job.prompt.len())], 0).map(|f| f.n).unwrap_or(0);
+            if on_disk == p {
+                longest = longest.max(p);
+                continue;
+            }
+            if p < on_disk + st.min_tokens {
+                continue;
+            }
+            let Some((_, cp)) = cps.iter().find(|(q, _)| *q == p) else { continue };
+            let t = Instant::now();
+            match st.save(&job.prompt[..p], |w, enc| model.save_checkpoint(cp, w, enc)) {
+                Ok(Some((path, bytes))) => {
+                    longest = longest.max(p);
+                    eprintln!("lb-server: saved read of {p} tokens, {:.0} MB in {:.2}s: {}", bytes as f64 / 1e6, t.elapsed().as_secs_f64(), path.display());
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("lb-server: saved read of {p} tokens not written: {e}"),
+            }
+        }
+        // a longer state of this prompt is on disk: its resume points have done their work
+        for p in resume_points.into_iter().filter(|p| *p < longest) {
+            st.remove(&job.prompt[..p]);
+        }
+    }
     Some(Session { cache, seq, cps })
 }
 
@@ -739,7 +860,7 @@ async fn respond(st: Arc<AppState>, req: ChatReq, prompt: Vec<u32>, chat: bool, 
                     }
                     None => text.push_str(&t),
                 },
-                Some(Gen::Done { finish_reason, prompt_tokens, cached_tokens, completion_tokens, prefill_s, decode_s, capture }) => {
+                Some(Gen::Done { finish_reason, prompt_tokens, cached_tokens, completion_tokens, prefill_s, decode_s, saved, capture }) => {
                     if let Some(sp) = split.as_mut() {
                         let (r, c) = sp.push("", true);
                         reasoning.push_str(&r);
@@ -761,7 +882,8 @@ async fn respond(st: Arc<AppState>, req: ChatReq, prompt: Vec<u32>, chat: bool, 
                                   "prompt_tokens_details": {"cached_tokens": cached_tokens}},
                         "timings": {"prompt_s": prefill_s, "predicted_s": decode_s, "cache_n": cached_tokens, "prompt_n": prompt_tokens - cached_tokens,
                                     "prompt_per_second": (prompt_tokens - cached_tokens) as f64 / prefill_s.max(1e-9),
-                                    "predicted_per_second": completion_tokens as f64 / decode_s.max(1e-9)}
+                                    "predicted_per_second": completion_tokens as f64 / decode_s.max(1e-9),
+                                    "saved_read_n": saved.loaded_tokens, "saved_read_load_s": saved.load_s}
                     });
                     if let Some(c) = &capture {
                         body["lb_capture"] = capture_json(c);

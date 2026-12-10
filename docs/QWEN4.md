@@ -674,7 +674,8 @@ State at 2,499 tokens: 69.13 MB fixed + 42,238 B a token as f32 (40,960 K/V + 1,
 * 2,500-token prompt read in batches: 69 tok/s (the last 450 tokens gather). Decode after it: 25.2 tok/s, against 40.0 at 1,984 tokens
   where attention is still dense and uses the tuned split kernels. The gather costs a read-back and a generic kernel per attention
   layer (10 per token); its work does not grow with the context, the block scoring grows by 128 values per 4 tokens.
-* Next for speed: pick the blocks on the card (no read-back), and a split version of the gather kernel.
+* Next for speed: pick the blocks on the card (no read-back), and a split version of the gather kernel. (Both done in round 10; the
+  second is what mattered.)
 
 ### 8,000 tokens (`--cap 8192`, T10, batches of 16, teacher-forced; reference llama.cpp b12973 on the CPU; `dev8k_run1.log`, `run_ref8k.sh`)
 Same document as the 2,600-token runs, continued (the first 2,600 tokens are identical). Only the top-1 id and its logit per position
@@ -696,3 +697,158 @@ samples are 5 s apart, so the two are not distinguishable; the K/V itself is 0.3
 A saved read longer than 2,048 tokens can now be made, saved, moved and resumed on the device. Not measured yet: anything longer than
 8,000 tokens (memory: K/V at f32 is 41 KB a token, so 32k tokens is 1.34 GB; the q8_0 cache is 11.5 KB a token, 0.38 GB), decode
 speed at that length, and the AMD cards themselves (only the Vulkan build on an NVIDIA card).
+
+## Round 10: block pick on the card, fast gather kernels, saved reads in the server (same branch, 2026-12-10, later)
+
+Operator: "my hope was it saved ttft not so much generation speed"; then "build that [a prefix cache in the server] and the move to
+gpu you also recommended, but make it smart, so it knows what gpus to recommend".
+
+### Where the long-context decode time went (T10, 2,500-token prompt + 48 tokens, `--cap 4096`; `run_pick_t10.sh`, `run_gather_t10.sh`)
+
+Round 9 ended at 25 tok/s past the 2,048-cell budget against 40 dense, and named the read-back of the block scores as the next thing
+to remove. That was a guess, and it was wrong. Measured one change at a time:
+
+| setup | decode tok/s | read tok/s |
+|---|---|---|
+| 1,983 tokens, `--cap 2048` (no indexer at all) | 39.4 | 86.2 |
+| 1,983 tokens, `--cap 4096` (indexer kept up, attention still dense) | 39.4 | 84.1 |
+| 2,500 tokens, block pick on the host (round 9) | 25.3, 25.4 | 68.7, 69.2 |
+| 2,500 tokens, block pick on the card | 26.5, 26.8 | 69.9, 70.9 |
+| 2,500 tokens, pick on the card + the card's fast gather kernels | 37.0, 37.3 | 79.2, 80.6 |
+
+Keeping the indexer up costs nothing. Taking the read-back away gave 5 %. The loss was the gather attention kernel: it was the
+portable one-cube-a-head form, while the dense attention on a card with 32-wide planes runs the plane-wide kernel (or its
+three-launch split where the card profile sets `LB_QW_ATTN_SPLIT`). One call at 2,052 cells, on the card alone
+(`qwen4-pick-check`): dense 0.078 ms, portable gather 1.078 ms, new gather 0.109 ms (T10); 0.110 / 1.445 / 0.147 ms (P100, c4).
+
+### What was built
+
+* **`qsa_select_kernel`** (`lb-q4-gpu`): the block pick on the card. One cube of 256 units. The key of the `n_top`-th best score is
+  found bit by bit from the top (32 counts over the scores; a score's key is its place in `f32::total_cmp`); then each unit takes a
+  run of consecutive blocks, counts those above and equal to the key, and from the counts of the units before it knows where its
+  first kept block goes. The list comes out in position order, ties to the earlier block, the tail appended: the same list as
+  `qsa::pick_cells` (the host function, now also callable without a model config). `LB_Q4_QSA_PICK=host` keeps the host pick.
+* **Gather twins of the fast dense kernels**: `qsa_attn_sel_wide_kernel` (of `qw_attn_decode_wide_kernel`) and
+  `qsa_scores_split_kernel` / `qsa_softmax_split_kernel` / `qsa_out_split_kernel` (of the three split kernels). Each is its dense
+  kernel with position `t` replaced by `sel[i]` for K and V and by `i` for the scores. `Gpu::qsa_attention_sel` chooses among them
+  with the condition the dense path uses. `LB_Q4_QSA_ATTN=portable` keeps the old kernel (AMD cards take it as before).
+* **`qwen4-pick-check`**: a card check that needs no model. The pick against the host over 2,206 score lists (all different, five
+  values, three quarters exact zeros, all equal, rising, falling, the cut inside a long run of equals, the smallest positive
+  numbers, very large; six geometries; up to 262,144 blocks = the model's whole context; every tail length). The gather over the
+  list `0..n` against the dense attention, bit for bit, at 13 lengths from 1 to 4,095. The gather over 2,052 of 2,500 cells against
+  the portable kernel and a host sum in f64. Timings of each.
+
+### Checks
+
+| check | T10 (c2) | P100 (c4 card 0) |
+|---|---|---|
+| pick: lists different from the host | 0 of 2,206 | 0 of 2,206 |
+| gather over `0..n` not bit-identical to dense | 0 of 13 | 0 of 13 |
+| gather over a real selection, max abs difference from the f64 host sum (largest value 0.034) | 2.1e-8 (portable 4.3e-8) | 2.1e-8 (portable 4.3e-8) |
+| full model, pick on the card against pick on the host, 48 tokens | ids and logits bit-identical | not run |
+| full model, fast against portable gather, 48 tokens | same 48 ids, max abs logit difference 2.8e-5 | same 48 ids, 2.8e-5 |
+| full model, 2,500 tokens + 48: decode tok/s, portable -> fast | 26.5 / 27.7 -> 37.0 / 37.3 (two runs each) | 18.6 -> 24.9 (one run each; dense 25.6) |
+| full model, 2,500 tokens: read tok/s, portable -> fast | 70.7 / 71.9 -> 79.2 / 80.6 | 41.2 -> 57.5 |
+
+The P100's 48 logit rows with the fast gather are bit-identical to the T10's (max abs difference 0). Log `c4_gather_run1.log`.
+
+The pick alone costs 0.033 ms at 640 blocks (2,560 tokens of context), 0.068 ms at 8,192 blocks (32,768 tokens), 0.55 ms at 65,536
+and 2.08 ms at 262,144 blocks (1,048,576 tokens) on the T10; on the P100 0.077 and 0.166 ms at the first two. It is one cube, so it
+does not use the card's width: at contexts in the hundreds of thousands of tokens it would be 5 to 20 ms a token and has to be
+spread over cubes first. Not done.
+
+### Saved reads in the server (`crates/lb-server/src/saved.rs`)
+
+The server already kept the last conversation in memory and rewound to a checkpoint when the next prompt started the same way
+(`Session`, for every decoder). What it lacked for time to first token: a state that outlives the process, that another card or
+node can pick up, and that exists for a prompt which is NOT a continuation of the last one. Now:
+
+* `LB_SAVED_READS_DIR=<folder>` turns the disk tier on for a decoder that can write its state (`Decoder::state_identity`,
+  `save_checkpoint`, `load_checkpoint`; qwen4exp on a card implements them with `DevCheckpoint::write_to` / `read_from`; the other
+  families are unchanged and have no saved reads yet). One file a state, named by a hash of the model identity, the token count and
+  a hash of the tokens, so the longest saved start of a prompt is found from the file names; the tokens inside are compared with
+  the prompt before the state is used. Written under a temporary name, synced, size-checked, renamed.
+* A request first takes what memory has, then looks on disk for a longer saved start and loads it when that beats reading: tokens
+  saved over this process's measured reading speed against bytes over its measured loading speed (until both are measured, it
+  loads). The reply's `timings` carry `saved_read_n` and `saved_read_load_s`.
+* States are written AFTER the reply (the client does not wait for the disk): the one `LB_PROMPT_CACHE_TAIL` tokens before the
+  prompt's end, when it covers at least `LB_SAVED_READS_MIN` (256) tokens more than the longest state of that prompt already saved.
+* **Where prompts part.** A state near the end of a prompt holds part of its question, so another question on the same document
+  cannot start from it. The server cannot know where a document ends, but the second prompt shows it: the read of a prompt that
+  shares a long start with one read before (the conversation in memory, or a saved read: the tokens are in the file) stops at the
+  point where they part and keeps a state there. From the third prompt on, that state is what is loaded.
+* Resume points through one long read, every `LB_SAVED_READS_EVERY_S` (120) seconds of reading at the measured speed, written at
+  once and removed when the read is done and its final state is on disk. Not exercised yet (it needs a read of several minutes).
+* The folder is kept under `LB_SAVED_READS_MAX_GB` (16), the files used longest ago going first. `LB_SAVED_READS_ENC` = f32
+  (default up to 8,192 tokens: bit-identical), f16 (default above), q8. The checkpoints a conversation keeps in memory are now
+  bounded by `LB_PROMPT_CACHE_MB` (8192): a qwen4exp checkpoint is the whole state, 41 kB a token.
+* The qwen4exp device decoder no longer caps the context at 2,048 (`--ctx` decides; `saved.rs` and the gather make longer ones useful).
+
+Unit tests: 7 in `saved.rs` (longest start found and returned; another model's file, a damaged file and a hash collision are not
+used; the folder's size; load against read; the shared start; the stops of a read), 23 in the crate.
+
+**Measured through the HTTP server** (T10 on c2, IQ2_M, `--ctx 4096`, a document of 7,600 characters as the system message plus a
+question of about 60 tokens, 24 answer tokens, greedy; `saved_reads_test.py`, log `saved_reads_t10_run3.log`). "To first token" is
+the server's own `timings.prompt_s`.
+
+| request | prompt tokens | taken from memory or disk | to first token |
+|---|---|---|---|
+| 1. document + question 1, nothing saved | 3,080 | 0 | 40.54 s |
+| 2. the same again | 3,080 | 3,048 (memory) | 0.73 s |
+| 3. the same after a server restart | 3,080 | 3,048 (disk, loaded in 0.28 s) | 1.32 s |
+| 4. question 2 on the same document | 3,078 | 0 | 40.39 s |
+| 5. question 3 | 3,078 | 3,018 (memory, the point where the prompts part) | 1.08 s |
+| 6. question 4, never asked, after a restart | 3,083 | 3,018 (disk, loaded in 0.28 s) | 1.95 s |
+| 7. question 2 again | 3,078 | 3,018 (memory) | 1.12 s |
+
+The answer to question 1 is the same text cold, from memory and from disk (f32 file), and question 2's the same on both asks. Files:
+198 MB for 3,048 tokens and 197 MB for 3,018, each written in under 0.5 s after the reply; the state 28 tokens further in request 4
+was not written (it adds less than 256 tokens). Answering right after a load ran at 37.9 to 39.3 tok/s here (40 warm).
+
+Two runs before this one found faults, both in my own scenario or rule and not in the engine: with questions shorter than the
+32-token tail every prompt shared the state near the end, so "a new question" was not tested at all; with long questions the first
+rule for keeping a state where prompts part asked for 256 tokens after that point, which a question after a document never has, so
+requests 4 to 6 each read the whole document again (40.3, 40.9 and 41.6 s). The rule now only asks that reaching the point takes
+at least 256 tokens of reading.
+
+**Another card on another node** (P100, c4 card 0, the same GGUF from its own mount; the T10's two files copied with rsync to a
+folder on t440 that c4 mounts over 25G; log `saved_reads_c4_peer_run1.log`). The identity hash came out the same on both nodes.
+
+| request on the P100 | taken from | to first token |
+|---|---|---|
+| a question nobody has asked, nothing ever read on this card | 3,018 tokens from the T10's file, loaded in 0.41 s | 3.15 s |
+| question 1 | 3,018 (memory) | 1.77 s |
+| question 1 with saved reads off (this card's own cold read) | 0 | 58.01 s |
+
+The P100's answer to question 1 from the T10's read is the same text as from its own cold read. This is "one card reads, another
+answers" with nothing in between but the folder: 58.0 s against 3.15 s to the first token on the P100.
+
+Known costs and limits: the second question on a document pays one full read (a client that marks where its document ends could
+avoid it; not built). Server start to ready was 16 to 22 s with the model in the page cache. A state is 41 kB a token at f32, so a
+32,000-token state is 1.4 GB and takes seconds to load from a slow share. Saved reads are for the device path with an f32 cache on
+the card; with `LB_Q4_KV=q8` on the card they are off.
+
+### Which card reads, which answers (outside this repo: `cesaropsserver/scripts/card_plan.py`, `var/card-speeds.json`)
+
+A table of measured runs (22 from the round 8 logs: T10, P100, RTX 2060 12 GB, MI25, RX 6700 XT; each with its log file and line)
+and a recommender that sums measured figures only: one card alone, or one reads and another answers with the hand-over of the
+state file; `--saved N` for a prompt a saved read already covers; held cards left out; `--live` asks each node whether a card is
+busy. A card kind with no run is listed as not measured (RTX 2060 SUPER 8 GB, GTX 1070, P106, RX 570, WX 9100).
+
+### Does this carry to other models?
+
+* Saved reads: the store and the server logic know nothing about a model. A family gets them by writing and reading its own state
+  (three functions). Only qwen4exp on a card does today; LFM2 and qwen35 have the in-memory reuse only. Whether a model is a
+  mixture of experts or dense makes no difference to the state (experts are weights; the one effect is the expert cache being cold
+  after a load).
+* The block pick and the gather are for this model's indexed attention. A model with ordinary dense attention has nothing to pick.
+* The card table is keyed by model and quantisation: any model with measured runs gets recommendations.
+
+### Not done
+
+* Reads longer than 8,000 tokens through the server, resume points on a real long read, eviction under a full folder on a real run.
+* The pick kernel spread over the card for contexts of hundreds of thousands of tokens.
+* Saved reads for the other model families; a wide gather for the q8_0 cache on the card; the AMD cards (they keep the portable
+  gather; `qwen4-pick-check` has not been run under Vulkan).
+* A way for a client to say where its document ends, so the second question does not pay a full read.
+
