@@ -516,6 +516,15 @@ pub struct SpecStats {
     pub t_replay: f64,
 }
 
+/// Kept on the card by a pass that checks drafts, so that going back to any of its tokens is a few copies: per delta-net layer the conv state before
+/// the pass, the conv input of its tokens and the recurrent matrix after each token; the PLE history before the pass.
+struct SpecKeep {
+    n: usize,
+    /// one per layer; `None` for an attention layer
+    lin: Vec<Option<(Handle, Handle, Handle)>>,
+    ple: Option<(Handle, Handle, usize)>,
+}
+
 /// What a batched forward returns.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Want {
@@ -525,6 +534,10 @@ pub enum Want {
     Last,
     /// the logits of every token of the batch, `[token][vocab]`
     All,
+    /// the most likely token of every position, as u32 bit patterns, picked on the card (no logits read back)
+    Argmax,
+    /// as `Argmax`, and the pass can be taken back with [`DevModel::keep_first`]
+    Check,
 }
 
 /// Rows of the batch path's logits buffer: a batch longer than this can ask for the last position only.
@@ -688,8 +701,8 @@ pub struct DevModel<'m, 'a> {
     ws: Ws,
     wb: WsB,
     mtp: Option<DevMtp>,
-    /// device copies of the recurrent state, for rolling back a rejected speculation: (live, saved, floats)
-    snap: std::cell::RefCell<Vec<(Handle, Handle, usize)>>,
+    /// what a rejected draft needs to go back: made by the first speculative pass (`SpecKeep`)
+    keep: Option<SpecKeep>,
     slots: Slots,
     pins: Vec<Option<PinLayer>>,
     pin_routes: Handle,
@@ -1075,7 +1088,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         let pin_routes = gpu.upload_u32(vec![0u32; 2 * c.n_used]);
         eprintln!("qwen4 device: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, c.n_layer * c.n_expert);
-        Ok(DevModel { pins, pin_routes, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var_os("LB_Q4_FLUSH").is_some(), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, wb, mtp, snap: Default::default(), slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
+        Ok(DevModel { pins, pin_routes, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var_os("LB_Q4_FLUSH").is_some(), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, wb, mtp, keep: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
     }
 
     fn job_mark(&self, record: bool) {
@@ -1872,7 +1885,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         if n == 0 || n > self.wb.cap {
             bail!("batch of {n} tokens: capacity {}", self.wb.cap);
         }
-        if want == Want::All && n > LOGIT_ROWS {
+        if !matches!(want, Want::None | Want::Last) && n > LOGIT_ROWS {
             bail!("logits of every position: at most {LOGIT_ROWS} tokens a batch, got {n}");
         }
         if pos0 + n > self.cap {
@@ -1882,6 +1895,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
             self.reset();
         }
         self.job_mark(false);
+        let check = want == Want::Check && n > 1;
+        if check {
+            self.make_keep(n)?;
+        }
         let m = self.m;
         let c = &m.cfg;
         let (ne, hc, hcd) = (c.n_embd, c.hc, c.hc_dim());
@@ -1936,6 +1953,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 let pc = c.ple.as_ref().unwrap();
                 mm(g, tab, &p.key, n, &wb.ple_emb, nb * 4096, 0, 4096, &wb.pkey, nb * hcd, 0, hcd);
                 mm(g, tab, &p.value, n, &wb.ple_emb, nb * 4096, 0, 4096, &wb.pval, nb * ne, 0, ne);
+                if check {
+                    let k = self.keep.as_ref().unwrap().ple.as_ref().unwrap();
+                    g.q4_copy(&k.0, &k.1, k.2, k.2, 0);
+                }
                 for i in 0..n {
                     let (pk, pv, rs, pg, pn) = (vw(&wb.pkey, i, hcd), vw(&wb.pval, i, ne), vw(&wb.res, i, hcd), vw(&wb.pgated, i, hcd), vw(&wb.pnorm, i, hcd));
                     g.q4_ple_a(&pk, &pv, &rs, &p.nk, &p.nq, &p.nc, &pg, &pn, ne, hc, c.eps);
@@ -1972,7 +1993,12 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     mm(g, tab, &view(qz, ch, c.d_inner), n, &wb.cur, nb * ne, 0, ne, &wb.qkv, ql, zo, c.d_inner);
                     mm(g, tab, ba, n, &wb.cur, nb * ne, 0, ne, &wb.ba, nb * wb.s_ba, 0, wb.s_ba);
                     let z = wb.qkv.clone().offset_start((zo * 4) as u64);
-                    let o = g.qp_delta_net_gate(&wb.qkv, &z, &wb.ba, conv, dt, a, norm, st2, s, &pp2, n, (ch, c.n_k_heads, c.n_v_heads, c.head_k), c.eps, true);
+                    let kept = if check { self.keep.as_ref().unwrap().lin[il].as_ref() } else { None };
+                    if let Some((c0, q0, _)) = kept {
+                        g.q4_copy(st2, c0, 6 * ch, 6 * ch, 0);
+                        g.q4_copy(&wb.qkv, q0, n * ch, self.keep.as_ref().unwrap().n * ch, 0);
+                    }
+                    let o = g.qp_delta_net_gate(&wb.qkv, &z, &wb.ba, conv, dt, a, norm, st2, s, &pp2, n, (ch, c.n_k_heads, c.n_v_heads, c.head_k), c.eps, true, kept.map(|k| &k.2));
                     mm(g, tab, out, n, &o, n * c.d_inner, 0, c.d_inner, &wb.aout, nb * ne, 0, ne);
                 }
                 DMixer::Lin { qz, qkv: _, z: _, ba, conv, a, dt, norm, out, st2, s } => {
@@ -2141,9 +2167,63 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let t0 = if want == Want::Last { n - 1 } else { 0 };
         self.hc_block_b(&self.head, &wb.res, t0, n);
         mm(g, tab, &self.output, n - t0, &wb.cur, nb * ne, t0 * ne, ne, &wb.logits, nb.min(LOGIT_ROWS) * c.vocab, 0, c.vocab);
+        if matches!(want, Want::Argmax | Want::Check) {
+            let ix = g.qw_argmax_rows(&wb.logits, n, c.vocab);
+            let l = g.read_all(vec![(ix, n)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
+            self.job_mark(true);
+            return Ok(l);
+        }
         let l = g.read_all(vec![(wb.logits.clone(), (n - t0) * c.vocab)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
         self.job_mark(true);
         Ok(l)
+    }
+
+    /// Buffers for passes that check up to `n` tokens.
+    fn make_keep(&mut self, n: usize) -> Result<()> {
+        if self.simple_dn || !batch_rows() {
+            bail!("Want::Check needs the whole-batch delta-net kernels");
+        }
+        if self.keep.as_ref().is_some_and(|k| k.n >= n) {
+            return Ok(());
+        }
+        let c = &self.m.cfg;
+        let (ch, st) = (c.conv_channels(), c.n_v_heads * c.head_k * c.head_k);
+        let g = &self.gpu;
+        let lin = self.layers.iter().map(|l| matches!(l.mixer, DMixer::Lin { .. }).then(|| (zeros(g, 6 * ch), zeros(g, n * ch), zeros(g, (n - 1) * st)))).collect();
+        let ple = self.layers.iter().find_map(|l| l.ple.as_ref()).zip(c.ple.as_ref()).map(|(p, pc)| {
+            let len = pc.hist() * c.hc_dim();
+            (p.hist.clone(), zeros(g, len), len)
+        });
+        self.keep = Some(SpecKeep { n, lin, ple });
+        Ok(())
+    }
+
+    /// After a [`Want::Check`] pass of `n` tokens at `pos0`: make the state that of its first `keep` tokens (1 ..= n). Nothing is computed again.
+    /// The K/V cells past them need nothing: they are written before they are read.
+    pub fn keep_first(&self, pos0: usize, n: usize, keep: usize) {
+        assert!(keep >= 1 && keep <= n);
+        if keep == n {
+            return;
+        }
+        let c = &self.m.cfg;
+        let g = &self.gpu;
+        let (ch, st, hcd) = (c.conv_channels(), c.n_v_heads * c.head_k * c.head_k, c.hc_dim());
+        let k = self.keep.as_ref().expect("a Want::Check pass came before");
+        let pp = g.upload_u32(vec![pos0 as u32, keep as u32]);
+        for (l, kl) in self.layers.iter().zip(&k.lin) {
+            if let (DMixer::Lin { st2, s, .. }, Some((c0, q0, h))) = (&l.mixer, kl) {
+                g.q4_copy(c0, st2, 6 * ch, 6 * ch, 0);
+                g.qp_conv_state(q0, k.n, st2, &pp, ch);
+                g.q4_copy(&h.clone().offset_start(((keep - 1) * st * 4) as u64), s, st, st, 0);
+            }
+        }
+        if let (Some((live, saved, len)), Some(pc)) = (&k.ple, &c.ple) {
+            // the ring columns the dropped tokens overwrote
+            for t in pos0 + keep..pos0 + n {
+                let o = (t % pc.hist()) * hcd;
+                g.q4_copy(&saved.clone().offset_start((o * 4) as u64), live, hcd, *len, o);
+            }
+        }
     }
 
     pub fn has_mtp(&self) -> bool {
@@ -2215,9 +2295,13 @@ impl<'m, 'a> DevModel<'m, 'a> {
             let _ = g.sync_recycle();
             return Ok(Vec::new());
         }
-        let t0 = if want == Want::Last { n - 1 } else { 0 };
+        let t0 = if matches!(want, Want::Last | Want::Argmax) { n - 1 } else { 0 };
         self.hc_block_b(&mt.head, &wb.res, t0, n);
-        qmvn(g, tab, &self.output, n - t0, &wb.cur, nb * ne, t0 * ne, ne, &wb.logits, nb * c.vocab, 0, c.vocab);
+        qmvn(g, tab, &self.output, n - t0, &wb.cur, nb * ne, t0 * ne, ne, &wb.logits, nb.min(LOGIT_ROWS) * c.vocab, 0, c.vocab);
+        if want == Want::Argmax {
+            let ix = g.qw_argmax_rows(&wb.logits, 1, c.vocab);
+            return g.read_all(vec![(ix, 1)]).map(|mut v| v.remove(0)).map_err(|e| anyhow::anyhow!(e));
+        }
         let l = g.read_all(vec![(wb.logits.clone(), (n - t0) * c.vocab)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
         Ok(l)
     }
@@ -2245,35 +2329,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let hcd = self.m.cfg.hc_dim();
         let src = if first { &mt.hprev } else { &mt.hout };
         self.gpu.q4_copy(src, &mt.hsrc, hcd, self.wb.cap * hcd, 0);
-        let l = self.mtp_batch(&[tok], pos, Want::Last)?;
-        Ok(crate::argmax(&l) as u32)
-    }
-
-    /// Save the recurrent state (delta-net conv + state, PLE history) into device copies (made on first use).
-    pub fn snap_save(&self) {
-        let c = &self.m.cfg;
-        let mut sn = self.snap.borrow_mut();
-        if sn.is_empty() {
-            let ch = c.conv_channels();
-            for l in &self.layers {
-                if let DMixer::Lin { st2, s, .. } = &l.mixer {
-                    sn.push((st2.clone(), zeros(&self.gpu, 2 * 3 * ch), 2 * 3 * ch));
-                    sn.push((s.clone(), zeros(&self.gpu, c.n_v_heads * c.head_k * c.head_k), c.n_v_heads * c.head_k * c.head_k));
-                }
-                if let (Some(p), Some(pc)) = (&l.ple, &c.ple) {
-                    sn.push((p.hist.clone(), zeros(&self.gpu, pc.hist() * c.hc_dim()), pc.hist() * c.hc_dim()));
-                }
-            }
-        }
-        for (live, saved, n) in sn.iter() {
-            self.gpu.q4_copy(live, saved, *n, *n, 0);
-        }
-    }
-
-    pub fn snap_restore(&self) {
-        for (live, saved, n) in self.snap.borrow().iter() {
-            self.gpu.q4_copy(saved, live, *n, *n, 0);
-        }
+        Ok(self.mtp_batch(&[tok], pos, Want::Argmax)?[0].to_bits())
     }
 
     /// Greedy speculative decoding with the MTP block, `k` drafts per verify step. `seq` = the tokens the trunk has processed (their MTP cells
@@ -2300,18 +2356,12 @@ impl<'m, 'a> DevModel<'m, 'a> {
             }
             st.t_draft += t.elapsed().as_secs_f64();
             let t = std::time::Instant::now();
-            if kk > 0 {
-                self.snap_save();
-            }
-            st.t_snap += t.elapsed().as_secs_f64();
-            let t = std::time::Instant::now();
             let mut batch = vec![x];
             batch.extend_from_slice(&drafts);
             let mut hist = seq.clone();
             hist.extend_from_slice(&batch);
-            let logits = self.forward_batch(&batch, p1, &hist, Want::All)?;
+            let g: Vec<u32> = self.forward_batch(&batch, p1, &hist, Want::Check)?.iter().map(|v| v.to_bits()).collect();
             st.t_verify += t.elapsed().as_secs_f64();
-            let g: Vec<u32> = (0..=kk).map(|j| crate::argmax(&logits[j * v..(j + 1) * v]) as u32).collect();
             let mut a = 0;
             while a < kk && drafts[a] == g[a] {
                 a += 1;
@@ -2332,9 +2382,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             }
             if a < kk {
                 let t = std::time::Instant::now();
-                self.snap_restore();
-                let hist = seq.clone();
-                self.forward_batch(&batch[..=a], p1, &hist, Want::None)?;
+                self.keep_first(p1, kk + 1, a + 1);
                 st.replays += 1;
                 st.t_replay += t.elapsed().as_secs_f64();
             }

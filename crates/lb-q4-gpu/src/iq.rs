@@ -599,14 +599,13 @@ pub(crate) fn dec_sub(w: &[u32], tab: &[u32], base: usize, sb: usize, wv: &mut A
 
 /// Tokens per launch of the batched matvec.
 pub const NTB: usize = 4;
-const NT4: usize = NTB;
 
 /// `out[o_off + t*o_stride + r] = W[r, :] . act(x[x_off + t*x_stride ..])` for `t < nt <= 8`, `r < rows`: the weights of a row are decoded once and
-/// used for all `nt` tokens. The columns are walked in tiles of 1024 (32 sub-blocks, one per lane) so that 8 x-tiles fit shared memory.
+/// used for all `nt` tokens. The columns are walked in tiles of 1024 (32 sub-blocks, one per lane) so that 8 x-tiles fit shared memory. `ntb` = tokens the launch is built for (2 or [`NTB`]): all of them are computed, used or not.
 #[cube(launch)]
-fn qmvn_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, x_stride: u32, o_stride: u32, nt: u32, xscale: f32, #[comptime] kind: u32, #[comptime] act: u32) {
-    let mut sm = Shared::<[f32]>::new_slice(NT4 * 128usize);
-    let mut xl = Shared::<[f32]>::new_slice(NT4 * 1056usize);
+fn qmvn_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, x_stride: u32, o_stride: u32, nt: u32, xscale: f32, #[comptime] kind: u32, #[comptime] act: u32, #[comptime] ntb: usize) {
+    let mut sm = Shared::<[f32]>::new_slice(comptime!(ntb * 128usize));
+    let mut xl = Shared::<[f32]>::new_slice(comptime!(ntb * 1056usize));
     let u = UNIT_POS as usize;
     let lane = u % 32usize;
     let rl = u / 32usize;
@@ -614,9 +613,9 @@ fn qmvn_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], rows: u32, co
     let gr = cube * 4usize + rl;
     let nsb = cols as usize / 32usize;
     let ntiles = (nsb + 31usize) / 32usize;
-    let mut acc = Array::<f32>::new(NT4);
+    let mut acc = Array::<f32>::new(comptime!(ntb));
     #[unroll]
-    for t in 0..NT4 {
+    for t in 0..ntb {
         acc[t] = 0.0f32;
     }
     let mut wv = Array::<f32>::new(32usize);
@@ -625,7 +624,7 @@ fn qmvn_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], rows: u32, co
     let mut tl = 0usize;
     while tl < ntiles {
         let c0 = tl * 1024usize;
-        for t in 0..NT4 {
+        for t in 0..ntb {
             if (t as u32) < nt {
                 let xb = x_off as usize + t * x_stride as usize + c0;
                 #[unroll]
@@ -642,7 +641,7 @@ fn qmvn_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], rows: u32, co
         if ok && sb < nsb {
             dec_sub(w, tab, base, sb, &mut wv, kind);
             #[unroll]
-            for t in 0..NT4 {
+            for t in 0..ntb {
                 let xo = t * 1056usize + lane * 33usize;
                 let mut a = 0.0f32;
                 #[unroll]
@@ -656,7 +655,7 @@ fn qmvn_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], rows: u32, co
         tl += 1usize;
     }
     #[unroll]
-    for t in 0..NT4 {
+    for t in 0..ntb {
         sm[t * 128usize + u] = acc[t];
     }
     sync_cube();
@@ -664,7 +663,7 @@ fn qmvn_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], rows: u32, co
     while s > 0usize {
         if lane < s {
             #[unroll]
-            for t in 0..NT4 {
+            for t in 0..ntb {
                 sm[t * 128usize + u] += sm[t * 128usize + u + s];
             }
         }
@@ -672,7 +671,7 @@ fn qmvn_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], rows: u32, co
         s = s / 2usize;
     }
     if lane == 0usize && ok {
-        for t in 0..NT4 {
+        for t in 0..ntb {
             if (t as u32) < nt {
                 out[o_off as usize + t * o_stride as usize + gr] = sm[t * 128usize + u];
             }
@@ -727,6 +726,7 @@ fn qmvn_act(gpu: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len: usi
                     xscale,
                     m.kind,
                     act,
+                    if nt == 2 { 2 } else { NTB },
                 );
             }
         }
