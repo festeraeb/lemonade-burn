@@ -3928,6 +3928,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lb-diffusion"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "burn",
+ "clap",
+ "memmap2",
+ "safetensors 0.8.0",
+ "serde_json",
+]
+
+[[package]]
 name = "lb-expert-host"
 version = "0.1.0"
 dependencies = [
