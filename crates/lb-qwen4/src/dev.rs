@@ -547,6 +547,17 @@ pub const LOGIT_ROWS: usize = 64;
 /// From this many tokens a batch computes each expert once for all the slots that picked it (below, pair by pair on the card).
 const GROUP_FROM: usize = 64;
 
+/// The portable delta-net kernels: where subgroups are not 32 wide (Vega: 64), or with `LB_Q4_DN_SIMPLE=1`.
+fn simple_delta_net(gpu: &Gpu) -> bool {
+    std::env::var("LB_Q4_DN_SIMPLE").is_ok_and(|v| v != "0") || !gpu.use_plane || gpu.plane_size.1 != 32
+}
+
+/// Tokens a prompt batch: `LB_Q4_BATCH` (1 to 512), by default 256 where the whole-batch kernels run and 16 elsewhere.
+fn batch_tokens(gpu: &Gpu) -> usize {
+    let d = if batch_rows() && !simple_delta_net(gpu) { 256 } else { 16 };
+    std::env::var("LB_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(d).clamp(1, 512)
+}
+
 /// `LB_Q4_BATCH_OLD=1`: the batch path of round 6 (token-by-token recurrent and attention kernels, no GEMM), for comparisons.
 fn batch_rows() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -705,6 +716,8 @@ pub struct DevModel<'m, 'a> {
     mtp: Option<DevMtp>,
     /// what a rejected draft needs to go back: made by the first speculative pass (`SpecKeep`)
     keep: Option<SpecKeep>,
+    /// `(position, tokens)` of the last `spec_step` pass
+    last_pass: Option<(usize, usize)>,
     slots: Slots,
     pins: Vec<Option<PinLayer>>,
     pin_routes: Handle,
@@ -840,9 +853,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
     /// Upload the dense weights and size the expert slot pool to `budget_mb` MB (at least 8 slots).
     pub fn new(m: &'m Model<'a>, gpu: Gpu, cap: usize, budget_mb: usize) -> Result<Self> {
         let c = &m.cfg;
-        if cap > c.idx_top_k && std::env::var("LB_Q4_MTP").is_ok_and(|v| v != "0") {
-            bail!("LB_Q4_MTP with a context beyond the QSA budget ({} cells): the MTP block's attention has no selection on the device yet", c.idx_top_k);
-        }
+        // With a context beyond the QSA budget the MTP block attends to every cell (its own indexer is not run): it only drafts, the trunk checks.
         let tab = tables(&gpu);
         // the n-gram table is read at 16 random rows per token from an 11.5 GB mmap: cold, every row is a page fault that goes to the
         // disk (measured 106 ms/token). Read it through once so the rows come from the page cache (`LB_Q4_NOWARM=1` skips).
@@ -861,7 +872,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let head = up_hc(&gpu, &m.head, &mut bytes)?;
         let output = up(&gpu, &m.output, &mut bytes)?;
         let (ne, hcd) = (c.n_embd, c.hc_dim());
-        let nb0: usize = std::env::var("LB_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize).clamp(1, 64);
+        let nb0: usize = batch_tokens(&gpu);
         let mtp = match &m.mtp {
             Some(mm) if std::env::var("LB_Q4_MTP").is_ok_and(|v| v != "0") => {
                 let t0 = std::time::Instant::now();
@@ -922,7 +933,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             iq: zeros(&gpu, c.idx_heads.max(1) * 128),
             cnt: gpu.upload_u32(vec![0u32; 2]),
         };
-        let nb: usize = std::env::var("LB_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize).clamp(1, 512);
+        let nb: usize = batch_tokens(&gpu);
         let wb = {
             let (nh, hd2) = (c.n_head, c.head_dim);
             let (s_lo, s_qf, s_kv, s_att, s_qkv, s_ba, s_rt) = (pad64(c.hc_lr + c.hc), pad64(nh * hd2 * 2), pad64(nkv * hd), pad64(nh * hd2), pad64(ch + c.d_inner), pad64(2 * c.n_v_heads), pad64(c.n_expert + 1));
@@ -968,7 +979,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             }
         };
         // the fused qwen35 delta-net kernel is written for 32-wide subgroups; other widths (Vega: 64) and LB_Q4_DN_SIMPLE=1 take the portable kernels
-        let simple_dn = std::env::var("LB_Q4_DN_SIMPLE").is_ok_and(|v| v != "0") || !gpu.use_plane || gpu.plane_size.1 != 32;
+        let simple_dn = simple_delta_net(&gpu);
         eprintln!("qwen4 device: delta-net kernel = {} (subgroup width {})", if simple_dn { "portable" } else { "fused" }, gpu.plane_size.1);
         // expert slot size: the largest gate + up + down of any layer
         let mut slot_bytes = 0usize;
@@ -1032,7 +1043,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let expert_mb: Option<usize> = std::env::var("LB_Q4_EXPERT_MB").ok().and_then(|v| v.parse().ok());
         let mut pins: Vec<Option<PinLayer>> = (0..c.n_layer).map(|_| None).collect();
         let n_slots = if let Some(_) = expert_mb {
-            std::env::var("LB_Q4_COLD_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64).max(nb0 * c.n_used)
+            std::env::var("LB_Q4_COLD_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64).max(nb0.min(16) * c.n_used)
         } else if let Some(n) = std::env::var("LB_Q4_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) { n.max(c.n_used) } else if r_layers == c.n_layer { c.n_used } else { (slot_budget / slot_bytes).clamp(c.n_used, c.n_layer * c.n_expert) };
         let slots = Slots::new(&gpu, n_slots, slot_bytes);
         if let Some(mb) = expert_mb {
@@ -1090,7 +1101,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         let pin_routes = gpu.upload_u32(vec![0u32; 2 * c.n_used]);
         eprintln!("qwen4 device: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, c.n_layer * c.n_expert);
-        Ok(DevModel { pins, pin_routes, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var_os("LB_Q4_FLUSH").is_some(), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, wb, mtp, keep: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
+        Ok(DevModel { pins, pin_routes, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var_os("LB_Q4_FLUSH").is_some(), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, layers, head, output, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
     }
 
     fn job_mark(&self, record: bool) {
@@ -1861,8 +1872,13 @@ impl<'m, 'a> DevModel<'m, 'a> {
         Ok(l)
     }
 
-    /// Batch capacity (`LB_Q4_BATCH`, default 16, at most 512).
+    /// Tokens a call of [`forward_batch`](Self::forward_batch) should get at most: the buffers' size (`LB_Q4_BATCH`), less when some layers'
+    /// experts go through the slot ring and it could not hold all the experts of a layer that many tokens may pick.
     pub fn batch_cap(&self) -> usize {
+        let slots = self.slots.handles.len();
+        if self.res.len() < self.m.cfg.n_layer && slots < self.n_expert {
+            return self.wb.cap.min((slots / self.m.cfg.n_used).max(1));
+        }
         self.wb.cap
     }
 
@@ -2336,69 +2352,81 @@ impl<'m, 'a> DevModel<'m, 'a> {
         Ok((r[0].to_bits(), r[1]))
     }
 
+    /// One greedy step with the MTP block: at most `k` drafts after `x` (as long as the product of their probabilities stays at `floor` or
+    /// above), one checking pass over `x` and the drafts. `seq` = the tokens the trunk has processed (their MTP cells filled by
+    /// [`mtp_catchup`](Self::mtp_catchup)); `x` and the accepted drafts are appended. Returns the greedy token after each appended one.
+    pub fn spec_step(&mut self, seq: &mut Vec<u32>, x: u32, k: usize, floor: f32, st: &mut SpecStats) -> Result<Vec<u32>> {
+        if st.per_pos.len() < k {
+            st.per_pos.resize(k, (0, 0));
+        }
+        let p1 = seq.len();
+        // the indexer's ring of raw keys holds one block: taking back one token never needs a key that a dropped one overwrote, two can
+        let k = if self.cap > self.m.cfg.idx_top_k { k.min(1) } else { k };
+        let t = std::time::Instant::now();
+        let mut batch = vec![x];
+        let (mut tok, mut chain) = (x, 1.0f32);
+        for j in 0..k.min(self.cap - p1 - 1) {
+            let (d, p) = self.mtp_draft(tok, p1 + j, j == 0)?;
+            // a draft is checked only while the whole chain is likely enough to be right
+            chain *= p;
+            if chain < floor {
+                st.dropped += 1;
+                break;
+            }
+            batch.push(d);
+            tok = d;
+        }
+        st.t_draft += t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        let kk = batch.len() - 1;
+        seq.extend_from_slice(&batch);
+        let mut g: Vec<u32> = self.forward_batch(&batch, p1, seq, Want::Check)?.iter().map(|v| v.to_bits()).collect();
+        self.last_pass = Some((p1, kk + 1));
+        st.t_verify += t.elapsed().as_secs_f64();
+        let mut a = 0;
+        while a < kk && batch[a + 1] == g[a] {
+            a += 1;
+        }
+        let t = std::time::Instant::now();
+        self.mtp_catchup(&batch[..=a], p1)?;
+        st.t_catchup += t.elapsed().as_secs_f64();
+        st.cycles += 1;
+        st.drafted += kk;
+        st.accepted += a;
+        for j in 0..kk {
+            st.per_pos[j].1 += 1;
+            st.per_pos[j].0 += (j < a) as usize;
+        }
+        if a < kk {
+            let t = std::time::Instant::now();
+            self.keep_first(p1, kk + 1, a + 1);
+            st.replays += 1;
+            st.t_replay += t.elapsed().as_secs_f64();
+        }
+        seq.truncate(p1 + a + 1);
+        g.truncate(a + 1);
+        Ok(g)
+    }
+
+    /// Take the last [`spec_step`](Self::spec_step) back to a sequence of `len` tokens (at least its first token stays). For a caller that
+    /// stops before the tokens accepted ahead. Only directly after that step. The next draft may be a poor guess, nothing else is affected.
+    pub fn take_back(&mut self, len: usize) {
+        let (p1, n) = self.last_pass.expect("a spec_step came before");
+        assert!(len > p1 && len <= p1 + n);
+        self.keep_first(p1, n, len - p1);
+    }
+
     /// Greedy speculative decoding with the MTP block, at most `k` drafts per verify step, as long as the product of their
     /// probabilities stays at `floor` or above (0 = always `k`). `seq` = the tokens the trunk has processed (their MTP cells
     /// filled by [`mtp_catchup`](Self::mtp_catchup)), `last_logits` = the trunk's logits after `seq`. Appends `n_new` greedy tokens to `seq`
     /// (the last one is returned unprocessed in the second slot of the result: `seq` + that token = the full greedy continuation).
     pub fn spec_decode(&mut self, seq: &mut Vec<u32>, last_logits: &[f32], n_new: usize, k: usize, floor: f32, st: &mut SpecStats) -> Result<u32> {
-        let v = self.m.cfg.vocab;
         let len0 = seq.len();
         let mut x = crate::argmax(last_logits) as u32;
-        if st.per_pos.len() < k {
-            st.per_pos.resize(k, (0, 0));
-        }
         // generated so far = (seq.len() - len0) processed + the pending x
         while seq.len() - len0 + 1 < n_new {
-            let p1 = seq.len();
-            let kk = k.min(n_new - (seq.len() - len0 + 1)).min(self.cap - p1 - 1);
-            let t = std::time::Instant::now();
-            let mut drafts = Vec::with_capacity(kk);
-            let mut tok = x;
-            let mut chain = 1.0f32;
-            for j in 0..kk {
-                let (d, p) = self.mtp_draft(tok, p1 + j, j == 0)?;
-                // a draft is checked only while the whole chain is likely enough to be right
-                chain *= p;
-                if chain < floor {
-                    st.dropped += 1;
-                    break;
-                }
-                drafts.push(d);
-                tok = d;
-            }
-            st.t_draft += t.elapsed().as_secs_f64();
-            let t = std::time::Instant::now();
-            let mut batch = vec![x];
-            batch.extend_from_slice(&drafts);
-            let mut hist = seq.clone();
-            hist.extend_from_slice(&batch);
-            let g: Vec<u32> = self.forward_batch(&batch, p1, &hist, Want::Check)?.iter().map(|v| v.to_bits()).collect();
-            st.t_verify += t.elapsed().as_secs_f64();
-            let kk = drafts.len();
-            let mut a = 0;
-            while a < kk && drafts[a] == g[a] {
-                a += 1;
-            }
-            let t = std::time::Instant::now();
-            self.mtp_catchup(&batch[..=a], p1)?;
-            st.t_catchup += t.elapsed().as_secs_f64();
-            seq.extend_from_slice(&batch[..=a]);
-            x = g[a];
-            st.cycles += 1;
-            st.drafted += kk;
-            st.accepted += a;
-            for j in 0..kk {
-                st.per_pos[j].1 += 1;
-                if j < a {
-                    st.per_pos[j].0 += 1;
-                }
-            }
-            if a < kk {
-                let t = std::time::Instant::now();
-                self.keep_first(p1, kk + 1, a + 1);
-                st.replays += 1;
-                st.t_replay += t.elapsed().as_secs_f64();
-            }
+            let left = n_new - (seq.len() - len0 + 1);
+            x = *self.spec_step(seq, x, k.min(left), floor, st)?.last().unwrap();
         }
         Ok(x)
     }

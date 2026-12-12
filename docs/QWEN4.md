@@ -852,3 +852,73 @@ busy. A card kind with no run is listed as not measured (RTX 2060 SUPER 8 GB, GT
   gather; `qwen4-pick-check` has not been run under Vulkan).
 * A way for a client to say where its document ends, so the second question does not pay a full read.
 
+
+## Round 11: big-batch reading, drafts that pay, all 40 layers on one card (branch `fable/engine-qwen4-batch-2026-12-12`, 2026-12-12)
+
+Operator: "What's in there [Keyhole, github.com/iTroy0/Keyhole, Apache-2.0] we can use in ours. Go ahead and build it." Ideas taken: read each expert once
+for all the positions that picked it, in big pieces; keep the recurrent state after every token of a checking pass so that a refused draft recomputes nothing;
+check a draft only while the head is confident. Written from the ideas; no code of Keyhole is used.
+
+### What was built
+* **`iqgemm`** (`lb-q4-gpu`): a tiled GEMM over raw GGUF rows of every format of `iq` (Q8_0, Q4_K, Q5_K, Q6_K, IQ2_S, IQ3_XXS, IQ3_S, f32, bf16 in this file),
+  dense and grouped by expert. `qwen4-gemm-check --model M` compares it with the matvec kernels on one matrix of every (role, format) and times both.
+* `forward_batch` up to 512 tokens (`LB_Q4_BATCH`, default 256 on cards with 32-wide subgroups, 16 elsewhere): the GEMM where it pays (by row length, from the
+  check above), the whole-batch delta-net and attention kernels of `qprefill` (the delta-net got the sigmoid gate of this architecture), experts grouped on the
+  host from the batch's picks. `LB_Q4_BATCH_OLD=1` is the round 6 path. `batch_cap()` is smaller when the slot ring could not hold a batch's experts.
+  Past the 2,048-cell budget attention still goes token by token inside the batch.
+* `Want::Check` + `keep_first`: the delta-net kernel writes its state after each token (63 MB a token); going back is a copy. `spec_step` / `take_back`.
+  Drafts and checks are picked on the card (`qw_argmax_rows`, `qw_argmax_p`); the matvec is built per 2, 3 and 4 tokens.
+* MTP with a context beyond 2,048: the MTP block attends to every cell (it only drafts); at most one draft a step there (the indexer's ring of raw keys).
+* Server: greedy requests draft when `LB_Q4_MTP=1` (`LB_MTP_DEPTH` default 1, `LB_MTP_FLOOR` default 0.3, `LB_MTP_LOG=1`).
+
+### Two faults found on the way
+* The first run gave other text at every batch size: the borrowed delta-net kernel gates with SiLU (qwen35moe); this architecture gates with a sigmoid.
+* At batch 64 one of four texts departed from the CPU path (869/871). One running f32 sum over a whole row rounds worse than the matvec's 32 partial sums,
+  enough to flip near ties between experts. Summing slab by slab (and fma) brought the error under the matvec's: 871/871.
+
+### Checks
+* Every (role, format): largest difference from the matvec 1e-6 to 4e-6 of the output's rms (T10).
+* Teacher-forced p1..p4 against the CPU path, batch 64: 871/871, mean |dlogit| 2.55e-6 (single tokens 2.61e-6).
+* 2,600 tokens at `--cap 4096` against the CPU path: 2571 (single), 2571 (old), 2572 (16), 2571 (64) of 2600; all four first depart at token 322, the
+  near tie of round 9.
+* 1,983-token prompt + 48 greedy tokens: the same ids at 16, 64, 128, 256 and 512. Drafting: output identical to no drafting in every run.
+
+### Speed (IQ2_M, 1,983-token prompt, kernels compiled during the run counted in)
+| card | setup | read tok/s | decode tok/s |
+|---|---|---|---|
+| T10 (c2) | before: batch 16, 36 resident layers | 85.7, 86.2 | 39.8, 40.1 |
+| T10 | batch 512, 36 layers | 230 | 40-43 |
+| T10 | batch 512, **all 40 layers** (`LB_Q4_RES=40`, budget 12,600 MB, 15.6 of 16.4 GB used) | **255** | **47.8** |
+| T10 | 2,500 tokens at cap 4096: old -> 512 | 85.8 -> 206 | 42.7 |
+| T10 | 8,000 tokens at cap 8192, batch 512 | 177 | 42.7 |
+| P100 (c4) | before: batch 16, 36 layers | 51.3 | 27.7 |
+| P100 | batch 512, 36 layers | 211 | 27.8 |
+| P100 | batch 512, **all 40 layers** (16.1 of 16.4 GB used at cap 4096) | **289** | 29.4 |
+
+Drafting, 128 greedy tokens after p1..p4, kernels warm, 40 layers, one draft, floor 0.3:
+
+| card | without | with |
+|---|---|---|
+| T10 | 48.0 / 47.8 / 47.6 / 47.5 | 52.0 / 60.4 / 52.2 / 57.6 |
+| P100 | 29.9 / 29.8 / 29.5 / 30.0 | 35.0 / 41.3 / 36.4 / 40.4 |
+
+Three drafts a step lose to one at every floor tried (0, 0.3, 0.5, 0.7). Before this round drafting lost at every setting.
+
+### The server over HTTP (T10, `--ctx 8192`, greedy; eight requests: code, three replies cut at 7, 8 and 9 tokens, a story and its second turn, a 5,924-token document and a second question on it)
+| | before (batch 16, 36 layers) | batch 256, 40 layers | drafting, 38 layers |
+|---|---|---|---|
+| document, 160 tokens out | 83.5 s | **37.9 s** | 43.1 s |
+| read / decode tok/s on it | 74.6 / 39.8 | 173.7 / 42.2 | 152.0 / 38.7 |
+| code, 200 tokens | 43.3 tok/s | **47.3** | 41.4 |
+| text against "before" | | same, 8 of 8 | same, 8 of 8 |
+
+**On a 16 GB card with a real context, leave drafting off.** 40 layers + the MTP block + 8,192 cells do not fit (out of memory on the first long batch, the
+request fails); with two layers off the card the drafts do not earn back what those layers cost. Drafting is for larger cards or short contexts (2,048 fits).
+
+Qwen3.6-35B (`qwen35moe`, shares `qprefill`): installed engine 20261121 against this build on two P100s, prompts of 1,872 and 603 tokens: same text,
+457-465 and 266-269 tok/s read, 69-70 decode, both. Scripts and logs: `/data/builds/lb-qwen4-batch-run/`.
+
+### Not done
+* Attention past 2,048 cells still runs token by token in a batch: the main cost of long reads now (263 tok/s warm below the budget, 177 over 8,000 tokens).
+* A drafting server that runs out of card memory fails the request; it should refuse the setting at start.
+* Drafts for sampled (not greedy) requests; AMD cards (the whole-batch kernels need 32-wide subgroups); a GPU-side wait on the host for off-card experts.
