@@ -77,7 +77,7 @@ fn b32(w: &[u32], i: usize) -> u32 {
 
 /// the activation applied while x is copied to shared memory: `act` 1 = silu(x * scale)
 #[cube]
-fn x_act(v: f32, scale: f32, #[comptime] act: u32) -> f32 {
+pub(crate) fn x_act(v: f32, scale: f32, #[comptime] act: u32) -> f32 {
     let mut r = v;
     if act == 1u32 {
         r = v * scale;
@@ -423,7 +423,7 @@ fn qmv_wide_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u3
 
 /// Dequantise the 32 values of sub-block `sb` of the row whose bytes start at `base` into `wv` (same arithmetic as `sub_dot`, scales folded in).
 #[cube]
-fn dec_sub(w: &[u32], tab: &[u32], base: usize, sb: usize, wv: &mut Array<f32>, #[comptime] kind: u32) {
+pub(crate) fn dec_sub(w: &[u32], tab: &[u32], base: usize, sb: usize, wv: &mut Array<f32>, #[comptime] kind: u32) {
     if kind == 0u32 {
         let o = (base >> 2usize) + sb * 32usize;
         #[unroll]

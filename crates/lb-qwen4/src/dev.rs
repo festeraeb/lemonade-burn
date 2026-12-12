@@ -10,6 +10,7 @@ use crate::{Config, Hc, Layer, Mixer, Model, PleW};
 use anyhow::{bail, Result};
 use lb_gguf::{GgmlType, QuantMat};
 use lb_q4_gpu::iq::{qmv, qmv_multi, qmv_pairs, qmv_silu, qmvn, qmvn_silu, tables, IqMat};
+use lb_q4_gpu::iqgemm::{iq_gemm, iq_gemm_grouped, Groups};
 use lb_q4_gpu::Gpu;
 use lb_q4_gpu::cubecl_server::Handle;
 use std::collections::HashMap;
@@ -526,6 +527,40 @@ pub enum Want {
     All,
 }
 
+/// Rows of the batch path's logits buffer: a batch longer than this can ask for the last position only.
+pub const LOGIT_ROWS: usize = 64;
+/// From this many tokens a batch computes each expert once for all the slots that picked it (below, pair by pair on the card).
+const GROUP_FROM: usize = 64;
+
+/// `LB_Q4_BATCH_OLD=1`: the batch path of round 6 (token-by-token recurrent and attention kernels, no GEMM), for comparisons.
+fn batch_rows() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("LB_Q4_BATCH_OLD").is_none())
+}
+
+/// Whether the tiled GEMM beats the 4-token matvec for a matrix of `cols` columns at `n` tokens (T10, `qwen4-gemm-check`, 2026-12-12).
+fn gemm_pays(cols: usize, n: usize) -> bool {
+    batch_rows() && n >= if cols <= 256 { 8 } else if cols <= 512 { 16 } else if cols <= 4096 { 64 } else { 128 }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mm(g: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize) {
+    if gemm_pays(m.cols, n) {
+        iq_gemm(g, tab, m, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, 0, 1.0);
+    } else {
+        qmvn(g, tab, m, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mm_silu(g: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize, scale: f32) {
+    if gemm_pays(m.cols, n) {
+        iq_gemm(g, tab, m, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, 1, scale);
+    } else {
+        qmvn_silu(g, tab, m, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, scale);
+    }
+}
+
 fn pad64(n: usize) -> usize {
     n.div_ceil(64) * 64
 }
@@ -872,7 +907,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             iq: zeros(&gpu, c.idx_heads.max(1) * 128),
             cnt: gpu.upload_u32(vec![0u32; 2]),
         };
-        let nb: usize = std::env::var("LB_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize).clamp(1, 64);
+        let nb: usize = std::env::var("LB_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize).clamp(1, 512);
         let wb = {
             let (nh, hd2) = (c.n_head, c.head_dim);
             let (s_lo, s_qf, s_kv, s_att, s_qkv, s_ba, s_rt) = (pad64(c.hc_lr + c.hc), pad64(nh * hd2 * 2), pad64(nkv * hd), pad64(nh * hd2), pad64(ch + c.d_inner), pad64(2 * c.n_v_heads), pad64(c.n_expert + 1));
@@ -908,7 +943,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 pgated: zeros(&gpu, nb * hcd),
                 pnorm: zeros(&gpu, nb * hcd),
                 dn_out: zeros(&gpu, nb * s_dn),
-                logits: zeros(&gpu, nb * c.vocab),
+                logits: zeros(&gpu, nb.min(LOGIT_ROWS) * c.vocab),
                 zeros: zeros(&gpu, ne),
                 fo: zeros(&gpu, nb * ne),
                 conv: zeros(&gpu, ch),
@@ -1811,7 +1846,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         Ok(l)
     }
 
-    /// Batch capacity (`LB_Q4_BATCH`, default 16, at most 64).
+    /// Batch capacity (`LB_Q4_BATCH`, default 16, at most 512).
     pub fn batch_cap(&self) -> usize {
         self.wb.cap
     }
@@ -1824,8 +1859,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let vw = |h: &Handle, i: usize, st: usize| h.clone().offset_start((i * st * 4) as u64);
         g.q4_rms_rows_b(&vw(x, t0, hcd), &h.norm, &vw(&wb.xn, t0, hcd), n * hc, ne, hcd, ne, hc, c.eps);
         let dn = h.dn_inj.as_ref().unwrap_or(&h.down);
-        qmvn(g, tab, dn, n, &wb.xn, wb.cap * hcd, t0 * hcd, hcd, &wb.lo, wb.cap * wb.s_lo, t0 * wb.s_lo, wb.s_lo);
-        qmvn_silu(g, tab, &h.up, n, &wb.lo, wb.cap * wb.s_lo, t0 * wb.s_lo, wb.s_lo, &wb.gate, wb.cap * hcd, t0 * hcd, hcd, 1.0 / hc as f32);
+        mm(g, tab, dn, n, &wb.xn, wb.cap * hcd, t0 * hcd, hcd, &wb.lo, wb.cap * wb.s_lo, t0 * wb.s_lo, wb.s_lo);
+        mm_silu(g, tab, &h.up, n, &wb.lo, wb.cap * wb.s_lo, t0 * wb.s_lo, wb.s_lo, &wb.gate, wb.cap * hcd, t0 * hcd, hcd, 1.0 / hc as f32);
         g.q4_b_hc_mix(&vw(&wb.xn, t0, hcd), &vw(&wb.gate, t0, hcd), &vw(&wb.cur, t0, ne), ne, hc, n);
     }
 
@@ -1836,6 +1871,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let n = toks.len();
         if n == 0 || n > self.wb.cap {
             bail!("batch of {n} tokens: capacity {}", self.wb.cap);
+        }
+        if want == Want::All && n > LOGIT_ROWS {
+            bail!("logits of every position: at most {LOGIT_ROWS} tokens a batch, got {n}");
         }
         if pos0 + n > self.cap {
             bail!("position {} beyond the device context {}", pos0 + n, self.cap);
@@ -1884,12 +1922,16 @@ impl<'m, 'a> DevModel<'m, 'a> {
         };
         let (ff, kk) = (c.ff_exp, c.n_used);
         let inj = |i: usize| wb.lo.clone().offset_start(((i * wb.s_lo + c.hc_lr) * 4) as u64);
+        // whole-batch recurrent and attention kernels (32-wide subgroups only), and experts grouped over the batch from `GROUP_FROM` tokens
+        let rows_kernels = n > 1 && !self.simple_dn && batch_rows();
+        let grouped = n >= GROUP_FROM && batch_rows();
+        let (pp1, pp2) = (g.upload_u32(vec![pos0 as u32]), g.upload_u32(vec![pos0 as u32, n as u32]));
         for il in 0..c.n_layer {
             let (dl, hl) = (&self.layers[il], &m.layers[il]);
             if let Some(p) = &dl.ple {
                 let pc = c.ple.as_ref().unwrap();
-                qmvn(g, tab, &p.key, n, &wb.ple_emb, nb * 4096, 0, 4096, &wb.pkey, nb * hcd, 0, hcd);
-                qmvn(g, tab, &p.value, n, &wb.ple_emb, nb * 4096, 0, 4096, &wb.pval, nb * ne, 0, ne);
+                mm(g, tab, &p.key, n, &wb.ple_emb, nb * 4096, 0, 4096, &wb.pkey, nb * hcd, 0, hcd);
+                mm(g, tab, &p.value, n, &wb.ple_emb, nb * 4096, 0, 4096, &wb.pval, nb * ne, 0, ne);
                 for i in 0..n {
                     let (pk, pv, rs, pg, pn) = (vw(&wb.pkey, i, hcd), vw(&wb.pval, i, ne), vw(&wb.res, i, hcd), vw(&wb.pgated, i, hcd), vw(&wb.pnorm, i, hcd));
                     g.q4_ple_a(&pk, &pv, &rs, &p.nk, &p.nq, &p.nc, &pg, &pn, ne, hc, c.eps);
@@ -1901,20 +1943,37 @@ impl<'m, 'a> DevModel<'m, 'a> {
             lap(1);
             match &dl.mixer {
                 DMixer::Attn { q, k, v, o, qn, kn, kc, vc, ks, vs, idx } => {
-                    qmvn(g, tab, q, n, &wb.cur, nb * ne, 0, ne, &wb.qf, nb * wb.s_qf, 0, wb.s_qf);
-                    qmvn(g, tab, k, n, &wb.cur, nb * ne, 0, ne, &wb.kraw, nb * wb.s_kv, 0, wb.s_kv);
-                    qmvn(g, tab, v, n, &wb.cur, nb * ne, 0, ne, &wb.vraw, nb * wb.s_kv, 0, wb.s_kv);
+                    mm(g, tab, q, n, &wb.cur, nb * ne, 0, ne, &wb.qf, nb * wb.s_qf, 0, wb.s_qf);
+                    mm(g, tab, k, n, &wb.cur, nb * ne, 0, ne, &wb.kraw, nb * wb.s_kv, 0, wb.s_kv);
+                    mm(g, tab, v, n, &wb.cur, nb * ne, 0, ne, &wb.vraw, nb * wb.s_kv, 0, wb.s_kv);
+                    if rows_kernels && idx.is_none() && ks.is_none() {
+                        assert!(wb.s_qf == nh * hd * 2 && wb.s_kv == nkv * hd, "attention strides");
+                        let a = g.qp_attention(&wb.qf, &wb.kraw, &wb.vraw, qn, kn, kc, vc, &pp1, n, (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts);
+                        mm(g, tab, o, n, &a, n * nh * hd, 0, nh * hd, &wb.aout, nb * ne, 0, ne);
+                    } else {
                     for i in 0..n {
                         let a = if let Some(ix) = idx {
                             self.attn_qsa(ix, &vw(&wb.cur, i, ne), (&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv)), (qn, kn, kc, vc), (ks.as_ref(), vs.as_ref()), &wb.pos[i], &wb.cnt[i], pos0 + i)?
                         } else if let (Some(ks), Some(vs)) = (ks, vs) { g.qw_attention_q8(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, (kc, ks, vc, vs), &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) } else { g.qw_attention(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, kc, vc, &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) };
                         g.q4_copy(&a, &wb.att, nh * hd, nb * wb.s_att, i * wb.s_att);
                     }
-                    qmvn(g, tab, o, n, &wb.att, nb * wb.s_att, 0, wb.s_att, &wb.aout, nb * ne, 0, ne);
+                    mm(g, tab, o, n, &wb.att, nb * wb.s_att, 0, wb.s_att, &wb.aout, nb * ne, 0, ne);
+                    }
+                }
+                DMixer::Lin { qz, qkv: _, z: _, ba, conv, a, dt, norm, out, st2, s } if rows_kernels => {
+                    // [qkv | z] is one tensor: its two row ranges go to two dense arrays, `z` behind the batch's `qkv`
+                    assert!(wb.s_ba == 2 * c.n_v_heads && c.d_conv == 4, "delta-net strides");
+                    let (zo, ql) = (nb * ch, nb * wb.s_qkv);
+                    mm(g, tab, &view(qz, 0, ch), n, &wb.cur, nb * ne, 0, ne, &wb.qkv, ql, 0, ch);
+                    mm(g, tab, &view(qz, ch, c.d_inner), n, &wb.cur, nb * ne, 0, ne, &wb.qkv, ql, zo, c.d_inner);
+                    mm(g, tab, ba, n, &wb.cur, nb * ne, 0, ne, &wb.ba, nb * wb.s_ba, 0, wb.s_ba);
+                    let z = wb.qkv.clone().offset_start((zo * 4) as u64);
+                    let o = g.qp_delta_net_gate(&wb.qkv, &z, &wb.ba, conv, dt, a, norm, st2, s, &pp2, n, (ch, c.n_k_heads, c.n_v_heads, c.head_k), c.eps, true);
+                    mm(g, tab, out, n, &o, n * c.d_inner, 0, c.d_inner, &wb.aout, nb * ne, 0, ne);
                 }
                 DMixer::Lin { qz, qkv: _, z: _, ba, conv, a, dt, norm, out, st2, s } => {
-                    qmvn(g, tab, qz, n, &wb.cur, nb * ne, 0, ne, &wb.qkv, nb * wb.s_qkv, 0, wb.s_qkv);
-                    qmvn(g, tab, ba, n, &wb.cur, nb * ne, 0, ne, &wb.ba, nb * wb.s_ba, 0, wb.s_ba);
+                    mm(g, tab, qz, n, &wb.cur, nb * ne, 0, ne, &wb.qkv, nb * wb.s_qkv, 0, wb.s_qkv);
+                    mm(g, tab, ba, n, &wb.cur, nb * ne, 0, ne, &wb.ba, nb * wb.s_ba, 0, wb.s_ba);
                     for i in 0..n {
                         let qkv_i = vw(&wb.qkv, i, wb.s_qkv);
                         let z_i = wb.qkv.clone().offset_start(((i * wb.s_qkv + ch) * 4) as u64);
@@ -1926,19 +1985,73 @@ impl<'m, 'a> DevModel<'m, 'a> {
                             g.q4_copy(&o, &wb.dn_out, c.d_inner, nb * wb.s_dn, i * wb.s_dn);
                         }
                     }
-                    qmvn(g, tab, out, n, &wb.dn_out, nb * wb.s_dn, 0, wb.s_dn, &wb.aout, nb * ne, 0, ne);
+                    mm(g, tab, out, n, &wb.dn_out, nb * wb.s_dn, 0, wb.s_dn, &wb.aout, nb * ne, 0, ne);
                 }
             }
             lap(2);
             g.q4_b_hc_combine(&wb.res, &wb.aout, nb * ne, &wb.lo, nb * wb.s_lo, ne, hc, n, c.hc_lr, wb.s_lo, ne);
             self.hc_block_b(&dl.hc_ffn, &wb.res, 0, n);
             lap(1);
-            qmvn(g, tab, &dl.rt, n, &wb.cur, nb * ne, 0, ne, &wb.logits_r, nb * wb.s_rt, 0, wb.s_rt);
-            qmvn(g, tab, &dl.shgu, n, &wb.cur, nb * ne, 0, ne, &wb.sh_g, nb * wb.s_shg, 0, wb.s_shg);
+            mm(g, tab, &dl.rt, n, &wb.cur, nb * ne, 0, ne, &wb.logits_r, nb * wb.s_rt, 0, wb.s_rt);
+            mm(g, tab, &dl.shgu, n, &wb.cur, nb * ne, 0, ne, &wb.sh_g, nb * wb.s_shg, 0, wb.s_shg);
             g.qw_route_into(&wb.logits_r, nb * wb.s_rt, &wb.routes, nb * 64, &wb.weights, nb * 64, n, wb.s_rt, 64, 64, c.n_expert, kk);
             g.q4_b_silu_gu(&wb.sh_g, nb * wb.s_shg, &wb.sh_h, nb * wb.s_shh, c.ff_shexp, 1, wb.s_shg, wb.s_shh, n);
-            qmvn(g, tab, &dl.sh_down, n, &wb.sh_h, nb * wb.s_shh, 0, wb.s_shh, &wb.sh_o, nb * ne, 0, ne);
+            mm(g, tab, &dl.sh_down, n, &wb.sh_h, nb * wb.s_shh, 0, wb.s_shh, &wb.sh_o, nb * ne, 0, ne);
             lap(3);
+            if grouped {
+                // each expert once for every (token, rank) slot that picked it: the picks come to the host, which sorts them
+                while let Some(p) = pend.pop_front() {
+                    let _ = gref.read_finish(p);
+                }
+                let per_g = hl.gate_exps.row_bytes() * hl.gate_exps.rows / c.n_expert;
+                let per_u = hl.up_exps.row_bytes() * hl.up_exps.rows / c.n_expert;
+                if !(hl.gate_exps.ty == hl.up_exps.ty && per_g % 4 == 0) {
+                    bail!("batched forward needs gate and up experts of one type, adjacent");
+                }
+                assert!(wb.s_eg == 2 * kk * ff && wb.s_eh == kk * ff && wb.s_ey == kk * ne, "expert buffer strides");
+                let tw = std::time::Instant::now();
+                let rt = g.read_u32(&wb.routes, n * 64).map_err(|e| anyhow::anyhow!(e))?;
+                g.recycle(); // everything queued before the read is done: the layer's scratch can be used again
+                self.wait_s.set(self.wait_s.get() + tw.elapsed().as_secs_f64());
+                self.job_mark(true);
+                let ids: Vec<u32> = (0..n * kk).map(|s| rt[(s / kk) * 64 + 2 * (s % kk)]).collect();
+                let grp = Groups::new(g, &ids, c.n_expert);
+                let mke = |h: &Handle, words: usize, ty: GgmlType, rows: usize, cols: usize, off: usize| IqMat { w: h.clone(), w_words: words, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols, row_bytes: ty.row_bytes(cols).unwrap(), w_off: off };
+                let (leg, leh, ley) = (nb * wb.s_eg, nb * wb.s_eh, nb * wb.s_ey);
+                if il < self.res.len() {
+                    let r = &self.res[il];
+                    assert!(r.off[1] == per_g);
+                    iq_gemm_grouped(g, tab, &mke(&r.h, r.words, hl.gate_exps.ty, 2 * ff, ne, r.off[0]), &grp, grp.all(), r.stride, kk, &wb.cur, nb * ne, 0, ne, &wb.eg, leg, 0, 2 * ff);
+                    g.q4_b_silu_gu(&wb.eg, leg, &wb.eh, leh, ff, kk, wb.s_eg, wb.s_eh, n);
+                    iq_gemm_grouped(g, tab, &mke(&r.h, r.words, hl.down_exps.ty, ne, ff, r.off[2]), &grp, grp.all(), r.stride, 1, &wb.eh, leh, 0, ff, &wb.ey, ley, 0, ne);
+                } else {
+                    // experts in the slot ring: a buffer each, so a launch an expert
+                    let uniq: Vec<usize> = grp.experts.iter().map(|e| e.0 as usize).collect();
+                    if uniq.len() > self.slots.handles.len() {
+                        bail!("a batch of {n} tokens picks {} experts of layer {il}, the slot ring holds {}: lower LB_Q4_BATCH or raise LB_Q4_SLOTS", uniq.len(), self.slots.handles.len());
+                    }
+                    for &e in ids.iter() {
+                        self.count_route(il, e as usize);
+                    }
+                    fn eb<'q>(q: &QuantMat<'q>, e: usize, n_expert: usize) -> &'q [u8] {
+                        let per = q.row_bytes() * q.rows / n_expert;
+                        &q.bytes[e * per..(e + 1) * per]
+                    }
+                    let slot = self.slots.ensure_set(&self.gpu, il, &uniq, &|e| [eb(&hl.gate_exps, e, c.n_expert), eb(&hl.up_exps, e, c.n_expert), eb(&hl.down_exps, e, c.n_expert)]);
+                    let (w, od) = (self.slots.slot_bytes / 4, per_g.div_ceil(4) * 4 + per_u.div_ceil(4) * 4);
+                    for (x, &sl) in grp.experts.iter().zip(&slot) {
+                        iq_gemm_grouped(g, tab, &mke(&self.slots.handles[sl], w, hl.gate_exps.ty, 2 * ff, ne, 0), &grp, (x.1, x.2), 0, kk, &wb.cur, nb * ne, 0, ne, &wb.eg, leg, 0, 2 * ff);
+                    }
+                    g.q4_b_silu_gu(&wb.eg, leg, &wb.eh, leh, ff, kk, wb.s_eg, wb.s_eh, n);
+                    for (x, &sl) in grp.experts.iter().zip(&slot) {
+                        iq_gemm_grouped(g, tab, &mke(&self.slots.handles[sl], w, hl.down_exps.ty, ne, ff, od), &grp, (x.1, x.2), 0, 1, &wb.eh, leh, 0, ff, &wb.ey, ley, 0, ne);
+                    }
+                }
+                g.q4_b_moe_combine(&wb.ey, ley, &wb.weights, nb * 64, &wb.sh_o, nb * ne, &wb.logits_r, nb * wb.s_rt, &wb.fo, ne, kk, n, 64, wb.s_ey, ne, wb.s_rt, c.n_expert);
+                g.q4_b_hc_combine(&wb.res, &wb.fo, nb * ne, &wb.lo, nb * wb.s_lo, ne, hc, n, c.hc_lr, wb.s_lo, ne);
+                lap(4);
+                continue;
+            }
             if il < self.res.len() {
                 let r = &self.res[il];
                 let mkm = |ty: GgmlType, rows: usize, cols: usize, off: usize| IqMat { w: r.h.clone(), w_words: r.words, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols, row_bytes: ty.row_bytes(cols).unwrap(), w_off: off };
@@ -2022,7 +2135,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         let t0 = if want == Want::Last { n - 1 } else { 0 };
         self.hc_block_b(&self.head, &wb.res, t0, n);
-        qmvn(g, tab, &self.output, n - t0, &wb.cur, nb * ne, t0 * ne, ne, &wb.logits, nb * c.vocab, 0, c.vocab);
+        mm(g, tab, &self.output, n - t0, &wb.cur, nb * ne, t0 * ne, ne, &wb.logits, nb.min(LOGIT_ROWS) * c.vocab, 0, c.vocab);
         let l = g.read_all(vec![(wb.logits.clone(), (n - t0) * c.vocab)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
         self.job_mark(true);
         Ok(l)

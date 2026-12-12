@@ -159,6 +159,11 @@ impl Config {
     }
 }
 
+/// One matrix of the file by tensor name (for checks that need single tensors, not the model).
+pub fn matrix<'a>(g: &'a GgufSet, name: &str) -> Result<QuantMat<'a>> {
+    qmat(g, name)
+}
+
 fn qmat<'a>(g: &'a GgufSet, name: &str) -> Result<QuantMat<'a>> {
     let (f, t) = g.find(name).ok_or_else(|| anyhow!("missing tensor {name}"))?;
     let cols = t.dims[0];

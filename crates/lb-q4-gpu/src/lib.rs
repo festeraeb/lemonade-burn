@@ -20,6 +20,7 @@ pub mod decode;
 pub mod fp4;
 pub mod gemm;
 pub mod iq;
+pub mod iqgemm;
 pub mod lowq;
 pub mod qwen4_ops;
 pub mod kimi_ops;

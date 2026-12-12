@@ -322,9 +322,9 @@ fn qp_dn_rec_kernel(s: &mut [f32], conv: &[f32], beta: &[f32], g: &[f32], raw: &
     }
 }
 
-/// Gated RMS norm of each token's head output: `out = rms(raw) * w * silu(z)`; a cube (128 units) a (token, head).
+/// Gated RMS norm of each token's head output: `out = rms(raw) * w * silu(z)` (`sigmoid_gate`: `* sigmoid(z)`, the gate of qwen4exp); a cube (128 units) a (token, head).
 #[cube(launch)]
-fn qp_gnorm_rows_kernel(raw: &[f32], z: &[f32], nw: &[f32], out: &mut [f32], eps: &[f32], #[comptime] nv: usize, #[comptime] hk: usize) {
+fn qp_gnorm_rows_kernel(raw: &[f32], z: &[f32], nw: &[f32], out: &mut [f32], eps: &[f32], #[comptime] nv: usize, #[comptime] hk: usize, #[comptime] sigmoid_gate: bool) {
     let hh = CUBE_POS_X as usize;
     let tok = CUBE_POS_Y as usize;
     let u = UNIT_POS as usize;
@@ -333,7 +333,13 @@ fn qp_gnorm_rows_kernel(raw: &[f32], z: &[f32], nw: &[f32], out: &mut [f32], eps
     let ov = raw[idx];
     let so = lane_sum(&mut sm, ov * ov, false);
     let r = 1.0f32 / Sqrt::sqrt(so / (hk as f32) + eps[0]);
-    out[idx] = ov * r * nw[u] * silu_pub(z[idx]);
+    let mut gate = 0.0f32;
+    if comptime!(sigmoid_gate) {
+        gate = sigmoid_pub(z[idx]);
+    } else {
+        gate = silu_pub(z[idx]);
+    }
+    out[idx] = ov * r * nw[u] * gate;
 }
 
 /// Per-head norm + partial rotary for a chunk and the KV-cache append: a cube a (token, head); heads `0..nh` are query heads (`qf` `[m, nh*2*hd]`),
@@ -587,6 +593,12 @@ impl Gpu {
     /// `conv_state` (`2 * 3 * ch`, double buffered by position parity) and `s` are updated in place. Returns `[m, d_inner]` gated-normed.
     #[allow(clippy::too_many_arguments)]
     pub fn qp_delta_net(&self, qkv: &Handle, z: &Handle, ba: &Handle, conv_w: &Handle, dt: &Handle, a: &Handle, norm_w: &Handle, conv_state: &Handle, s: &Handle, pp: &Handle, m: usize, (ch, nk, nv, hk): (usize, usize, usize, usize), eps: f32) -> Handle {
+        self.qp_delta_net_gate(qkv, z, ba, conv_w, dt, a, norm_w, conv_state, s, pp, m, (ch, nk, nv, hk), eps, false)
+    }
+
+    /// [`qp_delta_net`](Self::qp_delta_net) with the output gate chosen: `sigmoid(z)` (qwen4exp) or `silu(z)` (qwen35).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qp_delta_net_gate(&self, qkv: &Handle, z: &Handle, ba: &Handle, conv_w: &Handle, dt: &Handle, a: &Handle, norm_w: &Handle, conv_state: &Handle, s: &Handle, pp: &Handle, m: usize, (ch, nk, nv, hk): (usize, usize, usize, usize), eps: f32, sigmoid_gate: bool) -> Handle {
         let conv = self.scratch(m * ch * 4);
         let beta = self.scratch(m * nv * 4);
         let g = self.scratch(m * nv * 4);
@@ -604,7 +616,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(s.clone(), nv * hk * hk), BufferArg::from_raw_parts(conv.clone(), m * ch), BufferArg::from_raw_parts(beta.clone(), m * nv), BufferArg::from_raw_parts(g.clone(), m * nv),
                 BufferArg::from_raw_parts(raw.clone(), m * nv * hk), BufferArg::from_raw_parts(mh, 1), nk, nv, hk, ch,
             );
-            qp_gnorm_rows_kernel::launch(&self.client, CubeCount::Static(nv as u32, m as u32, 1), CubeDim::new_1d(128), BufferArg::from_raw_parts(raw, m * nv * hk), BufferArg::from_raw_parts(z.clone(), m * nv * hk), BufferArg::from_raw_parts(norm_w.clone(), hk), BufferArg::from_raw_parts(out.clone(), m * nv * hk), BufferArg::from_raw_parts(e, 1), nv, hk);
+            qp_gnorm_rows_kernel::launch(&self.client, CubeCount::Static(nv as u32, m as u32, 1), CubeDim::new_1d(128), BufferArg::from_raw_parts(raw, m * nv * hk), BufferArg::from_raw_parts(z.clone(), m * nv * hk), BufferArg::from_raw_parts(norm_w.clone(), hk), BufferArg::from_raw_parts(out.clone(), m * nv * hk), BufferArg::from_raw_parts(e, 1), nv, hk, sigmoid_gate);
         }
         out
     }

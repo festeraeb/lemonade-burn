@@ -965,7 +965,7 @@ impl Gpu {
 
     /// Return every scratch buffer handed out since the last sync. Only safe once the
     /// device has finished with them, which is why `read_all` is the one caller.
-    fn recycle(&self) {
+    pub fn recycle(&self) {
         let taken: Vec<(usize, Handle)> = std::mem::take(&mut *self.in_flight.lock().expect("scratch pool"));
         let mut free = self.free.lock().expect("scratch pool");
         for (bytes, h) in taken {
