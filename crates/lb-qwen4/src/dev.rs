@@ -507,6 +507,8 @@ pub struct SpecStats {
     pub drafted: usize,
     pub accepted: usize,
     pub replays: usize,
+    /// drafts made but not checked, the chain's probability being under the floor
+    pub dropped: usize,
     /// per draft position j (0-based): (accepted, tried) given the earlier drafts were accepted
     pub per_pos: Vec<(usize, usize)>,
     pub t_draft: f64,
@@ -2299,8 +2301,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
         self.hc_block_b(&mt.head, &wb.res, t0, n);
         qmvn(g, tab, &self.output, n - t0, &wb.cur, nb * ne, t0 * ne, ne, &wb.logits, nb.min(LOGIT_ROWS) * c.vocab, 0, c.vocab);
         if want == Want::Argmax {
-            let ix = g.qw_argmax_rows(&wb.logits, 1, c.vocab);
-            return g.read_all(vec![(ix, 1)]).map(|mut v| v.remove(0)).map_err(|e| anyhow::anyhow!(e));
+            let ix = g.qw_argmax_p(&wb.logits, c.vocab);
+            return g.read_all(vec![(ix, 2)]).map(|mut v| v.remove(0)).map_err(|e| anyhow::anyhow!(e));
         }
         let l = g.read_all(vec![(wb.logits.clone(), (n - t0) * c.vocab)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
         Ok(l)
@@ -2323,19 +2325,22 @@ impl<'m, 'a> DevModel<'m, 'a> {
         Ok(())
     }
 
-    /// One draft step: `tok` at `pos`, paired with `hprev` (`first`) or the previous draft step's output. Returns the MTP block's greedy token.
-    pub fn mtp_draft(&self, tok: u32, pos: usize, first: bool) -> Result<u32> {
+    /// One draft step: `tok` at `pos`, paired with `hprev` (`first`) or the previous draft step's output. Returns the MTP block's greedy token
+    /// and the probability it gives it.
+    pub fn mtp_draft(&self, tok: u32, pos: usize, first: bool) -> Result<(u32, f32)> {
         let mt = self.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no MTP block loaded (LB_Q4_MTP=1)"))?;
         let hcd = self.m.cfg.hc_dim();
         let src = if first { &mt.hprev } else { &mt.hout };
         self.gpu.q4_copy(src, &mt.hsrc, hcd, self.wb.cap * hcd, 0);
-        Ok(self.mtp_batch(&[tok], pos, Want::Argmax)?[0].to_bits())
+        let r = self.mtp_batch(&[tok], pos, Want::Argmax)?;
+        Ok((r[0].to_bits(), r[1]))
     }
 
-    /// Greedy speculative decoding with the MTP block, `k` drafts per verify step. `seq` = the tokens the trunk has processed (their MTP cells
+    /// Greedy speculative decoding with the MTP block, at most `k` drafts per verify step, as long as the product of their
+    /// probabilities stays at `floor` or above (0 = always `k`). `seq` = the tokens the trunk has processed (their MTP cells
     /// filled by [`mtp_catchup`](Self::mtp_catchup)), `last_logits` = the trunk's logits after `seq`. Appends `n_new` greedy tokens to `seq`
     /// (the last one is returned unprocessed in the second slot of the result: `seq` + that token = the full greedy continuation).
-    pub fn spec_decode(&mut self, seq: &mut Vec<u32>, last_logits: &[f32], n_new: usize, k: usize, st: &mut SpecStats) -> Result<u32> {
+    pub fn spec_decode(&mut self, seq: &mut Vec<u32>, last_logits: &[f32], n_new: usize, k: usize, floor: f32, st: &mut SpecStats) -> Result<u32> {
         let v = self.m.cfg.vocab;
         let len0 = seq.len();
         let mut x = crate::argmax(last_logits) as u32;
@@ -2349,8 +2354,15 @@ impl<'m, 'a> DevModel<'m, 'a> {
             let t = std::time::Instant::now();
             let mut drafts = Vec::with_capacity(kk);
             let mut tok = x;
+            let mut chain = 1.0f32;
             for j in 0..kk {
-                let d = self.mtp_draft(tok, p1 + j, j == 0)?;
+                let (d, p) = self.mtp_draft(tok, p1 + j, j == 0)?;
+                // a draft is checked only while the whole chain is likely enough to be right
+                chain *= p;
+                if chain < floor {
+                    st.dropped += 1;
+                    break;
+                }
                 drafts.push(d);
                 tok = d;
             }
@@ -2362,6 +2374,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             hist.extend_from_slice(&batch);
             let g: Vec<u32> = self.forward_batch(&batch, p1, &hist, Want::Check)?.iter().map(|v| v.to_bits()).collect();
             st.t_verify += t.elapsed().as_secs_f64();
+            let kk = drafts.len();
             let mut a = 0;
             while a < kk && drafts[a] == g[a] {
                 a += 1;

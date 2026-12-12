@@ -40,6 +40,9 @@ struct Args {
     /// (several k, comma separated, run in turn; `--tokens` may name several prompts, comma separated)
     #[arg(long, value_delimiter = ',')]
     spec: Vec<usize>,
+    /// smallest probability of a chain of drafts that is still checked (several, comma separated: each k runs with each)
+    #[arg(long, value_delimiter = ',', default_value = "0")]
+    floor: Vec<f32>,
 }
 
 fn vram(tag: &str) {
@@ -121,6 +124,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if !a.spec.is_empty() || std::env::var_os("LB_Q4_SPECBASE").is_some() {
+        let mut cold = true;
         for path in a.tokens.to_string_lossy().split(',') {
         println!("prompt {path}");
         let b = std::fs::read(path).context("tokens")?;
@@ -141,6 +145,19 @@ fn main() -> Result<()> {
             Ok(last)
         };
         vram("load");
+        if std::mem::take(&mut cold) {
+            // kernel compiles: every batch width and path once, not measured
+            let l = prefill(&mut dev, !a.spec.is_empty())?;
+            let mut seq = prompt.clone();
+            for &k in &a.spec {
+                for kk in 1..=k {
+                    dev.spec_decode(&mut seq, &l, 8, kk, 0.0, &mut Default::default())?;
+                    seq.truncate(prompt.len());
+                    prefill(&mut dev, true)?;
+                }
+            }
+            dev.forward(prompt[0], 0, &prompt[..1])?;
+        }
         // spec OFF
         let t = Instant::now();
         let mut logits = prefill(&mut dev, false)?;
@@ -156,7 +173,7 @@ fn main() -> Result<()> {
         let t_base = t.elapsed().as_secs_f64();
         vram("baseline decode");
         println!("spec OFF: prompt {} tokens {:.2}s ({:.1} tok/s); {} greedy tokens in {:.2}s = {:.2} tok/s", prompt.len(), t_pre, prompt.len() as f64 / t_pre, a.gen, t_base, a.gen as f64 / t_base);
-        for &k in &a.spec {
+        for (k, fl) in a.spec.iter().flat_map(|&k| a.floor.iter().map(move |&f| (k, f))) {
             let t = Instant::now();
             let logits = prefill(&mut dev, true)?;
             let t_pre2 = t.elapsed().as_secs_f64();
@@ -164,7 +181,7 @@ fn main() -> Result<()> {
             let mut seq = prompt.clone();
             let mut st = lb_qwen4::dev::SpecStats::default();
             let t = Instant::now();
-            let pending = dev.spec_decode(&mut seq, &logits, a.gen, k, &mut st)?;
+            let pending = dev.spec_decode(&mut seq, &logits, a.gen, k, fl, &mut st)?;
             let t_spec = t.elapsed().as_secs_f64();
             vram("speculative decode");
             seq.push(pending);
@@ -172,9 +189,9 @@ fn main() -> Result<()> {
             seq.truncate(prompt.len() + a.gen);
             let same = seq == base;
             let first_diff = seq.iter().zip(&base).position(|(x, y)| x != y);
-            println!("spec ON k={}: prompt+MTP catch-up {:.2}s; {} greedy tokens in {:.2}s = {:.2} tok/s ({} generated, trimmed to {}); output identical to spec OFF: {} {}", k, t_pre2, a.gen, t_spec, a.gen as f64 / t_spec, got, a.gen, same, first_diff.map(|d| format!("(first difference at generated token {})", d - prompt.len())).unwrap_or_default());
+            println!("spec ON k={} floor {fl}: prompt+MTP catch-up {:.2}s; {} greedy tokens in {:.2}s = {:.2} tok/s ({} generated, trimmed to {}); output identical to spec OFF: {} {}", k, t_pre2, a.gen, t_spec, a.gen as f64 / t_spec, got, a.gen, same, first_diff.map(|d| format!("(first difference at generated token {})", d - prompt.len())).unwrap_or_default());
             let pp: Vec<String> = st.per_pos.iter().map(|(x, y)| format!("{:.2} ({x}/{y})", *x as f64 / (*y).max(1) as f64)).collect();
-            println!("  cycles {}, drafted {}, accepted {} ({:.1}%), tokens per verify step {:.2}, replays {}; draft j accepted given j-1: {}", st.cycles, st.drafted, st.accepted, 100.0 * st.accepted as f64 / st.drafted.max(1) as f64, (st.accepted + st.cycles) as f64 / st.cycles.max(1) as f64, st.replays, pp.join(" "));
+            println!("  cycles {}, drafted {}, accepted {} ({:.1}%), tokens per verify step {:.2}, replays {}, dropped unchecked {}; draft j accepted given j-1: {}", st.cycles, st.drafted, st.accepted, 100.0 * st.accepted as f64 / st.drafted.max(1) as f64, (st.accepted + st.cycles) as f64 / st.cycles.max(1) as f64, st.replays, st.dropped, pp.join(" "));
             println!("  time: draft {:.2}s, snapshot {:.2}s, verify {:.2}s, MTP catch-up {:.2}s, replay {:.2}s", st.t_draft, st.t_snap, st.t_verify, st.t_catchup, st.t_replay);
         }
         }

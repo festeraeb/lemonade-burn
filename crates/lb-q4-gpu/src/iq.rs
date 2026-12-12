@@ -601,7 +601,7 @@ pub(crate) fn dec_sub(w: &[u32], tab: &[u32], base: usize, sb: usize, wv: &mut A
 pub const NTB: usize = 4;
 
 /// `out[o_off + t*o_stride + r] = W[r, :] . act(x[x_off + t*x_stride ..])` for `t < nt <= 8`, `r < rows`: the weights of a row are decoded once and
-/// used for all `nt` tokens. The columns are walked in tiles of 1024 (32 sub-blocks, one per lane) so that 8 x-tiles fit shared memory. `ntb` = tokens the launch is built for (2 or [`NTB`]): all of them are computed, used or not.
+/// used for all `nt` tokens. The columns are walked in tiles of 1024 (32 sub-blocks, one per lane) so that 8 x-tiles fit shared memory. `ntb` = tokens the launch is built for (2 to [`NTB`]): a build per count, since every one of them is computed, used or not.
 #[cube(launch)]
 fn qmvn_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, x_stride: u32, o_stride: u32, nt: u32, xscale: f32, #[comptime] kind: u32, #[comptime] act: u32, #[comptime] ntb: usize) {
     let mut sm = Shared::<[f32]>::new_slice(comptime!(ntb * 128usize));
@@ -726,7 +726,7 @@ fn qmvn_act(gpu: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len: usi
                     xscale,
                     m.kind,
                     act,
-                    if nt == 2 { 2 } else { NTB },
+                    nt,
                 );
             }
         }

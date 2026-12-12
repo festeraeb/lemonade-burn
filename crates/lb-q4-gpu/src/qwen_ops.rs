@@ -1064,6 +1064,64 @@ fn qw_argmax_kernel(x: &[f32], out: &mut [f32], #[comptime] n: usize) {
     }
 }
 
+/// The index of the largest of `n` values and its softmax probability: `out = [index bits, p]`. One cube.
+#[cube(launch)]
+fn qw_argmax_p_kernel(x: &[f32], out: &mut [f32], #[comptime] n: usize) {
+    let t = UNIT_POS as usize;
+    let mut sv = Shared::<[f32]>::new_slice(256usize);
+    let mut si = Shared::<[u32]>::new_slice(256usize);
+    let mut bv = x[0usize] * 0.0f32 - 3.0e38f32;
+    let mut bi = 0u32;
+    let mut i = t;
+    while i < n {
+        let v = x[i];
+        if v > bv {
+            bv = v;
+            bi = i as u32;
+        }
+        i += 256usize;
+    }
+    sv[t] = bv;
+    si[t] = bi;
+    sync_cube();
+    let mut st = 128usize;
+    while st > 0usize {
+        if t < st {
+            let ov = sv[t + st];
+            let oi = si[t + st];
+            if ov > sv[t] || (ov == sv[t] && oi < si[t]) {
+                sv[t] = ov;
+                si[t] = oi;
+            }
+        }
+        sync_cube();
+        st = st / 2usize;
+    }
+    let mx = sv[0usize];
+    let ix = si[0usize];
+    sync_cube();
+    let mut sum = 0.0f32;
+    let mut i = t;
+    while i < n {
+        sum += Exp::exp(x[i] - mx);
+        i += 256usize;
+    }
+    sv[t] = sum;
+    sync_cube();
+    let mut st = 128usize;
+    while st > 0usize {
+        if t < st {
+            sv[t] += sv[t + st];
+        }
+        sync_cube();
+        st = st / 2usize;
+    }
+    if t == 0usize {
+        out[0usize] = f32::reinterpret(ix);
+        out[1usize] = 1.0f32 / sv[0usize];
+    }
+}
+
 /// [`qw_argmax_kernel`] over the `m` rows of an `[m, n]` matrix, one cube a row; row `r`'s index is written in `out[r]`.
 #[cube(launch)]
 fn qw_argmax_rows_kernel(x: &[f32], out: &mut [f32], #[comptime] n: usize) {
@@ -1441,6 +1499,15 @@ impl Gpu {
         let out = self.scratch(4);
         unsafe {
             qw_argmax_kernel::launch(&self.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(x.clone(), n), BufferArg::from_raw_parts(out.clone(), 1), n);
+        }
+        out
+    }
+
+    /// `[index bits, softmax probability]` of the largest of the first `n` values of `x`.
+    pub fn qw_argmax_p(&self, x: &Handle, n: usize) -> Handle {
+        let out = self.scratch(8);
+        unsafe {
+            qw_argmax_p_kernel::launch(&self.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(x.clone(), n), BufferArg::from_raw_parts(out.clone(), 2), n);
         }
         out
     }
