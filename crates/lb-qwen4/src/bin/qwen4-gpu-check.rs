@@ -206,12 +206,15 @@ fn main() -> Result<()> {
             s0 = e;
             if t_first.is_none() {
                 t_first = Some((t1.elapsed().as_secs_f64(), s0));
+                // the phase clocks start after the first batch (kernel compiles, cold experts)
+                dev.bprof.iter().for_each(|b| b.set(0.0));
+                dev.wait_s.set(0.0);
             }
             eprint!("\r{}/{} {:.2} tok/s", s0, seq.len(), s0 as f64 / t1.elapsed().as_secs_f64());
         }
         eprintln!();
         if let Some((tf, nf)) = t_first {
-            println!("host seconds per phase: ple {:.2}, hc blocks {:.2}, mixers {:.2}, route+shared {:.2}, resident experts {:.2}, slot layers {:.2}, waits {:.2}", dev.bprof[0].get(), dev.bprof[1].get(), dev.bprof[2].get(), dev.bprof[3].get(), dev.bprof[4].get(), dev.bprof[5].get(), dev.bprof[6].get());
+            println!("host seconds per phase: ple {:.2}, hc blocks {:.2}, mixers {:.2}, route+shared {:.2}, resident experts {:.2}, slot layers {:.2}, waits {:.2}, attention {:.2}", dev.bprof[0].get(), dev.bprof[1].get(), dev.bprof[2].get(), dev.bprof[3].get(), dev.bprof[4].get(), dev.bprof[5].get(), dev.bprof[6].get(), dev.bprof[7].get());
             println!("time inside pipeline waits {:.2}s of {:.2}s", dev.wait_s.get(), t1.elapsed().as_secs_f64());
             if seq.len() > nf {
                 println!("first batch of {nf}: {tf:.2}s (includes shader compile); the other {} tokens: {:.2} tok/s", seq.len() - nf, (seq.len() - nf) as f64 / (t1.elapsed().as_secs_f64() - tf));

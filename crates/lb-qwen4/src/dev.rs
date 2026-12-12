@@ -1915,7 +1915,11 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let ch = c.conv_channels();
         let mut tlap = std::time::Instant::now();
         let bp = &self.bprof;
+        let bsync = std::env::var_os("LB_Q4_BPROF").is_some();
         let mut lap = |k: usize| {
+            if bsync {
+                let _ = gref.sync();
+            }
             let now = std::time::Instant::now();
             bp[k].set(bp[k].get() + (now - tlap).as_secs_f64());
             tlap = now;
@@ -1988,7 +1992,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     mm(g, tab, out, n, &wb.dn_out, nb * wb.s_dn, 0, wb.s_dn, &wb.aout, nb * ne, 0, ne);
                 }
             }
-            lap(2);
+            lap(if matches!(dl.mixer, DMixer::Attn { .. }) { 7 } else { 2 });
             g.q4_b_hc_combine(&wb.res, &wb.aout, nb * ne, &wb.lo, nb * wb.s_lo, ne, hc, n, c.hc_lr, wb.s_lo, ne);
             self.hc_block_b(&dl.hc_ffn, &wb.res, 0, n);
             lap(1);
@@ -2016,6 +2020,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 self.job_mark(true);
                 let ids: Vec<u32> = (0..n * kk).map(|s| rt[(s / kk) * 64 + 2 * (s % kk)]).collect();
                 let grp = Groups::new(g, &ids, c.n_expert);
+                lap(6);
                 let mke = |h: &Handle, words: usize, ty: GgmlType, rows: usize, cols: usize, off: usize| IqMat { w: h.clone(), w_words: words, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols, row_bytes: ty.row_bytes(cols).unwrap(), w_off: off };
                 let (leg, leh, ley) = (nb * wb.s_eg, nb * wb.s_eh, nb * wb.s_ey);
                 if il < self.res.len() {
@@ -2049,7 +2054,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 }
                 g.q4_b_moe_combine(&wb.ey, ley, &wb.weights, nb * 64, &wb.sh_o, nb * ne, &wb.logits_r, nb * wb.s_rt, &wb.fo, ne, kk, n, 64, wb.s_ey, ne, wb.s_rt, c.n_expert);
                 g.q4_b_hc_combine(&wb.res, &wb.fo, nb * ne, &wb.lo, nb * wb.s_lo, ne, hc, n, c.hc_lr, wb.s_lo, ne);
-                lap(4);
+                lap(if il < self.res.len() { 4 } else { 5 });
                 continue;
             }
             if il < self.res.len() {

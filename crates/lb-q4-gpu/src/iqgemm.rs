@@ -14,21 +14,24 @@ use crate::store::Gpu;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
-/// Shared-memory row pitch of a 32-column slab (33, so that a column's elements fall in different banks).
-const LD: usize = 33;
+type V4F = Vector<f32, Const<4>>;
 
+/// `sbn` = sub-blocks (32 columns each) a step: a cube has `4 tt` units and 64 weight rows, so two sub-blocks keep twice the units busy while the
+/// weights are unpacked, and halve the steps of a long row. `xs[col * tt/4 + g]` holds column `col` of token rows `4 g ..+4`.
 #[cube(launch)]
 #[allow(clippy::too_many_arguments)]
 fn iq_gemm_kernel(
     w: &[u32], tab: &[u32], x: &[f32], perm: &[u32], tiles: &[u32], out: &mut [f32],
     rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, x_stride: u32, o_stride: u32, m: u32, e_stride: u32, x_div: u32, tile0: u32, xscale: f32,
-    #[comptime] kind: u32, #[comptime] act: u32, #[comptime] tt: usize, #[comptime] grouped: bool,
+    #[comptime] kind: u32, #[comptime] act: u32, #[comptime] tt: usize, #[comptime] sbn: usize, #[comptime] grouped: bool,
 ) {
     let u = UNIT_POS as usize;
     let tx = u % 16usize;
     let ty = u / 16usize;
     let r0 = CUBE_POS_X as usize * 64usize;
     let nrow = rows as usize;
+    let ld = sbn * 32usize + 1usize;
+    let ng = tt / 4usize;
     let mut t0 = CUBE_POS_Y as usize * tt;
     let mut count = 0usize;
     count += tt;
@@ -41,82 +44,84 @@ fn iq_gemm_kernel(
     } else if t0 + tt > m as usize {
         count = m as usize - t0;
     }
-    let mut xs = Shared::<[f32]>::new_slice(comptime!(tt * 33usize));
-    let mut ws = Shared::<[f32]>::new_slice(64usize * LD);
-    let xr = u / 4usize;
-    let xp = u % 4usize;
-    let xvalid = xr < count;
-    let mut xb = 0usize;
-    if xvalid {
-        let mut src = t0 + xr;
-        if comptime!(grouped) {
-            src = perm[t0 + xr] as usize / x_div as usize;
-        }
-        xb = x_off as usize + src * x_stride as usize;
-    }
-    // units 0..64 decode one weight row each; the rest of the cube only stages x
-    let wr = r0 + u;
-    let wvalid = u < 64usize && wr < nrow;
-    let wb = base + wr * row_bytes as usize;
-    let mut wv = Array::<f32>::new(32usize);
-    let mut acc = Array::<f32>::new(16usize);
+    let mut xs = Shared::<[V4F]>::new_slice(comptime!(sbn * 8usize * tt));
+    let mut ws = Shared::<[f32]>::new_slice(comptime!(64usize * (sbn * 32usize + 1usize)));
+    // the unit stages columns `tx + 16 q` of the four token rows `4 ty ..`
+    let mut xb = Array::<usize>::new(4usize);
     #[unroll]
-    for i in 0..16usize {
-        acc[i] = 0.0f32;
+    for i in 0..4usize {
+        let tr = ty * 4usize + i;
+        xb[i] = 0usize;
+        if tr < count {
+            let mut src = t0 + tr;
+            if comptime!(grouped) {
+                src = perm[t0 + tr] as usize / x_div as usize;
+            }
+            xb[i] = x_off as usize + src * x_stride as usize;
+        }
+    }
+    // units `0 .. 64 sbn` unpack one sub-block of one weight row each
+    let ur = u % 64usize;
+    let us = u / 64usize;
+    let dec = us < sbn;
+    let wvalid = dec && r0 + ur < nrow;
+    let wb = base + (r0 + ur) * row_bytes as usize;
+    let mut wv = Array::<f32>::new(32usize);
+    let mut acc = Array::<V4F>::new(4usize);
+    #[unroll]
+    for j in 0..4usize {
+        acc[j] = V4F::new(0.0f32);
     }
     let live = ty * 4usize < count && r0 + tx * 4usize < nrow;
-    let nslab = cols as usize / 32usize;
+    let nsb = cols as usize / 32usize;
     let mut kb = 0usize;
-    while kb < nslab {
+    while kb < nsb {
         #[unroll]
-        for j in 0..8usize {
-            let mut v = 0.0f32;
-            if xvalid {
-                v = x_act(x[xb + kb * 32usize + xp * 8usize + j], xscale, act);
+        for q in 0..2usize * sbn {
+            let col = tx + 16usize * q;
+            let mut v = V4F::new(0.0f32);
+            #[unroll]
+            for i in 0..4usize {
+                if ty * 4usize + i < count {
+                    v.insert(i, x_act(x[xb[i] + kb * 32usize + col], xscale, act));
+                }
             }
-            xs[xr * LD + xp * 8usize + j] = v;
+            xs[col * ng + ty] = v;
         }
         if wvalid {
-            dec_sub(w, tab, wb, kb, &mut wv, kind);
+            dec_sub(w, tab, wb, kb + us, &mut wv, kind);
             #[unroll]
             for j in 0..32usize {
-                ws[u * LD + j] = wv[j];
+                ws[ur * ld + us * 32usize + j] = wv[j];
             }
-        } else if u < 64usize {
+        } else if dec {
             #[unroll]
             for j in 0..32usize {
-                ws[u * LD + j] = 0.0f32;
+                ws[ur * ld + us * 32usize + j] = 0.0f32;
             }
         }
         sync_cube();
         if live {
-            // a slab is summed on its own, then added: one running sum over thousands of columns rounds worse than the matvec kernels do
-            let mut sl = Array::<f32>::new(16usize);
+            // a step is summed on its own, then added: one running sum over thousands of columns rounds worse than the matvec kernels do
+            let mut sl = Array::<V4F>::new(4usize);
             #[unroll]
-            for i in 0..16usize {
-                sl[i] = 0.0f32;
+            for j in 0..4usize {
+                sl[j] = V4F::new(0.0f32);
             }
-            for kk in 0..32usize {
-                let a0 = xs[(ty * 4usize) * LD + kk];
-                let a1 = xs[(ty * 4usize + 1usize) * LD + kk];
-                let a2 = xs[(ty * 4usize + 2usize) * LD + kk];
-                let a3 = xs[(ty * 4usize + 3usize) * LD + kk];
+            for kk in 0..32usize * sbn {
+                let a = xs[kk * ng + ty];
                 #[unroll]
                 for j in 0..4usize {
-                    let b = ws[(tx * 4usize + j) * LD + kk];
-                    sl[j] += a0 * b;
-                    sl[4usize + j] += a1 * b;
-                    sl[8usize + j] += a2 * b;
-                    sl[12usize + j] += a3 * b;
+                    sl[j] = fma(a, V4F::new(ws[(tx * 4usize + j) * ld + kk]), sl[j]);
                 }
             }
             #[unroll]
-            for i in 0..16usize {
-                acc[i] += sl[i];
+            for j in 0..4usize {
+                acc[j] += sl[j];
             }
         }
         sync_cube();
-        kb += 1usize;
+        kb += sbn;
     }
     #[unroll]
     for i in 0..4usize {
@@ -130,7 +135,7 @@ fn iq_gemm_kernel(
             for j in 0..4usize {
                 let r = r0 + tx * 4usize + j;
                 if r < nrow {
-                    out[o_off as usize + dst * o_stride as usize + r] = acc[i * 4usize + j];
+                    out[o_off as usize + dst * o_stride as usize + r] = acc[j].extract(i);
                 }
             }
         }
@@ -230,6 +235,7 @@ fn launch(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: &Handle, x_len: usi
         Some(g) => (g.perm.clone(), g.slots, g.tiles.clone(), 3 * g.n_tiles),
         None => (tab.clone(), 1, tab.clone(), 1),
     };
+    let sbn = if tt >= 32 && mat.cols % 64 == 0 { 2usize } else { 1 };
     unsafe {
         iq_gemm_kernel::launch(
             &gpu.client,
@@ -257,6 +263,7 @@ fn launch(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: &Handle, x_len: usi
             mat.kind,
             act,
             tt,
+            sbn,
             g.is_some(),
         );
     }
