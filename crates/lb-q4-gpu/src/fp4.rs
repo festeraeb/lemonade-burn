@@ -340,3 +340,126 @@ pub fn qmv_multi(gpu: &Gpu, m: &Fp4Mat, x: &Handle, x_len: usize, out: &Handle, 
     }
     gpu.tr("fp4_multi", nk);
 }
+
+/// NVFP4 code (`m` = magnitude bits) times 2^-127 as a float without a conversion: the code IS a small float, exponent field `m >> 1`,
+/// top mantissa bit `m & 1`; codes 0 and 1 land on 0 and a subnormal, so this needs a device that keeps f32 subnormals (CUDA does).
+#[cube]
+fn raw_level(c: u32) -> f32 {
+    f32::reinterpret(((c & 7u32) << 22u32) | ((c & 8u32) << 28u32))
+}
+
+/// As [`level`] from a constant of eight nibbles; no subnormals needed.
+#[cube]
+fn nib_level(c: u32) -> f32 {
+    let v = ((0xC864_3210u32 >> ((c & 7u32) << 2u32)) & 15u32) as f32;
+    f32::reinterpret(u32::reinterpret(v) | ((c & 8u32) << 28u32))
+}
+
+#[cube]
+fn lv(c: u32, #[comptime] sub: bool) -> f32 {
+    if sub {
+        raw_level(c)
+    } else {
+        nib_level(c)
+    }
+}
+
+/// Routed NVFP4 for word-aligned rows (always so in a GGUF: 36-byte blocks): the work unit is a quarter block (16 values, one scale),
+/// `lanes` units share a row, `128 / lanes` rows share a cube and its copy of x. `sub` picks [`raw_level`] (x is lifted by 2^60 on the
+/// way into shared memory so no product is a subnormal, and the scale carries the remaining 2^67).
+#[cube(launch)]
+fn nv_multi_kernel(w: &[u32], x: &[f32], ids: &[u32], out: &mut [f32], rows: u32, cols: u32, row_words: u32, w_off: u32, x_stride: u32, e_words: u32, nk: u32, #[comptime] xlen: usize, #[comptime] lanes: usize, #[comptime] sub: bool) {
+    let mut xl = Shared::<[f32]>::new_slice(xlen);
+    let mut sm = Shared::<[f32]>::new_slice(128usize);
+    let u = UNIT_POS as usize;
+    let lane = u % lanes;
+    let per = comptime!(128usize / lanes);
+    let cube = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
+    let gr = cube * per + u / lanes;
+    let k = cube * per / rows as usize;
+    let ok = k < nk as usize;
+    let nq = cols as usize / 16usize;
+    let mut lift = 1.0f32;
+    let mut back = 1.0f32;
+    if sub {
+        lift = 1.152_921_5e18f32; // 2^60
+        back = 1.475_739_5e20f32; // 2^67
+    }
+    if ok {
+        let xo = k * x_stride as usize;
+        let mut i = u;
+        while i < cols as usize {
+            xl[i] = x[xo + i] * lift;
+            i += 128usize;
+        }
+    }
+    sync_cube();
+    let mut acc = 0.0f32;
+    if ok {
+        let base = w_off as usize + ids[2usize * k] as usize * e_words as usize + (gr - k * rows as usize) * row_words as usize;
+        let mut qb = lane;
+        while qb < nq {
+            let blk = base + (qb / 4usize) * 9usize;
+            let s = qb % 4usize;
+            let d = ue4m3_half((w[blk] >> (8u32 * s as u32)) & 255u32);
+            let xv = qb * 16usize;
+            let mut p = 0.0f32;
+            #[unroll]
+            for h in 0..2usize {
+                let q = w[blk + 1usize + 2usize * s + h];
+                #[unroll]
+                for i in 0..4usize {
+                    p = fma(lv(q >> (8u32 * i as u32), sub), xl[xv + 4usize * h + i], p);
+                    p = fma(lv(q >> (8u32 * i as u32 + 4u32), sub), xl[xv + 4usize * h + i + 8usize], p);
+                }
+            }
+            acc = fma(p, d * back, acc);
+            qb += lanes;
+        }
+    }
+    sm[u] = acc;
+    sync_cube();
+    let mut s = comptime!(lanes / 2usize).runtime();
+    while s > 0usize {
+        if lane < s {
+            sm[u] += sm[u + s];
+        }
+        sync_cube();
+        s = s / 2usize;
+    }
+    if lane == 0usize && ok {
+        out[gr] = sm[u];
+    }
+}
+
+/// [`qmv_multi`] through `nv_multi_kernel`; the caller has checked NVFP4, `w_off % 4 == 0` and `rows % (128 / lanes) == 0`.
+#[allow(clippy::too_many_arguments)]
+pub fn nv_multi(gpu: &Gpu, m: &Fp4Mat, x: &Handle, x_len: usize, out: &Handle, nk: usize, e_stride: usize, x_stride: usize, ids: &Handle, lanes: usize, sub: bool) {
+    let per = 128 / lanes;
+    assert!(m.kind == K_NVFP4 && m.w_off % 4 == 0 && e_stride % 4 == 0 && m.rows % per == 0 && lanes.is_power_of_two() && lanes >= 2);
+    let groups = m.rows * nk / per;
+    let gx = groups.clamp(1, 32768);
+    let gy = groups.div_ceil(gx);
+    unsafe {
+        nv_multi_kernel::launch(
+            &gpu.client,
+            CubeCount::Static(gx as u32, gy as u32, 1),
+            CubeDim::new_1d(128),
+            BufferArg::from_raw_parts(m.w.clone(), m.w_words),
+            BufferArg::from_raw_parts(x.clone(), x_len),
+            BufferArg::from_raw_parts(ids.clone(), 2 * nk),
+            BufferArg::from_raw_parts(out.clone(), nk * m.rows),
+            m.rows as u32,
+            m.cols as u32,
+            (m.row_bytes / 4) as u32,
+            (m.w_off / 4) as u32,
+            x_stride as u32,
+            (e_stride / 4) as u32,
+            nk as u32,
+            m.cols,
+            lanes,
+            sub,
+        );
+    }
+    gpu.tr("nv_multi", nk);
+}

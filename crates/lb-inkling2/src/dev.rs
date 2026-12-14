@@ -14,6 +14,7 @@ use lb_gguf::{GgmlType, QuantMat};
 use lb_q4_gpu::fp4::{self, Fp4Mat};
 use lb_q4_gpu::inkling_ops::{ik_chunks, NO_PUSH};
 use lb_q4_gpu::iq::{self, IqMat};
+use lb_q4_gpu::q8mv::Q8Mat;
 use lb_q4_gpu::{Gpu, Handle};
 
 type R<T> = Result<T, String>;
@@ -28,6 +29,7 @@ pub enum Place {
 /// A stacked expert tensor: `one` describes ONE expert's matrix inside the whole upload, experts `stride` bytes apart.
 enum Stack {
     Fp4(Fp4Mat, usize),
+    Q8(Q8Mat),
     Iq(IqMat, usize),
 }
 
@@ -42,6 +44,8 @@ impl Stack {
             let mut m = Fp4Mat::upload(g, w.ty, w.rows, w.cols, w.bytes)?;
             m.rows = rows;
             Stack::Fp4(m, stride)
+        } else if w.ty == GgmlType::Q8_0 {
+            Stack::Q8(Q8Mat::upload(g, w, n_expert)?)
         } else {
             let mut m = IqMat::upload(g, w.ty, w.rows, w.cols, w.bytes)?;
             m.rows = rows;
@@ -51,12 +55,16 @@ impl Stack {
     fn rows(&self) -> usize {
         match self {
             Stack::Fp4(m, _) => m.rows,
+            Stack::Q8(m) => m.rows,
             Stack::Iq(m, _) => m.rows,
         }
     }
     /// `out[k*rows ..] = M[ids[2k]] . x[k*x_stride ..]` for `k < nk`.
     fn run(&self, g: &Gpu, tab: &Handle, x: &Handle, x_len: usize, x_stride: usize, ids: &Handle, nk: usize, out: &Handle) {
         match self {
+            // 8 units a row is the fastest of 4, 8, 16, 32 on a P100 for both expert shapes (lb-q4-gpu/tests/fp4_routed.rs)
+            Stack::Fp4(m, s) if m.kind == fp4::K_NVFP4 && m.rows % 16 == 0 => fp4::nv_multi(g, m, x, x_len, out, nk, *s, x_stride, ids, 8, g.is_cuda()),
+            Stack::Q8(m) => m.multi(g, x, x_len, x_stride, out, nk, ids),
             Stack::Fp4(m, s) => fp4::qmv_multi(g, m, x, x_len, out, nk, *s, x_stride, ids),
             Stack::Iq(m, s) => iq::qmv_multi(g, tab, m, x, x_len, 0, out, nk * self.rows(), 0, nk, *s, x_stride, ids, 2 * nk),
         }
@@ -112,13 +120,10 @@ struct DevLayer {
     inp_norm: Handle,
     /// Depth-mix queries `[1][E]` or `[3][E]`; none at layer 0.
     res_query: Option<Handle>,
-    q: IqMat,
-    k: IqMat,
-    v: IqMat,
-    gate: IqMat,
-    rel: IqMat,
+    /// Rows of Q, gate, R, K, V under one another: they share an input (all of them, or the first three) and go out in one launch.
+    proj: Q8Mat,
     sink: IqMat,
-    out: IqMat,
+    out: Q8Mat,
     /// Dynamic conv taps of K and V, global layers only.
     dynamic: Option<(IqMat, IqMat)>,
     /// `[2][kvd][4]`
@@ -148,11 +153,13 @@ struct Ws {
     g: Handle,
     nrm: Handle,
     msgs: Handle,
+    /// Outputs of `DevLayer::proj`, and the parts of that buffer.
+    pj: Handle,
     q: Handle,
     gate: Handle,
     rel: Handle,
-    sink: Handle,
     kv: Handle,
+    sink: Handle,
     dy: Handle,
     lg: Handle,
     part: Handle,
@@ -181,7 +188,7 @@ pub struct DevModel<'m, 'a> {
     msg_query: Handle,
     out_query: Handle,
     out_norm: Handle,
-    head: IqMat,
+    head: Q8Mat,
     blk_rows: usize,
     n_ctx: usize,
 }
@@ -189,10 +196,6 @@ pub struct DevModel<'m, 'a> {
 fn f32_mat(g: &Gpu, w: &[f32], rows: usize, cols: usize) -> R<IqMat> {
     let b: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
     IqMat::upload(g, GgmlType::F32, rows, cols, &b)
-}
-
-fn mat(g: &Gpu, w: &QuantMat<'_>) -> R<IqMat> {
-    IqMat::upload(g, w.ty, w.rows, w.cols, w.bytes)
 }
 
 impl<'m, 'a> DevModel<'m, 'a> {
@@ -244,13 +247,16 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 swa,
                 inp_norm,
                 res_query: l.attn_res_query.as_ref().map(|q| g.upload_f32(q)),
-                q: mat(g, &l.attn_q)?,
-                k: mat(g, &l.attn_k)?,
-                v: mat(g, &l.attn_v)?,
-                gate: mat(g, &l.attn_gate)?,
-                rel: mat(g, &l.attn_rel)?,
+                proj: {
+                    let parts = [&l.attn_q, &l.attn_gate, &l.attn_rel, &l.attn_k, &l.attn_v];
+                    if parts.iter().any(|w| w.ty != GgmlType::Q8_0) {
+                        return Err(format!("blk.{il}: the card path wants Q8_0 attention projections"));
+                    }
+                    let bytes: Vec<u8> = parts.iter().flat_map(|w| w.bytes.iter().copied()).collect();
+                    Q8Mat::upload(g, &QuantMat::new(GgmlType::Q8_0, 2 * qd + c.rel_len * c.n_head + 2 * kvd, e, &bytes), 1)?
+                },
                 sink: f32_mat(g, &l.attn_sink_proj.w, c.n_head, e)?,
-                out: mat(g, &l.attn_output)?,
+                out: Q8Mat::upload(g, &l.attn_output, 1)?,
                 dynamic,
                 kv_conv: cat(&[&l.attn_k_conv, &l.attn_v_conv]),
                 post_conv: g.upload_f32(&l.attn_post_conv),
@@ -271,6 +277,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let z = |n: usize| g.upload_f32(&vec![0f32; n]);
         let blk_rows = c.n_layer.div_ceil(c.attn_res_block);
         let cap = n_ctx.max(c.n_swa);
+        let rd = c.rel_len * c.n_head;
+        let pj = z(2 * qd + rd + 2 * kvd);
+        let part = |off: usize| pj.clone().offset_start(4 * off as u64);
         let ws = Ws {
             cur: z(e),
             prelude: z(e),
@@ -280,11 +289,12 @@ impl<'m, 'a> DevModel<'m, 'a> {
             g: z(4 * c.loop_rank),
             nrm: z(3 * e),
             msgs: z((c.loop_end - c.loop_start) * 4 * e),
-            q: z(qd),
-            gate: z(qd),
-            rel: z(c.rel_len * c.n_head),
+            q: part(0),
+            gate: part(qd),
+            rel: part(2 * qd),
+            kv: part(2 * qd + rd),
+            pj,
             sink: z(c.n_head),
-            kv: z(2 * kvd),
             dy: z(8 * nkv),
             lg: z(c.n_head * cap),
             part: z(c.n_head * ik_chunks(cap) * c.head_dim),
@@ -298,7 +308,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             msg_query: g.upload_f32(&msgq),
             out_query: g.upload_f32(&host.output_res_query),
             out_norm: g.upload_f32(&host.output_norm),
-            head: mat(g, &host.output)?,
+            head: Q8Mat::upload(g, &host.output, 1)?,
             ews: ExpertWs::new(g, c),
             ws,
             layers,
@@ -364,21 +374,25 @@ impl<'m, 'a> DevModel<'m, 'a> {
             rows = 3;
         }
         g.q4_rms_rows_b(src, &l.inp_norm, &w.nrm, rows, e, nq * e, e, nq, c.eps);
+        g.tr("norms", slot);
         let (ko, vo) = if rows == 3 { (e, 2 * e) } else { (0, 0) };
         let xl = 3 * e;
 
         // projections
-        iq::qmv(g, tab, &l.q, &w.nrm, xl, 0, &w.q, qd, 0);
-        iq::qmv(g, tab, &l.k, &w.nrm, xl, ko, &w.kv, 2 * kvd, 0);
-        iq::qmv(g, tab, &l.v, &w.nrm, xl, vo, &w.kv, 2 * kvd, kvd);
-        iq::qmv(g, tab, &l.gate, &w.nrm, xl, 0, &w.gate, qd, 0);
-        iq::qmv(g, tab, &l.rel, &w.nrm, xl, 0, &w.rel, rl * nh, 0);
+        let (hd3, all) = (2 * qd + rl * nh, 2 * qd + rl * nh + 2 * kvd);
+        if rows == 1 {
+            l.proj.mv(g, &w.nrm, xl, 0, &w.pj, all, 0);
+        } else {
+            l.proj.view(0, hd3).mv(g, &w.nrm, xl, 0, &w.pj, all, 0);
+            l.proj.view(hd3, kvd).mv(g, &w.nrm, xl, ko, &w.pj, all, hd3);
+            l.proj.view(hd3 + kvd, kvd).mv(g, &w.nrm, xl, vo, &w.pj, all, hd3 + kvd);
+        }
         iq::qmv(g, tab, &l.sink, &w.nrm, xl, 0, &w.sink, nh, 0);
         if let Some((k, v)) = &l.dynamic {
             iq::qmv(g, tab, k, &w.nrm, xl, ko, &w.dy, 8 * nkv, 0);
             iq::qmv(g, tab, v, &w.nrm, xl, vo, &w.dy, 8 * nkv, 4 * nkv);
         }
-        g.tr("ik_proj", slot);
+        g.tr("sink+taps", slot);
 
         // keys, values, attention
         let cap = self.cap(slot);
@@ -388,7 +402,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let ta = if l.swa { 1.0 } else { tau(pos, c.log_scale_floor, c.log_scale_alpha) };
         g.ik_q(&w.q, &w.rel, &l.q_clip, &l.rel_clip, nh, rl, c.qk_clip, c.rel_clip, ta);
         g.ik_attend(&w.q, &w.rel, &w.sink, &w.gate, &cache.kv[slot], &l.rel_bias, &w.lg, &w.part, &w.o, (nh, nkv, rl), (n, cap, last, c.rel_extent));
-        iq::qmv(g, tab, &l.out, &w.o, qd, 0, &w.a, e, 0);
+        l.out.mv(g, &w.o, qd, 0, &w.a, e, 0);
         let push = if ip.is_multiple_of(c.attn_res_block) {
             *nblk += 1;
             (*nblk - 1) * e
@@ -407,7 +421,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         let ew = &self.ews;
         g.q4_rms_rows_b(src, &l.ffn_norm, &ew.x, 1, e, e, e, 1, c.eps);
+        g.tr("norms", slot);
         iq::qmv(g, tab, &l.router, &ew.x, e, 0, &w.rl, c.n_expert, 0);
+        g.tr("router", slot);
         g.ik_route(&w.rl, &l.bias, &ew.ids, &ew.wts, c.n_expert, c.n_expert_used, c.expert_weights_scale);
         match l.place {
             Place::Home => ew.run(g, l.bank.as_ref().ok_or("bank")?, c),
@@ -487,7 +503,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         g.ik_mix(&w.blk, self.blk_rows, (0, nblk), &w.cur, &self.out_query, &w.x, 1, e, MIX_EPS);
         g.q4_rms_rows_b(&w.x, &self.out_norm, &w.a, 1, e, e, e, 1, c.eps);
-        iq::qmv(g, &self.ews.tab, &self.head, &w.a, e, 0, &w.logits, c.n_vocab, 0);
+        self.head.mv(g, &w.a, e, 0, &w.logits, c.n_vocab, 0);
         let mut lg = g.read_all(vec![(w.logits.clone(), c.n_vocab_unpadded)])?.remove(0);
         softcap(&mut lg, c.softcap);
         Ok(Some(lg))

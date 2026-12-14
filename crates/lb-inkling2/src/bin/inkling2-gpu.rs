@@ -1,5 +1,7 @@
 //! Runs Inkling-2-Mini on a card and checks it against the CPU reference in this crate.
 //!   inkling2-gpu check --model F --ids ids.txt --line 1          per-slot and logits difference, token by token
+//!   inkling2-gpu force --model F --ids ids.txt --line 1 --expect greedy.txt   feed the reference's own tokens, count equal top tokens
+//!   inkling2-gpu long  --model F --ids ids.txt --line 5          whole prompt on both, CPU in one batch; compares the last logits
 //!   inkling2-gpu run   --model F --ids ids.txt --line 1 -n 64    greedy tokens and their speed (`--expect FILE` = the tokens to match)
 use anyhow::{anyhow, bail, Result};
 use clap::Parser;
@@ -12,7 +14,7 @@ use std::time::Instant;
 
 #[derive(Parser)]
 struct Args {
-    /// check | run
+    /// check | long | force | run
     mode: String,
     #[arg(long)]
     model: PathBuf,
@@ -55,6 +57,13 @@ fn open(i: usize) -> Result<Gpu> {
 
 fn ids(p: &PathBuf) -> Result<Vec<Vec<u32>>> {
     std::fs::read_to_string(p)?.lines().map(|l| l.split_whitespace().map(|t| Ok(t.parse()?)).collect()).collect()
+}
+
+/// The generated ids of line `line` of a `prompt ids | generated ids` file.
+fn expected(p: &PathBuf, line: usize) -> Result<Vec<u32>> {
+    let text = std::fs::read_to_string(p)?;
+    let l = text.lines().nth(line - 1).ok_or_else(|| anyhow!("no line {line}"))?;
+    Ok(l.rsplit('|').next().unwrap_or(l).split_whitespace().map(str::parse).collect::<Result<_, _>>()?)
 }
 
 fn argmax(v: &[f32]) -> u32 {
@@ -121,6 +130,41 @@ fn main() -> Result<()> {
                 bail!("the card and the CPU reference differ");
             }
         }
+        "force" => {
+            let want = expected(a.expect.as_ref().ok_or_else(|| anyhow!("--expect is required"))?, a.line)?;
+            let (mut same, mut gaps) = (0usize, Vec::new());
+            let all: Vec<u32> = prompt.iter().chain(&want).copied().collect();
+            for (i, &id) in all[..all.len() - 1].iter().enumerate() {
+                let ask = i + 1 >= prompt.len();
+                if let Some(lg) = dm.step(id, &mut cache, ask).map_err(|e| anyhow!(e))? {
+                    let (t, w) = (argmax(&lg), all[i + 1]);
+                    if t == w {
+                        same += 1;
+                    } else {
+                        gaps.push(format!("{}: {:.3}", i + 1 - prompt.len(), lg[t as usize] - lg[w as usize]));
+                    }
+                }
+            }
+            println!("RESULT: top token equals the reference on {same} of {} (where not: position, and how far the reference's token is behind in logit: {})", want.len(), gaps.join(", "));
+        }
+        "long" => {
+            let mut cpu = Cache::new(&m.cfg);
+            let t = Instant::now();
+            let want = m.forward(&prompt, &mut cpu, None)?;
+            eprintln!("CPU reference: {:.1} s", t.elapsed().as_secs_f64());
+            let t = Instant::now();
+            let mut got = Vec::new();
+            for (i, &id) in prompt.iter().enumerate() {
+                if let Some(v) = dm.step(id, &mut cache, i + 1 == prompt.len()).map_err(|e| anyhow!(e))? {
+                    got = v;
+                }
+            }
+            let r = rel(&got, &want);
+            println!("RESULT: {} tokens in {:.1} s, last logits rel {r:.2e}, top token {}", prompt.len(), t.elapsed().as_secs_f64(), if argmax(&got) == argmax(&want) { "same" } else { "DIFFERENT" });
+            if !(r <= a.tol) {
+                bail!("over the limit {:.0e}", a.tol);
+            }
+        }
         "run" => {
             let t = Instant::now();
             let mut lg = Vec::new();
@@ -154,16 +198,13 @@ fn main() -> Result<()> {
             println!("{}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "));
             println!("prompt {} tokens at {:.1} tok/s, {} new tokens at {:.1} tok/s", prompt.len(), prompt.len() as f64 / tp, out.len() - 1, (out.len() - 1) as f64 / td);
             if let Some(p) = &a.expect {
-                // "prompt ids | generated ids" per line, as scripts/inkling2 writes it
-                let text = std::fs::read_to_string(p)?;
-                let l = text.lines().nth(a.line - 1).ok_or_else(|| anyhow!("no line {}", a.line))?;
-                let want: Vec<u32> = l.rsplit('|').next().unwrap_or(l).split_whitespace().map(str::parse).collect::<Result<_, _>>()?;
+                let want = expected(p, a.line)?;
                 let n = want.len().min(out.len());
                 let same = want.iter().zip(&out).take_while(|(x, y)| x == y).count();
                 println!("first {same} of {n} compared tokens match the reference");
             }
         }
-        o => bail!("mode {o}: check or run"),
+        o => bail!("mode {o}: check, long, force or run"),
     }
     Ok(())
 }

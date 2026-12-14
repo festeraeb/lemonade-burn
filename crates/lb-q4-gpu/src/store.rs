@@ -931,6 +931,11 @@ impl Gpu {
         cubecl::future::block_on(self.client.sync()).map_err(|e| format!("GPU sync failed: {e:?}"))
     }
 
+    /// Whether this is the CUDA runtime (f32 subnormals kept, so `fp4::nv_multi` may use them).
+    pub fn is_cuda(&self) -> bool {
+        self.profile.key.cuda_cc.is_some()
+    }
+
     /// A scratch buffer of `bytes`, reusing a recycled one when one is free.
     ///
     /// `GpuQ4Mat::launch` and `GpuExpert::launch` allocated a fresh buffer for every
