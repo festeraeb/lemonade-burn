@@ -12,12 +12,13 @@ use std::sync::Mutex;
 use anyhow::{ensure, Result};
 use burn::tensor::{Tensor, TensorData};
 pub use movidius_rust::stick::CallInfo;
-use movidius_rust::stick::Stick;
+use movidius_rust::remote::Remote;
+use movidius_rust::stick::{Compute, Stick};
 
 /// Largest odd kernel the stick's convolution is checked for.
 pub const MAX_KERNEL: usize = 11;
 
-pub struct Myriad(Mutex<Stick>);
+pub struct Myriad(Mutex<Box<dyn Compute + Send>>);
 
 fn vec<const D: usize>(t: Tensor<D>) -> Result<Vec<f32>> {
     let d = t.try_into_data().map_err(|e| anyhow::anyhow!("read tensor: {e:?}"))?;
@@ -25,12 +26,22 @@ fn vec<const D: usize>(t: Tensor<D>) -> Result<Vec<f32>> {
 }
 
 impl Myriad {
-    /// Finds the firmware and a stick. The stick boots on the first call.
+    /// The stick, wherever it is: through the service `MOVIDIUS_URL` names, else the service on this machine (which passes work on to
+    /// the node that has the stick), else a stick in this machine that no service holds. It boots on the first call.
     pub fn open() -> Result<Self> {
-        Ok(Self(Mutex::new(Stick::open()?)))
+        match Remote::find() {
+            Ok(r) => Ok(Self(Mutex::new(Box::new(r)))),
+            Err(e) if std::env::var_os("MOVIDIUS_URL").is_some() => Err(e),
+            Err(e) => Ok(Self(Mutex::new(Box::new(Stick::open().map_err(|s| anyhow::anyhow!("no stick: {e:#}; and here: {s:#}"))?)))),
+        }
     }
 
-    fn stick(&self) -> std::sync::MutexGuard<'_, Stick> {
+    /// Through the service at `host:port`.
+    pub fn open_at(addr: &str) -> Result<Self> {
+        Ok(Self(Mutex::new(Box::new(Remote::open(addr)?))))
+    }
+
+    fn stick(&self) -> std::sync::MutexGuard<'_, Box<dyn Compute + Send>> {
         // A panic elsewhere cannot leave the stick half used: every call checks and reloads what it needs.
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -63,6 +74,6 @@ impl Myriad {
 
     /// Time and temperature of the last call on the stick.
     pub fn last(&self) -> CallInfo {
-        self.stick().last.clone()
+        self.stick().last()
     }
 }
