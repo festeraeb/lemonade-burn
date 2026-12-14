@@ -175,6 +175,23 @@ pub struct DevCache {
     kv: Vec<Handle>,
     conv: Vec<Handle>,
     pub len: usize,
+    /// The largest `len` since the last reset: how far the rings have been written.
+    top: usize,
+    /// Conversations started in these buffers.
+    epoch: u64,
+}
+
+/// What [`DevModel::rewind`] needs beside the keys and values still in the cache: the conv states at `len` tokens.
+pub struct DevMark {
+    conv: Vec<Vec<f32>>,
+    pub len: usize,
+    epoch: u64,
+}
+
+impl DevMark {
+    pub fn bytes(&self) -> usize {
+        self.conv.iter().map(|v| 4 * v.len()).sum()
+    }
 }
 
 pub struct DevModel<'m, 'a> {
@@ -276,7 +293,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         let z = |n: usize| g.upload_f32(&vec![0f32; n]);
         let blk_rows = c.n_layer.div_ceil(c.attn_res_block);
-        let cap = n_ctx.max(c.n_swa);
+        let cap = n_ctx.max(ring(c, n_ctx));
         let rd = c.rel_len * c.n_head;
         let pj = z(2 * qd + rd + 2 * kvd);
         let part = |off: usize| pj.clone().offset_start(4 * off as u64);
@@ -324,16 +341,16 @@ impl<'m, 'a> DevModel<'m, 'a> {
         self.n_ctx
     }
 
-    /// Key columns a slot holds: the window for a sliding-window slot (a ring), the context for a global one.
+    /// Key columns a slot holds: [`ring`] for a sliding-window slot, the context for a global one.
     fn cap(&self, slot: usize) -> usize {
-        if self.host.cfg.is_swa_slot(slot) { self.host.cfg.n_swa } else { self.n_ctx }
+        if self.host.cfg.is_swa_slot(slot) { ring(&self.host.cfg, self.n_ctx) } else { self.n_ctx }
     }
 
     pub fn cache(&self) -> DevCache {
         let c = &self.host.cfg;
         let z = |n: usize| self.gpu.upload_f32(&vec![0f32; n]);
         let kvd = c.n_head_kv * c.head_dim;
-        DevCache { kv: (0..c.n_slots()).map(|s| z(2 * kvd * self.cap(s))).collect(), conv: (0..c.n_slots()).map(|_| z(conv_state_len(c))).collect(), len: 0 }
+        DevCache { kv: (0..c.n_slots()).map(|s| z(2 * kvd * self.cap(s))).collect(), conv: (0..c.n_slots()).map(|_| z(conv_state_len(c))).collect(), len: 0, top: 0, epoch: 0 }
     }
 
     /// Start a new conversation in the same buffers. Keys need no clearing: only columns below `len` are read.
@@ -341,6 +358,27 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let zero = vec![0f32; conv_state_len(&self.host.cfg)];
         cache.conv.iter().for_each(|h| self.gpu.write_f32(h, &zero));
         cache.len = 0;
+        cache.top = 0;
+        cache.epoch += 1;
+    }
+
+    /// Remember this point of the conversation.
+    pub fn mark(&self, cache: &DevCache) -> R<DevMark> {
+        let n = conv_state_len(&self.host.cfg);
+        Ok(DevMark { conv: self.gpu.read_all(cache.conv.iter().map(|h| (h.clone(), n)).collect())?, len: cache.len, epoch: cache.epoch })
+    }
+
+    /// Go back to `m`. False, and nothing changed, when it belongs to another conversation or the rings have since overwritten keys its
+    /// window needs. The caller vouches that the tokens before `m.len` are still the ones in the cache.
+    pub fn rewind(&self, cache: &mut DevCache, m: &DevMark) -> bool {
+        let c = &self.host.cfg;
+        let cap = ring(c, self.n_ctx);
+        if m.epoch != cache.epoch || m.len > cache.top || (cache.top > cap && cache.top - m.len > cap - c.n_swa.min(cap)) {
+            return false;
+        }
+        cache.conv.iter().zip(&m.conv).for_each(|(h, v)| self.gpu.write_f32(h, v));
+        cache.len = m.len;
+        true
     }
 
     /// One layer as cache slot `slot`; `msg_row` = first message row of this layer (loop passes 2 and up). `nblk` = depth states so far.
@@ -401,7 +439,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         g.ik_kv(&w.kv, &l.kv_conv, &w.dy, l.dynamic.is_some(), &cache.conv[slot], st_len, &cache.kv[slot], nkv, cap, last, c.qk_clip, c.eps);
         let ta = if l.swa { 1.0 } else { tau(pos, c.log_scale_floor, c.log_scale_alpha) };
         g.ik_q(&w.q, &w.rel, &l.q_clip, &l.rel_clip, nh, rl, c.qk_clip, c.rel_clip, ta);
-        g.ik_attend(&w.q, &w.rel, &w.sink, &w.gate, &cache.kv[slot], &l.rel_bias, &w.lg, &w.part, &w.o, (nh, nkv, rl), (n, cap, last, c.rel_extent));
+        g.ik_attend(&w.q, &w.rel, &w.sink, &w.gate, &cache.kv[slot], &l.rel_bias, &w.lg, &w.part, &w.o, (nh, nkv, rl), (n, cap, last, c.rel_extent, if l.swa { c.n_swa } else { cap }));
         l.out.mv(g, &w.o, qd, 0, &w.a, e, 0);
         let push = if ip.is_multiple_of(c.attn_res_block) {
             *nblk += 1;
@@ -498,6 +536,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             run(il, None, &mut nblk)?;
         }
         cache.len += 1;
+        cache.top = cache.top.max(cache.len);
         if !want {
             return Ok(None);
         }
@@ -527,6 +566,12 @@ fn words(b: &[u8]) -> Vec<u32> {
     b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
 
+/// Columns of a sliding-window slot's ring: the window, plus as many again so that a conversation can be taken back that far
+/// ([`DevModel::rewind`]); never more than the context.
+fn ring(c: &Config, n_ctx: usize) -> usize {
+    (2 * c.n_swa).min(n_ctx)
+}
+
 /// Bytes of each physical layer's expert bank.
 pub fn bank_bytes(m: &Model<'_>) -> Vec<usize> {
     m.layers.iter().map(|l| l.ffn_gate_up_exps.bytes.len() + l.ffn_down_exps.bytes.len()).collect()
@@ -541,7 +586,7 @@ pub fn trunk_bytes(m: &Model<'_>, n_ctx: usize) -> usize {
         .map(|l| [&l.attn_q, &l.attn_k, &l.attn_v, &l.attn_gate, &l.attn_output, &l.attn_rel].iter().map(|w| w.bytes.len()).sum::<usize>())
         .sum();
     let ctl = (c.loop_end - c.loop_start) * 16 * c.loop_rank * 2 * c.n_embd;
-    let kv: usize = (0..c.n_slots()).map(|s| 8 * c.n_head_kv * c.head_dim * if c.is_swa_slot(s) { c.n_swa } else { n_ctx }).sum();
+    let kv: usize = (0..c.n_slots()).map(|s| 8 * c.n_head_kv * c.head_dim * if c.is_swa_slot(s) { ring(c, n_ctx) } else { n_ctx }).sum();
     per + ctl + kv + m.output.bytes.len() + (300 << 20)
 }
 

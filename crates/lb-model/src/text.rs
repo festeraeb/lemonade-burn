@@ -23,7 +23,15 @@ pub enum ChatStyle {
     /// Qwen4 (`qwen4exp`), the GGUF's own template: a first system turn `Reasoning effort is set to <effort>.`, messages as ChatML
     /// (assistant history `<think>reasoning</think>content`), generation prompt `<think>` (effort high) or `<think></think>` (off).
     Qwen4,
+    /// Inkling 2 (`inkling2_loop`): `<|message_role|><|content_text|>text<|end_message|>`, an effort line before the first message that
+    /// is not a system one, no BOS and no generation prompt (the model opens its own turn). Its reasoning block is decoded as
+    /// `<think>..</think>` so the rest of the server needs no second rule.
+    Inkling2,
 }
+
+/// Marker tokens of [`ChatStyle::Inkling2`] that shape the decoded text.
+const INK_THINKING: u32 = 200008;
+const INK_END_MESSAGE: u32 = 200010;
 
 pub struct TextCodec {
     pub tok: tokenizers::Tokenizer,
@@ -55,7 +63,7 @@ impl TextCodec {
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
         let enc = self.tok.encode(text, true).map_err(|e| anyhow!("encode: {e}"))?;
         let mut ids = enc.get_ids().to_vec();
-        if ids.first() != Some(&self.bos) {
+        if self.style != ChatStyle::Inkling2 && ids.first() != Some(&self.bos) {
             ids.insert(0, self.bos);
         }
         Ok(ids)
@@ -78,7 +86,42 @@ impl TextCodec {
         s
     }
 
+    /// The plain-text part of Inkling 2's template (`lb_inkling2::chat::render` is the whole of it and is what this is tested against in
+    /// lb-server); `think` = effort `high`, else effort `none` with the answer block already opened.
+    pub fn render_inkling2(messages: &[ChatMessage], think: bool) -> String {
+        let effort = format!("<|message_system|><|content_text|>Thinking effort level: {}<|end_message|>", if think { "0.9" } else { "0" });
+        let mut s = String::new();
+        let mut done = false;
+        for m in messages {
+            let system = matches!(m.role.as_str(), "system" | "developer");
+            if !done && !system {
+                s.push_str(&effort);
+                done = true;
+            }
+            let tok = match m.role.as_str() {
+                "assistant" => "<|message_model|>",
+                "tool" => "<|message_tool|>",
+                _ if system => "<|message_system|>",
+                _ => "<|message_user|>",
+            };
+            s.push_str(&format!("{tok}<|content_text|>{}<|end_message|>", m.content));
+            if m.role == "assistant" {
+                s.push_str("<|content_model_end_sampling|>");
+            }
+        }
+        if !done {
+            s.push_str(&effort);
+        }
+        if !think {
+            s.push_str("<|message_model|><|content_text|>");
+        }
+        s
+    }
+
     pub fn render_chat(&self, messages: &[ChatMessage]) -> String {
+        if self.style == ChatStyle::Inkling2 {
+            return Self::render_inkling2(messages, true);
+        }
         if self.style == ChatStyle::Qwen4 {
             return Self::render_qwen4(messages, true);
         }
@@ -111,6 +154,13 @@ impl TextCodec {
     /// `encode_chat` with `suffix` appended after the assistant header (e.g. an empty
     /// `<think></think>` to answer without reasoning).
     pub fn encode_chat_suffix(&self, messages: &[ChatMessage], suffix: &str) -> Result<Vec<u32>> {
+        if self.style == ChatStyle::Inkling2 {
+            let text = match suffix {
+                "<think></think>" => Self::render_inkling2(messages, false),
+                other => format!("{}{other}", Self::render_inkling2(messages, true)),
+            };
+            return Ok(self.tok.encode(text.as_str(), false).map_err(|e| anyhow!("encode: {e}"))?.get_ids().to_vec());
+        }
         if self.style == ChatStyle::Qwen4 {
             // "" = thinking on (the template's default effort), "<think></think>" = off; anything else is appended after the thinking-on prompt
             let text = match suffix {
@@ -139,6 +189,24 @@ impl TextCodec {
     }
 
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
+        if self.style == ChatStyle::Inkling2 {
+            // the text between a thinking marker and its end of message becomes a <think> block; every other marker is dropped
+            let mut out = String::new();
+            let (mut from, mut thinking) = (0usize, false);
+            for (i, &id) in ids.iter().enumerate() {
+                let tag = match id {
+                    INK_THINKING if !thinking => "<think>",
+                    INK_END_MESSAGE if thinking => "</think>",
+                    _ => continue,
+                };
+                out.push_str(&self.tok.decode(&ids[from..i], true).map_err(|e| anyhow!("decode: {e}"))?);
+                out.push_str(tag);
+                thinking = !thinking;
+                from = i + 1;
+            }
+            out.push_str(&self.tok.decode(&ids[from..], true).map_err(|e| anyhow!("decode: {e}"))?);
+            return Ok(out);
+        }
         self.tok.decode(ids, true).map_err(|e| anyhow!("decode: {e}"))
     }
 

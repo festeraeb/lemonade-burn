@@ -274,9 +274,9 @@ fn q_kernel(q: &mut [f32], r: &mut [f32], qs: &[f32], rs: &[f32], rl: u32, qclip
 }
 
 /// Attention logits of one token: cube (x = 256 keys, y = head). `lg[h*n + key] = q_h.k/sqrt(128) + bias(h, d) - sink[h]`, with
-/// `d` = distance from column `last` (the query's own) backwards round the ring of `cap` columns; `d >= extent` has no bias.
+/// `d` = distance from column `last` (the query's own) backwards round the ring of `cap` columns; `d >= extent` has no bias, `d >= window` is masked.
 #[cube(launch)]
-fn logits_kernel(q: &[f32], kv: &[f32], r: &[f32], rb: &[f32], sink: &[f32], lg: &mut [f32], n: u32, cap: u32, last: u32, extent: u32, rl: u32, group: u32) {
+fn logits_kernel(q: &[f32], kv: &[f32], r: &[f32], rb: &[f32], sink: &[f32], lg: &mut [f32], n: u32, cap: u32, last: u32, extent: u32, window: u32, rl: u32, group: u32) {
     let mut qsh = Shared::<[f32]>::new_slice(128usize);
     let h = CUBE_POS_Y as usize;
     let u = UNIT_POS as usize;
@@ -304,7 +304,11 @@ fn logits_kernel(q: &[f32], kv: &[f32], r: &[f32], rb: &[f32], sink: &[f32], lg:
             }
             a += b;
         }
-        lg[h * n as usize + key] = a - sink[h];
+        a = a - sink[h];
+        if d >= window as usize {
+            a = f32::new(-1.0e30);
+        }
+        lg[h * n as usize + key] = a;
     }
 }
 
@@ -536,11 +540,11 @@ impl Gpu {
 
     /// Gated attention of one token over the `n` filled columns of `kv` (ring of `cap`, own column `last`) into `out[nh*128]`.
     /// `lg` holds at least `nh * cap` floats, `part` at least `nh * ik_chunks(cap) * 128`.
-    pub fn ik_attend(&self, q: &Handle, r: &Handle, sink: &Handle, gate: &Handle, kv: &Handle, rb: &Handle, lg: &Handle, part: &Handle, out: &Handle, (nh, nkv, rl): (usize, usize, usize), (n, cap, last, extent): (usize, usize, usize, usize)) {
+    pub fn ik_attend(&self, q: &Handle, r: &Handle, sink: &Handle, gate: &Handle, kv: &Handle, rb: &Handle, lg: &Handle, part: &Handle, out: &Handle, (nh, nkv, rl): (usize, usize, usize), (n, cap, last, extent, window): (usize, usize, usize, usize, usize)) {
         let ch = ik_chunks(n);
         let group = (nh / nkv) as u32;
         unsafe {
-            logits_kernel::launch(&self.client, CubeCount::Static(n.div_ceil(256) as u32, nh as u32, 1), CubeDim::new_1d(256), b!(q, nh * 128), b!(kv, 2 * nkv * 128 * cap), b!(r, nh * rl), b!(rb, extent * rl), b!(sink, nh), b!(lg, nh * n), n as u32, cap as u32, last as u32, extent as u32, rl as u32, group);
+            logits_kernel::launch(&self.client, CubeCount::Static(n.div_ceil(256) as u32, nh as u32, 1), CubeDim::new_1d(256), b!(q, nh * 128), b!(kv, 2 * nkv * 128 * cap), b!(r, nh * rl), b!(rb, extent * rl), b!(sink, nh), b!(lg, nh * n), n as u32, cap as u32, last as u32, extent as u32, window as u32, rl as u32, group);
             self.tr("ik_logits", n);
             softmax_kernel::launch(&self.client, CubeCount::Static(nh as u32, 1, 1), CubeDim::new_1d(256), b!(lg, nh * n), n as u32);
             self.tr("ik_softmax", n);
