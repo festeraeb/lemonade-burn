@@ -368,7 +368,7 @@ fn lv(c: u32, #[comptime] sub: bool) -> f32 {
 /// `lanes` units share a row, `128 / lanes` rows share a cube and its copy of x. `sub` picks [`raw_level`] (x is lifted by 2^60 on the
 /// way into shared memory so no product is a subnormal, and the scale carries the remaining 2^67).
 #[cube(launch)]
-fn nv_multi_kernel(w: &[u32], x: &[f32], ids: &[u32], out: &mut [f32], rows: u32, cols: u32, row_words: u32, w_off: u32, x_stride: u32, e_words: u32, nk: u32, #[comptime] xlen: usize, #[comptime] lanes: usize, #[comptime] sub: bool) {
+fn nv_multi_kernel(w: &[u32], x: &[f32], ids: &[u32], out: &mut [f32], rows: u32, cols: u32, row_words: u32, w_off: u32, x_stride: u32, x_div: u32, e_words: u32, nk: u32, #[comptime] xlen: usize, #[comptime] lanes: usize, #[comptime] sub: bool) {
     let mut xl = Shared::<[f32]>::new_slice(xlen);
     let mut sm = Shared::<[f32]>::new_slice(128usize);
     let u = UNIT_POS as usize;
@@ -386,7 +386,7 @@ fn nv_multi_kernel(w: &[u32], x: &[f32], ids: &[u32], out: &mut [f32], rows: u32
         back = 1.475_739_5e20f32; // 2^67
     }
     if ok {
-        let xo = k * x_stride as usize;
+        let xo = k / x_div as usize * x_stride as usize;
         let mut i = u;
         while i < cols as usize {
             xl[i] = x[xo + i] * lift;
@@ -432,9 +432,9 @@ fn nv_multi_kernel(w: &[u32], x: &[f32], ids: &[u32], out: &mut [f32], rows: u32
     }
 }
 
-/// [`qmv_multi`] through `nv_multi_kernel`; the caller has checked NVFP4, `w_off % 4 == 0` and `rows % (128 / lanes) == 0`.
+/// [`qmv_multi`] through `nv_multi_kernel`, product `k` reading `x[k / x_div * x_stride ..]`; the caller has checked NVFP4, `w_off % 4 == 0` and `rows % (128 / lanes) == 0`.
 #[allow(clippy::too_many_arguments)]
-pub fn nv_multi(gpu: &Gpu, m: &Fp4Mat, x: &Handle, x_len: usize, out: &Handle, nk: usize, e_stride: usize, x_stride: usize, ids: &Handle, lanes: usize, sub: bool) {
+pub fn nv_multi(gpu: &Gpu, m: &Fp4Mat, x: &Handle, x_len: usize, out: &Handle, nk: usize, e_stride: usize, (x_stride, x_div): (usize, usize), ids: &Handle, lanes: usize, sub: bool) {
     let per = 128 / lanes;
     assert!(m.kind == K_NVFP4 && m.w_off % 4 == 0 && e_stride % 4 == 0 && m.rows % per == 0 && lanes.is_power_of_two() && lanes >= 2);
     let groups = m.rows * nk / per;
@@ -454,6 +454,7 @@ pub fn nv_multi(gpu: &Gpu, m: &Fp4Mat, x: &Handle, x_len: usize, out: &Handle, n
             (m.row_bytes / 4) as u32,
             (m.w_off / 4) as u32,
             x_stride as u32,
+            x_div as u32,
             (e_stride / 4) as u32,
             nk as u32,
             m.cols,

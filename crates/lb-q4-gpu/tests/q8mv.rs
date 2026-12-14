@@ -35,7 +35,7 @@ fn q8() {
         let old = iq::IqMat::upload(&gpu, w.ty, w.rows, w.cols, w.bytes).unwrap();
         for lanes in [0usize, 16, 8, 4] {
             let out = gpu.upload_f32(&vec![0f32; nk * rows]);
-            let go = || if lanes == 0 { let mut o = old.clone(); o.rows = rows; iq::qmv_multi(&gpu, &tab, &o, &xh, x.len(), 0, &out, nk * rows, 0, nk, rows * rb, cols, &ih, 2 * nk) } else { m.go(&gpu, &xh, x.len(), 0, cols, &out, nk * rows, 0, nk, &ih, lanes) };
+            let go = || if lanes == 0 { let mut o = old.clone(); o.rows = rows; iq::qmv_multi(&gpu, &tab, &o, &xh, x.len(), 0, &out, nk * rows, 0, nk, rows * rb, cols, &ih, 2 * nk) } else { m.go(&gpu, &xh, x.len(), (0, cols, 1), &out, nk * rows, (0, rows), nk, &ih, 2 * nk, lanes) };
             go();
             let got = gpu.read_all(vec![(out.clone(), nk * rows)]).unwrap().remove(0);
             let (mut worst, mut buf) = (0f64, vec![0f32; cols]);

@@ -108,12 +108,9 @@ impl Decoder for InkDev {
             s.toks.clear();
         }
         assert_eq!(s.cache.len, cache.len, "device decoder and cache disagree");
-        let mut last = None;
-        for (i, &t) in tokens.iter().enumerate() {
-            last = self.dm.step(t, &mut s.cache, i + 1 == tokens.len()).expect("device forward");
-            s.toks.push(t);
-            cache.len += 1;
-        }
+        let last = self.dm.forward(tokens, &mut s.cache, true).expect("device forward");
+        s.toks.extend_from_slice(tokens);
+        cache.len += tokens.len();
         last.expect("logits")
     }
     fn max_context(&self) -> usize {

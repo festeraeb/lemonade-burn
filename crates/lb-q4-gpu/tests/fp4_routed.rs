@@ -37,7 +37,7 @@ fn routed() {
         }
         for (lanes, sub) in runs {
             let out = gpu.upload_f32(&vec![0f32; nk * rows]);
-            let go = || if lanes == 0 { qmv_multi(&gpu, &m, &xh, x.len(), &out, nk, rows * rb, cols, &ih) } else { nv_multi(&gpu, &m, &xh, x.len(), &out, nk, rows * rb, cols, &ih, lanes, sub) };
+            let go = || if lanes == 0 { qmv_multi(&gpu, &m, &xh, x.len(), &out, nk, rows * rb, cols, &ih) } else { nv_multi(&gpu, &m, &xh, x.len(), &out, nk, rows * rb, (cols, 1), &ih, lanes, sub) };
             go();
             let got = gpu.read_all(vec![(out.clone(), nk * rows)]).unwrap().remove(0);
             let (mut worst, mut buf) = (0f64, vec![0f32; cols]);

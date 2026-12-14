@@ -43,6 +43,9 @@ struct Args {
     /// Largest relative difference (L2) `check` accepts in any slot output.
     #[arg(long, default_value_t = 1e-3)]
     tol: f64,
+    /// Tokens `check` sends through together.
+    #[arg(long, default_value_t = 1)]
+    batch: usize,
     /// Print where the card's time goes for the last token.
     #[arg(long)]
     trace: bool,
@@ -101,9 +104,9 @@ fn main() -> Result<()> {
             let mut cpu = Cache::new(&m.cfg);
             let (mut bad, mut same) = (0usize, 0usize);
             let mut worst = (0f64, 0usize, 0usize);
-            for (p, &id) in prompt.iter().enumerate() {
+            for (p, part) in prompt.chunks(a.batch).enumerate() {
                 let mut taps = Taps::new();
-                let want = m.forward(&[id], &mut cpu, Some(&mut taps))?;
+                let want = m.forward(part, &mut cpu, Some(&mut taps))?;
                 let mut first: Option<(usize, f64)> = None;
                 let mut w = (0f64, 0usize);
                 let mut f = |slot: usize, v: &[f32]| {
@@ -115,7 +118,7 @@ fn main() -> Result<()> {
                         first = Some((slot, r));
                     }
                 };
-                let got = dm.step_taps(id, &mut cache, true, Some(&mut f)).map_err(|e| anyhow!(e))?.ok_or_else(|| anyhow!("no logits"))?;
+                let got = dm.batch(part, &mut cache, true, Some(&mut f)).map_err(|e| anyhow!(e))?.ok_or_else(|| anyhow!("no logits"))?;
                 let lr = rel(&got, &want);
                 let ok = argmax(&got) == argmax(&want);
                 same += ok as usize;
@@ -123,10 +126,10 @@ fn main() -> Result<()> {
                 if !(w.0 <= worst.0) {
                     worst = (w.0, w.1, p);
                 }
-                println!("token {p}: worst slot {} rel {:.2e}, logits rel {lr:.2e}, top token {}{}", w.1, w.0, if ok { "same" } else { "DIFFERENT" }, first.map_or(String::new(), |(s, r)| format!(", first over the limit: slot {s} at {r:.2e}")));
+                println!("batch {p} of {} tokens: worst slot {} rel {:.2e}, logits rel {lr:.2e}, top token {}{}", part.len(), w.1, w.0, if ok { "same" } else { "DIFFERENT" }, first.map_or(String::new(), |(s, r)| format!(", first over the limit: slot {s} at {r:.2e}")));
             }
-            println!("RESULT: {} tokens, top token the same on {same}, {bad} over {:.0e}; worst {:.2e} (slot {}, token {})", prompt.len(), a.tol, worst.0, worst.1, worst.2);
-            if bad > 0 || same < prompt.len() {
+            println!("RESULT: {} batches, top token the same on {same}, {bad} over {:.0e}; worst {:.2e} (slot {}, batch {})", prompt.len().div_ceil(a.batch), a.tol, worst.0, worst.1, worst.2);
+            if bad > 0 || same < prompt.len().div_ceil(a.batch) {
                 bail!("the card and the CPU reference differ");
             }
         }
@@ -136,7 +139,7 @@ fn main() -> Result<()> {
             let all: Vec<u32> = prompt.iter().chain(&want).copied().collect();
             for (i, &id) in all[..all.len() - 1].iter().enumerate() {
                 let ask = i + 1 >= prompt.len();
-                if let Some(lg) = dm.step(id, &mut cache, ask).map_err(|e| anyhow!(e))? {
+                if let Some(lg) = dm.forward(&[id], &mut cache, ask).map_err(|e| anyhow!(e))? {
                     let (t, w) = (argmax(&lg), all[i + 1]);
                     if t == w {
                         same += 1;
@@ -153,12 +156,7 @@ fn main() -> Result<()> {
             let want = m.forward(&prompt, &mut cpu, None)?;
             eprintln!("CPU reference: {:.1} s", t.elapsed().as_secs_f64());
             let t = Instant::now();
-            let mut got = Vec::new();
-            for (i, &id) in prompt.iter().enumerate() {
-                if let Some(v) = dm.step(id, &mut cache, i + 1 == prompt.len()).map_err(|e| anyhow!(e))? {
-                    got = v;
-                }
-            }
+            let got = dm.forward(&prompt, &mut cache, true).map_err(|e| anyhow!(e))?.ok_or_else(|| anyhow!("no logits"))?;
             let r = rel(&got, &want);
             println!("RESULT: {} tokens in {:.1} s, last logits rel {r:.2e}, top token {}", prompt.len(), t.elapsed().as_secs_f64(), if argmax(&got) == argmax(&want) { "same" } else { "DIFFERENT" });
             if !(r <= a.tol) {
@@ -167,12 +165,7 @@ fn main() -> Result<()> {
         }
         "run" => {
             let t = Instant::now();
-            let mut lg = Vec::new();
-            for (i, &id) in prompt.iter().enumerate() {
-                if let Some(v) = dm.step(id, &mut cache, i + 1 == prompt.len()).map_err(|e| anyhow!(e))? {
-                    lg = v;
-                }
-            }
+            let mut lg = dm.forward(&prompt, &mut cache, true).map_err(|e| anyhow!(e))?.ok_or_else(|| anyhow!("no logits"))?;
             let tp = t.elapsed().as_secs_f64();
             let mut out = vec![argmax(&lg)];
             let t = Instant::now();
@@ -180,7 +173,7 @@ fn main() -> Result<()> {
                 if a.trace && out.len() + 1 == a.n {
                     dm.gpu().trace_start(true);
                 }
-                lg = dm.step(out[out.len() - 1], &mut cache, true).map_err(|e| anyhow!(e))?.ok_or_else(|| anyhow!("no logits"))?;
+                lg = dm.forward(&[out[out.len() - 1]], &mut cache, true).map_err(|e| anyhow!(e))?.ok_or_else(|| anyhow!("no logits"))?;
                 out.push(argmax(&lg));
             }
             let td = t.elapsed().as_secs_f64();

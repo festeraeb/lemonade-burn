@@ -1,4 +1,4 @@
-//! The forward pass on a card (CubeCL), one token at a time. Same ops and the same 48 cache slots as the CPU driver in `model.rs`;
+//! The forward pass on a card (CubeCL): one token at a time while generating, up to [`BATCH`] at a time while reading a prompt. Same ops and the same 48 cache slots as the CPU driver in `model.rs`;
 //! `model.rs` is the yardstick. No `ggml` activation rounding here, so compare with `LB_INK_ACT_EMU=0 LB_INK_KV_F16=0`.
 //!
 //! Weights are kept once per PHYSICAL layer: the three loop passes share the expert bank, so a layer that stays off the main card costs a
@@ -18,6 +18,9 @@ use lb_q4_gpu::q8mv::Q8Mat;
 use lb_q4_gpu::{Gpu, Handle};
 
 type R<T> = Result<T, String>;
+
+/// Most tokens of a prompt that go through the card together.
+pub const BATCH: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
@@ -40,7 +43,7 @@ impl Stack {
         if w.bytes.len() > u32::MAX as usize {
             return Err(format!("expert tensor of {} bytes: offsets are 32-bit", w.bytes.len()));
         }
-        Ok(if fp4::kind_of(w.ty).is_some() {
+        Ok(if w.ty == GgmlType::NVFP4 && rows % 16 == 0 {
             let mut m = Fp4Mat::upload(g, w.ty, w.rows, w.cols, w.bytes)?;
             m.rows = rows;
             Stack::Fp4(m, stride)
@@ -52,21 +55,14 @@ impl Stack {
             Stack::Iq(m, stride)
         })
     }
-    fn rows(&self) -> usize {
-        match self {
-            Stack::Fp4(m, _) => m.rows,
-            Stack::Q8(m) => m.rows,
-            Stack::Iq(m, _) => m.rows,
-        }
-    }
-    /// `out[k*rows ..] = M[ids[2k]] . x[k*x_stride ..]` for `k < nk`.
-    fn run(&self, g: &Gpu, tab: &Handle, x: &Handle, x_len: usize, x_stride: usize, ids: &Handle, nk: usize, out: &Handle) {
+    /// `np` routed pairs, `per` of them a token: `out[p*rows ..] = M[ids[2p]] . x[(p / x_div) * x_stride ..]`.
+    #[allow(clippy::too_many_arguments)]
+    fn run(&self, g: &Gpu, tab: &Handle, x: &Handle, x_len: usize, x_stride: usize, x_div: usize, ids: &Handle, np: usize, out: &Handle) {
         match self {
             // 8 units a row is the fastest of 4, 8, 16, 32 on a P100 for both expert shapes (lb-q4-gpu/tests/fp4_routed.rs)
-            Stack::Fp4(m, s) if m.kind == fp4::K_NVFP4 && m.rows % 16 == 0 => fp4::nv_multi(g, m, x, x_len, out, nk, *s, x_stride, ids, 8, g.is_cuda()),
-            Stack::Q8(m) => m.multi(g, x, x_len, x_stride, out, nk, ids),
-            Stack::Fp4(m, s) => fp4::qmv_multi(g, m, x, x_len, out, nk, *s, x_stride, ids),
-            Stack::Iq(m, s) => iq::qmv_multi(g, tab, m, x, x_len, 0, out, nk * self.rows(), 0, nk, *s, x_stride, ids, 2 * nk),
+            Stack::Fp4(m, s) => fp4::nv_multi(g, m, x, x_len, out, np, *s, (x_stride, x_div), ids, 8, g.is_cuda()),
+            Stack::Q8(m) => m.multi(g, x, x_len, x_stride, x_div, out, np, ids),
+            Stack::Iq(m, s) => iq::qmv_pairs(g, tab, m, x, x_len, 0, out, np * m.rows, 0, np, *s, x_stride, x_div, ids, 2 * np, np, 0),
         }
     }
 }
@@ -94,16 +90,17 @@ struct ExpertWs {
 impl ExpertWs {
     fn new(g: &Gpu, c: &Config) -> Self {
         let z = |n: usize| g.upload_f32(&vec![0f32; n]);
-        let (e, k, f) = (c.n_embd, c.n_expert_used, c.n_ff_exp);
-        ExpertWs { tab: iq::tables(g), x: z(e), ids: g.upload_u32(vec![0; 2 * k]), wts: z(k), gu: z(2 * k * f), h: z(k * f), outs: z(k * e), y: z(e) }
+        let (e, np, f) = (c.n_embd, BATCH * c.n_expert_used, c.n_ff_exp);
+        ExpertWs { tab: iq::tables(g), x: z(BATCH * e), ids: g.upload_u32(vec![0; 2 * np]), wts: z(np), gu: z(2 * np * f), h: z(np * f), outs: z(np * e), y: z(BATCH * e) }
     }
-    /// `y` = weighted expert sum of `x` for the routes in `ids` / `wts`.
-    fn run(&self, g: &Gpu, b: &Bank, c: &Config) {
+    /// `y[m][e]` = weighted expert sums of `x[m][e]` for the routes in `ids` / `wts`.
+    fn run(&self, g: &Gpu, b: &Bank, c: &Config, m: usize) {
         let (e, k, f, ne) = (c.n_embd, c.n_expert_used, c.n_ff_exp, c.n_expert);
-        b.gu.run(g, &self.tab, &self.x, e, 0, &self.ids, k, &self.gu);
-        g.ik_situ(&self.gu, &self.ids, &b.sgu, &self.h, ne, k, f, c.situ_beta, c.situ_linear_beta);
-        b.dn.run(g, &self.tab, &self.h, k * f, f, &self.ids, k, &self.outs);
-        g.ik_wsum(&self.outs, &self.wts, &self.ids, &b.sdn, &self.y, ne, k, e);
+        let np = m * k;
+        b.gu.run(g, &self.tab, &self.x, m * e, e, k, &self.ids, np, &self.gu);
+        g.ik_situ(&self.gu, &self.ids, &b.sgu, &self.h, ne, np, f, c.situ_beta, c.situ_linear_beta);
+        b.dn.run(g, &self.tab, &self.h, np * f, f, 1, &self.ids, np, &self.outs);
+        g.ik_wsum(&self.outs, &self.wts, &self.ids, &b.sdn, &self.y, ne, k, m, e);
     }
 }
 
@@ -153,7 +150,7 @@ struct Ws {
     g: Handle,
     nrm: Handle,
     msgs: Handle,
-    /// Outputs of `DevLayer::proj`, and the parts of that buffer.
+    /// Outputs of `DevLayer::proj`, `[m][Q | gate | R | K | V]`, and where each part starts.
     pj: Handle,
     q: Handle,
     gate: Handle,
@@ -164,6 +161,8 @@ struct Ws {
     lg: Handle,
     part: Handle,
     o: Handle,
+    taus: Handle,
+    ones: Handle,
     a: Handle,
     x: Handle,
     rl: Handle,
@@ -208,6 +207,8 @@ pub struct DevModel<'m, 'a> {
     head: Q8Mat,
     blk_rows: usize,
     n_ctx: usize,
+    /// Floats of `Ws::lg`.
+    lg_len: usize,
 }
 
 fn f32_mat(g: &Gpu, w: &[f32], rows: usize, cols: usize) -> R<IqMat> {
@@ -295,30 +296,35 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let blk_rows = c.n_layer.div_ceil(c.attn_res_block);
         let cap = n_ctx.max(ring(c, n_ctx));
         let rd = c.rel_len * c.n_head;
-        let pj = z(2 * qd + rd + 2 * kvd);
+        let bz = |n: usize| z(BATCH * n);
+        let pj = bz(2 * qd + rd + 2 * kvd);
         let part = |off: usize| pj.clone().offset_start(4 * off as u64);
+        // a full batch over 4,096 keys; longer contexts read their prompt in smaller batches (`batch_at`)
+        let lg_len = c.n_head * cap.max(BATCH * cap.min(4096));
         let ws = Ws {
-            cur: z(e),
-            prelude: z(e),
-            blk: z(blk_rows * e),
-            mix: z(3 * e),
-            ctl: z(3 * e),
-            g: z(4 * c.loop_rank),
-            nrm: z(3 * e),
-            msgs: z((c.loop_end - c.loop_start) * 4 * e),
+            cur: bz(e),
+            prelude: bz(e),
+            blk: bz(blk_rows * e),
+            mix: bz(3 * e),
+            ctl: bz(3 * e),
+            g: bz(4 * c.loop_rank),
+            nrm: bz(3 * e),
+            msgs: bz((c.loop_end - c.loop_start) * 4 * e),
             q: part(0),
             gate: part(qd),
             rel: part(2 * qd),
             kv: part(2 * qd + rd),
             pj,
-            sink: z(c.n_head),
-            dy: z(8 * nkv),
-            lg: z(c.n_head * cap),
-            part: z(c.n_head * ik_chunks(cap) * c.head_dim),
-            o: z(qd),
-            a: z(e),
-            x: z(e),
-            rl: z(c.n_expert),
+            sink: bz(c.n_head),
+            dy: bz(8 * nkv),
+            lg: z(lg_len),
+            part: z(c.n_head * 128 * ik_chunks(cap) + lg_len / 2 + BATCH * c.n_head * 128),
+            o: bz(qd),
+            taus: bz(1),
+            ones: g.upload_f32(&vec![1f32; BATCH]),
+            a: bz(e),
+            x: bz(e),
+            rl: bz(c.n_expert),
             logits: z(c.n_vocab),
         };
         Ok(DevModel {
@@ -333,6 +339,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             host,
             blk_rows,
             n_ctx,
+            lg_len,
             gpu,
         })
     }
@@ -381,8 +388,15 @@ impl<'m, 'a> DevModel<'m, 'a> {
         true
     }
 
-    /// One layer as cache slot `slot`; `msg_row` = first message row of this layer (loop passes 2 and up). `nblk` = depth states so far.
-    fn layer(&self, slot: usize, msg_row: Option<usize>, nblk: &mut usize, cache: &DevCache) -> R<()> {
+    /// Tokens the card takes at once from position `pos` on.
+    pub fn batch_at(&self, pos: usize) -> usize {
+        let n = (pos + BATCH).min(self.n_ctx.max(1));
+        (self.lg_len / (self.host.cfg.n_head * n)).clamp(1, BATCH)
+    }
+
+    /// One layer as cache slot `slot` for `m` tokens; `msg_row` = first message row of this layer (loop passes 2 and up). `nblk` = depth
+    /// states so far.
+    fn layer(&self, slot: usize, msg_row: Option<usize>, nblk: &mut usize, cache: &DevCache, m: usize) -> R<()> {
         let c = &self.host.cfg;
         let (g, w) = (&self.gpu, &self.ws);
         let ip = c.phys(slot);
@@ -391,7 +405,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let pos = cache.len;
         let (e, nh, nkv, hd, rl) = (c.n_embd, c.n_head, c.n_head_kv, c.head_dim, c.rel_len);
         let (qd, kvd, rank) = (nh * hd, nkv * hd, c.loop_rank);
-        let blk_len = self.blk_rows * e;
+        let blk_len = BATCH * self.blk_rows * e;
         let msg_rows = (c.loop_end - c.loop_start) * 4;
         let st_len = conv_state_len(c);
 
@@ -399,7 +413,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let nq = if l.swa { 1 } else { 3 };
         let mut src = &w.cur;
         if let Some(q) = &l.res_query {
-            g.ik_mix(&w.blk, self.blk_rows, (0, *nblk), &w.cur, q, &w.mix, nq, e, MIX_EPS);
+            g.ik_mix(&w.blk, blk_len, (0, *nblk), &w.cur, q, &w.mix, nq, m, e, MIX_EPS);
             src = &w.mix;
         } else if !l.swa {
             return Err("a global first layer is not handled".into());
@@ -407,125 +421,139 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let mut rows = nq;
         if let Some(m0) = msg_row {
             let t = l.ctl.as_ref().ok_or("loop weights")?;
-            g.ik_control(src, l.swa, &w.msgs, msg_rows, m0, (&t.down, &t.gain, &t.forget), 0, 3, &w.g, &w.ctl, e, rank, MIX_EPS);
+            g.ik_control(src, nq, &w.msgs, msg_rows, m0, (&t.down, &t.gain, &t.forget), 0, 3, &w.g, &w.ctl, m, e, rank, MIX_EPS);
             src = &w.ctl;
             rows = 3;
         }
-        g.q4_rms_rows_b(src, &l.inp_norm, &w.nrm, rows, e, nq * e, e, nq, c.eps);
+        g.q4_rms_rows_b(src, &l.inp_norm, &w.nrm, m * rows, e, nq * e, e, nq, c.eps);
         g.tr("norms", slot);
         let (ko, vo) = if rows == 3 { (e, 2 * e) } else { (0, 0) };
-        let xl = 3 * e;
+        let (xl, xs) = (m * rows * e, rows * e);
 
         // projections
         let (hd3, all) = (2 * qd + rl * nh, 2 * qd + rl * nh + 2 * kvd);
+        let pl = m * all;
         if rows == 1 {
-            l.proj.mv(g, &w.nrm, xl, 0, &w.pj, all, 0);
+            l.proj.mv(g, &w.nrm, xl, (0, xs), &w.pj, pl, (0, all), m);
         } else {
-            l.proj.view(0, hd3).mv(g, &w.nrm, xl, 0, &w.pj, all, 0);
-            l.proj.view(hd3, kvd).mv(g, &w.nrm, xl, ko, &w.pj, all, hd3);
-            l.proj.view(hd3 + kvd, kvd).mv(g, &w.nrm, xl, vo, &w.pj, all, hd3 + kvd);
+            l.proj.view(0, hd3).mv(g, &w.nrm, xl, (0, xs), &w.pj, pl, (0, all), m);
+            l.proj.view(hd3, kvd).mv(g, &w.nrm, xl, (ko, xs), &w.pj, pl, (hd3, all), m);
+            l.proj.view(hd3 + kvd, kvd).mv(g, &w.nrm, xl, (vo, xs), &w.pj, pl, (hd3 + kvd, all), m);
         }
-        iq::qmv(g, tab, &l.sink, &w.nrm, xl, 0, &w.sink, nh, 0);
+        iq::qmvn(g, tab, &l.sink, m, &w.nrm, xl, 0, xs, &w.sink, m * nh, 0, nh);
         if let Some((k, v)) = &l.dynamic {
-            iq::qmv(g, tab, k, &w.nrm, xl, ko, &w.dy, 8 * nkv, 0);
-            iq::qmv(g, tab, v, &w.nrm, xl, vo, &w.dy, 8 * nkv, 4 * nkv);
+            iq::qmvn(g, tab, k, m, &w.nrm, xl, ko, xs, &w.dy, m * 8 * nkv, 0, 8 * nkv);
+            iq::qmvn(g, tab, v, m, &w.nrm, xl, vo, xs, &w.dy, m * 8 * nkv, 4 * nkv, 8 * nkv);
         }
         g.tr("sink+taps", slot);
 
         // keys, values, attention
         let cap = self.cap(slot);
-        let last = pos % cap;
-        let n = (pos + 1).min(cap);
-        g.ik_kv(&w.kv, &l.kv_conv, &w.dy, l.dynamic.is_some(), &cache.conv[slot], st_len, &cache.kv[slot], nkv, cap, last, c.qk_clip, c.eps);
-        let ta = if l.swa { 1.0 } else { tau(pos, c.log_scale_floor, c.log_scale_alpha) };
-        g.ik_q(&w.q, &w.rel, &l.q_clip, &l.rel_clip, nh, rl, c.qk_clip, c.rel_clip, ta);
-        g.ik_attend(&w.q, &w.rel, &w.sink, &w.gate, &cache.kv[slot], &l.rel_bias, &w.lg, &w.part, &w.o, (nh, nkv, rl), (n, cap, last, c.rel_extent, if l.swa { c.n_swa } else { cap }));
-        l.out.mv(g, &w.o, qd, 0, &w.a, e, 0);
+        g.ik_kv((&w.kv, pl - hd3, all), &l.kv_conv, &w.dy, l.dynamic.is_some(), &cache.conv[slot], st_len, &cache.kv[slot], nkv, cap, pos, m, c.qk_clip, c.eps);
+        let taus = if l.swa { &w.ones } else { &w.taus };
+        g.ik_q((&w.q, pl), (&w.rel, pl - 2 * qd), all, &l.q_clip, &l.rel_clip, taus, nh, rl, m, c.qk_clip, c.rel_clip);
+        let window = if l.swa { c.n_swa } else { cap };
+        g.ik_attend((&w.q, pl), (&w.rel, pl - 2 * qd), (&w.gate, pl - qd), all, &w.sink, &cache.kv[slot], &l.rel_bias, &w.lg, &w.part, &w.o, (nh, nkv, rl), (pos, m, cap), (c.rel_extent, window));
+        l.out.mv(g, &w.o, m * qd, (0, qd), &w.a, m * e, (0, e), m);
         let push = if ip.is_multiple_of(c.attn_res_block) {
             *nblk += 1;
-            (*nblk - 1) * e
+            (*nblk - 1) * m * e
         } else {
             NO_PUSH
         };
-        g.ik_conv_add(&w.a, &l.post_conv, &cache.conv[slot], st_len, 3 * conv_off_attn(c), &w.cur, &w.blk, blk_len, push, e);
+        g.ik_conv_add(&w.a, &l.post_conv, &cache.conv[slot], st_len, 3 * conv_off_attn(c), &w.cur, &w.blk, blk_len, push, e, m);
 
         // feed-forward: depth mix, loop control, norm, router, experts, conv
-        g.ik_mix(&w.blk, self.blk_rows, (0, *nblk), &w.cur, &l.ffn_query, &w.mix, 1, e, MIX_EPS);
+        g.ik_mix(&w.blk, blk_len, (0, *nblk), &w.cur, &l.ffn_query, &w.mix, 1, m, e, MIX_EPS);
         let mut src = &w.mix;
         if let Some(m0) = msg_row {
             let t = l.ctl.as_ref().ok_or("loop weights")?;
-            g.ik_control(src, true, &w.msgs, msg_rows, m0 + 3, (&t.down, &t.gain, &t.forget), 3, 1, &w.g, &w.ctl, e, rank, MIX_EPS);
+            g.ik_control(src, 1, &w.msgs, msg_rows, m0 + 3, (&t.down, &t.gain, &t.forget), 3, 1, &w.g, &w.ctl, m, e, rank, MIX_EPS);
             src = &w.ctl;
         }
         let ew = &self.ews;
-        g.q4_rms_rows_b(src, &l.ffn_norm, &ew.x, 1, e, e, e, 1, c.eps);
+        g.q4_rms_rows_b(src, &l.ffn_norm, &ew.x, m, e, e, e, 1, c.eps);
         g.tr("norms", slot);
-        iq::qmv(g, tab, &l.router, &ew.x, e, 0, &w.rl, c.n_expert, 0);
+        iq::qmvn(g, tab, &l.router, m, &ew.x, m * e, 0, e, &w.rl, m * c.n_expert, 0, c.n_expert);
         g.tr("router", slot);
-        g.ik_route(&w.rl, &l.bias, &ew.ids, &ew.wts, c.n_expert, c.n_expert_used, c.expert_weights_scale);
+        g.ik_route(&w.rl, &l.bias, &ew.ids, &ew.wts, c.n_expert, c.n_expert_used, m, c.expert_weights_scale);
         match l.place {
-            Place::Home => ew.run(g, l.bank.as_ref().ok_or("bank")?, c),
+            Place::Home => ew.run(g, l.bank.as_ref().ok_or("bank")?, c, m),
             Place::Far | Place::Host => {
                 let k = c.n_expert_used;
-                let ids_h = ew.ids.clone();
-                let mut got = g.read_raw(vec![(ew.x.clone(), 4 * e), (ids_h, 8 * k), (ew.wts.clone(), 4 * k)])?;
-                let wts = floats(&got.pop().ok_or("weights")?);
-                let ids = words(&got.pop().ok_or("ids")?);
-                let x = floats(&got.pop().ok_or("x")?);
+                let mut got = g.read_raw(vec![(ew.x.clone(), 4 * m * e), (ew.ids.clone(), 8 * m * k), (ew.wts.clone(), 4 * m * k)])?;
+                let wts = floats(&got.pop().ok_or("weights")?[..4 * m * k]);
+                let ids = words(&got.pop().ok_or("ids")?[..8 * m * k]);
+                let x = floats(&got.pop().ok_or("x")?[..4 * m * e]);
                 let y = if l.place == Place::Far {
                     let (f, fw) = self.far.as_ref().ok_or("second card")?;
                     f.write_f32(&fw.x, &x);
                     f.write_u32(&fw.ids, &ids);
                     f.write_f32(&fw.wts, &wts);
-                    fw.run(f, l.bank.as_ref().ok_or("bank")?, c);
-                    f.read_all(vec![(fw.y.clone(), e)])?.remove(0)
+                    fw.run(f, l.bank.as_ref().ok_or("bank")?, c, m);
+                    f.read_all(vec![(fw.y.clone(), m * e)])?.remove(0)
                 } else {
-                    let sel = vec![ids.iter().step_by(2).map(|&i| i as usize).collect::<Vec<_>>()];
-                    self.host.experts(ip, &x, 1, &sel, &[wts])
+                    let sel: Vec<Vec<usize>> = ids.chunks(2 * k).map(|t| t.iter().step_by(2).map(|&i| i as usize).collect()).collect();
+                    let wts: Vec<Vec<f32>> = wts.chunks(k).map(<[f32]>::to_vec).collect();
+                    self.host.experts(ip, &x, m, &sel, &wts)
                 };
                 g.write_f32(&ew.y, &y);
             }
         }
-        g.ik_conv_add(&ew.y, &l.ffn_conv, &cache.conv[slot], st_len, 3 * conv_off_ffn(c), &w.cur, &w.blk, blk_len, NO_PUSH, e);
+        g.ik_conv_add(&ew.y, &l.ffn_conv, &cache.conv[slot], st_len, 3 * conv_off_ffn(c), &w.cur, &w.blk, blk_len, NO_PUSH, e, m);
         Ok(())
     }
 
-    /// One token at position `cache.len`; `want` = return its logits (`n_vocab_unpadded`), else only the cache moves on.
-    pub fn step(&self, token: u32, cache: &mut DevCache, want: bool) -> R<Option<Vec<f32>>> {
-        self.step_taps(token, cache, want, None)
+    /// Tokens at positions `cache.len ..`, in batches; `want` = return the last one's logits (`n_vocab_unpadded`).
+    pub fn forward(&self, tokens: &[u32], cache: &mut DevCache, want: bool) -> R<Option<Vec<f32>>> {
+        let mut at = 0;
+        let mut out = None;
+        while at < tokens.len() {
+            let m = self.batch_at(cache.len).min(tokens.len() - at);
+            out = self.batch(&tokens[at..at + m], cache, want && at + m == tokens.len(), None)?;
+            at += m;
+        }
+        Ok(out)
     }
 
-    /// As [`DevModel::step`]; `tap` gets `(slot, l_out)` after every slot (reads the card back each time: for checks only).
-    pub fn step_taps(&self, token: u32, cache: &mut DevCache, want: bool, mut tap: Option<&mut dyn FnMut(usize, &[f32])>) -> R<Option<Vec<f32>>> {
+    /// One batch of at most [`DevModel::batch_at`] tokens; `tap` gets `(slot, l_out[m][E])` after every slot (reads the card back each
+    /// time: for checks only).
+    #[allow(clippy::type_complexity)]
+    pub fn batch(&self, tokens: &[u32], cache: &mut DevCache, want: bool, mut tap: Option<&mut dyn FnMut(usize, &[f32])>) -> R<Option<Vec<f32>>> {
         let c = &self.host.cfg;
-        let (g, w, e) = (&self.gpu, &self.ws, c.n_embd);
-        if token as usize >= c.n_vocab_unpadded {
-            return Err(format!("token id {token} out of range (vocab {})", c.n_vocab_unpadded));
+        let (g, w, e, m) = (&self.gpu, &self.ws, c.n_embd, tokens.len());
+        if m == 0 || m > self.batch_at(cache.len) {
+            return Err(format!("a batch of {m} tokens at position {}", cache.len));
         }
-        if cache.len >= self.n_ctx {
+        if let Some(t) = tokens.iter().find(|&&t| t as usize >= c.n_vocab_unpadded) {
+            return Err(format!("token id {t} out of range (vocab {})", c.n_vocab_unpadded));
+        }
+        if cache.len + m > self.n_ctx {
             return Err(format!("context of {} tokens is full", self.n_ctx));
         }
-        g.write_f32(&w.cur, &self.host.embed(&[token], None));
+        g.write_f32(&w.cur, &self.host.embed(tokens, None));
+        g.write_f32(&w.taus, &(0..m).map(|t| tau(cache.len + t, c.log_scale_floor, c.log_scale_alpha)).collect::<Vec<_>>());
+        let blk_len = BATCH * self.blk_rows * e;
         let mut nblk = 0usize;
         let mut run = |slot: usize, msg: Option<usize>, nblk: &mut usize| -> R<()> {
-            self.layer(slot, msg, nblk, cache)?;
+            self.layer(slot, msg, nblk, cache, m)?;
             if let Some(t) = tap.as_mut() {
-                t(slot, &g.read_all(vec![(w.cur.clone(), e)])?[0]);
+                t(slot, &g.read_all(vec![(w.cur.clone(), m * e)])?[0]);
             }
             Ok(())
         };
         for il in 0..c.loop_start {
             run(il, None, &mut nblk)?;
         }
-        g.ik_copy(&w.cur, (e, 0), &w.prelude, (e, 0), e);
+        g.ik_copy(&w.cur, (m * e, 0), &w.prelude, (m * e, 0), m * e);
         let prelude_blocks = nblk;
         let nl = c.loop_end - c.loop_start;
         for pass in 0..c.loop_count {
             if pass > 0 {
                 // messages of every loop layer: the states the last pass pushed after its first one, and its output
                 let s0 = prelude_blocks + 1;
-                g.ik_mix(&w.blk, self.blk_rows, (s0.min(nblk), nblk.saturating_sub(s0)), &w.cur, &self.msg_query, &w.msgs, nl * 4, e, MIX_EPS);
-                g.ik_copy(&w.prelude, (e, 0), &w.cur, (e, 0), e);
+                g.ik_mix(&w.blk, blk_len, (s0.min(nblk), nblk.saturating_sub(s0)), &w.cur, &self.msg_query, &w.msgs, nl * 4, m, e, MIX_EPS);
+                g.ik_copy(&w.prelude, (m * e, 0), &w.cur, (m * e, 0), m * e);
                 nblk = prelude_blocks;
             }
             for i in 0..nl {
@@ -535,14 +563,14 @@ impl<'m, 'a> DevModel<'m, 'a> {
         for il in c.loop_end..c.n_layer {
             run(il, None, &mut nblk)?;
         }
-        cache.len += 1;
+        cache.len += m;
         cache.top = cache.top.max(cache.len);
         if !want {
             return Ok(None);
         }
-        g.ik_mix(&w.blk, self.blk_rows, (0, nblk), &w.cur, &self.out_query, &w.x, 1, e, MIX_EPS);
-        g.q4_rms_rows_b(&w.x, &self.out_norm, &w.a, 1, e, e, e, 1, c.eps);
-        self.head.mv(g, &w.a, e, 0, &w.logits, c.n_vocab, 0);
+        g.ik_mix(&w.blk, blk_len, (0, nblk), &w.cur, &self.out_query, &w.x, 1, m, e, MIX_EPS);
+        g.q4_rms_rows_b(&w.x, &self.out_norm, &w.a, m, e, e, e, 1, c.eps);
+        self.head.mv(g, &w.a, m * e, ((m - 1) * e, 0), &w.logits, c.n_vocab, (0, 0), 1);
         let mut lg = g.read_all(vec![(w.logits.clone(), c.n_vocab_unpadded)])?.remove(0);
         softcap(&mut lg, c.softcap);
         Ok(Some(lg))
@@ -587,7 +615,7 @@ pub fn trunk_bytes(m: &Model<'_>, n_ctx: usize) -> usize {
         .sum();
     let ctl = (c.loop_end - c.loop_start) * 16 * c.loop_rank * 2 * c.n_embd;
     let kv: usize = (0..c.n_slots()).map(|s| 8 * c.n_head_kv * c.head_dim * if c.is_swa_slot(s) { ring(c, n_ctx) } else { n_ctx }).sum();
-    per + ctl + kv + m.output.bytes.len() + (300 << 20)
+    per + ctl + kv + m.output.bytes.len() + (350 << 20) + 6 * c.n_head * BATCH * n_ctx.min(4096)
 }
 
 /// Which banks go home with `budget` bytes for them: the ones outside the loop are moved away first (one crossing a token instead of

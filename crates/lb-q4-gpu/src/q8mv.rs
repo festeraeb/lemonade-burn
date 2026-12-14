@@ -9,9 +9,11 @@ use lb_gguf::{GgmlType, QuantMat};
 
 /// Units per row: the fastest of 4, 8, 16 on a P100 for every shape but the smallest (`tests/q8mv.rs`).
 pub const LANES: usize = 4;
+/// Most tokens one [`Q8Mat::mv`] takes.
+pub const MAX_M: usize = 256;
 
 #[cube(launch)]
-fn q8_kernel(qs: &[u32], sc: &[f32], x: &[f32], ids: &[u32], out: &mut [f32], rows: u32, cols: u32, x_off: u32, x_stride: u32, o_off: u32, nk: u32, #[comptime] xlen: usize, #[comptime] lanes: usize) {
+fn q8_kernel(qs: &[u32], sc: &[f32], x: &[f32], ids: &[u32], out: &mut [f32], rows: u32, cols: u32, x_off: u32, x_stride: u32, x_div: u32, o_off: u32, o_stride: u32, nk: u32, #[comptime] xlen: usize, #[comptime] lanes: usize) {
     let mut xl = Shared::<[f32]>::new_slice(xlen);
     let mut sm = Shared::<[f32]>::new_slice(128usize);
     let u = UNIT_POS as usize;
@@ -22,7 +24,7 @@ fn q8_kernel(qs: &[u32], sc: &[f32], x: &[f32], ids: &[u32], out: &mut [f32], ro
     let r_n = rows as usize;
     let kc = cube * per / r_n;
     if kc < nk as usize {
-        let xo = x_off as usize + kc * x_stride as usize;
+        let xo = x_off as usize + kc / x_div as usize * x_stride as usize;
         let mut i = u;
         while i < cols as usize {
             xl[i] = x[xo + i];
@@ -65,7 +67,7 @@ fn q8_kernel(qs: &[u32], sc: &[f32], x: &[f32], ids: &[u32], out: &mut [f32], ro
         s = s / 2usize;
     }
     if lane == 0usize && ok {
-        out[o_off as usize + gr] = sm[u];
+        out[o_off as usize + kc * o_stride as usize + gr - kc * r_n] = sm[u];
     }
 }
 
@@ -94,7 +96,7 @@ impl Q8Mat {
             sc.push(half::f16::from_le_bytes([b[0], b[1]]).to_f32());
             qs.extend(b[2..].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
         }
-        Ok(Q8Mat { qs: gpu.upload_u32(qs), sc: gpu.upload_f32(&sc), rows: w.rows / n, cols: w.cols, n, zero: gpu.upload_u32(vec![0, 0]) })
+        Ok(Q8Mat { qs: gpu.upload_u32(qs), sc: gpu.upload_f32(&sc), rows: w.rows / n, cols: w.cols, n, zero: gpu.upload_u32(vec![0; 2 * MAX_M]) })
     }
 
     /// Rows `r0 .. r0 + rows` of a plain matrix as a matrix of their own, same memory.
@@ -108,20 +110,21 @@ impl Q8Mat {
         self.n * self.rows * self.cols / 32 * 36
     }
 
-    /// `out[o_off ..] = W . x[x_off ..]`.
+    /// `m` tokens: `out[o_off + t*o_stride ..] = W . x[x_off + t*x_stride ..]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn mv(&self, g: &Gpu, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize) {
-        self.go(g, x, x_len, x_off, 0, out, out_len, o_off, 1, &self.zero, LANES);
+    pub fn mv(&self, g: &Gpu, x: &Handle, x_len: usize, (x_off, x_stride): (usize, usize), out: &Handle, out_len: usize, (o_off, o_stride): (usize, usize), m: usize) {
+        assert!(m <= MAX_M && self.n == 1);
+        self.go(g, x, x_len, (x_off, x_stride, 1), out, out_len, (o_off, o_stride), m, &self.zero, 2 * MAX_M, LANES);
     }
 
-    /// `out[k*rows ..] = W[ids[2k]] . x[k*x_stride ..]`, `k < nk`.
+    /// Routed pairs: `out[p*rows ..] = W[ids[2p]] . x[(p / x_div) * x_stride ..]`, `p < np`.
     #[allow(clippy::too_many_arguments)]
-    pub fn multi(&self, g: &Gpu, x: &Handle, x_len: usize, x_stride: usize, out: &Handle, nk: usize, ids: &Handle) {
-        self.go(g, x, x_len, 0, x_stride, out, nk * self.rows, 0, nk, ids, LANES);
+    pub fn multi(&self, g: &Gpu, x: &Handle, x_len: usize, x_stride: usize, x_div: usize, out: &Handle, np: usize, ids: &Handle) {
+        self.go(g, x, x_len, (0, x_stride, x_div), out, np * self.rows, (0, self.rows), np, ids, 2 * np, LANES);
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn go(&self, g: &Gpu, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, nk: usize, ids: &Handle, lanes: usize) {
+    pub fn go(&self, g: &Gpu, x: &Handle, x_len: usize, (x_off, x_stride, x_div): (usize, usize, usize), out: &Handle, out_len: usize, (o_off, o_stride): (usize, usize), nk: usize, ids: &Handle, ids_len: usize, lanes: usize) {
         let per = 128 / lanes;
         assert!(nk == 1 || self.rows % per == 0, "q8mv: {} rows do not fill cubes of {per}", self.rows);
         let groups = (self.rows * nk).div_ceil(per);
@@ -136,13 +139,15 @@ impl Q8Mat {
                 BufferArg::from_raw_parts(self.qs.clone(), nb * 8),
                 BufferArg::from_raw_parts(self.sc.clone(), nb),
                 BufferArg::from_raw_parts(x.clone(), x_len),
-                BufferArg::from_raw_parts(ids.clone(), 2 * nk),
+                BufferArg::from_raw_parts(ids.clone(), ids_len),
                 BufferArg::from_raw_parts(out.clone(), out_len),
                 self.rows as u32,
                 self.cols as u32,
                 x_off as u32,
                 x_stride as u32,
+                x_div as u32,
                 o_off as u32,
+                o_stride as u32,
                 nk as u32,
                 self.cols,
                 lanes,
