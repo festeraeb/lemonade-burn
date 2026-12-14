@@ -4080,6 +4080,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lb-myriad"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "burn",
+ "clap",
+ "movidius-rust",
+]
+
+[[package]]
 name = "lb-q4-gpu"
 version = "0.1.0"
 dependencies = [

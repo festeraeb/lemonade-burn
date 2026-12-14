@@ -73,10 +73,10 @@ pub fn probe() -> Vec<Unit> {
                     class: "stick",
                     name: format!("Intel Movidius ({:04x}:{:04x})", s.vid, s.pid),
                     maker: "Intel".to_string(),
-                    takes: vec!["conv2d", "depthwise_conv2d", "fully_connected", "matmul", "max_pool", "avg_pool", "relu", "softmax"],
+                    takes: vec!["matmul", "conv2d", "compiled_graph"],
                     precision: vec!["f16"],
                     also: vec![],
-                    note: format!("state {:?}; one graph at a time, reset between graphs; over USB", s.state),
+                    note: format!("state {:?}; one graph at a time, reset between graphs; over USB; layers through lb-myriad", s.state),
                 });
             }
         }

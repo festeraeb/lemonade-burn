@@ -1,0 +1,18 @@
+[package]
+name = "lb-myriad"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Burn layers on an Intel Movidius stick: matrix product and 2-D convolution on ordinary Burn tensors."
+
+[dependencies]
+burn = { version = "=0.22.1", default-features = false, features = ["std", "flex"] }
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+# our pure-Rust host for the stick (a sibling checkout)
+movidius-rust = { path = "../../../../../codebase/repos/movidius-rust" }
+
+[[bin]]
+name = "lb-myriad-check"
+path = "src/bin/lb-myriad-check.rs"
