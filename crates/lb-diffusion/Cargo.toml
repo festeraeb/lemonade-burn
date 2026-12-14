@@ -24,3 +24,7 @@ serde_json.workspace = true
 [[bin]]
 name = "lb-dit"
 path = "src/bin/lb-dit.rs"
+
+[[bin]]
+name = "lb-atlas"
+path = "src/bin/lb-atlas.rs"

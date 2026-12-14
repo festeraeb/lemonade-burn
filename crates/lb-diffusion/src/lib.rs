@@ -13,6 +13,8 @@ use burn::tensor::activation::{silu, softmax};
 use burn::tensor::{Device, Tensor, TensorData};
 use std::collections::HashMap;
 
+pub mod atlas;
+
 /// Every tensor of a safetensors file as f32, by name.
 pub struct Weights {
     pub map: HashMap<String, (Vec<usize>, Vec<f32>)>,
@@ -67,7 +69,7 @@ impl HostLin {
     pub fn bytes(&self) -> usize {
         (self.w.len() + self.b.len()) * 4
     }
-    fn put(&self, dev: &Device) -> Lin {
+    pub(crate) fn put(&self, dev: &Device) -> Lin {
         Lin {
             w: Tensor::<2>::from_data(TensorData::new(self.w.clone(), [self.n_in, self.n_out]), dev),
             b: Tensor::<1>::from_data(TensorData::new(self.b.clone(), [self.n_out]), dev),
@@ -82,10 +84,10 @@ pub struct Lin {
 }
 
 impl Lin {
-    fn f2(&self, x: Tensor<2>) -> Tensor<2> {
+    pub(crate) fn f2(&self, x: Tensor<2>) -> Tensor<2> {
         x.matmul(self.w.clone()) + self.b.clone().unsqueeze::<2>()
     }
-    fn f3(&self, x: Tensor<3>) -> Tensor<3> {
+    pub(crate) fn f3(&self, x: Tensor<3>) -> Tensor<3> {
         x.matmul(self.w.clone().unsqueeze::<3>()) + self.b.clone().unsqueeze::<3>()
     }
 }
@@ -219,14 +221,14 @@ pub struct Block {
     pub dev: Device,
 }
 
-fn layer_norm(x: Tensor<3>, eps: f32) -> Tensor<3> {
+pub(crate) fn layer_norm(x: Tensor<3>, eps: f32) -> Tensor<3> {
     let mean = x.clone().mean_dim(2);
     let c = x - mean;
     let var = (c.clone() * c.clone()).mean_dim(2);
     c / (var + eps).sqrt()
 }
 
-fn gelu_tanh(x: Tensor<3>) -> Tensor<3> {
+pub(crate) fn gelu_tanh(x: Tensor<3>) -> Tensor<3> {
     // 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3)))
     let x3 = x.clone() * x.clone() * x.clone();
     let inner = (x.clone() + x3 * 0.044715) * 0.797_884_56;
@@ -234,7 +236,7 @@ fn gelu_tanh(x: Tensor<3>) -> Tensor<3> {
 }
 
 /// Columns `[k*d, (k+1)*d)` of `[batch, n*d]`, as `[batch, 1, d]`.
-fn part(e: &Tensor<2>, k: usize, d: usize) -> Tensor<3> {
+pub(crate) fn part(e: &Tensor<2>, k: usize, d: usize) -> Tensor<3> {
     let b = e.dims()[0];
     e.clone().slice([0..b, k * d..(k + 1) * d]).unsqueeze_dim::<3>(1)
 }
