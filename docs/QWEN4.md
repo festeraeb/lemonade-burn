@@ -369,3 +369,35 @@ VRAM peak: RES=36 + MTP 15.6 GB (1.6 GB free, below the 2 GB rule), RES=34 + MTP
 `DevModel::checkpoint(len)` / `restore` (host copy of the 30 delta-net states, PLE history and the K/V cells 0..len; 89 MB at 487 tokens, 0.09 s to take, 0.14 s to restore), wired into the server `Decoder::checkpoint/rewind` for the device path (the server's existing prompt-cache logic then keeps checkpoints at the prompt end and 32 tokens before it); server prompts now run through `forward_batch`.
 `qwen4-prefix` (engine only, 487-token shared context + 48-token user turn, 32-token answer, then a 40-token second turn whose history was re-rendered): from position 0 14.43 s, from the checkpoint 1.36 s (10.6x), last-position logits bit-identical (max |dlogit| 0). Server on c1 (`lbs --gpu`, 250-token first prompt + 24 new tokens, turn 2 292 tokens): cache ON turn 2 1.88 s (extends the kept session), re-rendered history 1.91 s (rewind to checkpoint); `LB_PROMPT_CACHE=0` 8.79 s and 8.05 s (4.7x / 4.2x, decode of 24 tokens ~1.2 s included in all). Turn 1 8.8 s (first request compiles the batched kernels).
 
+
+## Two cards: MI25 + RX 6700 XT on c1 (2026-12-15, branch `fable/qwen4-two-card-2026-12-15`)
+
+Reuses the `lb_qwen35::pipeline` design (a contiguous layer range per card, last card holds the head, the activation crosses cards through
+the host) with the wgpu card picker of ENGINE_VULKAN 10.3. What crosses here is the hyper-connection state, 4 x 2048 floats a token.
+`DevModel::new_range` (one card's layers), `lb_qwen4::pipe::Pipe`; `LB_Q4_CARDS=bus:0000:23:00.0,bus:0000:0c:00.0 LB_Q4_SPLIT=10,30`.
+`qwen4-gpu-check` and `lemonade-burn-server --features qwen4-vulkan` take the pipe when `LB_Q4_CARDS` is set. Hard rule kept: never both MI25s
+(23:00.0 and 2a:00.0) at once; 2a:00.0 was not opened. Model and binaries read from t440 over the link (`/mnt/t440/models`, `/mnt/t440/data`),
+results on c1 `/mnt/models/q4split-20261215/out`, copies in t440 `/mnt/fast/q4split-20261215/out`. Thermal guard (stop at 85 C junction / 80 C edge)
+never fired; no amdgpu ring timeout in the kernel log over all runs.
+
+Correctness (teacher-forced vs the CPU path, `qwen4-check compare`): split 10/30: p1 201/201, p2 258/258 (max |dlogit| 2e-4), p4 268/268, p3 144/144
+= **871/871**; split 20/20 p3 144/144; batched (`--batch 16`) p3 144/144. Server: same chat twice, identical text, correct code.
+
+Speed (UD-IQ2_M, p3, all 40 layers resident across the two cards, DPM auto, power cap 185 W on the MI25):
+
+| config | teacher-forced tok/s | greedy decode tok/s | batched prompt tok/s |
+|---|---|---|---|
+| MI25 alone, 36 resident + 1000 slots, model over NFS | 5.8 | 16.3 (32 tok) | |
+| MI25 alone, 40 resident (0.9 GB free: below the headroom rule; control only) | 24.2 | **26.6** (64 tok) | |
+| MI25 20 + 6700 XT 20 | 14.6 | 15.8 | |
+| MI25 30 + 6700 XT 10 | 14.9 | 16.3 | |
+| MI25 10 + 6700 XT 30 | 17.3 | 17.4 (32), 18.4 (256) | **47.2** (after the first chunk; one MI25 in round 6: 33-35) |
+| server, 10/30, 41-token prompt + 71 tokens | | 4.8 s a request end to end | |
+
+Why decode is slower on two cards than on one (measured, read only): sampling `pp_dpm_sclk` / `pp_dpm_mclk` / `gpu_busy_percent` every 0.5 s during the
+10/30 decode, the MI25 sat at **852 MHz core and 167 MHz memory** (of 1500 / 945) and the 6700 XT jumped 500-2660 MHz; package power 5-43 W
+against 142 W for the one-card run. Each card waits while the other works, so the DPM governor never clocks either up. Round 3 measured the
+same governor cost on one card (~30 %) and that `power_dpm_force_performance_level=high` removes it. Not tried here: that is a clock-policy change,
+run before only as an operator-approved test. Other open items: the 6700 XT reports subgroup width 64 to wgpu, so it also takes the portable
+delta-net kernel; the 2.2 GB of dense weights and the 6700 XT's 12 GB would also hold the UD-Q4_K_XL file's layers only if the split moves more
+layers to the MI25 (not measured).
