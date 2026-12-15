@@ -265,7 +265,7 @@ impl Decoder for QwenDev {
             return;
         }
         for (layer, pos, ids) in rows {
-            let r = lb_lfm2::moe::Route { experts: ids.iter().map(|&e| e as usize).collect(), weights: Vec::new() };
+            let r = lb_lfm2::moe::Route { experts: ids.iter().map(|&e| e as usize).collect(), weights: Vec::new(), ..Default::default() };
             self.scraper.record(layer as usize, pos as usize, std::slice::from_ref(&r));
         }
         if let Err(e) = self.scraper.flush_request(prompt, generated) {

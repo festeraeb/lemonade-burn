@@ -154,9 +154,12 @@ mod tests {
             phase: "prefill".into(),
             n_tokens: 1,
             dtype: "gguf".into(),
+            score_kind: None,
+            gating: None,
+            near_k: None,
             token_ids: vec![],
             // 64 is out of range for 64 experts; 65536 would wrap to 0 under `as u16`
-            activations: vec![Activation { layer: 1, token_pos: 0, expert_ids: vec![3, 64, 65536, 63] }],
+            activations: vec![Activation { layer: 1, token_pos: 0, expert_ids: vec![3, 64, 65536, 63], ..Default::default() }],
         };
         let t = Trace::from_scrapes(&[sc], 2, 64);
         assert_eq!(t.requests[0].tokens[0].experts[1], vec![3, 63]);

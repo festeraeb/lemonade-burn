@@ -9,23 +9,51 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// Selected experts and their weights for one token.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Route {
     pub experts: Vec<usize>,
     pub weights: Vec<f32>,
+    /// Raw router logit of every expert (`x W_r^T`, before the sigmoid and the bias), indexed by
+    /// expert id. Empty when the route came from a device that only reads back the top-k.
+    pub logits: Vec<f32>,
+    /// Runners-up: the experts ranked `k+1 ..= 2k` by the score the router selects on
+    /// (`sigmoid(logit) + bias`), best first. Empty when `logits` is.
+    pub near: Vec<usize>,
 }
 
-// ---- NautiBurn routing scrape (schema_version 1) ----
+// ---- NautiBurn routing scrape (schema_version 2; 1 when no v2 field is present) ----
+//
+// v2 adds optional per-row fields, so a v1 reader that ignores unknown fields still reads the
+// ids, and a v1 file still parses here:
+//   weights      each fired expert's weight in the expert sum (normalised), aligned with expert_ids
+//   scores       each fired expert's raw router logit (before sigmoid and bias)
+//   near_ids     runners-up, ranks k+1..2k by the selection score (sigmoid(logit) + bias)
+//   near_scores  their raw router logits
+// and file-level `score_kind` ("logit"), `gating` ("sigmoid") and `near_k`.
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Activation {
     pub layer: u32,
     pub token_pos: u32,
     pub expert_ids: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scores: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub near_ids: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub near_scores: Option<Vec<f32>>,
+}
+
+impl Activation {
+    fn has_v2(&self) -> bool {
+        self.weights.is_some() || self.scores.is_some() || self.near_ids.is_some()
+    }
 }
 
 /// One scrape file, the format NautiBurn's consumer ingests
-/// (`run-<epoch>-<seq>.json`, `schema_version: 1`).
+/// (`run-<epoch>-<seq>.json`, `schema_version` 1 or 2).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Scrape {
     pub schema_version: u32,
@@ -36,6 +64,12 @@ pub struct Scrape {
     pub phase: String,
     pub n_tokens: u32,
     pub dtype: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gating: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub near_k: Option<u32>,
     pub token_ids: Vec<u32>,
     pub activations: Vec<Activation>,
 }
@@ -50,6 +84,9 @@ pub struct Scraper {
     class_id: Mutex<String>,
     seq: AtomicU64,
     pending: Mutex<Vec<Activation>>,
+    /// 2 (default): ids plus weights, logit scores and runners-up; 1: ids only, for an ingest
+    /// that does not read v2 yet (`NAUTIBURN_SCRAPE_SCHEMA=1`).
+    schema: std::sync::atomic::AtomicU32,
 }
 
 impl Scraper {
@@ -62,7 +99,17 @@ impl Scraper {
     }
 
     pub fn new(dir: Option<PathBuf>, model_id: String, class_id: String) -> Self {
-        Self { dir: Mutex::new(dir), model_id: Mutex::new(model_id), class_id: Mutex::new(class_id), seq: AtomicU64::new(0), pending: Mutex::new(Vec::new()) }
+        let schema = if std::env::var("NAUTIBURN_SCRAPE_SCHEMA").is_ok_and(|v| v.trim() == "1") { 1 } else { 2 };
+        Self { dir: Mutex::new(dir), model_id: Mutex::new(model_id), class_id: Mutex::new(class_id), seq: AtomicU64::new(0), pending: Mutex::new(Vec::new()), schema: std::sync::atomic::AtomicU32::new(schema) }
+    }
+
+    /// Scrape schema written: 1 (ids only) or 2.
+    pub fn schema(&self) -> u32 {
+        self.schema.load(Ordering::Relaxed)
+    }
+
+    pub fn set_schema(&self, v: u32) {
+        self.schema.store(if v == 1 { 1 } else { 2 }, Ordering::Relaxed);
     }
 
     pub fn enabled(&self) -> bool {
@@ -99,13 +146,28 @@ impl Scraper {
         if !self.enabled() {
             return;
         }
+        let v2 = self.schema() >= 2;
         let mut p = self.pending.lock().unwrap();
         for (i, r) in routes.iter().enumerate() {
-            p.push(Activation {
+            let mut a = Activation {
                 layer: layer as u32,
                 token_pos: (pos0 + i) as u32,
                 expert_ids: r.experts.iter().map(|&e| e as u32).collect(),
-            });
+                ..Default::default()
+            };
+            if v2 {
+                if r.weights.len() == r.experts.len() {
+                    a.weights = Some(r.weights.clone());
+                }
+                if !r.logits.is_empty() && r.experts.iter().chain(&r.near).all(|&e| e < r.logits.len()) {
+                    a.scores = Some(r.experts.iter().map(|&e| r.logits[e]).collect());
+                    if !r.near.is_empty() {
+                        a.near_ids = Some(r.near.iter().map(|&e| e as u32).collect());
+                        a.near_scores = Some(r.near.iter().map(|&e| r.logits[e]).collect());
+                    }
+                }
+            }
+            p.push(a);
         }
     }
 
@@ -149,8 +211,13 @@ impl Scraper {
     /// `write` with the clock given, so a test can pin the bytes of a file.
     fn write_at(&self, epoch: u64, dir: PathBuf, phase: &str, token_ids: &[u32], acts: Vec<Activation>) -> std::io::Result<Option<PathBuf>> {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let v2 = acts.iter().any(Activation::has_v2);
+        let near_k = acts.iter().filter_map(|a| a.near_ids.as_ref().map(|n| n.len() as u32)).max();
         let s = Scrape {
-            schema_version: 1,
+            schema_version: if v2 { 2 } else { 1 },
+            score_kind: v2.then(|| "logit".to_string()),
+            gating: v2.then(|| "sigmoid".to_string()),
+            near_k,
             model_id: self.model_id(),
             request_id: format!("lb-lfm2-{epoch}-{seq}"),
             class_id: self.class_id(),
@@ -181,7 +248,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lb-capture-scrape-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let s = Scraper::new(Some(dir.clone()), "m".into(), "c".into());
-        s.record(3, 5, &[Route { experts: vec![7, 2], weights: vec![0.75, 0.25] }, Route { experts: vec![1], weights: vec![1.0] }]);
+        s.set_schema(1); // the v1 file: ids only
+        s.record(3, 5, &[Route { experts: vec![7, 2], weights: vec![0.75, 0.25], ..Default::default() }, Route { experts: vec![1], weights: vec![1.0], ..Default::default() }]);
         let acts = s.take();
         let path = s.write_at(1_700_000_000, dir.clone(), "prefill", &[10, 11, 12, 13, 14, 15, 16], acts).unwrap().unwrap();
         assert_eq!(path.file_name().unwrap().to_str().unwrap(), "run-1700000000-0.json");
@@ -195,10 +263,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The schema-2 bytes: weights always (when aligned), logit scores and runners-up when the route carries the logits.
+    #[test]
+    fn scrape_v2_file_bytes_are_pinned() {
+        let dir = std::env::temp_dir().join(format!("lb-capture-scrape-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = Scraper::new(Some(dir.clone()), "m".into(), "c".into());
+        s.set_schema(2);
+        s.record(3, 5, &[Route { experts: vec![1, 0], weights: vec![0.75, 0.25], logits: vec![0.5, 2.0, -1.0], near: vec![2] }]);
+        let acts = s.take();
+        let path = s.write_at(1_700_000_000, dir.clone(), "prefill", &[10, 11, 12, 13, 14, 15], acts).unwrap().unwrap();
+        let got = std::fs::read_to_string(&path).unwrap();
+        let want = concat!(
+            r#"{"schema_version":2,"model_id":"m","request_id":"lb-lfm2-1700000000-0","class_id":"c","#,
+            r#""source":"scrape","phase":"prefill","n_tokens":6,"dtype":"gguf","score_kind":"logit","gating":"sigmoid","near_k":1,"token_ids":[10,11,12,13,14,15],"#,
+            r#""activations":[{"layer":3,"token_pos":5,"expert_ids":[1,0],"weights":[0.75,0.25],"scores":[2.0,0.5],"near_ids":[2],"near_scores":[-1.0]}]}"#
+        );
+        assert_eq!(got, want);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn nothing_is_written_when_off_or_empty() {
         let s = Scraper::new(None, "m".into(), "c".into());
-        s.record(0, 0, &[Route { experts: vec![1], weights: vec![1.0] }]);
+        s.record(0, 0, &[Route { experts: vec![1], weights: vec![1.0], ..Default::default() }]);
         assert!(s.take().is_empty());
         assert!(s.flush("decode", &[1]).unwrap().is_none());
     }
