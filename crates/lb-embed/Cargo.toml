@@ -5,8 +5,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+cuda = ["burn/cuda"]
+wgpu = ["burn/wgpu"]
+
 [dependencies]
 serde_json = "1"
+burn.workspace = true
+lb-gguf.workspace = true
 
 [dev-dependencies]
 serde_json = "1"
