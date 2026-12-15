@@ -6,9 +6,8 @@
 //! `tokenizer.ggml.scores` (f32 array), `tokenizer.ggml.token_type` (i32 array: 1 normal, 2 unknown, 3 control,
 //! 4 user-defined, 5 unused, 6 byte), `add_bos_token` true (bos id 2), `add_eos_token` true (eos id 1),
 //! `add_space_prefix` false, unknown id 3.
-
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
 // GGUF metadata reader (little-endian, stops before the tensor data)
@@ -188,6 +187,8 @@ pub struct SpmTokenizer {
     token_types: Vec<i32>,
     /// user-defined tokens (type 4), sorted longest-first for greedy matching
     user_defined: Vec<(String, u32)>,
+    /// the same, grouped by first character (each group still longest-first), so a position checks only a few
+    special_by_first: HashMap<char, Vec<(String, u32)>>,
     bos_id: u32,
     eos_id: u32,
     unk_id: u32,
@@ -228,8 +229,8 @@ impl SpmTokenizer {
                 "tokenizer.ggml.tokens" => tokens = Some(val.as_str_array()?),
                 "tokenizer.ggml.scores" => scores = Some(val.as_f32_array()?),
                 "tokenizer.ggml.token_type" => token_types = Some(val.as_i32_array()?),
-                "tokenizer.ggml.bos_id" => bos_id = val.as_u32()?,
-                "tokenizer.ggml.eos_id" => eos_id = val.as_u32()?,
+                "tokenizer.ggml.bos_token_id" => bos_id = val.as_u32()?,
+                "tokenizer.ggml.eos_token_id" => eos_id = val.as_u32()?,
                 "tokenizer.ggml.unknown_token_id" => unk_id = val.as_u32()?,
                 "tokenizer.ggml.add_bos_token" => add_bos = val.as_bool()?,
                 "tokenizer.ggml.add_eos_token" => add_eos = val.as_bool()?,
@@ -250,7 +251,7 @@ impl SpmTokenizer {
         let mut user_defined: Vec<(String, u32)> = tokens
             .iter()
             .enumerate()
-            .filter(|(id, _)| token_types.get(*id).copied().unwrap_or(1) == 4)
+            .filter(|(id, _)| token_types.get(*id).copied().map_or(false, |t| t == 4 || t == 3))
             .map(|(id, tok)| (tok.clone(), id as u32))
             .collect();
         // longest first; ties broken by id ascending for determinism
@@ -260,6 +261,15 @@ impl SpmTokenizer {
             vocab,
             scores,
             token_types,
+            special_by_first: {
+                let mut m: HashMap<char, Vec<(String, u32)>> = HashMap::new();
+                for (t, id) in &user_defined {
+                    if let Some(c) = t.chars().next() {
+                        m.entry(c).or_default().push((t.clone(), *id));
+                    }
+                }
+                m
+            },
             user_defined,
             bos_id,
             eos_id,
@@ -281,10 +291,11 @@ impl SpmTokenizer {
         let mut pos = 0usize;
         while pos < text.len() {
             // user_defined is sorted longest-first, so the first hit is the longest match
+            let first = text[pos..].chars().next().unwrap();
             if let Some((tok, id)) = self
-                .user_defined
-                .iter()
-                .find(|(tok, _)| text[pos..].starts_with(tok.as_str()))
+                .special_by_first
+                .get(&first)
+                .and_then(|cands| cands.iter().find(|(tok, _)| text[pos..].starts_with(tok.as_str())))
             {
                 out.extend(self.spm_encode(&text[gap_start..pos]));
                 out.push(*id);
@@ -306,147 +317,90 @@ impl SpmTokenizer {
         out
     }
 
-    /// SPM encode a single piece of text (no user-defined splitting, no special tokens).
+    /// SPM encode one piece (no user-defined splitting, no special tokens), as llama.cpp's SPM tokenizer does:
+    /// spaces become U+2581; one symbol per character; repeatedly merge the adjacent pair whose joined text is in the
+    /// vocabulary with the highest score (ties: leftmost); then each symbol is its id, or its bytes as <0xXX> tokens.
     fn spm_encode(&self, text: &str) -> Vec<u32> {
+        use std::collections::BinaryHeap;
         if text.is_empty() {
             return Vec::new();
         }
-
-        // spaces become the word-boundary marker ▁ (U+2581); add_space_prefix is false
-        let normalized = text.replace(' ', "\u{2581}");
-
-        // one symbol per UTF-8 char, held in a doubly linked list
-        const NONE: usize = usize::MAX;
-        let mut symbols: Vec<String> = normalized.chars().map(|c| c.to_string()).collect();
-        let n = symbols.len();
-        let mut prev: Vec<usize> = vec![NONE; n];
-        let mut next: Vec<usize> = vec![NONE; n];
-        for i in 0..n.saturating_sub(1) {
-            prev[i + 1] = i;
-            next[i] = i + 1;
-        }
-
-        // a slot is live until it is merged away; `gen` bumps on every merge so queued
-        // entries for a slot that has since moved are recognised as stale
-        let mut alive: Vec<bool> = vec![true; n];
-        let mut gen: Vec<u64> = vec![0; n];
-        let mut head = 0usize;
-        let mut tail = n.saturating_sub(1);
-
-        let mut pq: BinaryHeap<MergeEntry> = BinaryHeap::new();
-        let mut i = head;
-        while next[i] != NONE {
-            self.push_pair(&mut pq, &symbols, i, next[i], &gen);
-            i = next[i];
-        }
-
-        // merge the best pair until nothing in the vocabulary matches any adjacent pair
-        while let Some(e) = pq.pop() {
-            if !alive[e.left] || gen[e.left] != e.gen || next[e.left] != e.right {
-                continue; // stale
+        let norm = text.replace(' ', "\u{2581}");
+        // symbols as byte ranges [start, end) into `norm`, in a doubly linked list over the initial positions
+        let mut span: Vec<(usize, usize)> = norm.char_indices().map(|(i, c)| (i, i + c.len_utf8())).collect();
+        let n = span.len();
+        let mut prev: Vec<isize> = (0..n as isize).map(|i| i - 1).collect();
+        let mut next: Vec<isize> = (0..n as isize).map(|i| if i + 1 < n as isize { i + 1 } else { -1 }).collect();
+        let mut alive = vec![true; n];
+        let mut heap: BinaryHeap<Bigram> = BinaryHeap::new();
+        let push = |heap: &mut BinaryHeap<Bigram>, span: &[(usize, usize)], l: isize, r: isize| {
+            if l < 0 || r < 0 {
+                return;
             }
-            let r = e.right;
-            let p = prev[r];
-            let nx = next[r];
-
-            let tail_text = std::mem::take(&mut symbols[r]);
-            symbols[p].push_str(&tail_text);
+            let (l, r) = (l as usize, r as usize);
+            if let Some(&id) = self.vocab.get(&norm[span[l].0..span[r].1]) {
+                heap.push(Bigram { score: self.scores[id as usize], left: l, right: r, len: span[r].1 - span[l].0 });
+            }
+        };
+        for i in 1..n {
+            push(&mut heap, &span, i as isize - 1, i as isize);
+        }
+        while let Some(b) = heap.pop() {
+            let (l, r) = (b.left, b.right);
+            // stale: a side was merged away, they are no longer neighbours, or the left one has grown since
+            if !alive[l] || !alive[r] || next[l] != r as isize || span[r].1 - span[l].0 != b.len {
+                continue;
+            }
+            span[l].1 = span[r].1;
             alive[r] = false;
-            gen[p] += 1;
-
-            if p != head {
-                self.push_pair(&mut pq, &symbols, prev[p], p, &gen); // pair (prev[p], p)
+            next[l] = next[r];
+            if next[r] >= 0 {
+                prev[next[r] as usize] = l as isize;
             }
-            if nx != NONE {
-                self.push_pair(&mut pq, &symbols, p, nx, &gen); // pair (p, next)
-            }
-
-            if p != head {
-                next[p] = NONE;
-            } else {
-                head = p;
-            }
-            if nx == NONE {
-                tail = p;
-            } else {
-                prev[nx] = p;
-            }
+            push(&mut heap, &span, prev[l], l as isize);
+            push(&mut heap, &span, l as isize, next[l]);
         }
-
-        // collect: a symbol that is not in the vocabulary falls back to its bytes
-        let mut result = Vec::new();
-        let mut cur = head;
-        loop {
-            if let Some(&id) = self.vocab.get(symbols[cur].as_str()) {
-                result.push(id);
-            } else {
-                for b in symbols[cur].as_bytes() {
-                    let fb = format!("<0x{:02X}>", b);
-                    match self.vocab.get(fb.as_str()) {
-                        Some(&id) => result.push(id),
-                        None => result.push(self.unk_id),
+        let mut out = Vec::new();
+        let mut cur: isize = 0;
+        while cur >= 0 {
+            let c = cur as usize;
+            let piece = &norm[span[c].0..span[c].1];
+            match self.vocab.get(piece) {
+                Some(&id) => out.push(id),
+                None => {
+                    for b in piece.as_bytes() {
+                        out.push(*self.vocab.get(format!("<0x{b:02X}>").as_str()).unwrap_or(&self.unk_id));
                     }
                 }
             }
-            if cur == tail {
-                break;
-            }
-            cur = next[cur];
+            cur = next[c];
         }
-        result
-    }
-
-    /// Queue the pair (a, b) if its concatenation is a vocabulary token.
-    fn push_pair(
-        &self,
-        pq: &mut BinaryHeap<MergeEntry>,
-        symbols: &[String],
-        a: usize,
-        b: usize,
-        gen: &[u64],
-    ) {
-        let mut key = String::with_capacity(symbols[a].len() + symbols[b].len());
-        key.push_str(&symbols[a]);
-        key.push_str(&symbols[b]);
-        if let Some(&id) = self.vocab.get(key.as_str()) {
-            let score = *self.scores.get(id as usize).unwrap_or(&0.0);
-            pq.push(MergeEntry {
-                score,
-                left: a,
-                right: b,
-                gen: gen[a],
-            });
-        }
+        out
     }
 }
 
-/// A priority-queue entry for the SPM merge loop: highest score first, ties leftmost first.
-struct MergeEntry {
+/// A candidate merge: higher score first, then the leftmost.
+struct Bigram {
     score: f32,
     left: usize,
     right: usize,
-    gen: u64,
+    len: usize,
 }
 
-impl PartialEq for MergeEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.left == other.left && self.right == other.right
+impl PartialEq for Bigram {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o) == std::cmp::Ordering::Equal
+    }
+}
+impl Eq for Bigram {}
+impl PartialOrd for Bigram {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Bigram {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        self.score.total_cmp(&o.score).then_with(|| o.left.cmp(&self.left))
     }
 }
 
-impl Eq for MergeEntry {}
-
-impl PartialOrd for MergeEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for MergeEntry {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.score
-            .partial_cmp(&other.score)
-            .unwrap_or(Ordering::Equal)
-            .then(other.left.cmp(&self.left))
-    }
-}
