@@ -63,12 +63,15 @@ impl<'a> GgufReader<'a> {
         String::from_utf8(b.to_vec()).map_err(|e| format!("bad utf8 in key: {}", e))
     }
 
-    /// Read one value of `ty`; arrays are returned as a flat `Vec<GgufVal>`.
+    /// Read one value of `ty`; arrays come back as a flat `Vec<GgufVal>`.
     fn value(&mut self, ty: u32) -> Result<GgufVal, String> {
         Ok(match ty {
             0 => GgufVal::U8(self.u8()?),
             1 => GgufVal::I8(self.u8()? as i8),
-            2 => GgufVal::U16(u16::from_le_bytes([self.take(2)?[0], self.take(2)?[1]])),
+            2 => {
+                let b = self.take(2)?;
+                GgufVal::U16(u16::from_le_bytes([b[0], b[1]]))
+            }
             3 => {
                 let b = self.take(2)?;
                 GgufVal::I16(i16::from_le_bytes([b[0], b[1]]))
@@ -121,7 +124,7 @@ impl GgufVal {
     fn as_u32(&self) -> Result<u32, String> {
         match self {
             GgufVal::U32(v) => Ok(*v),
-            other => Err(format!("expected u32, got {:?}", std::mem::discriminant(other))),
+            _ => Err("expected u32".into()),
         }
     }
 
@@ -132,32 +135,41 @@ impl GgufVal {
         }
     }
 
-    fn as_str_array(&self) -> Result<&[String], String> {
+    fn as_str_array(&self) -> Result<Vec<String>, String> {
         match self {
-            GgufVal::Arr(v) => v.iter().map(|x| match x {
-                GgufVal::Str(s) => Ok(s.clone()),
-                _ => Err("expected string in array".into()),
-            }).collect(),
+            GgufVal::Arr(v) => v
+                .iter()
+                .map(|x| match x {
+                    GgufVal::Str(s) => Ok(s.clone()),
+                    _ => Err("expected string in array".into()),
+                })
+                .collect(),
             _ => Err("expected array".into()),
         }
     }
 
     fn as_f32_array(&self) -> Result<Vec<f32>, String> {
         match self {
-            GgufVal::Arr(v) => v.iter().map(|x| match x {
-                GgufVal::F32(s) => Ok(*s),
-                _ => Err("expected f32 in array".into()),
-            }).collect(),
+            GgufVal::Arr(v) => v
+                .iter()
+                .map(|x| match x {
+                    GgufVal::F32(s) => Ok(*s),
+                    _ => Err("expected f32 in array".into()),
+                })
+                .collect(),
             _ => Err("expected array".into()),
         }
     }
 
     fn as_i32_array(&self) -> Result<Vec<i32>, String> {
         match self {
-            GgufVal::Arr(v) => v.iter().map(|x| match x {
-                GgufVal::I32(s) => Ok(*s),
-                _ => Err("expected i32 in array".into()),
-            }).collect(),
+            GgufVal::Arr(v) => v
+                .iter()
+                .map(|x| match x {
+                    GgufVal::I32(s) => Ok(*s),
+                    _ => Err("expected i32 in array".into()),
+                })
+                .collect(),
             _ => Err("expected array".into()),
         }
     }
@@ -213,7 +225,7 @@ impl SpmTokenizer {
             let ty = r.u32()?;
             let val = r.value(ty)?;
             match key.as_str() {
-                "tokenizer.ggml.tokens" => tokens = Some(val.as_str_array()?.to_vec()),
+                "tokenizer.ggml.tokens" => tokens = Some(val.as_str_array()?),
                 "tokenizer.ggml.scores" => scores = Some(val.as_f32_array()?),
                 "tokenizer.ggml.token_type" => token_types = Some(val.as_i32_array()?),
                 "tokenizer.ggml.bos_id" => bos_id = val.as_u32()?,
@@ -226,8 +238,8 @@ impl SpmTokenizer {
         }
 
         let tokens = tokens.ok_or("missing tokenizer.ggml.tokens")?;
-        let scores = scores.ok_or("missing tokenizer.ggml.scores")?;
-        let token_types = token_types.ok_or("missing tokenizer.ggml.token_type")?;
+        let scores = scores.unwrap_or_else(|| vec![0.0; tokens.len()]);
+        let token_types = token_types.unwrap_or_else(|| vec![1; tokens.len()]);
 
         // --- build vocab map and user-defined list ---
         let mut vocab: HashMap<String, u32> = HashMap::with_capacity(tokens.len());
@@ -238,7 +250,7 @@ impl SpmTokenizer {
         let mut user_defined: Vec<(String, u32)> = tokens
             .iter()
             .enumerate()
-            .filter(|(id, _)| token_types.get(*id).copied().unwrap_or(0) == 4)
+            .filter(|(id, _)| token_types.get(*id).copied().unwrap_or(1) == 4)
             .map(|(id, tok)| (tok.clone(), id as u32))
             .collect();
         // longest first; ties broken by id ascending for determinism
@@ -265,30 +277,25 @@ impl SpmTokenizer {
         }
 
         // --- split on user-defined tokens (longest match, left to right) ---
-        let bytes = text.as_bytes();
+        let mut gap_start = 0usize;
         let mut pos = 0usize;
         while pos < text.len() {
-            // try each user-defined token (already sorted longest-first)
-            let mut matched = false;
-            for (tok, id) in &self.user_defined {
-                if text[pos..].starts_with(tok.as_str()) {
-                    // emit the gap before this match as SPM-encoded
-                    if pos > 0 && pos < text.len() {
-                        // we need to track the gap start separately
-                    }
-                    out.extend(self.spm_encode(&text[gap_start..pos]));
-                    out.push(*id);
-                    pos += tok.len();
-                    gap_start = pos;
-                    matched = true;
-                    break;
-                }
-            }
-            if !matched {
-                pos += 1; // advance one byte (we'll SPM-encode the whole gap at the end)
+            // user_defined is sorted longest-first, so the first hit is the longest match
+            if let Some((tok, id)) = self
+                .user_defined
+                .iter()
+                .find(|(tok, _)| text[pos..].starts_with(tok.as_str()))
+            {
+                out.extend(self.spm_encode(&text[gap_start..pos]));
+                out.push(*id);
+                pos += tok.len();
+                gap_start = pos;
+            } else {
+                // step one whole char so we never cut a multi-byte char in half
+                let c = text[pos..].chars().next().unwrap();
+                pos += c.len_utf8();
             }
         }
-        // flush the trailing gap
         if gap_start < text.len() {
             out.extend(self.spm_encode(&text[gap_start..]));
         }
@@ -305,14 +312,12 @@ impl SpmTokenizer {
             return Vec::new();
         }
 
-        // replace spaces with ▁ (U+2581)
+        // spaces become the word-boundary marker ▁ (U+2581); add_space_prefix is false
         let normalized = text.replace(' ', "\u{2581}");
 
-        // split into UTF-8 characters as initial symbols
-        let mut symbols: Vec<String> = normalized.chars().map(|c| c.to_string()).collect();
-
-        // doubly-linked list over `symbols` (prev/next indices, usize::MAX = none)
+        // one symbol per UTF-8 char, held in a doubly linked list
         const NONE: usize = usize::MAX;
+        let symbols: Vec<String> = normalized.chars().map(|c| c.to_string()).collect();
         let n = symbols.len();
         let mut prev: Vec<usize> = vec![NONE; n];
         let mut next: Vec<usize> = vec![NONE; n];
@@ -321,82 +326,100 @@ impl SpmTokenizer {
             next[i] = i + 1;
         }
 
-        // generation counter per symbol slot for stale-entry detection
-        let mut gen: Vec<u64> = vec![0; n];
+        // a slot is live until it is merged away; `gen` bumps on every merge so queued
+        // entries for a slot that has since moved are recognised as stale
         let mut alive: Vec<bool> = vec![true; n];
-        let mut head: Option<usize> = if n > 0 { Some(0) } else { None };
-        let mut tail: Option<usize> = if n.saturating_sub(1).max(0);
+        let mut gen: Vec<u64> = vec![0; n];
+        let mut head = 0usize;
+        let mut tail = n.saturating_sub(1);
 
-        // priority queue entries: (score, left_idx, right_idx, gen_of_left)
-        type Entry = MergeEntry;
         let mut pq: BinaryHeap<MergeEntry> = BinaryHeap::new();
-
-        // helper: push the pair (a, b) into the PQ if it is in the vocabulary
-        let mut push_pair = |pq: &mut BinaryHeap<MergeEntry>, a: usize, b: usize| {
-            let key = format!("{}{}", symbols[a], symbols[b]);
-            if let Some(&id) = self.vocab.get(key.as_str()) {
-                let score = *self.scores.get(id as usize).unwrap_or(&0.0);
-                pq.push(MergeEntry {
-                    score,
-                    left: a,
-                    right: b,
-                    gen: gen[a],
-                });
-            }
-        };
-
-        // seed the PQ with all initial adjacent pairs
-        let mut cur = head;
-        while let Some(i) = cur {
-            if let Some(j) = next[i] {
-                if j != NONE {
-                    push_pair(&mut pq, i, j);
-                }
-            }
-            cur = next[i];
+        let mut i = head;
+        while next[i] != NONE {
+            self.push_pair(&mut pq, &symbols, i, next[i], &gen);
+            i = next[i];
         }
 
-        // merge loop
-        while let Some(entry) = pq.pop() {
-            // stale check: the left symbol must still be alive and at the same generation
-            if !alive[entry.left] || gen[entry.left] != entry.gen {
-                continue;
+        // merge the best pair until nothing in the vocabulary matches any adjacent pair
+        while let Some(e) = pq.pop() {
+            if !alive[e.left] || gen[e.left] != e.gen || next[e.left] != e.right {
+                continue; // stale
             }
-            // the right symbol must still be the one immediately after `left`
-            if next[entry.left] != Some(entry.right) {
-                return out;
+            let r = e.right;
+            let p = prev[r];
+            let nx = next[r];
+
+            symbols[p].push_str(&symbols[r]);
+            alive[r] = false;
+            gen[p] += 1;
+
+            if p != head {
+                self.push_pair(&mut pq, &symbols, p, p, &gen); // pair (prev[p], p)
+            }
+            if nx != NONE {
+                self.push_pair(&mut pq, &symbols, p, nx, &gen); // pair (p, next)
+            }
+
+            if p != head {
+                next[p] = NONE;
+            } else {
+                head = r;
+            }
+            if nx == NONE {
+                tail = p;
+            } else {
+                prev[nx] = p;
             }
         }
 
-        // collect final symbols and emit ids (byte-fallback for unknowns)
+        // collect: a symbol that is not in the vocabulary falls back to its bytes
         let mut result = Vec::new();
         let mut cur = head;
-        while let Some(i) = cur {
-            if !alive[i] {
-                cur = next[i];
-                continue;
-            }
-            let text = &symbols[i];
-            if let Some(&id) = self.vocab.get(text.as_str()) {
+        loop {
+            if let Some(&id) = self.vocab.get(symbols[cur].as_str()) {
                 result.push(id);
             } else {
-                // byte-fallback: <0xHH> per UTF-8 byte
-                for b in text.as_bytes() {
-                    let fallback = format!("<0x{:02X}>", b);
-                    if let Some(&id) = self.vocab.get(fallback.as_str()) {
-                        result.push(id);
-                    } else {
-                        result.push(self.unk_id);
+                for b in symbols[cur].as_bytes() {
+                    let fb = format!("<0x{:02X}>", b);
+                    match self.vocab.get(fb.as_str()) {
+                        Some(&id) => result.push(id),
+                        None => result.push(self.unk_id),
                     }
                 }
             }
-            cur = next[i];
+            if cur == tail {
+                break;
+            }
+            cur = next[cur];
         }
         result
     }
+
+    /// Queue the pair (a, b) if its concatenation is a vocabulary token.
+    fn push_pair(
+        &self,
+        pq: &mut BinaryHeap<MergeEntry>,
+        symbols: &[String],
+        a: usize,
+        b: usize,
+        gen: &[u64],
+    ) {
+        let mut key = String::with_capacity(symbols[a].len() + symbols[b].len());
+        key.push_str(&symbols[a]);
+        key.push_str(&symbols[b]);
+        if let Some(&id) = self.vocab.get(key.as_str()) {
+            let score = *self.scores.get(id as usize).unwrap_or(&0.0);
+            pq.push(MergeEntry {
+                score,
+                left: a,
+                right: b,
+                gen: gen[a],
+            });
+        }
+    }
 }
 
-/// A priority-queue entry for the SPM merge loop.
+/// A priority-queue entry for the SPM merge loop: highest score first, ties leftmost first.
 struct MergeEntry {
     score: f32,
     left: usize,
@@ -405,8 +428,8 @@ struct MergeEntry {
 }
 
 impl PartialEq for MergeEntry {
-    fn eq(&self, other: &Self) -> Self {
-        false
+    fn eq(&self, other: &Self) -> bool {
+        self.left == other.left && self.right == other.right
     }
 }
 
@@ -420,8 +443,8 @@ impl PartialOrd for MergeEntry {
 
 impl Ord for MergeEntry {
     fn cmp(&self, other: &Self) -> Ordering {
-        // highest score first; ties broken by leftmost position first
-        self.score.partial_cmp(&other.score)
+        self.score
+            .partial_cmp(&other.score)
             .unwrap_or(Ordering::Equal)
             .then(other.left.cmp(&self.left))
     }
