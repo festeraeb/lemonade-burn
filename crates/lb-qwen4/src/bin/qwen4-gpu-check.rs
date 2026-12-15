@@ -48,6 +48,12 @@ fn main() -> Result<()> {
     let a = Args::parse();
     let g = GgufSet::open(&a.model).map_err(|e| anyhow::anyhow!("{e}"))?;
     let m = Model::load(&g)?;
+    // several cards (LB_Q4_CARDS / LB_Q4_SPLIT): the same teacher-forced pass and greedy decode through lb_qwen4::pipe
+    let t0 = Instant::now();
+    if let Some(mut p) = lb_qwen4::pipe::Pipe::from_env(&m, a.cap, a.budget_mb)? {
+        eprintln!("pipe ready in {:.1}s ({} cards)", t0.elapsed().as_secs_f64(), p.stages.len());
+        return run_pipe(&mut p, &a);
+    }
     let gpu = lb_q4_gpu::Gpu::open().map_err(|e| anyhow::anyhow!(e))?;
     let t0 = Instant::now();
     let mut dev = DevModel::new(&m, gpu, a.cap, a.budget_mb)?;
@@ -201,6 +207,75 @@ fn main() -> Result<()> {
             print!("{}", dev.prof.report(a.gen + 1));
             print!("{}", dev.prof.gpu_report(a.gen + 1));
         }
+    }
+    Ok(())
+}
+
+/// The teacher-forced pass (logits of every position to `--out`, one token at a time or `--batch`) and `--gen` greedy tokens on a pipe.
+fn run_pipe(p: &mut lb_qwen4::pipe::Pipe<'_, '_>, a: &Args) -> Result<()> {
+    let b = std::fs::read(&a.tokens).context("tokens")?;
+    let mut seq: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    if let Some(l) = a.limit {
+        seq.truncate(l);
+    }
+    let mut f = std::io::BufWriter::new(std::fs::File::create(&a.out)?);
+    let t1 = Instant::now();
+    let mut t_one = None;
+    if a.batch > 0 {
+        let nb = a.batch.min(p.batch_cap());
+        let mut s0 = 0usize;
+        while s0 < seq.len() {
+            let e = (s0 + nb).min(seq.len());
+            let l = p.forward_batch(&seq[s0..e], s0, &seq[..e], Want::All)?;
+            for x in &l {
+                f.write_all(&x.to_le_bytes())?;
+            }
+            if s0 == 0 {
+                t_one = Some((t1.elapsed().as_secs_f64(), e));
+            }
+            s0 = e;
+            eprint!("\r{}/{} {:.2} tok/s", s0, seq.len(), s0 as f64 / t1.elapsed().as_secs_f64());
+        }
+    } else {
+        for (i, &t) in seq.iter().enumerate() {
+            if i == 1 {
+                t_one = Some((t1.elapsed().as_secs_f64(), 1));
+            }
+            let l = p.forward(t, i, &seq[..=i])?;
+            for x in &l {
+                f.write_all(&x.to_le_bytes())?;
+            }
+            if i % 8 == 7 {
+                eprint!("\r{}/{} {:.2} tok/s", i + 1, seq.len(), (i + 1) as f64 / t1.elapsed().as_secs_f64());
+            }
+        }
+    }
+    eprintln!();
+    f.flush()?;
+    let dt = t1.elapsed().as_secs_f64();
+    if let Some((t, n)) = t_one {
+        if seq.len() > n {
+            println!("first {n} token(s) {t:.2}s (includes shader compile); the other {} tokens: {:.2} tok/s", seq.len() - n, (seq.len() - n) as f64 / (dt - t));
+        }
+    }
+    println!("teacher-forced {} positions in {:.1}s = {:.2} tok/s ({} cards)", seq.len(), dt, seq.len() as f64 / dt, p.stages.len());
+    for (i, s) in p.stages.iter().enumerate() {
+        let (h, mi) = s.expert_stats();
+        println!("  stage {i}: layers {:?}, expert slots {h} hits {mi} misses, longest wait-to-wait span {:.0} ms", s.layer_range(), s.job_max.get() * 1e3);
+    }
+    if a.gen > 0 {
+        let mut toks = seq.clone();
+        let mut logits = p.forward(*toks.last().unwrap(), toks.len() - 1, &toks)?;
+        let t2 = Instant::now();
+        for _ in 0..a.gen {
+            let nx = argmax(&logits) as u32;
+            toks.push(nx);
+            logits = p.forward(nx, toks.len() - 1, &toks)?;
+        }
+        let dt = t2.elapsed().as_secs_f64();
+        println!("greedy decode {} tokens in {:.1}s = {:.2} tok/s", a.gen, dt, a.gen as f64 / dt);
+        let gen: Vec<String> = toks[seq.len()..].iter().map(|t| t.to_string()).collect();
+        println!("greedy tokens: {}", gen.join(" "));
     }
     Ok(())
 }

@@ -17,7 +17,8 @@ pub struct Qwen4Dev {
     model: &'static Model<'static>,
     st: RefCell<State>,
     #[cfg(feature = "qwen4-gpu")]
-    dev: Option<RefCell<(lb_qwen4::dev::DevModel<'static, 'static>, Vec<u32>)>>,
+    /// one card, or several (LB_Q4_CARDS / LB_Q4_SPLIT: a layer range per card, lb_qwen4::pipe)
+    dev: Option<RefCell<(lb_qwen4::pipe::Pipe<'static, 'static>, Vec<u32>)>>,
     cap: usize,
     bos: u32,
     vocab: usize,
@@ -34,9 +35,9 @@ pub struct QCache {
 pub struct QSnap {
     len: usize,
     state: Option<State>,
-    /// device path: the card's sequence state and the token ids it covers (the n-gram hash needs them)
+    /// device path: each card's sequence state and the token ids it covers (the n-gram hash needs them)
     #[cfg(feature = "qwen4-gpu")]
-    dev: Option<(lb_qwen4::dev::DevCheckpoint, Vec<u32>)>,
+    dev: Option<(Vec<lb_qwen4::dev::DevCheckpoint>, Vec<u32>)>,
 }
 
 pub fn is_qwen4(p: &Path) -> bool {
@@ -62,8 +63,11 @@ pub fn load(path: &Path, ctx: usize, gpu: bool, budget_mb: usize) -> Result<(Qwe
     let vocab = model.cfg.vocab;
     #[cfg(feature = "qwen4-gpu")]
     let dev = if gpu {
-        let card = lb_qwen4::dev::open_gpu()?;
-        Some(RefCell::new((lb_qwen4::dev::DevModel::new(model, card, cap, budget_mb)?, Vec::new())))
+        let pipe = match lb_qwen4::pipe::Pipe::from_env(model, cap, budget_mb)? {
+            Some(p) => p,
+            None => lb_qwen4::pipe::Pipe::single(lb_qwen4::dev::DevModel::new(model, lb_qwen4::dev::open_gpu()?, cap, budget_mb)?),
+        };
+        Some(RefCell::new((pipe, Vec::new())))
     } else {
         None
     };

@@ -19,6 +19,8 @@ pub mod ple;
 pub mod qsa;
 #[cfg(feature = "gpu")]
 pub mod dev;
+#[cfg(feature = "gpu")]
+pub mod pipe;
 
 use anyhow::{anyhow, bail, Result};
 use lb_gguf::{GgmlType, GgufSet, QuantMat};
