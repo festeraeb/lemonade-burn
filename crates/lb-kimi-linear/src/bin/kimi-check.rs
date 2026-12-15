@@ -32,12 +32,12 @@ enum Cmd {
 
 fn read_u32(p: &PathBuf) -> Result<Vec<u32>> {
     let b = std::fs::read(p).with_context(|| format!("{}", p.display()))?;
-    Ok(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    Ok(b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect())
 }
 
 fn read_f32(p: &std::path::Path) -> Result<Vec<f32>> {
     let b = std::fs::read(p).with_context(|| format!("{}", p.display()))?;
-    Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    Ok(b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
 }
 
 fn main() -> Result<()> {
@@ -50,8 +50,8 @@ fn main() -> Result<()> {
             let (mut ba, mut bb) = (vec![0u8; vocab * 4], vec![0u8; vocab * 4]);
             fa.read_exact(&mut ba)?;
             fb.read_exact(&mut bb)?;
-            let la: Vec<f32> = ba.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-            let lb: Vec<f32> = bb.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let la: Vec<f32> = ba.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+            let lb: Vec<f32> = bb.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
             if argmax(&la) == argmax(&lb) {
                 agree += 1;
             } else {

@@ -5,13 +5,13 @@
 //! are re-encoded as `Q8_0` at upload, which is exact (5-bit values times the same scale fit in int8).
 //! The MLA cache is f32 on the device (the CPU path rounds it to f16 by default: compare with `LB_KIMI_KV16=0`).
 
+use crate::host::{pack_slot, q5_0_to_q8_0, shards_tile, ExpertSrc, SlotRing};
 use crate::{Config, Ffn, Layer, Mixer, Model};
 use anyhow::{bail, Result};
 use lb_gguf::{GgmlType, QuantMat};
 use lb_q4_gpu::cubecl_server::Handle;
 use lb_q4_gpu::iq::{qmv, qmv_multi, tables, IqMat};
 use lb_q4_gpu::Gpu;
-use std::collections::HashMap;
 
 enum DMixer {
     Kda { q: IqMat, k: IqMat, v: IqMat, conv: Handle, cstate: Handle, s: Handle, f_a: IqMat, f_b: IqMat, g_a: IqMat, g_b: IqMat, beta: IqMat, a: Handle, dt: Handle, o_norm: Handle, o: IqMat },
@@ -39,30 +39,12 @@ struct ResLayer {
     off: [usize; 3],
 }
 
-type ExpertSrc<'q> = [&'q [u8]; 3];
-
-fn pack_slot(bytes: ExpertSrc<'_>, slot_bytes: usize) -> Vec<u32> {
-    let mut words = vec![0u32; slot_bytes / 4];
-    // SAFETY: a u32 slice viewed as bytes (every bit pattern valid, alignment only relaxes); little endian like the file and the shaders
-    let buf: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, slot_bytes) };
-    let mut o = 0usize;
-    for b in bytes {
-        buf[o..o + b.len()].copy_from_slice(b);
-        o = (o + b.len()).div_ceil(4) * 4;
-    }
-    words
-}
-
-/// LRU ring of fixed-size expert slots (gate, up, down back to back) for the layers that are not resident.
+/// LRU ring of fixed-size expert slots (gate, up, down back to back) for the layers that are not resident. The bookkeeping (which
+/// expert sits in which slot, hits, misses, eviction order) is `SlotRing` in `slots.rs`; this adds the device buffers and the fill.
 struct Slots {
     handles: Vec<Handle>,
     slot_bytes: usize,
-    map: HashMap<(usize, usize), usize>,
-    owner: Vec<Option<(usize, usize)>>,
-    used: Vec<u64>,
-    tick: u64,
-    hits: u64,
-    misses: u64,
+    ring: SlotRing,
     bytes_in: u64,
     fill_s: f64,
 }
@@ -70,7 +52,7 @@ struct Slots {
 impl Slots {
     fn new(gpu: &Gpu, n: usize, slot_bytes: usize) -> Self {
         let handles = (0..n).map(|_| gpu.client.empty(slot_bytes)).collect();
-        Slots { handles, slot_bytes, map: HashMap::new(), owner: vec![None; n], used: vec![0; n], tick: 0, hits: 0, misses: 0, bytes_in: 0, fill_s: 0.0 }
+        Slots { handles, slot_bytes, ring: SlotRing::new(n), bytes_in: 0, fill_s: 0.0 }
     }
 
     /// The slots holding the experts `ids` of layer `il` (in order), filling the missing ones from the host bytes. The slots of the set are
@@ -78,51 +60,12 @@ impl Slots {
     fn ensure_set<'q>(&mut self, gpu: &Gpu, il: usize, ids: &[usize], src: &(dyn Fn(usize) -> ExpertSrc<'q> + Sync)) -> Vec<usize> {
         use rayon::prelude::*;
         let t0 = std::time::Instant::now();
-        let mut out = vec![usize::MAX; ids.len()];
-        let mut protect: Vec<usize> = Vec::new();
-        let mut miss: Vec<usize> = Vec::new();
-        for (i, &e) in ids.iter().enumerate() {
-            self.tick += 1;
-            if let Some(&s) = self.map.get(&(il, e)) {
-                self.used[s] = self.tick;
-                self.hits += 1;
-                out[i] = s;
-                if !protect.contains(&s) {
-                    protect.push(s);
-                }
-            } else if !miss.contains(&e) {
-                self.misses += 1;
-                miss.push(e);
-            } else {
-                self.hits += 1;
-            }
-        }
-        let mut victim_of: Vec<(usize, usize)> = Vec::new();
-        for &e in &miss {
-            let s = (0..self.handles.len())
-                .filter(|i| !protect.contains(i))
-                .min_by_key(|&i| (self.owner[i].is_some(), self.used[i]))
-                .expect("a free ring slot: raise the ring budget");
-            if let Some(old) = self.owner[s] {
-                self.map.remove(&old);
-            }
-            self.owner[s] = Some((il, e));
-            self.map.insert((il, e), s);
-            self.tick += 1;
-            self.used[s] = self.tick;
-            protect.push(s);
-            victim_of.push((e, s));
-        }
+        let (out, fills) = self.ring.plan(il, ids);
         let sb = self.slot_bytes;
-        let packed: Vec<Vec<u32>> = victim_of.par_iter().map(|&(e, _)| pack_slot(src(e), sb)).collect();
-        for ((_, s), w) in victim_of.iter().zip(packed) {
+        let packed: Vec<Vec<u32>> = fills.par_iter().map(|&(e, _)| pack_slot(src(e), sb)).collect();
+        for ((_, s), w) in fills.iter().zip(packed) {
             gpu.write_u32_owned(&self.handles[*s], w);
             self.bytes_in += sb as u64;
-        }
-        for (i, &e) in ids.iter().enumerate() {
-            if out[i] == usize::MAX {
-                out[i] = self.map[&(il, e)];
-            }
         }
         self.fill_s += t0.elapsed().as_secs_f64();
         out
@@ -181,23 +124,6 @@ fn zeros(gpu: &Gpu, n: usize) -> Handle {
     gpu.upload_f32(&vec![0f32; n])
 }
 
-/// Q5_0 blocks re-encoded as Q8_0 blocks (same f16 scale, values `q - 16` as int8): exact.
-fn q5_0_to_q8_0(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len() / 22 * 34);
-    for b in bytes.chunks_exact(22) {
-        out.extend_from_slice(&b[0..2]);
-        let qh = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
-        let mut q = [0i8; 32];
-        for j in 0..16 {
-            let byte = b[6 + j];
-            q[j] = (((byte & 0x0f) as u32 | (((qh >> j) & 1) << 4)) as i32 - 16) as i8;
-            q[j + 16] = (((byte >> 4) as u32 | (((qh >> (j + 16)) & 1) << 4)) as i32 - 16) as i8;
-        }
-        out.extend(q.iter().map(|&v| v as u8));
-    }
-    out
-}
-
 fn up(gpu: &Gpu, w: &QuantMat<'_>, bytes: &mut usize) -> Result<IqMat> {
     let (ty, data): (GgmlType, std::borrow::Cow<'_, [u8]>) = if w.ty == GgmlType::Q5_0 { (GgmlType::Q8_0, q5_0_to_q8_0(w.bytes).into()) } else { (w.ty, w.bytes.into()) };
     let m = IqMat::upload(gpu, ty, w.rows, w.cols, &data).map_err(|e| anyhow::anyhow!(e))?;
@@ -208,7 +134,7 @@ fn up(gpu: &Gpu, w: &QuantMat<'_>, bytes: &mut usize) -> Result<IqMat> {
 /// Columns `[c0, c0 + n)` of every row (whole blocks) as their own matrix.
 fn up_cols(gpu: &Gpu, w: &QuantMat<'_>, c0: usize, n: usize, bytes: &mut usize) -> Result<IqMat> {
     let (bv, bb) = w.ty.block().unwrap();
-    assert!(c0 % bv == 0 && n % bv == 0);
+    assert!(c0.is_multiple_of(bv) && n.is_multiple_of(bv));
     let rb = w.row_bytes();
     let (o, l) = (c0 / bv * bb, n / bv * bb);
     let mut data = Vec::with_capacity(w.rows * l);
@@ -250,7 +176,7 @@ fn build_res(gpu: &Gpu, c: &Config, l: &Layer<'_>) -> ResLayer {
             buf[o + off..o + off + per].copy_from_slice(&q.bytes[e * per..(e + 1) * per]);
         }
     }
-    let words: Vec<u32> = buf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let words: Vec<u32> = buf.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let n = words.len();
     ResLayer { h: gpu.upload_u32(words), words: n, stride, off: [0, pg, pg + pu] }
 }
@@ -380,7 +306,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         if hd != 128 || c.n_expert != 256 {
             bail!("the device kernels are written for head dim 128 and 256 experts");
         }
-        if gpus.len() != cfg.len() || cfg.is_empty() || cfg[0].layers.start != 0 || cfg.last().unwrap().layers.end != c.n_layer || cfg.windows(2).any(|w| w[0].layers.end != w[1].layers.start) {
+        if gpus.len() != cfg.len() || !shards_tile(cfg.iter().map(|s| &s.layers), c.n_layer) {
             bail!("shard layer ranges must tile 0..{} one per device", c.n_layer);
         }
         let kv_q8 = kv_q8_on();
@@ -486,13 +412,13 @@ impl<'m, 'a> DevModel<'m, 'a> {
     }
 
     pub fn expert_stats(&self) -> (u64, u64, u64, f64) {
-        self.shards.iter().fold((0, 0, 0, 0.0), |a, s| (a.0 + s.slots.hits, a.1 + s.slots.misses, a.2 + s.slots.bytes_in, a.3 + s.slots.fill_s))
+        self.shards.iter().fold((0, 0, 0, 0.0), |a, s| (a.0 + s.slots.ring.hits, a.1 + s.slots.ring.misses, a.2 + s.slots.bytes_in, a.3 + s.slots.fill_s))
     }
 
     pub fn reset_stats(&mut self) {
         for s in &mut self.shards {
-            s.slots.hits = 0;
-            s.slots.misses = 0;
+            s.slots.ring.hits = 0;
+            s.slots.ring.misses = 0;
             s.slots.bytes_in = 0;
             s.slots.fill_s = 0.0;
         }
@@ -610,7 +536,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                         if let Some(r) = &sh.res[il] {
                             let mkm = |ty: GgmlType, rows: usize, cols: usize, off: usize| IqMat { w: r.h.clone(), w_words: r.words, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols, row_bytes: ty.row_bytes(cols).unwrap(), w_off: off };
                             let per_g = gate_exps.row_bytes() * gate_exps.rows / c.n_expert;
-                            if gate_exps.ty == up_exps.ty && per_g % 4 == 0 && r.off[1] == per_g {
+                            if gate_exps.ty == up_exps.ty && per_g.is_multiple_of(4) && r.off[1] == per_g {
                                 qmv_multi(g, tab, &mkm(gate_exps.ty, 2 * ff, ne, r.off[0]), &xn2, ne, 0, &w.eg, 2 * kk * ff, 0, kk, r.stride, 0, &w.routes, 2 * kk);
                                 g.q4_silu_mul_gu(&w.eg, &w.eh, ff, kk);
                             } else {
@@ -692,9 +618,15 @@ pub fn open_gpu() -> Result<Gpu> {
 
 /// `cuda:N` (CUDA device N, nvidia-smi order) or `wgpu:SPEC` (e.g. `wgpu:discrete:0`); an empty spec is `Gpu::open()` (the env variables).
 pub fn open_device(spec: &str) -> Result<Gpu> {
-    let r = if let Some(n) = spec.strip_prefix("cuda:") {
-        Gpu::open_cuda(n.parse()?)
-    } else if let Some(w) = spec.strip_prefix("wgpu:") {
+    #[cfg(feature = "cuda")]
+    if let Some(n) = spec.strip_prefix("cuda:") {
+        return Gpu::open_cuda(n.parse()?).map_err(|e| anyhow::anyhow!(e));
+    }
+    #[cfg(not(feature = "cuda"))]
+    if spec.starts_with("cuda:") {
+        bail!("`{spec}`: this build has no CUDA (build with `--features cuda`)");
+    }
+    let r = if let Some(w) = spec.strip_prefix("wgpu:") {
         Gpu::open_wgpu(w)
     } else {
         Gpu::open()

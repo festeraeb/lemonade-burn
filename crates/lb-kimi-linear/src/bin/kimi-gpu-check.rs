@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use lb_gguf::GgufSet;
 use lb_kimi_linear::dev::{open_device, DevModel, ShardCfg};
+use lb_kimi_linear::host::shard_bounds;
 use lb_kimi_linear::{argmax, Model};
 use std::io::Write;
 use std::path::PathBuf;
@@ -45,7 +46,7 @@ struct Args {
 
 fn read_u32(p: &PathBuf) -> Result<Vec<u32>> {
     let b = std::fs::read(p).with_context(|| format!("{}", p.display()))?;
-    Ok(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    Ok(b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect())
 }
 
 fn main() -> Result<()> {
@@ -55,11 +56,7 @@ fn main() -> Result<()> {
     let t0 = Instant::now();
     let nl = m.cfg.n_layer;
     let nd = a.devices.len();
-    let mut bounds = vec![0usize];
-    for i in 1..nd {
-        bounds.push(a.split.get(i - 1).copied().unwrap_or(nl * i / nd));
-    }
-    bounds.push(nl);
+    let bounds = shard_bounds(nl, nd, &a.split);
     let pick = |v: &Vec<usize>, i: usize| *v.get(i).or(v.first()).unwrap();
     let cfg: Vec<ShardCfg> = (0..nd).map(|i| ShardCfg { layers: bounds[i]..bounds[i + 1], expert_mb: pick(&a.expert_mb, i), ring_mb: pick(&a.ring_mb, i), res_override: a.res.get(i).copied() }).collect();
     let gpus = a.devices.iter().map(|d| open_device(d)).collect::<Result<Vec<_>>>()?;
@@ -95,7 +92,7 @@ fn main() -> Result<()> {
                 }
             }
             if let Some(rb) = &refl {
-                let r: Vec<f32> = rb[i * vocab * 4..(i + 1) * vocab * 4].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                let r: Vec<f32> = rb[i * vocab * 4..(i + 1) * vocab * 4].as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
                 if argmax(&l) == argmax(&r) {
                     agree += 1;
                 } else {

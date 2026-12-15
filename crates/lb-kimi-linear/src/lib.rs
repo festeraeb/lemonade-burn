@@ -15,6 +15,8 @@
 
 #[cfg(feature = "gpu")]
 pub mod dev;
+/// Host-side pieces of the device path that need no device (slot packing, the expert LRU ring, layer split, Q5_0 re-encode).
+pub mod host;
 
 use anyhow::{anyhow, bail, Result};
 use lb_gguf::{GgmlType, GgufSet, QuantMat};
@@ -208,7 +210,7 @@ pub fn kv_q8() -> bool {
 }
 
 fn q8_roundtrip(x: &mut [f32]) {
-    for blk in x.chunks_exact_mut(32) {
+    for blk in x.as_chunks_mut::<32>().0 {
         let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
         let sc = amax / 127.0;
         let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
@@ -565,6 +567,9 @@ impl<'a> Model<'a> {
     }
 }
 
+/// 2^-14 (the smallest normal f16), the floor of the routed-weight sum; written as a power so the f32 value is exact.
+const MIN_ROUTE_SUM: f32 = 1.0 / 16384.0;
+
 /// Sigmoid router: pick on `sigmoid(l) + bias`, weights are the unbiased sigmoids, renormalised, times `w_scale`.
 pub fn route(c: &Config, router: &[f32], probs_b: &[f32], h: &[f32]) -> (Vec<usize>, Vec<f32>) {
     let p: Vec<f32> = (0..c.n_expert).map(|e| sigmoid(dot(&router[e * c.n_embd..(e + 1) * c.n_embd], h))).collect();
@@ -572,7 +577,7 @@ pub fn route(c: &Config, router: &[f32], probs_b: &[f32], h: &[f32]) -> (Vec<usi
     let mut idx: Vec<usize> = (0..c.n_expert).collect();
     idx.sort_by(|&a, &b| sel[b].total_cmp(&sel[a]).then(a.cmp(&b)));
     idx.truncate(c.n_used);
-    let sum = idx.iter().map(|&i| p[i]).sum::<f32>().max(6.103515625e-5);
+    let sum = idx.iter().map(|&i| p[i]).sum::<f32>().max(MIN_ROUTE_SUM);
     let w = idx.iter().map(|&i| p[i] / sum * c.w_scale).collect();
     (idx, w)
 }
@@ -609,3 +614,6 @@ pub fn types_used(g: &GgufSet) -> Vec<(GgmlType, usize)> {
     }
     m.into_values().collect()
 }
+
+#[cfg(test)]
+mod tests;
