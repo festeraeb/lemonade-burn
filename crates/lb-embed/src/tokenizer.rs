@@ -449,4 +449,3 @@ impl Ord for MergeEntry {
             .then(other.left.cmp(&self.left))
     }
 }
-```
