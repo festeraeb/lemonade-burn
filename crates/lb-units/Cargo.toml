@@ -1,0 +1,24 @@
+[package]
+name = "lb-units"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Compute units of one machine, probed at start: graphics cards (through Vulkan) and Movidius sticks. The planner's view of what it may hand work to."
+
+[features]
+default = ["myriad"]
+# Intel Movidius NCS1 through our pure-Rust host (a sibling checkout; see README of movidius-rust)
+myriad = ["dep:movidius-rust"]
+
+[dependencies]
+wgpu = "30.0.1"
+pollster = "0.4"
+anyhow.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+movidius-rust = { path = "../../../../../codebase/repos/movidius-rust", optional = true }
+
+[[bin]]
+name = "lb-units"
+path = "src/bin/lb-units.rs"
