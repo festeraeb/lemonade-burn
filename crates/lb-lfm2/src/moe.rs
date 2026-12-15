@@ -29,22 +29,21 @@ pub use lb_capture::scrape::{Activation, Route, Scrape, Scraper};
 pub fn route_sigmoid(router: &[f32], bias: &[f32], x: &[f32], n_expert: usize, k: usize) -> Route {
     let n_embd = x.len();
     debug_assert_eq!(router.len(), n_expert * n_embd);
-    let probs: Vec<f32> = (0..n_expert)
-        .map(|e| {
-            let logit: f32 = router[e * n_embd..(e + 1) * n_embd].iter().zip(x).map(|(a, b)| a * b).sum();
-            1.0 / (1.0 + (-logit).exp())
-        })
-        .collect();
+    // the logits are kept for the scraper (scores, runners-up); the arithmetic is unchanged
+    let logits: Vec<f32> =
+        (0..n_expert).map(|e| router[e * n_embd..(e + 1) * n_embd].iter().zip(x).map(|(a, b)| a * b).sum()).collect();
+    let probs: Vec<f32> = logits.iter().map(|&logit| 1.0 / (1.0 + (-logit).exp())).collect();
     let mut order: Vec<usize> = (0..n_expert).collect();
     // stable sort, descending by biased score; ties keep the lower expert id first
     order.sort_by(|&a, &b| (probs[b] + bias[b]).partial_cmp(&(probs[a] + bias[a])).unwrap_or(std::cmp::Ordering::Equal));
     let experts: Vec<usize> = order[..k].to_vec();
+    let near: Vec<usize> = order[k..(2 * k).min(n_expert)].to_vec();
     let mut weights: Vec<f32> = experts.iter().map(|&e| probs[e]).collect();
     let sum: f32 = weights.iter().sum::<f32>().max(6.103515625e-5);
     for w in &mut weights {
         *w /= sum;
     }
-    Route { experts, weights }
+    Route { experts, weights, logits, near }
 }
 
 /// Where an expert's weights live for execution.
@@ -941,6 +940,46 @@ mod tests {
         assert!((r.weights[0] - p2 / sum).abs() < 1e-6);
         assert!((r.weights[1] - p1 / sum).abs() < 1e-6);
         assert!((r.weights.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        // raw logits kept for the scraper; the runner-up is ranked by the biased score too
+        assert_eq!(r.logits, vec![1.0, 2.0, -5.0]);
+        assert_eq!(r.near, vec![0]);
+    }
+
+    #[test]
+    fn scrape_v2_carries_weights_scores_and_runners_up_and_v1_still_parses() {
+        let dir = std::env::temp_dir().join(format!("lb-scrape-v2-test-{}", std::process::id()));
+        let s = Scraper::new(Some(dir.clone()), "m".into(), "c".into());
+        s.set_schema(2);
+        // 6 experts, k = 2: logits chosen so the plain logit order differs from the biased one
+        let router = [0.5f32, 3.0, -1.0, 2.0, 1.0, -2.0];
+        let bias = [0.0f32, 0.0, 0.0, 0.0, 0.0, 2.0];
+        let r = route_sigmoid(&router, &bias, &[1.0], 6, 2);
+        assert_eq!(r.experts, vec![5, 1]); // bias pulls expert 5 in
+        assert_eq!(r.near, vec![3, 4]);
+        s.record(7, 0, std::slice::from_ref(&r));
+        let path = s.flush("decode", &[42]).unwrap().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let sc: Scrape = serde_json::from_str(&text).unwrap();
+        assert_eq!(sc.schema_version, 2);
+        assert_eq!(sc.score_kind.as_deref(), Some("logit"));
+        assert_eq!(sc.near_k, Some(2));
+        let a = &sc.activations[0];
+        assert_eq!(a.expert_ids, vec![5, 1]);
+        assert_eq!(a.scores.as_deref(), Some(&[-2.0f32, 3.0][..]));
+        assert_eq!(a.near_ids.as_deref(), Some(&[3u32, 4][..]));
+        assert_eq!(a.near_scores.as_deref(), Some(&[2.0f32, 1.0][..]));
+        assert_eq!(a.weights.as_deref(), Some(&r.weights[..]));
+        // schema 1: the same route writes a plain v1 file
+        s.set_schema(1);
+        s.record(7, 0, std::slice::from_ref(&r));
+        let p1 = s.flush("decode", &[42]).unwrap().unwrap();
+        let t1 = std::fs::read_to_string(&p1).unwrap();
+        assert!(t1.contains("\"schema_version\":1") && !t1.contains("near_ids") && !t1.contains("score_kind"));
+        // a v1 file as older engines wrote it parses into the v2 struct
+        let v1 = r#"{"schema_version":1,"model_id":"m","request_id":"r","class_id":"c","source":"scrape","phase":"decode","n_tokens":1,"dtype":"gguf","token_ids":[],"activations":[{"layer":2,"token_pos":0,"expert_ids":[1,2]}]}"#;
+        let old: Scrape = serde_json::from_str(v1).unwrap();
+        assert!(old.activations[0].scores.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -992,15 +1031,18 @@ mod tests {
     fn scrape_round_trips_through_histogram() {
         let s = Scraper::new(None, "m".into(), "c".into());
         // recording is off with no directory: nothing pends, nothing costs
-        s.record(3, 10, &[Route { experts: vec![1, 2], weights: vec![0.5, 0.5] }]);
+        s.record(3, 10, &[Route { experts: vec![1, 2], weights: vec![0.5, 0.5], logits: vec![], near: vec![] }]);
         assert!(s.take().is_empty());
         s.set_dir(Some(std::path::PathBuf::from("/nonexistent-for-this-test")));
         assert!(s.enabled());
-        s.record(3, 10, &[Route { experts: vec![1, 2], weights: vec![0.5, 0.5] }]);
+        s.record(3, 10, &[Route { experts: vec![1, 2], weights: vec![0.5, 0.5], logits: vec![], near: vec![] }]);
         let acts = s.take();
         assert_eq!(acts[0].token_pos, 10);
         let sc = Scrape {
             schema_version: 1,
+            score_kind: None,
+            gating: None,
+            near_k: None,
             model_id: "m".into(),
             request_id: "r".into(),
             class_id: "c".into(),
@@ -1032,6 +1074,9 @@ mod tests {
                 phase: "prefill".into(),
                 n_tokens: 0,
                 dtype: "gguf".into(),
+                score_kind: None,
+                gating: None,
+                near_k: None,
                 token_ids: vec![],
                 activations: vec![],
             };
@@ -1048,7 +1093,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lb-scrape-split-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let s = Scraper::new(Some(dir.clone()), "m".into(), "c".into());
-        let r = Route { experts: vec![1, 2], weights: vec![0.5, 0.5] };
+        let r = Route { experts: vec![1, 2], weights: vec![0.5, 0.5], ..Default::default() };
         // prompt of 3 tokens (positions 0..3), then two decode steps at positions 3 and 4
         s.record(2, 0, &[r.clone(), r.clone(), r.clone()]);
         s.record(2, 3, &[r.clone()]);

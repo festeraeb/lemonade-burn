@@ -6,7 +6,7 @@
 //! Cards are named, never counted (ENGINE_VULKAN #5): `LB_Q4_CARDS=bus:0000:23:00.0,bus:0000:0c:00.0` (or `name:...`), in stage
 //! order, and `LB_Q4_SPLIT=20,20` = layers per stage (must sum to the layer count; default: an even split).
 
-use crate::dev::{DevCheckpoint, DevModel, Want};
+use crate::dev::{DevCheckpoint, DevModel, SpecStats, Want};
 use crate::Model;
 use anyhow::{anyhow, bail, Result};
 use lb_q4_gpu::Gpu;
@@ -99,5 +99,49 @@ impl<'m, 'a> Pipe<'m, 'a> {
         for (s, cp) in self.stages.iter_mut().zip(cps) {
             s.restore(cp);
         }
+    }
+
+    /// The MTP drafting block and the speculative step live on one card holding the whole model: on a split model there is none.
+    pub fn has_mtp(&self) -> bool {
+        self.stages.len() == 1 && self.stages[0].has_mtp()
+    }
+
+    /// The card of a one-card pipe (the speculative and MTP paths work on it directly).
+    pub fn single_card(&mut self) -> Option<&mut DevModel<'m, 'a>> {
+        if self.stages.len() == 1 { self.stages.first_mut() } else { None }
+    }
+
+    /// [`DevModel::mtp_catchup`] (one card only: see [`has_mtp`](Self::has_mtp)).
+    pub fn mtp_catchup(&self, toks: &[u32], pos0: usize) -> Result<()> {
+        match self.stages.as_slice() {
+            [s] => s.mtp_catchup(toks, pos0),
+            _ => bail!("the MTP block runs on a one-card model"),
+        }
+    }
+
+    /// [`DevModel::spec_step`] (one card only).
+    pub fn spec_step(&mut self, seq: &mut Vec<u32>, x: u32, k: usize, floor: f32, st: &mut SpecStats) -> Result<Vec<u32>> {
+        match self.stages.as_mut_slice() {
+            [s] => s.spec_step(seq, x, k, floor, st),
+            _ => bail!("the speculative step runs on a one-card model"),
+        }
+    }
+
+    /// [`DevModel::take_back`] on every card.
+    pub fn take_back(&mut self, len: usize) {
+        for s in &mut self.stages {
+            s.take_back(len);
+        }
+    }
+
+    /// Whether every card can take its part of the checkpoints (one per card, in stage order).
+    pub fn check_fits(&self, cps: &[DevCheckpoint]) -> Result<()> {
+        if cps.len() != self.stages.len() {
+            bail!("{} checkpoints for {} cards", cps.len(), self.stages.len());
+        }
+        for (s, cp) in self.stages.iter().zip(cps) {
+            s.check_fits(cp)?;
+        }
+        Ok(())
     }
 }

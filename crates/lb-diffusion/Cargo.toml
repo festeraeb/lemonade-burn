@@ -1,0 +1,30 @@
+[package]
+name = "lb-diffusion"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Diffusion transformer (DiT) block runner on Burn: one binary, the device picks the runtime (CUDA, Vulkan, ROCm, CPU); blocks can be split across cards and reloaded on an idle card while another computes"
+
+[features]
+default = ["vulkan"]
+vulkan = ["burn/vulkan"]
+cuda = ["burn/cuda"]
+rocm = ["burn/rocm"]
+cpu = ["burn/flex"]
+
+[dependencies]
+burn = { version = "=0.22.1", default-features = false, features = ["std"] }
+safetensors.workspace = true
+memmap2.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "lb-dit"
+path = "src/bin/lb-dit.rs"
+
+[[bin]]
+name = "lb-atlas"
+path = "src/bin/lb-atlas.rs"

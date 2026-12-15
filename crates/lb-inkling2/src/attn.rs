@@ -113,15 +113,10 @@ pub fn attend(
                 scale * qk + (bias(h, i) - sink[h])
             })
             .collect();
-        // The extra logit 0 takes part in the max and the denominator.
-        let mx = logits.iter().cloned().fold(0f32, f32::max);
-        let ex: Vec<f32> = logits.iter().map(|l| (l - mx).exp()).collect();
-        let sum = (-mx).exp() as f64 + ex.iter().map(|&v| v as f64).sum::<f64>();
-        let inv = (1.0 / sum) as f32;
+        let ws = sink_softmax(&logits);
         let o = &mut out[h * hd..(h + 1) * hd];
-        for (&i, &p) in keys.iter().zip(&ex) {
+        for (&i, &w) in keys.iter().zip(&ws) {
             let vi = &kv.v[i * kvd + kvh * hd..i * kvd + (kvh + 1) * hd];
-            let w = p * inv;
             for (ov, vv) in o.iter_mut().zip(vi) {
                 *ov += w * vv;
             }
@@ -130,7 +125,18 @@ pub fn attend(
     out
 }
 
-fn f16r(x: f32) -> f32 {
+/// Softmax over `logits` plus one extra logit of exactly 0 (the sink), which takes part in the
+/// max and the denominator but gets no output weight.
+pub fn sink_softmax(logits: &[f32]) -> Vec<f32> {
+    let mx = logits.iter().cloned().fold(0f32, f32::max);
+    let ex: Vec<f32> = logits.iter().map(|l| (l - mx).exp()).collect();
+    let sum = (-mx).exp() as f64 + ex.iter().map(|&v| v as f64).sum::<f64>();
+    let inv = (1.0 / sum) as f32;
+    ex.iter().map(|&p| p * inv).collect()
+}
+
+/// f32 -> f16 -> f32, as the K/V cache stores values.
+pub fn f16r(x: f32) -> f32 {
     half::f16::from_f32(x).to_f32()
 }
 

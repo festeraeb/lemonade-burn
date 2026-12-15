@@ -2,12 +2,15 @@
 //! pass in `lib.rs` op for op. Dense weights live on the card at file density; the 256 experts of each layer live in the host mmap and
 //! are copied on demand into a pool of fixed-size slots (an LRU cache sized by `budget_mb`); the router's choice is read back once per
 //! layer to decide which slots to fill. The n-gram table and the token embedding stay on the host (16 + 1 rows dequantised per token).
-//! Attention is dense (valid up to 2048 tokens, where QSA selects every cell): `cap` is at most 2048.
+//! Attention is dense while the complete blocks fit the QSA budget (2048 cells). With a longer context (`cap` above the budget) each
+//! attention layer keeps its indexer keys on the card, the block scores are read back, the host picks the blocks (`qsa::cells_from_scores`,
+//! the code the CPU path uses) and the attention kernel GATHERS the selected cells: it never reads the rest of the cache.
 
 use crate::{Config, Hc, Layer, Mixer, Model, PleW};
 use anyhow::{bail, Result};
 use lb_gguf::{GgmlType, QuantMat};
 use lb_q4_gpu::iq::{qmv, qmv_multi, qmv_pairs, qmv_silu, qmvn, qmvn_silu, tables, IqMat};
+use lb_q4_gpu::iqgemm::{iq_gemm, iq_gemm_grouped, Groups};
 use lb_q4_gpu::Gpu;
 use lb_q4_gpu::cubecl_server::Handle;
 use std::collections::HashMap;
@@ -21,8 +24,24 @@ struct DHc {
     up: IqMat,
 }
 
+/// QSA indexer state of one attention layer on the card; present only when the context is longer than the selection budget.
+struct DIdx {
+    /// `index_q_proj`, `[idx_heads * 128]` rows
+    kq: IqMat,
+    /// `index_k_proj`, `[128]` rows
+    kk: IqMat,
+    qn: Handle,
+    kn: Handle,
+    /// raw keys of the current block, `[kpool][128]`
+    ring: Handle,
+    /// pooled key of every complete block, `[cap / kpool][128]`
+    pool: Handle,
+    /// the cells the layer's current token attends to (u32, `idx_top_k + kpool` entries)
+    sel: Handle,
+}
+
 enum DMixer {
-    Attn { q: IqMat, k: IqMat, v: IqMat, o: IqMat, qn: Handle, kn: Handle, kc: Handle, vc: Handle },
+    Attn { q: IqMat, k: IqMat, v: IqMat, o: IqMat, qn: Handle, kn: Handle, kc: Handle, vc: Handle, ks: Option<Handle>, vs: Option<Handle>, idx: Option<DIdx> },
     Lin { qz: IqMat, qkv: IqMat, z: IqMat, ba: IqMat, conv: Handle, a: Handle, dt: Handle, norm: Handle, out: IqMat, st2: Handle, s: Handle },
 }
 
@@ -53,15 +72,51 @@ struct DLayer {
 }
 
 /// One expert slot: gate, up and down matrices back to back.
+///
+/// Per-expert residency (`LB_Q4_EXPERT_MB`): the pool is split into PINNED slots, filled once from a routing-frequency profile and never
+/// evicted (the hot experts), and a cold ring of LRU slots that misses stream through.
 struct Slots {
     handles: Vec<Handle>,
     slot_bytes: usize,
     map: HashMap<(usize, usize), usize>,
     owner: Vec<Option<(usize, usize)>>,
     used: Vec<u64>,
+    pinned: Vec<bool>,
     tick: u64,
     pub hits: u64,
     pub misses: u64,
+    /// hits on pinned slots (subset of `hits`)
+    pub pinned_hits: u64,
+    pub bytes_in: u64,
+    /// host seconds spent packing + queueing miss copies
+    pub fill_s: f64,
+}
+
+/// The pinned experts of one slot-path layer, packed `[expert][gate | up | down]` in one buffer, followed by `n_used` staging expert slots
+/// for the token's misses. `idx[e]` = position of expert `e` in the buffer (`u32::MAX` = not pinned). One buffer a layer means the layer's
+/// experts run in the same three launches as a resident layer (the host rewrites the id list with positions in this buffer).
+struct PinLayer {
+    h: Handle,
+    words: usize,
+    stride: usize,
+    n: usize,
+    idx: Vec<u32>,
+}
+
+/// Where the bytes of one expert of one layer live on the host: gate, up, down.
+type ExpertSrc<'q> = [&'q [u8]; 3];
+
+/// Pack gate | up | down (each part padded to 4 bytes) into the words of one slot: one host copy.
+fn pack_slot(bytes: ExpertSrc<'_>, slot_bytes: usize) -> Vec<u32> {
+    let mut words = vec![0u32; slot_bytes / 4];
+    // SAFETY: a u32 slice viewed as bytes (every bit pattern valid, alignment only relaxes); x86-64 is little endian like the file and the shaders
+    let buf: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, slot_bytes) };
+    let mut o = 0usize;
+    for b in bytes {
+        buf[o..o + b.len()].copy_from_slice(b);
+        o = (o + b.len()).div_ceil(4) * 4;
+    }
+    words
 }
 
 struct Ws {
@@ -100,6 +155,10 @@ struct Ws {
     pos: Handle,
     conv: Handle,
     dn_out: Handle,
+    /// QSA: the token's raw indexer key `[128]` and queries `[idx_heads][128]`, and the counts `[complete blocks, selected cells]`
+    ikraw: Handle,
+    iq: Handle,
+    cnt: Handle,
 }
 
 /// Per-token workspace of the batched forward: every buffer is `[token][stride]` with strides padded to 64 floats (256 bytes), so a
@@ -140,6 +199,8 @@ struct WsB {
     fo: Handle,
     conv: Handle,
     pos: Vec<Handle>,
+    /// QSA counts `[complete blocks, selected cells]`, one buffer per token of the batch
+    cnt: Vec<Handle>,
     // strides in floats
     s_lo: usize,
     s_qf: usize,
@@ -164,12 +225,258 @@ pub struct DevCheckpoint {
     lin: Vec<(Vec<f32>, Vec<f32>)>,
     ple: Vec<Vec<f32>>,
     kv: Vec<(Vec<f32>, Vec<f32>)>,
+    /// QSA indexer state, one entry per attention layer when the model was built for a context beyond the selection budget (else
+    /// empty): the raw keys of the current block `[kpool][128]` and the pooled keys of the complete blocks `[len / kpool][128]`
+    /// (at least one block's worth). Both vectors are empty for an attention layer without an indexer.
+    idx: Vec<(Vec<f32>, Vec<f32>)>,
 }
 
 impl DevCheckpoint {
     pub fn bytes(&self) -> usize {
-        4 * (self.lin.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>() + self.ple.iter().map(|a| a.len()).sum::<usize>() + self.kv.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>())
+        4 * (self.lin.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>() + self.ple.iter().map(|a| a.len()).sum::<usize>() + self.kv.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>() + self.idx.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>())
     }
+
+    /// Bytes of the part that does not grow with the sequence (delta-net state, PLE history, the indexer's current block; always f32)
+    /// and of the part that does, as f32 (K/V cells and the indexer's pooled keys).
+    pub fn bytes_split(&self) -> (usize, usize) {
+        let fixed = 4 * (self.lin.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>() + self.ple.iter().map(|a| a.len()).sum::<usize>() + self.idx.iter().map(|(a, _)| a.len()).sum::<usize>());
+        (fixed, self.bytes() - fixed)
+    }
+
+    /// Write the checkpoint to a stream (a file, a socket): "LBQ4CKP3", the K/V encoding, the four section counts, `len`, then every
+    /// vector as a u64 value count plus its data. The delta-net state and the PLE history are always f32 (they do not grow with the
+    /// sequence); the K/V cells go out as `enc` says. Little endian, as every file format here. Returns the bytes written.
+    pub fn write_to<W: std::io::Write>(&self, w: &mut W, enc: KvEnc) -> Result<u64> {
+        let mut n = 0u64;
+        let mut put = |w: &mut W, b: &[u8]| -> Result<()> {
+            w.write_all(b)?;
+            n += b.len() as u64;
+            Ok(())
+        };
+        put(w, b"LBQ4CKP3")?;
+        for v in [enc as u32, self.lin.len() as u32, self.ple.len() as u32, self.kv.len() as u32, self.idx.len() as u32] {
+            put(w, &v.to_le_bytes())?;
+        }
+        put(w, &(self.len as u64).to_le_bytes())?;
+        for (a, b) in &self.lin {
+            for v in [a, b] {
+                put(w, &(v.len() as u64).to_le_bytes())?;
+                put(w, f32_bytes(v))?;
+            }
+        }
+        for v in &self.ple {
+            put(w, &(v.len() as u64).to_le_bytes())?;
+            put(w, f32_bytes(v))?;
+        }
+        for (k, v) in &self.kv {
+            for x in [k, v] {
+                put(w, &(x.len() as u64).to_le_bytes())?;
+                put(w, &enc.encode(x)?)?;
+            }
+        }
+        // the indexer keys stay f32: they decide WHICH cells are read, and they are 1/32 of the K/V bytes
+        for (a, b) in &self.idx {
+            for v in [a, b] {
+                put(w, &(v.len() as u64).to_le_bytes())?;
+                put(w, f32_bytes(v))?;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Read a checkpoint written by [`DevCheckpoint::write_to`]; the K/V cells come back as f32 whatever the file's encoding was.
+    pub fn read_from<R: std::io::Read>(r: &mut R) -> Result<(Self, KvEnc)> {
+        let mut m = [0u8; 8];
+        r.read_exact(&mut m)?;
+        // "LBQ4CKP2": the conv state is canonical (live copy in both halves). "LBQ4CKP1" (first day of the format, written only by the
+        // fused-kernel path) has it in half len % 2; it is made canonical here.
+        // "LBQ4CKP3" adds a fourth section, the QSA indexer state (contexts beyond the selection budget).
+        let v1 = &m == b"LBQ4CKP1";
+        let v3 = &m == b"LBQ4CKP3";
+        if !v1 && !v3 && &m != b"LBQ4CKP2" {
+            bail!("not a qwen4 device checkpoint (magic {:?})", m);
+        }
+        let u32r = |r: &mut R| -> Result<u32> {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b)?;
+            Ok(u32::from_le_bytes(b))
+        };
+        let enc = KvEnc::from_u32(u32r(r)?)?;
+        let (nl, np, nk) = (u32r(r)? as usize, u32r(r)? as usize, u32r(r)? as usize);
+        let ni = if v3 { u32r(r)? as usize } else { 0 };
+        let u64r = |r: &mut R| -> Result<usize> {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b)?;
+            let v = u64::from_le_bytes(b);
+            // a count far beyond any real state (the largest K/V vector is 2048 x 512 values) means a damaged or foreign file
+            if v > 1 << 32 {
+                bail!("checkpoint vector of {v} values: damaged file");
+            }
+            Ok(v as usize)
+        };
+        let len = u64r(r)?;
+        let f32v = |r: &mut R| -> Result<Vec<f32>> {
+            let n = u64r(r)?;
+            let mut v = vec![0f32; n];
+            r.read_exact(f32_bytes_mut(&mut v))?;
+            Ok(v)
+        };
+        let (mut lin, mut ple, mut kv) = (Vec::with_capacity(nl), Vec::with_capacity(np), Vec::with_capacity(nk));
+        for _ in 0..nl {
+            let (mut st, s) = (f32v(r)?, f32v(r)?);
+            if v1 {
+                canon_conv(&mut st, len % 2);
+            }
+            lin.push((st, s));
+        }
+        for _ in 0..np {
+            ple.push(f32v(r)?);
+        }
+        let kvv = |r: &mut R| -> Result<Vec<f32>> {
+            let n = u64r(r)?;
+            let mut raw = vec![0u8; enc.encoded_len(n)?];
+            r.read_exact(&mut raw)?;
+            Ok(enc.decode(&raw, n))
+        };
+        for _ in 0..nk {
+            kv.push((kvv(r)?, kvv(r)?));
+        }
+        let mut idx = Vec::with_capacity(ni);
+        for _ in 0..ni {
+            idx.push((f32v(r)?, f32v(r)?));
+        }
+        Ok((DevCheckpoint { len, lin, ple, kv, idx }, enc))
+    }
+}
+
+/// How the K/V cells of a checkpoint travel in a file: as they are on the card (f32), as f16 (half the bytes), or as q8_0 (blocks of 32
+/// values: an f16 scale + 32 int8, 8.5 bits a value, ggml's rounding). f16 and q8_0 are lossy: the restored cache is the rounded one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KvEnc {
+    F32 = 0,
+    F16 = 1,
+    Q8 = 2,
+}
+
+impl KvEnc {
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(match s {
+            "f32" => KvEnc::F32,
+            "f16" => KvEnc::F16,
+            "q8" | "q8_0" => KvEnc::Q8,
+            _ => bail!("K/V encoding {s:?}: f32, f16 or q8"),
+        })
+    }
+
+    fn from_u32(v: u32) -> Result<Self> {
+        Ok(match v {
+            0 => KvEnc::F32,
+            1 => KvEnc::F16,
+            2 => KvEnc::Q8,
+            _ => bail!("checkpoint K/V encoding {v}: unknown"),
+        })
+    }
+
+    /// Bytes of `n` values in this encoding.
+    pub fn encoded_len(self, n: usize) -> Result<usize> {
+        Ok(match self {
+            KvEnc::F32 => 4 * n,
+            KvEnc::F16 => 2 * n,
+            KvEnc::Q8 => {
+                if n % 32 != 0 {
+                    bail!("q8_0 needs a multiple of 32 values, got {n}");
+                }
+                n / 32 * 34
+            }
+        })
+    }
+
+    fn encode(self, x: &[f32]) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(self.encoded_len(x.len())?);
+        match self {
+            KvEnc::F32 => out.extend_from_slice(f32_bytes(x)),
+            KvEnc::F16 => {
+                for &v in x {
+                    out.extend_from_slice(&half::f16::from_f32(v).to_bits().to_le_bytes());
+                }
+            }
+            KvEnc::Q8 => {
+                for blk in x.chunks_exact(32) {
+                    let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    let d = amax / 127.0;
+                    let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+                    out.extend_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+                    for &v in blk {
+                        out.push((v * id).round() as i8 as u8);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn decode(self, raw: &[u8], n: usize) -> Vec<f32> {
+        match self {
+            KvEnc::F32 => {
+                let mut v = vec![0f32; n];
+                f32_bytes_mut(&mut v).copy_from_slice(raw);
+                v
+            }
+            KvEnc::F16 => raw.chunks_exact(2).map(|b| half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32()).collect(),
+            KvEnc::Q8 => {
+                let mut v = Vec::with_capacity(n);
+                for blk in raw.chunks_exact(34) {
+                    let d = half::f16::from_bits(u16::from_le_bytes([blk[0], blk[1]])).to_f32();
+                    v.extend(blk[2..].iter().map(|&q| q as i8 as f32 * d));
+                }
+                v
+            }
+        }
+    }
+}
+
+/// Where the QSA block pick runs: on the card unless `LB_Q4_QSA_PICK=host`.
+fn qsa_pick_on_card() -> bool {
+    static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("LB_Q4_QSA_PICK").map(|v| v != "host").unwrap_or(true))
+}
+
+fn sel_trace_margin() -> Option<f32> {
+    static M: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("LB_Q4_TRACE_SEL").ok().and_then(|v| v.parse().ok()))
+}
+
+/// Make both halves of a double-buffered conv state (`[2][3][ch]`) equal to the live one.
+fn canon_conv(st2: &mut [f32], live: usize) {
+    let h = st2.len() / 2;
+    let (a, b) = st2.split_at_mut(h);
+    if live == 0 {
+        b.copy_from_slice(a);
+    } else {
+        a.copy_from_slice(b);
+    }
+}
+
+/// Transpose each head's square `[k][k]` block of `[heads][k][k]` in place.
+fn transpose_heads(s: &mut [f32], heads: usize, k: usize) {
+    assert_eq!(s.len(), heads * k * k);
+    for h in 0..heads {
+        let b = h * k * k;
+        for i in 0..k {
+            for j in i + 1..k {
+                s.swap(b + i * k + j, b + j * k + i);
+            }
+        }
+    }
+}
+
+// f32 slices as bytes for the checkpoint file (the hosts are little endian, like every file format here)
+fn f32_bytes(v: &[f32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+}
+
+fn f32_bytes_mut(v: &mut [f32]) -> &mut [u8] {
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, v.len() * 4) }
 }
 
 /// The model's own MTP (nextn) block on the card: one attention + MoE layer (all 256 experts resident), the `eh_proj` that merges the token
@@ -200,6 +507,8 @@ pub struct SpecStats {
     pub drafted: usize,
     pub accepted: usize,
     pub replays: usize,
+    /// drafts made but not checked, the chain's probability being under the floor
+    pub dropped: usize,
     /// per draft position j (0-based): (accepted, tried) given the earlier drafts were accepted
     pub per_pos: Vec<(usize, usize)>,
     pub t_draft: f64,
@@ -207,6 +516,15 @@ pub struct SpecStats {
     pub t_catchup: f64,
     pub t_snap: f64,
     pub t_replay: f64,
+}
+
+/// Kept on the card by a pass that checks drafts, so that going back to any of its tokens is a few copies: per delta-net layer the conv state before
+/// the pass, the conv input of its tokens and the recurrent matrix after each token; the PLE history before the pass.
+struct SpecKeep {
+    n: usize,
+    /// one per layer; `None` for an attention layer
+    lin: Vec<Option<(Handle, Handle, Handle)>>,
+    ple: Option<(Handle, Handle, usize)>,
 }
 
 /// What a batched forward returns.
@@ -218,6 +536,55 @@ pub enum Want {
     Last,
     /// the logits of every token of the batch, `[token][vocab]`
     All,
+    /// the most likely token of every position, as u32 bit patterns, picked on the card (no logits read back)
+    Argmax,
+    /// as `Argmax`, and the pass can be taken back with [`DevModel::keep_first`]
+    Check,
+}
+
+/// Rows of the batch path's logits buffer: a batch longer than this can ask for the last position only.
+pub const LOGIT_ROWS: usize = 64;
+/// From this many tokens a batch computes each expert once for all the slots that picked it (below, pair by pair on the card).
+const GROUP_FROM: usize = 64;
+
+/// The portable delta-net kernels: where subgroups are not 32 wide (Vega: 64), or with `LB_Q4_DN_SIMPLE=1`.
+fn simple_delta_net(gpu: &Gpu) -> bool {
+    std::env::var("LB_Q4_DN_SIMPLE").is_ok_and(|v| v != "0") || !gpu.use_plane || gpu.plane_size.1 != 32
+}
+
+/// Tokens a prompt batch: `LB_Q4_BATCH` (1 to 512), by default 256 where the whole-batch kernels run and 16 elsewhere.
+fn batch_tokens(gpu: &Gpu) -> usize {
+    let d = if batch_rows() && !simple_delta_net(gpu) { 256 } else { 16 };
+    std::env::var("LB_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(d).clamp(1, 512)
+}
+
+/// `LB_Q4_BATCH_OLD=1`: the batch path of round 6 (token-by-token recurrent and attention kernels, no GEMM), for comparisons.
+fn batch_rows() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("LB_Q4_BATCH_OLD").is_none())
+}
+
+/// Whether the tiled GEMM beats the 4-token matvec for a matrix of `cols` columns at `n` tokens (T10, `qwen4-gemm-check`, 2026-12-12).
+fn gemm_pays(cols: usize, n: usize) -> bool {
+    batch_rows() && n >= if cols <= 256 { 8 } else if cols <= 512 { 16 } else if cols <= 4096 { 64 } else { 128 }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mm(g: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize) {
+    if gemm_pays(m.cols, n) {
+        iq_gemm(g, tab, m, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, 0, 1.0);
+    } else {
+        qmvn(g, tab, m, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mm_silu(g: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize, scale: f32) {
+    if gemm_pays(m.cols, n) {
+        iq_gemm(g, tab, m, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, 1, scale);
+    } else {
+        qmvn_silu(g, tab, m, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, scale);
+    }
 }
 
 fn pad64(n: usize) -> usize {
@@ -352,14 +719,27 @@ pub struct DevModel<'m, 'a> {
     ws: Ws,
     wb: WsB,
     mtp: Option<DevMtp>,
-    /// device copies of the recurrent state, for rolling back a rejected speculation: (live, saved, floats)
-    snap: std::cell::RefCell<Vec<(Handle, Handle, usize)>>,
+    /// what a rejected draft needs to go back: made by the first speculative pass (`SpecKeep`)
+    keep: Option<SpecKeep>,
+    /// `(position, tokens)` of the last `spec_step` pass
+    last_pass: Option<(usize, usize)>,
     slots: Slots,
+    pins: Vec<Option<PinLayer>>,
+    pin_routes: Handle,
+    /// routing counts of the slot-path layers `[layer][expert]` (always on; saved to `LB_Q4_PROFILE_OUT` at drop)
+    counts: std::cell::RefCell<Vec<u32>>,
+    n_expert: usize,
     simple_dn: bool,
+    /// (token, layer) attention steps that went through the QSA selection (gather) so far
+    pub qsa_tokens: std::cell::Cell<u64>,
     cap: usize,
     pub dense_bytes: usize,
     /// host seconds per phase of `forward_batch` (ple, hc blocks, mixers, route+shared, resident experts, slot layers, waits, head)
     pub bprof: [std::cell::Cell<f64>; 8],
+}
+
+fn per_part_b(q: &QuantMat<'_>, n_expert: usize) -> usize {
+    (q.row_bytes() * q.rows / n_expert).div_ceil(4) * 4
 }
 
 fn lb_q4_gpu_zeros(gpu: &Gpu, n: usize) -> Handle {
@@ -403,37 +783,74 @@ fn up_hc(gpu: &Gpu, h: &Hc<'_>, bytes: &mut usize) -> Result<DHc> {
 impl Slots {
     fn new(gpu: &Gpu, n: usize, slot_bytes: usize) -> Self {
         let handles = (0..n).map(|_| gpu.client.empty(slot_bytes)).collect();
-        Slots { handles, slot_bytes, map: HashMap::new(), owner: vec![None; n], used: vec![0; n], tick: 0, hits: 0, misses: 0 }
+        Slots { handles, slot_bytes, map: HashMap::new(), owner: vec![None; n], used: vec![0; n], pinned: vec![false; n], tick: 0, hits: 0, misses: 0, pinned_hits: 0, bytes_in: 0, fill_s: 0.0 }
     }
-    /// The slot holding (layer, expert), filling it from the host bytes when absent. `protect` slots are not evicted.
-    fn ensure(&mut self, gpu: &Gpu, key: (usize, usize), bytes: [&[u8]; 3], protect: &[usize]) -> usize {
-        self.tick += 1;
-        if let Some(&s) = self.map.get(&key) {
-            self.used[s] = self.tick;
-            self.hits += 1;
-            return s;
-        }
-        self.misses += 1;
-        let s = (0..self.handles.len()).filter(|i| !protect.contains(i)).min_by_key(|&i| (self.owner[i].is_some(), self.used[i])).expect("a free slot");
-        if let Some(old) = self.owner[s] {
-            self.map.remove(&old);
-        }
-        let total: usize = bytes.iter().map(|b| b.len()).sum();
-        // each matrix starts on a 4-byte boundary
-        let mut buf: Vec<u8> = Vec::with_capacity(self.slot_bytes);
-        for b in bytes {
-            buf.extend_from_slice(b);
-            buf.resize(buf.len().div_ceil(4) * 4, 0);
-        }
-        let off = buf.len();
-        buf.resize(self.slot_bytes, 0);
-        let words: Vec<u32> = buf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        debug_assert!(off <= self.slot_bytes && total <= off);
-        gpu.write_u32(&self.handles[s], &words);
+
+    /// Fill slot `s` with `key` and pin it (never evicted).
+    fn pin(&mut self, gpu: &Gpu, s: usize, key: (usize, usize), bytes: ExpertSrc<'_>) {
+        gpu.write_u32_owned(&self.handles[s], pack_slot(bytes, self.slot_bytes));
         self.owner[s] = Some(key);
         self.map.insert(key, s);
-        self.used[s] = self.tick;
-        s
+        self.pinned[s] = true;
+        self.bytes_in += self.slot_bytes as u64;
+    }
+
+    /// The slots holding the experts `ids` of layer `il` (in order, duplicates allowed), filling the missing ones from the host bytes
+    /// (`src(e)`). The slots of the set are not evicted by each other. The misses are packed on all cores, then queued together.
+    fn ensure_set<'q>(&mut self, gpu: &Gpu, il: usize, ids: &[usize], src: &(dyn Fn(usize) -> ExpertSrc<'q> + Sync)) -> Vec<usize> {
+        use rayon::prelude::*;
+        let t0 = std::time::Instant::now();
+        let mut out = vec![usize::MAX; ids.len()];
+        let mut protect: Vec<usize> = Vec::new();
+        let mut miss: Vec<usize> = Vec::new(); // distinct missing experts
+        for (i, &e) in ids.iter().enumerate() {
+            self.tick += 1;
+            if let Some(&s) = self.map.get(&(il, e)) {
+                self.used[s] = self.tick;
+                self.hits += 1;
+                if self.pinned[s] {
+                    self.pinned_hits += 1;
+                }
+                out[i] = s;
+                if !protect.contains(&s) {
+                    protect.push(s);
+                }
+            } else if !miss.contains(&e) {
+                self.misses += 1;
+                miss.push(e);
+            } else {
+                self.hits += 1;
+            }
+        }
+        let mut victim_of: Vec<(usize, usize)> = Vec::new(); // (expert, slot)
+        for &e in &miss {
+            let s = (0..self.handles.len())
+                .filter(|i| !self.pinned[*i] && !protect.contains(i))
+                .min_by_key(|&i| (self.owner[i].is_some(), self.used[i]))
+                .expect("a free cold slot: raise LB_Q4_COLD_SLOTS");
+            if let Some(old) = self.owner[s] {
+                self.map.remove(&old);
+            }
+            self.owner[s] = Some((il, e));
+            self.map.insert((il, e), s);
+            self.tick += 1;
+            self.used[s] = self.tick;
+            protect.push(s);
+            victim_of.push((e, s));
+        }
+        let sb = self.slot_bytes;
+        let packed: Vec<Vec<u32>> = victim_of.par_iter().map(|&(e, _)| pack_slot(src(e), sb)).collect();
+        for ((_, s), w) in victim_of.iter().zip(packed) {
+            gpu.write_u32_owned(&self.handles[*s], w);
+            self.bytes_in += sb as u64;
+        }
+        for (i, &e) in ids.iter().enumerate() {
+            if out[i] == usize::MAX {
+                out[i] = self.map[&(il, e)];
+            }
+        }
+        self.fill_s += t0.elapsed().as_secs_f64();
+        out
     }
 }
 
@@ -449,14 +866,12 @@ impl<'m, 'a> DevModel<'m, 'a> {
     /// The budget, `LB_Q4_RES` and `LB_Q4_SLOTS` apply to this card's layers.
     pub fn new_range(m: &'m Model<'a>, gpu: Gpu, cap: usize, budget_mb: usize, range: std::ops::Range<usize>) -> Result<Self> {
         let c = &m.cfg;
-        if cap > 2048 {
-            bail!("the device path is dense attention: context is limited to 2048 tokens (QSA selection beyond that is CPU-only)");
-        }
         if range.start >= range.end || range.end > c.n_layer {
             bail!("layer range {range:?} of {} layers", c.n_layer);
         }
         let (l0, l1) = (range.start, range.end);
         let last = l1 == c.n_layer;
+        // With a context beyond the QSA budget the MTP block attends to every cell (its own indexer is not run): it only drafts, the trunk checks.
         let tab = tables(&gpu);
         // the n-gram table is read at 16 random rows per token from an 11.5 GB mmap: cold, every row is a page fault that goes to the
         // disk (measured 106 ms/token). Read it through once so the rows come from the page cache (`LB_Q4_NOWARM=1` skips).
@@ -476,8 +891,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         let (head, output) = if last { (Some(up_hc(&gpu, &m.head, &mut bytes)?), Some(up(&gpu, &m.output, &mut bytes)?)) } else { (None, None) };
         let (ne, hcd) = (c.n_embd, c.hc_dim());
-        let nb0: usize = std::env::var("LB_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize).clamp(1, 64);
         // the MTP block reads the head's output matrix: one model on one card only
+        let nb0: usize = batch_tokens(&gpu);
         let mtp = match &m.mtp {
             Some(mm) if l0 == 0 && last && std::env::var("LB_Q4_MTP").is_ok_and(|v| v != "0") => {
                 let t0 = std::time::Instant::now();
@@ -534,8 +949,11 @@ impl<'m, 'a> DevModel<'m, 'a> {
             pos: gpu.upload_u32(vec![0u32; 1]),
             conv: zeros(&gpu, ch),
             dn_out: zeros(&gpu, c.d_inner),
+            ikraw: zeros(&gpu, 128),
+            iq: zeros(&gpu, c.idx_heads.max(1) * 128),
+            cnt: gpu.upload_u32(vec![0u32; 2]),
         };
-        let nb: usize = std::env::var("LB_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize).clamp(1, 64);
+        let nb: usize = batch_tokens(&gpu);
         let wb = {
             let (nh, hd2) = (c.n_head, c.head_dim);
             let (s_lo, s_qf, s_kv, s_att, s_qkv, s_ba, s_rt) = (pad64(c.hc_lr + c.hc), pad64(nh * hd2 * 2), pad64(nkv * hd), pad64(nh * hd2), pad64(ch + c.d_inner), pad64(2 * c.n_v_heads), pad64(c.n_expert + 1));
@@ -571,16 +989,17 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 pgated: zeros(&gpu, nb * hcd),
                 pnorm: zeros(&gpu, nb * hcd),
                 dn_out: zeros(&gpu, nb * s_dn),
-                logits: zeros(&gpu, nb * c.vocab),
+                logits: zeros(&gpu, nb.min(LOGIT_ROWS) * c.vocab),
                 zeros: zeros(&gpu, ne),
                 fo: zeros(&gpu, nb * ne),
                 conv: zeros(&gpu, ch),
                 pos: (0..nb).map(|_| gpu.upload_u32(vec![0u32; 1])).collect(),
+                cnt: (0..nb).map(|_| gpu.upload_u32(vec![0u32; 2])).collect(),
                 s_lo, s_qf, s_kv, s_att, s_qkv, s_ba, s_rt, s_shg, s_shh, s_eg, s_eh, s_ey, s_dn,
             }
         };
         // the fused qwen35 delta-net kernel is written for 32-wide subgroups; other widths (Vega: 64) and LB_Q4_DN_SIMPLE=1 take the portable kernels
-        let simple_dn = std::env::var("LB_Q4_DN_SIMPLE").is_ok_and(|v| v != "0") || !gpu.use_plane || gpu.plane_size.1 != 32;
+        let simple_dn = simple_delta_net(&gpu);
         eprintln!("qwen4 device: delta-net kernel = {} (subgroup width {})", if simple_dn { "portable" } else { "fused" }, gpu.plane_size.1);
         // expert slot size: the largest gate + up + down of any layer
         let mut slot_bytes = 0usize;
@@ -641,10 +1060,72 @@ impl<'m, 'a> DevModel<'m, 'a> {
             }
             eprintln!("qwen4 device: experts of the first {r_layers} of layers {l0}..{l1} resident, {:.0} MB uploaded in {:.1}s", prefix[r_layers] as f64 / 1e6, t0.elapsed().as_secs_f64());
         }
-        let n_slots = if let Some(n) = std::env::var("LB_Q4_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) { n.max(c.n_used) } else if r_layers == nl { c.n_used } else { (slot_budget / slot_bytes).clamp(c.n_used, nl * c.n_expert) };
+        // Per-expert residency: `LB_Q4_EXPERT_MB=N` gives the slot-path layers N MB of experts on the card: the hottest experts by the routing profile
+        // (`LB_Q4_PROFILE=file`) are PINNED, in one compact buffer per layer plus `n_used` staging slots for that token's misses; a small LRU ring
+        // (`LB_Q4_COLD_SLOTS`, at least a batch's worth of picks) serves the batched path.
+        let expert_mb: Option<usize> = std::env::var("LB_Q4_EXPERT_MB").ok().and_then(|v| v.parse().ok());
+        let mut pins: Vec<Option<PinLayer>> = (0..c.n_layer).map(|_| None).collect();
+        let n_slots = if let Some(_) = expert_mb {
+            std::env::var("LB_Q4_COLD_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64).max(nb0.min(16) * c.n_used)
+        } else if let Some(n) = std::env::var("LB_Q4_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) { n.max(c.n_used) } else if r_layers == nl { c.n_used } else { (slot_budget / slot_bytes).clamp(c.n_used, nl * c.n_expert) };
         let slots = Slots::new(&gpu, n_slots, slot_bytes);
+        if let Some(mb) = expert_mb {
+            let t0 = std::time::Instant::now();
+            let prof: Vec<u32> = match std::env::var("LB_Q4_PROFILE") {
+                Ok(f) => load_profile(std::path::Path::new(&f), c.n_layer, c.n_expert)?,
+                Err(_) => bail!("LB_Q4_EXPERT_MB pins experts from a routing profile: set LB_Q4_PROFILE=<file> (record one with LB_Q4_PROFILE_OUT)"),
+            };
+            let kk = c.n_used;
+            // bytes available for pinned experts: the budget minus the cold ring and the staging slots of every pinned layer
+            let staging: usize = (r_layers..nl).map(|li| kk * strides[li]).sum();
+            let avail = (mb * 1_000_000).saturating_sub(n_slots * slot_bytes + staging);
+            let mut cand: Vec<(u32, usize, usize)> = Vec::new();
+            // `il` is the trunk layer (the profile and `pins` count the whole model), `il - l0` indexes this card's `strides`
+            for il in l0 + r_layers..l1 {
+                for e in 0..c.n_expert {
+                    cand.push((prof[il * c.n_expert + e], il, e));
+                }
+            }
+            // the hottest first; equal counts: lower layer, lower expert (deterministic)
+            cand.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            let (mut used, mut covered, mut npin) = (0usize, 0u64, 0usize);
+            let mut chosen: Vec<Vec<usize>> = vec![Vec::new(); c.n_layer];
+            for &(cnt, il, e) in &cand {
+                if used + strides[il - l0] > avail {
+                    break;
+                }
+                used += strides[il - l0];
+                covered += cnt as u64;
+                npin += 1;
+                chosen[il].push(e);
+            }
+            let tot: u64 = cand.iter().map(|x| x.0 as u64).sum();
+            for il in l0 + r_layers..l1 {
+                chosen[il].sort_unstable();
+                let l = &m.layers[il];
+                let stride = strides[il - l0];
+                let (pg, pu, pd) = (per_part(&l.gate_exps), per_part(&l.up_exps), per_part(&l.down_exps));
+                let np = chosen[il].len();
+                let mut buf = vec![0u8; stride * (np + kk)];
+                let mut idx = vec![u32::MAX; c.n_expert];
+                for (j, &e) in chosen[il].iter().enumerate() {
+                    idx[e] = j as u32;
+                    for (q, off) in [(&l.gate_exps, 0), (&l.up_exps, pg), (&l.down_exps, pg + pu)] {
+                        let per = q.row_bytes() * q.rows / c.n_expert;
+                        buf[j * stride + off..j * stride + off + per].copy_from_slice(&q.bytes[e * per..(e + 1) * per]);
+                    }
+                }
+                let _ = pd;
+                let words: Vec<u32> = buf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                let nw = words.len();
+                pins[il] = Some(PinLayer { h: gpu.upload_u32(words), words: nw, stride, n: np, idx });
+                let _ = gpu.sync();
+            }
+            eprintln!("qwen4 device: pinned {npin} hot experts ({:.0} MB + {:.0} MB staging) in {} layer buffers from the profile in {:.1}s; they carry {:.1}% of the profile's routing picks; LRU ring {} slots", used as f64 / 1e6, staging as f64 / 1e6, nl - r_layers, t0.elapsed().as_secs_f64(), 100.0 * covered as f64 / tot.max(1) as f64, n_slots);
+        }
+        let pin_routes = gpu.upload_u32(vec![0u32; 2 * c.n_used]);
         eprintln!("qwen4 device: layers {l0}..{l1}{}: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", if last { " + head" } else { "" }, bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, nl * c.n_expert);
-        Ok(DevModel { job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var_os("LB_Q4_FLUSH").is_some(), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, l0, l1, layers, head, output, ws, wb, mtp, snap: Default::default(), slots, simple_dn, cap, dense_bytes: bytes, bprof: Default::default() })
+        Ok(DevModel { pins, pin_routes, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var_os("LB_Q4_FLUSH").is_some(), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, l0, l1, layers, head, output, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
     }
 
     fn job_mark(&self, record: bool) {
@@ -713,6 +1194,61 @@ impl<'m, 'a> DevModel<'m, 'a> {
             let dt = t0.elapsed().as_secs_f64() / 4.0;
             eprintln!("bench: cold {n}: {} matrices {:.1} MB in {:.0} us = {:.0} us each, {:.1} GB/s", ms.len(), mb as f64 / 1e6, dt * 1e6, dt * 1e6 / ms.len() as f64, mb as f64 / dt / 1e9);
         }
+    }
+
+    /// `LB_Q4_BENCH_STREAM=1`: what one cold expert costs by each route, on this host and card: packing its 1.25 MB, copying it to the card
+    /// (blocking, and 8 queued then one wait), and computing it on the host CPU (one thread, and 8 experts on 8 threads).
+    pub fn bench_stream(&self) {
+        use rayon::prelude::*;
+        let c = &self.m.cfg;
+        let il = c.n_layer / 2;
+        let lw = &self.m.layers[il];
+        let sb = self.slots.slot_bytes;
+        let src = |e: usize| -> ExpertSrc<'m> {
+            let per = |q: &'m QuantMat<'a>| q.row_bytes() * q.rows / c.n_expert;
+            [&lw.gate_exps.bytes[e * per(&lw.gate_exps)..(e + 1) * per(&lw.gate_exps)], &lw.up_exps.bytes[e * per(&lw.up_exps)..(e + 1) * per(&lw.up_exps)], &lw.down_exps.bytes[e * per(&lw.down_exps)..(e + 1) * per(&lw.down_exps)]]
+        };
+        let n = 64usize;
+        for e in 0..n {
+            std::hint::black_box(pack_slot(src(e), sb)); // touch the pages: the file is read from the page cache, not the disk
+        }
+        let t = std::time::Instant::now();
+        for e in 0..n {
+            std::hint::black_box(pack_slot(src(e), sb));
+        }
+        let pack = t.elapsed().as_secs_f64() / n as f64;
+        let t = std::time::Instant::now();
+        let _: Vec<Vec<u32>> = (0..8).into_par_iter().map(|e| pack_slot(src(e), sb)).collect();
+        let pack8 = t.elapsed().as_secs_f64() / 8.0;
+        let words = pack_slot(src(0), sb);
+        let dst = &self.slots.handles[0];
+        let _ = self.gpu.sync();
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            self.gpu.write_u32_owned(dst, words.clone());
+            let _ = self.gpu.sync();
+        }
+        let copy1 = t.elapsed().as_secs_f64() / n as f64;
+        let t = std::time::Instant::now();
+        for _ in 0..n / 8 {
+            for k in 0..8 {
+                self.gpu.write_u32_owned(&self.slots.handles[k.min(self.slots.handles.len() - 1)], words.clone());
+            }
+            let _ = self.gpu.sync();
+        }
+        let copy8 = t.elapsed().as_secs_f64() / n as f64;
+        let h: Vec<f32> = (0..c.n_embd).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
+        std::hint::black_box(self.m.expert_cpu(il, 0, &h));
+        let t = std::time::Instant::now();
+        for e in 0..8 {
+            std::hint::black_box(self.m.expert_cpu(il, e, &h));
+        }
+        let cpu1 = t.elapsed().as_secs_f64() / 8.0;
+        let t = std::time::Instant::now();
+        let _: Vec<Vec<f32>> = (8..16).into_par_iter().map(|e| self.m.expert_cpu(il, e, &h)).collect();
+        let cpu8 = t.elapsed().as_secs_f64();
+        eprintln!("bench stream (layer {il}, expert {:.2} MB, {} threads): pack {:.2} ms/expert (1 thread), {:.2} ms/expert (8 in parallel); copy+wait {:.2} ms/expert ({:.1} GB/s), 8 queued + one wait {:.2} ms/expert ({:.1} GB/s)", sb as f64 / 1e6, rayon::current_num_threads(), pack * 1e3, pack8 * 1e3, copy1 * 1e3, sb as f64 / copy1 / 1e9, copy8 * 1e3, sb as f64 / copy8 / 1e9);
+        eprintln!("bench stream: host CPU lane {:.2} ms/expert on 1 thread, 8 experts on {} threads in {:.2} ms ({:.2} ms/expert)", cpu1 * 1e3, rayon::current_num_threads(), cpu8 * 1e3, cpu8 * 1e3 / 8.0);
     }
 
     /// sustained back-to-back load (no waits): does the card's clock governor ramp up and what bandwidth does the kernel then reach?
@@ -840,9 +1376,103 @@ impl<'m, 'a> DevModel<'m, 'a> {
         (self.slots.hits, self.slots.misses)
     }
 
+    /// (hits on pinned slots, bytes copied to the card for misses, host seconds packing + queueing the copies)
+    pub fn stream_stats(&self) -> (u64, u64, f64) {
+        (self.slots.pinned_hits, self.slots.bytes_in, self.slots.fill_s)
+    }
+
+    fn count_route(&self, il: usize, e: usize) {
+        self.counts.borrow_mut()[il * self.n_expert + e] += 1;
+    }
+
+    /// Reset the hit / miss / byte counters (not the routing profile).
+    pub fn reset_stream_stats(&mut self) {
+        self.slots.hits = 0;
+        self.slots.misses = 0;
+        self.slots.pinned_hits = 0;
+        self.slots.bytes_in = 0;
+        self.slots.fill_s = 0.0;
+    }
+
+
+    /// One token's attention in a layer with QSA on the card. `cur` = the layer input `[n_embd]`; the caller has run the q / k / v
+    /// projections (`proj`). The token's indexer key is stored (and its block's pooled key, when it completes one). While the complete
+    /// blocks fit the budget the attention is the dense one. Beyond that: block scores on the card, the block pick on the card
+    /// (or on the host with the function the CPU path uses: the reference), and the attention kernel gathers only the selected cells.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_qsa(&self, ix: &DIdx, cur: &Handle, proj: (&Handle, &Handle, &Handle), kv: (&Handle, &Handle, &Handle, &Handle), q8: (Option<&Handle>, Option<&Handle>), pos_h: &Handle, cnt: &Handle, pos: usize) -> Result<Handle> {
+        let c = &self.m.cfg;
+        let (g, tab, w) = (&self.gpu, &self.tab, &self.ws);
+        let (qf, kraw, vraw) = proj;
+        let (qn, kn, kc, vc) = kv;
+        let (nh, nkv, hd, ne, kp) = (c.n_head, c.n_head_kv, c.head_dim, c.n_embd, c.kpool);
+        let ts = c.rope_base.powf(-2.0 / c.n_rot as f32);
+        let half = c.n_rot / 2;
+        let blocks = (self.cap / kp).max(1);
+        qmv(g, tab, &ix.kk, cur, ne, 0, &w.ikraw, 128, 0);
+        g.qsa_key(&w.ikraw, &ix.kn, &ix.ring, &ix.pool, pos_h, (kp, half, blocks), c.eps, ts);
+        let n = pos + 1;
+        let nv = n / kp;
+        // q8_0 cache (`LB_Q4_KV=q8`): `kc` / `vc` hold the words, `q8` the scales
+        let q8kv = match q8 {
+            (Some(ks), Some(vs)) => Some((kc, ks, vc, vs)),
+            _ => None,
+        };
+        if nv <= c.idx_top_k / kp {
+            return Ok(match q8kv {
+                Some(kv8) => g.qw_attention_q8(qf, kraw, vraw, qn, kn, kv8, pos_h, (nh, nkv, hd, half, self.cap), c.eps, ts),
+                None => g.qw_attention(qf, kraw, vraw, qn, kn, kc, vc, pos_h, (nh, nkv, hd, half, self.cap), c.eps, ts),
+            });
+        }
+        let smax = c.idx_top_k + kp;
+        let n_sel = c.idx_top_k + (n - nv * kp);
+        g.qw_write_u32(cnt, &[nv as u32, n_sel as u32]);
+        qmv(g, tab, &ix.kq, cur, ne, 0, &w.iq, c.idx_heads * 128, 0);
+        let sc = g.qsa_scores(&w.iq, &ix.qn, &ix.pool, pos_h, cnt, nv, (c.idx_heads, half, blocks), c.eps, ts);
+        let (qo, gate) = match q8kv {
+            Some(kv8) => g.qsa_attn_prep_q8(qf, kraw, vraw, qn, kn, kv8, pos_h, (nh, nkv, hd, half, self.cap), c.eps, ts),
+            None => g.qsa_attn_prep(qf, kraw, vraw, qn, kn, kc, vc, pos_h, (nh, nkv, hd, half, self.cap), c.eps, ts),
+        };
+        // The block pick. On the card (the default): no read-back, so the token's layers queue without waiting for the card.
+        // `LB_Q4_QSA_PICK=host`, or a selection trace, takes the reference path: scores to the host, `qsa::cells_from_scores`,
+        // the list written back. Both give the same list (checked by `qwen4-gpu-check --pick-check`).
+        if qsa_pick_on_card() && sel_trace_margin().is_none() {
+            g.qsa_select(&sc, &ix.sel, cnt, (kp, c.idx_top_k / kp, blocks, smax));
+            self.qsa_tokens.set(self.qsa_tokens.get() + 1);
+            return Ok(match q8kv {
+                Some(kv8) => g.qsa_attention_sel_q8(&qo, &gate, kv8, &ix.sel, cnt, (nh, nkv, hd, self.cap, smax)),
+                None => g.qsa_attention_sel(&qo, &gate, kc, vc, &ix.sel, cnt, (nh, nkv, hd, self.cap, smax)),
+            });
+        }
+        let scores = g.read_all(vec![(sc, nv)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
+        // LB_Q4_TRACE_SEL=<margin>: print every selection whose last kept and first dropped block score closer than the margin
+        // (a near tie: float noise of another path or engine can keep the other block there)
+        if let Some(thr) = sel_trace_margin() {
+            let mut sorted = scores.clone();
+            sorted.sort_by(|a, b| b.total_cmp(a));
+            let n_top = c.idx_top_k / kp;
+            let gap = sorted[n_top - 1] - sorted[n_top];
+            if gap < thr {
+                eprintln!("selection near-tie: token {pos}: score of the last kept block {:.7}, of the first dropped {:.7}, gap {:.2e}", sorted[n_top - 1], sorted[n_top], gap);
+            }
+        }
+        let cells = crate::qsa::cells_from_scores(c, &scores, n).expect("more complete blocks than the budget");
+        assert_eq!(cells.len(), n_sel);
+        let mut sel: Vec<u32> = cells.iter().map(|&t| t as u32).collect();
+        sel.resize(smax, 0);
+        g.qw_write_u32(&ix.sel, &sel);
+        self.qsa_tokens.set(self.qsa_tokens.get() + 1);
+        Ok(match q8kv {
+            Some(kv8) => g.qsa_attention_sel_q8(&qo, &gate, kv8, &ix.sel, cnt, (nh, nkv, hd, self.cap, smax)),
+            None => g.qsa_attention_sel(&qo, &gate, kc, vc, &ix.sel, cnt, (nh, nkv, hd, self.cap, smax)),
+        })
+    }
 
     /// Copy the sequence state after `len` tokens to the host (waits for the card).
     pub fn checkpoint(&self, len: usize) -> Result<DevCheckpoint> {
+        if kv_q8() {
+            bail!("checkpoints (prefix reuse, MTP rollback) copy the f32 KV cache; LB_Q4_KV=q8 does not support them yet");
+        }
         let c = &self.m.cfg;
         let (ch, cell) = (c.conv_channels(), c.n_head_kv * c.head_dim);
         let mut hs: Vec<(Handle, usize)> = Vec::new();
@@ -852,41 +1482,128 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     hs.push((st2.clone(), 2 * 3 * ch));
                     hs.push((s.clone(), c.n_v_heads * c.head_k * c.head_k));
                 }
-                DMixer::Attn { kc, vc, .. } => {
+                DMixer::Attn { kc, vc, idx, .. } => {
                     hs.push((kc.clone(), len * cell));
                     hs.push((vc.clone(), len * cell));
+                    if let Some(ix) = idx {
+                        hs.push((ix.ring.clone(), c.kpool * 128));
+                        hs.push((ix.pool.clone(), (len / c.kpool).max(1) * 128));
+                    }
                 }
             }
             if let (Some(p), Some(pc)) = (&l.ple, &c.ple) {
                 hs.push((p.hist.clone(), pc.hist() * c.hc_dim()));
             }
         }
+        let any_idx = self.layers.iter().any(|l| matches!(&l.mixer, DMixer::Attn { idx: Some(_), .. }));
+        let mut idx = Vec::new();
         let mut out = self.gpu.read_all(hs).map_err(|e| anyhow::anyhow!(e))?.into_iter();
         let (mut lin, mut ple, mut kv) = (Vec::new(), Vec::new(), Vec::new());
         for l in &self.layers {
             match &l.mixer {
-                DMixer::Lin { .. } => lin.push((out.next().unwrap(), out.next().unwrap())),
-                DMixer::Attn { .. } => kv.push((out.next().unwrap(), out.next().unwrap())),
+                DMixer::Lin { .. } => {
+                    let (mut st, s) = (out.next().unwrap(), out.next().unwrap());
+                    // the two delta-net kernels keep the conv state in different halves of `st2`: the fused one double-buffers (the token
+                    // at position p reads half p % 2 and writes the other, so after `len` tokens the live copy is half len % 2), the
+                    // portable one shifts in place in half 0. A checkpoint carries the live copy in both halves, which either kernel
+                    // reads correctly; without this a state saved on one path resumed wrong on the other (found 2026-12-10: P100 state
+                    // on an AMD card gave a different first token).
+                    canon_conv(&mut st, if self.simple_dn { 0 } else { len % 2 });
+                    // ... and the recurrent state `[head][128][128]` is stored transposed by the portable kernel (`[head][j][i]`, so that
+                    // neighbouring units touch neighbouring words) against the fused kernel's `[head][i][j]`. A checkpoint carries the
+                    // fused layout. (The conv-state fix alone still resumed wrong across the two paths; this was the second difference.)
+                    let mut s = s;
+                    if self.simple_dn {
+                        transpose_heads(&mut s, c.n_v_heads, c.head_k);
+                    }
+                    lin.push((st, s));
+                }
+                DMixer::Attn { idx: ix, .. } => {
+                    kv.push((out.next().unwrap(), out.next().unwrap()));
+                    if ix.is_some() {
+                        idx.push((out.next().unwrap(), out.next().unwrap()));
+                    } else if any_idx {
+                        idx.push((Vec::new(), Vec::new()));
+                    }
+                }
             }
             if l.ple.is_some() {
                 ple.push(out.next().unwrap());
             }
         }
-        Ok(DevCheckpoint { len, lin, ple, kv })
+        Ok(DevCheckpoint { len, lin, ple, kv, idx })
+    }
+
+    /// Does this checkpoint belong to a model of this shape and fit this context? A checkpoint read from a file may come from another
+    /// model, another build or a longer context; [`DevModel::restore`] itself does not look.
+    pub fn check_fits(&self, cp: &DevCheckpoint) -> Result<()> {
+        let c = &self.m.cfg;
+        let (ch, cell) = (c.conv_channels(), c.n_head_kv * c.head_dim);
+        if cp.len > self.cap {
+            bail!("checkpoint of {} tokens, this context holds {}", cp.len, self.cap);
+        }
+        let (mut li, mut pi, mut ki) = (0usize, 0usize, 0usize);
+        for (il, l) in self.layers.iter().enumerate() {
+            match &l.mixer {
+                DMixer::Lin { .. } => {
+                    let want = (2 * 3 * ch, c.n_v_heads * c.head_k * c.head_k);
+                    match cp.lin.get(li) {
+                        Some((a, b)) if (a.len(), b.len()) == want => {}
+                        other => bail!("checkpoint: delta-net state of layer {il} is {:?}, this model needs {:?}", other.map(|(a, b)| (a.len(), b.len())), want),
+                    }
+                    li += 1;
+                }
+                DMixer::Attn { idx, .. } => {
+                    match cp.kv.get(ki) {
+                        Some((k, v)) if k.len() == cp.len * cell && v.len() == cp.len * cell => {}
+                        other => bail!("checkpoint: K/V of layer {il} is {:?} values, {} tokens of this model need {}", other.map(|(k, v)| (k.len(), v.len())), cp.len, cp.len * cell),
+                    }
+                    if idx.is_some() {
+                        // a context beyond the selection budget needs the indexer keys of every block read so far; a checkpoint
+                        // taken by a model built for a short context (or an older file) does not have them and they cannot be rebuilt
+                        let want = (c.kpool * 128, (cp.len / c.kpool).max(1) * 128);
+                        match cp.idx.get(ki) {
+                            Some((a, b)) if (a.len(), b.len()) == want => {}
+                            other => bail!("checkpoint: QSA indexer state of layer {il} is {:?}, this context (beyond {} cells) needs {:?}; take the checkpoint with the same --cap", other.map(|(a, b)| (a.len(), b.len())), c.idx_top_k, want),
+                        }
+                    }
+                    ki += 1;
+                }
+            }
+            if let (Some(_), Some(pc)) = (&l.ple, &c.ple) {
+                match cp.ple.get(pi) {
+                    Some(h) if h.len() == pc.hist() * c.hc_dim() => {}
+                    other => bail!("checkpoint: PLE history of layer {il} is {:?} values, this model needs {}", other.map(|h| h.len()), pc.hist() * c.hc_dim()),
+                }
+                pi += 1;
+            }
+        }
+        if (li, pi, ki) != (cp.lin.len(), cp.ple.len(), cp.kv.len()) {
+            bail!("checkpoint has {}/{}/{} delta-net / PLE / attention sections, this model has {li}/{pi}/{ki}", cp.lin.len(), cp.ple.len(), cp.kv.len());
+        }
+        Ok(())
     }
 
     /// Put a checkpoint back on the card. K/V cells beyond `cp.len` are left as they are (never read: attention stops at the position).
     pub fn restore(&mut self, cp: &DevCheckpoint) {
+        assert!(!kv_q8(), "restore with a q8 KV cache");
         let c = &self.m.cfg;
         let (mut li, mut pi, mut ki) = (0usize, 0usize, 0usize);
         for l in &self.layers {
             match &l.mixer {
                 DMixer::Lin { st2, s, .. } => {
                     self.gpu.write_f32(st2, &cp.lin[li].0);
-                    self.gpu.write_f32(s, &cp.lin[li].1);
+                    if self.simple_dn {
+                        // the checkpoint holds the fused kernel's `[head][i][j]`; the portable kernel reads `[head][j][i]`
+                        let mut t = cp.lin[li].1.clone();
+                        transpose_heads(&mut t, c.n_v_heads, c.head_k);
+                        self.gpu.write_f32(s, &t);
+                    } else {
+                        self.gpu.write_f32(s, &cp.lin[li].1);
+                    }
                     li += 1;
                 }
-                DMixer::Attn { kc, vc, .. } => {
+                DMixer::Attn { kc, vc, idx, .. } => {
                     // a write of fewer floats than the buffer holds is a prefix write
                     let cell = c.n_head_kv * c.head_dim;
                     let mut kb = vec![0f32; self.cap * cell];
@@ -894,6 +1611,12 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     self.gpu.write_f32(kc, &kb);
                     kb[..cp.kv[ki].1.len()].copy_from_slice(&cp.kv[ki].1);
                     self.gpu.write_f32(vc, &kb);
+                    if let (Some(ix), Some((ring, pool))) = (idx, cp.idx.get(ki)) {
+                        self.gpu.write_f32(&ix.ring, ring);
+                        let mut pb = vec![0f32; (self.cap / c.kpool).max(1) * 128];
+                        pb[..pool.len()].copy_from_slice(pool);
+                        self.gpu.write_f32(&ix.pool, &pb);
+                    }
                     ki += 1;
                 }
             }
@@ -1021,12 +1744,14 @@ impl<'m, 'a> DevModel<'m, 'a> {
             self.hc_block(&dl.hc_attn, &w.res);
             self.prof.mark(g, "hc_attn");
             match &dl.mixer {
-                DMixer::Attn { q, k, v, o, qn, kn, kc, vc } => {
+                DMixer::Attn { q, k, v, o, qn, kn, kc, vc, ks, vs, idx } => {
                     let (nh, nkv, hd) = (c.n_head, c.n_head_kv, c.head_dim);
                     qmv(g, tab, q, &w.cur, ne, 0, &w.qf, nh * hd * 2, 0);
                     qmv(g, tab, k, &w.cur, ne, 0, &w.kraw, nkv * hd, 0);
                     qmv(g, tab, v, &w.cur, ne, 0, &w.vraw, nkv * hd, 0);
-                    let a = g.qw_attention(&w.qf, &w.kraw, &w.vraw, qn, kn, kc, vc, &w.pos, (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts);
+                    let a = if let Some(ix) = idx {
+                        self.attn_qsa(ix, &w.cur, (&w.qf, &w.kraw, &w.vraw), (qn, kn, kc, vc), (ks.as_ref(), vs.as_ref()), &w.pos, &w.cnt, pos)?
+                    } else if let (Some(ks), Some(vs)) = (ks, vs) { g.qw_attention_q8(&w.qf, &w.kraw, &w.vraw, qn, kn, (kc, ks, vc, vs), &w.pos, (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) } else { g.qw_attention(&w.qf, &w.kraw, &w.vraw, qn, kn, kc, vc, &w.pos, (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) };
                     qmv(g, tab, o, &a, nh * hd, 0, &w.aout, ne, 0);
                 }
                 DMixer::Lin { qz, qkv: _, z: _, ba, conv, a, dt, norm, out, st2, s } => {
@@ -1107,16 +1832,57 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 (&q.bytes[e * per..(e + 1) * per], per)
             }
             self.prof.mark(g, "readback");
-            let mut prot: Vec<usize> = Vec::new();
-            let mut slot_of = Vec::new();
             for &e in &ids {
-                let (gb, _) = eb(&hl.gate_exps, e, c.n_expert);
-                let (ub, _) = eb(&hl.up_exps, e, c.n_expert);
-                let (db, _) = eb(&hl.down_exps, e, c.n_expert);
-                let s = self.slots.ensure(&self.gpu, (il, e), [gb, ub, db], &prot);
-                prot.push(s);
-                slot_of.push(s);
+                self.count_route(il, e);
             }
+            if let Some(pl) = &self.pins[il] {
+                // pinned layer: misses go to the staging slots at the end of the layer buffer, then the same three launches as a resident layer
+                let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
+                let kk = c.n_used;
+                let mut pos_ids = vec![0u32; 2 * kk];
+                let mut nmiss = 0usize;
+                for (k, &e) in ids.iter().enumerate() {
+                    let ix = pl.idx[e];
+                    if ix != u32::MAX {
+                        pos_ids[2 * k] = ix;
+                        self.slots.pinned_hits += 1;
+                        self.slots.hits += 1;
+                    } else {
+                        let t0 = std::time::Instant::now();
+                        let src = [eb(&hl.gate_exps, e, c.n_expert).0, eb(&hl.up_exps, e, c.n_expert).0, eb(&hl.down_exps, e, c.n_expert).0];
+                        let words = pack_slot(src, pl.stride);
+                        let view = pl.h.clone().offset_start(((pl.n + nmiss) * pl.stride) as u64);
+                        g.write_u32_owned(&view, words);
+                        pos_ids[2 * k] = (pl.n + nmiss) as u32;
+                        nmiss += 1;
+                        self.slots.misses += 1;
+                        self.slots.bytes_in += pl.stride as u64;
+                        self.slots.fill_s += t0.elapsed().as_secs_f64();
+                    }
+                }
+                g.write_u32(&self.pin_routes, &pos_ids);
+                self.prof.mark(g, "slot_fill");
+                self.job_mark(false);
+                let r = ResLayer { h: pl.h.clone(), words: pl.words, stride: pl.stride, off: [0, per_part_b(&hl.gate_exps, c.n_expert), per_part_b(&hl.gate_exps, c.n_expert) + per_part_b(&hl.up_exps, c.n_expert)] };
+                let ff = c.ff_exp;
+                let mkm = |ty: GgmlType, rows: usize, cols: usize, off: usize| IqMat { w: r.h.clone(), w_words: r.words, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols, row_bytes: ty.row_bytes(cols).unwrap(), w_off: off };
+                let pr = &self.pin_routes;
+                let per_g = hl.gate_exps.row_bytes() * hl.gate_exps.rows / c.n_expert;
+                if hl.gate_exps.ty == hl.up_exps.ty && per_g % 4 == 0 && r.off[1] == per_g {
+                    qmv_multi(g, tab, &mkm(hl.gate_exps.ty, 2 * ff, ne, r.off[0]), &w.cur, ne, 0, &w.eg, 2 * kk * ff, 0, kk, r.stride, 0, pr, 2 * kk);
+                    g.q4_silu_mul_gu(&w.eg, &w.eh, ff, kk);
+                } else {
+                    qmv_multi(g, tab, &mkm(hl.gate_exps.ty, ff, ne, r.off[0]), &w.cur, ne, 0, &w.eg, kk * ff, 0, kk, r.stride, 0, pr, 2 * kk);
+                    qmv_multi(g, tab, &mkm(hl.up_exps.ty, ff, ne, r.off[1]), &w.cur, ne, 0, &w.eu, kk * ff, 0, kk, r.stride, 0, pr, 2 * kk);
+                    g.q4_silu_mul(&w.eg, &w.eu, &w.eh, kk * ff);
+                }
+                qmv_multi(g, tab, &mkm(hl.down_exps.ty, ne, ff, r.off[2]), &w.eh, kk * ff, 0, &w.ey, kk * ne, 0, kk, r.stride, ff, pr, 2 * kk);
+                let f = g.qw_moe_combine(&w.zeros, &w.ey, &w.w8, &w.sh_o, &w.sg, 1, 0, ne, kk);
+                g.q4_hc_combine(&w.res, &f, &w.inj, ne, hc);
+                self.prof.mark(g, "moe_pinned");
+                continue;
+            }
+            let slot_of = self.slots.ensure_set(&self.gpu, il, &ids, &|e| [eb(&hl.gate_exps, e, c.n_expert).0, eb(&hl.up_exps, e, c.n_expert).0, eb(&hl.down_exps, e, c.n_expert).0]);
             self.prof.mark(&self.gpu, "slot_fill");
             self.job_mark(false);
             let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
@@ -1163,8 +1929,13 @@ impl<'m, 'a> DevModel<'m, 'a> {
         Ok(l)
     }
 
-    /// Batch capacity (`LB_Q4_BATCH`, default 16, at most 64).
+    /// Tokens a call of [`forward_batch`](Self::forward_batch) should get at most: the buffers' size (`LB_Q4_BATCH`), less when some layers'
+    /// experts go through the slot ring and it could not hold all the experts of a layer that many tokens may pick.
     pub fn batch_cap(&self) -> usize {
+        let slots = self.slots.handles.len();
+        if self.res.len() < self.layers.len() && slots < self.n_expert {
+            return self.wb.cap.min((slots / self.m.cfg.n_used).max(1));
+        }
         self.wb.cap
     }
 
@@ -1176,8 +1947,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let vw = |h: &Handle, i: usize, st: usize| h.clone().offset_start((i * st * 4) as u64);
         g.q4_rms_rows_b(&vw(x, t0, hcd), &h.norm, &vw(&wb.xn, t0, hcd), n * hc, ne, hcd, ne, hc, c.eps);
         let dn = h.dn_inj.as_ref().unwrap_or(&h.down);
-        qmvn(g, tab, dn, n, &wb.xn, wb.cap * hcd, t0 * hcd, hcd, &wb.lo, wb.cap * wb.s_lo, t0 * wb.s_lo, wb.s_lo);
-        qmvn_silu(g, tab, &h.up, n, &wb.lo, wb.cap * wb.s_lo, t0 * wb.s_lo, wb.s_lo, &wb.gate, wb.cap * hcd, t0 * hcd, hcd, 1.0 / hc as f32);
+        mm(g, tab, dn, n, &wb.xn, wb.cap * hcd, t0 * hcd, hcd, &wb.lo, wb.cap * wb.s_lo, t0 * wb.s_lo, wb.s_lo);
+        mm_silu(g, tab, &h.up, n, &wb.lo, wb.cap * wb.s_lo, t0 * wb.s_lo, wb.s_lo, &wb.gate, wb.cap * hcd, t0 * hcd, hcd, 1.0 / hc as f32);
         g.q4_b_hc_mix(&vw(&wb.xn, t0, hcd), &vw(&wb.gate, t0, hcd), &vw(&wb.cur, t0, ne), ne, hc, n);
     }
 
@@ -1189,6 +1960,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
         if n == 0 || n > self.wb.cap {
             bail!("batch of {n} tokens: capacity {}", self.wb.cap);
         }
+        if !matches!(want, Want::None | Want::Last) && n > LOGIT_ROWS {
+            bail!("logits of every position: at most {LOGIT_ROWS} tokens a batch, got {n}");
+        }
         if pos0 + n > self.cap {
             bail!("position {} beyond the device context {}", pos0 + n, self.cap);
         }
@@ -1196,6 +1970,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
             self.reset();
         }
         self.job_mark(false);
+        let check = want == Want::Check && n > 1;
+        if check {
+            self.make_keep(n)?;
+        }
         let m = self.m;
         let c = &m.cfg;
         let (ne, hc, hcd) = (c.n_embd, c.hc, c.hc_dim());
@@ -1232,20 +2010,32 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let ch = c.conv_channels();
         let mut tlap = std::time::Instant::now();
         let bp = &self.bprof;
+        let bsync = std::env::var_os("LB_Q4_BPROF").is_some();
         let mut lap = |k: usize| {
+            if bsync {
+                let _ = gref.sync();
+            }
             let now = std::time::Instant::now();
             bp[k].set(bp[k].get() + (now - tlap).as_secs_f64());
             tlap = now;
         };
         let (ff, kk) = (c.ff_exp, c.n_used);
         let inj = |i: usize| wb.lo.clone().offset_start(((i * wb.s_lo + c.hc_lr) * 4) as u64);
+        // whole-batch recurrent and attention kernels (32-wide subgroups only), and experts grouped over the batch from `GROUP_FROM` tokens
+        let rows_kernels = n > 1 && !self.simple_dn && batch_rows();
+        let grouped = n >= GROUP_FROM && batch_rows();
+        let (pp1, pp2) = (g.upload_u32(vec![pos0 as u32]), g.upload_u32(vec![pos0 as u32, n as u32]));
         for il in self.l0..self.l1 {
             let li = il - self.l0;
             let (dl, hl) = (&self.layers[li], &m.layers[il]);
             if let Some(p) = &dl.ple {
                 let pc = c.ple.as_ref().unwrap();
-                qmvn(g, tab, &p.key, n, &wb.ple_emb, nb * 4096, 0, 4096, &wb.pkey, nb * hcd, 0, hcd);
-                qmvn(g, tab, &p.value, n, &wb.ple_emb, nb * 4096, 0, 4096, &wb.pval, nb * ne, 0, ne);
+                mm(g, tab, &p.key, n, &wb.ple_emb, nb * 4096, 0, 4096, &wb.pkey, nb * hcd, 0, hcd);
+                mm(g, tab, &p.value, n, &wb.ple_emb, nb * 4096, 0, 4096, &wb.pval, nb * ne, 0, ne);
+                if check {
+                    let k = self.keep.as_ref().unwrap().ple.as_ref().unwrap();
+                    g.q4_copy(&k.0, &k.1, k.2, k.2, 0);
+                }
                 for i in 0..n {
                     let (pk, pv, rs, pg, pn) = (vw(&wb.pkey, i, hcd), vw(&wb.pval, i, ne), vw(&wb.res, i, hcd), vw(&wb.pgated, i, hcd), vw(&wb.pnorm, i, hcd));
                     g.q4_ple_a(&pk, &pv, &rs, &p.nk, &p.nq, &p.nc, &pg, &pn, ne, hc, c.eps);
@@ -1256,19 +2046,43 @@ impl<'m, 'a> DevModel<'m, 'a> {
             self.hc_block_b(&dl.hc_attn, &wb.res, 0, n);
             lap(1);
             match &dl.mixer {
-                DMixer::Attn { q, k, v, o, qn, kn, kc, vc } => {
-                    qmvn(g, tab, q, n, &wb.cur, nb * ne, 0, ne, &wb.qf, nb * wb.s_qf, 0, wb.s_qf);
-                    qmvn(g, tab, k, n, &wb.cur, nb * ne, 0, ne, &wb.kraw, nb * wb.s_kv, 0, wb.s_kv);
-                    qmvn(g, tab, v, n, &wb.cur, nb * ne, 0, ne, &wb.vraw, nb * wb.s_kv, 0, wb.s_kv);
+                DMixer::Attn { q, k, v, o, qn, kn, kc, vc, ks, vs, idx } => {
+                    mm(g, tab, q, n, &wb.cur, nb * ne, 0, ne, &wb.qf, nb * wb.s_qf, 0, wb.s_qf);
+                    mm(g, tab, k, n, &wb.cur, nb * ne, 0, ne, &wb.kraw, nb * wb.s_kv, 0, wb.s_kv);
+                    mm(g, tab, v, n, &wb.cur, nb * ne, 0, ne, &wb.vraw, nb * wb.s_kv, 0, wb.s_kv);
+                    if rows_kernels && idx.is_none() && ks.is_none() {
+                        assert!(wb.s_qf == nh * hd * 2 && wb.s_kv == nkv * hd, "attention strides");
+                        let a = g.qp_attention(&wb.qf, &wb.kraw, &wb.vraw, qn, kn, kc, vc, &pp1, n, (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts);
+                        mm(g, tab, o, n, &a, n * nh * hd, 0, nh * hd, &wb.aout, nb * ne, 0, ne);
+                    } else {
                     for i in 0..n {
-                        let a = g.qw_attention(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, kc, vc, &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts);
+                        let a = if let Some(ix) = idx {
+                            self.attn_qsa(ix, &vw(&wb.cur, i, ne), (&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv)), (qn, kn, kc, vc), (ks.as_ref(), vs.as_ref()), &wb.pos[i], &wb.cnt[i], pos0 + i)?
+                        } else if let (Some(ks), Some(vs)) = (ks, vs) { g.qw_attention_q8(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, (kc, ks, vc, vs), &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) } else { g.qw_attention(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, kc, vc, &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) };
                         g.q4_copy(&a, &wb.att, nh * hd, nb * wb.s_att, i * wb.s_att);
                     }
-                    qmvn(g, tab, o, n, &wb.att, nb * wb.s_att, 0, wb.s_att, &wb.aout, nb * ne, 0, ne);
+                    mm(g, tab, o, n, &wb.att, nb * wb.s_att, 0, wb.s_att, &wb.aout, nb * ne, 0, ne);
+                    }
+                }
+                DMixer::Lin { qz, qkv: _, z: _, ba, conv, a, dt, norm, out, st2, s } if rows_kernels => {
+                    // [qkv | z] is one tensor: its two row ranges go to two dense arrays, `z` behind the batch's `qkv`
+                    assert!(wb.s_ba == 2 * c.n_v_heads && c.d_conv == 4, "delta-net strides");
+                    let (zo, ql) = (nb * ch, nb * wb.s_qkv);
+                    mm(g, tab, &view(qz, 0, ch), n, &wb.cur, nb * ne, 0, ne, &wb.qkv, ql, 0, ch);
+                    mm(g, tab, &view(qz, ch, c.d_inner), n, &wb.cur, nb * ne, 0, ne, &wb.qkv, ql, zo, c.d_inner);
+                    mm(g, tab, ba, n, &wb.cur, nb * ne, 0, ne, &wb.ba, nb * wb.s_ba, 0, wb.s_ba);
+                    let z = wb.qkv.clone().offset_start((zo * 4) as u64);
+                    let kept = if check { self.keep.as_ref().unwrap().lin[li].as_ref() } else { None };
+                    if let Some((c0, q0, _)) = kept {
+                        g.q4_copy(st2, c0, 6 * ch, 6 * ch, 0);
+                        g.q4_copy(&wb.qkv, q0, n * ch, self.keep.as_ref().unwrap().n * ch, 0);
+                    }
+                    let o = g.qp_delta_net_gate(&wb.qkv, &z, &wb.ba, conv, dt, a, norm, st2, s, &pp2, n, (ch, c.n_k_heads, c.n_v_heads, c.head_k), c.eps, true, kept.map(|k| &k.2));
+                    mm(g, tab, out, n, &o, n * c.d_inner, 0, c.d_inner, &wb.aout, nb * ne, 0, ne);
                 }
                 DMixer::Lin { qz, qkv: _, z: _, ba, conv, a, dt, norm, out, st2, s } => {
-                    qmvn(g, tab, qz, n, &wb.cur, nb * ne, 0, ne, &wb.qkv, nb * wb.s_qkv, 0, wb.s_qkv);
-                    qmvn(g, tab, ba, n, &wb.cur, nb * ne, 0, ne, &wb.ba, nb * wb.s_ba, 0, wb.s_ba);
+                    mm(g, tab, qz, n, &wb.cur, nb * ne, 0, ne, &wb.qkv, nb * wb.s_qkv, 0, wb.s_qkv);
+                    mm(g, tab, ba, n, &wb.cur, nb * ne, 0, ne, &wb.ba, nb * wb.s_ba, 0, wb.s_ba);
                     for i in 0..n {
                         let qkv_i = vw(&wb.qkv, i, wb.s_qkv);
                         let z_i = wb.qkv.clone().offset_start(((i * wb.s_qkv + ch) * 4) as u64);
@@ -1280,19 +2094,74 @@ impl<'m, 'a> DevModel<'m, 'a> {
                             g.q4_copy(&o, &wb.dn_out, c.d_inner, nb * wb.s_dn, i * wb.s_dn);
                         }
                     }
-                    qmvn(g, tab, out, n, &wb.dn_out, nb * wb.s_dn, 0, wb.s_dn, &wb.aout, nb * ne, 0, ne);
+                    mm(g, tab, out, n, &wb.dn_out, nb * wb.s_dn, 0, wb.s_dn, &wb.aout, nb * ne, 0, ne);
                 }
             }
-            lap(2);
+            lap(if matches!(dl.mixer, DMixer::Attn { .. }) { 7 } else { 2 });
             g.q4_b_hc_combine(&wb.res, &wb.aout, nb * ne, &wb.lo, nb * wb.s_lo, ne, hc, n, c.hc_lr, wb.s_lo, ne);
             self.hc_block_b(&dl.hc_ffn, &wb.res, 0, n);
             lap(1);
-            qmvn(g, tab, &dl.rt, n, &wb.cur, nb * ne, 0, ne, &wb.logits_r, nb * wb.s_rt, 0, wb.s_rt);
-            qmvn(g, tab, &dl.shgu, n, &wb.cur, nb * ne, 0, ne, &wb.sh_g, nb * wb.s_shg, 0, wb.s_shg);
+            mm(g, tab, &dl.rt, n, &wb.cur, nb * ne, 0, ne, &wb.logits_r, nb * wb.s_rt, 0, wb.s_rt);
+            mm(g, tab, &dl.shgu, n, &wb.cur, nb * ne, 0, ne, &wb.sh_g, nb * wb.s_shg, 0, wb.s_shg);
             g.qw_route_into(&wb.logits_r, nb * wb.s_rt, &wb.routes, nb * 64, &wb.weights, nb * 64, n, wb.s_rt, 64, 64, c.n_expert, kk);
             g.q4_b_silu_gu(&wb.sh_g, nb * wb.s_shg, &wb.sh_h, nb * wb.s_shh, c.ff_shexp, 1, wb.s_shg, wb.s_shh, n);
-            qmvn(g, tab, &dl.sh_down, n, &wb.sh_h, nb * wb.s_shh, 0, wb.s_shh, &wb.sh_o, nb * ne, 0, ne);
+            mm(g, tab, &dl.sh_down, n, &wb.sh_h, nb * wb.s_shh, 0, wb.s_shh, &wb.sh_o, nb * ne, 0, ne);
             lap(3);
+            if grouped {
+                // each expert once for every (token, rank) slot that picked it: the picks come to the host, which sorts them
+                while let Some(p) = pend.pop_front() {
+                    let _ = gref.read_finish(p);
+                }
+                let per_g = hl.gate_exps.row_bytes() * hl.gate_exps.rows / c.n_expert;
+                let per_u = hl.up_exps.row_bytes() * hl.up_exps.rows / c.n_expert;
+                if !(hl.gate_exps.ty == hl.up_exps.ty && per_g % 4 == 0) {
+                    bail!("batched forward needs gate and up experts of one type, adjacent");
+                }
+                assert!(wb.s_eg == 2 * kk * ff && wb.s_eh == kk * ff && wb.s_ey == kk * ne, "expert buffer strides");
+                let tw = std::time::Instant::now();
+                let rt = g.read_u32(&wb.routes, n * 64).map_err(|e| anyhow::anyhow!(e))?;
+                g.recycle(); // everything queued before the read is done: the layer's scratch can be used again
+                self.wait_s.set(self.wait_s.get() + tw.elapsed().as_secs_f64());
+                self.job_mark(true);
+                let ids: Vec<u32> = (0..n * kk).map(|s| rt[(s / kk) * 64 + 2 * (s % kk)]).collect();
+                let grp = Groups::new(g, &ids, c.n_expert);
+                lap(6);
+                let mke = |h: &Handle, words: usize, ty: GgmlType, rows: usize, cols: usize, off: usize| IqMat { w: h.clone(), w_words: words, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols, row_bytes: ty.row_bytes(cols).unwrap(), w_off: off };
+                let (leg, leh, ley) = (nb * wb.s_eg, nb * wb.s_eh, nb * wb.s_ey);
+                if li < self.res.len() {
+                    let r = &self.res[li];
+                    assert!(r.off[1] == per_g);
+                    iq_gemm_grouped(g, tab, &mke(&r.h, r.words, hl.gate_exps.ty, 2 * ff, ne, r.off[0]), &grp, grp.all(), r.stride, kk, &wb.cur, nb * ne, 0, ne, &wb.eg, leg, 0, 2 * ff);
+                    g.q4_b_silu_gu(&wb.eg, leg, &wb.eh, leh, ff, kk, wb.s_eg, wb.s_eh, n);
+                    iq_gemm_grouped(g, tab, &mke(&r.h, r.words, hl.down_exps.ty, ne, ff, r.off[2]), &grp, grp.all(), r.stride, 1, &wb.eh, leh, 0, ff, &wb.ey, ley, 0, ne);
+                } else {
+                    // experts in the slot ring: a buffer each, so a launch an expert
+                    let uniq: Vec<usize> = grp.experts.iter().map(|e| e.0 as usize).collect();
+                    if uniq.len() > self.slots.handles.len() {
+                        bail!("a batch of {n} tokens picks {} experts of layer {il}, the slot ring holds {}: lower LB_Q4_BATCH or raise LB_Q4_SLOTS", uniq.len(), self.slots.handles.len());
+                    }
+                    for &e in ids.iter() {
+                        self.count_route(il, e as usize);
+                    }
+                    fn eb<'q>(q: &QuantMat<'q>, e: usize, n_expert: usize) -> &'q [u8] {
+                        let per = q.row_bytes() * q.rows / n_expert;
+                        &q.bytes[e * per..(e + 1) * per]
+                    }
+                    let slot = self.slots.ensure_set(&self.gpu, il, &uniq, &|e| [eb(&hl.gate_exps, e, c.n_expert), eb(&hl.up_exps, e, c.n_expert), eb(&hl.down_exps, e, c.n_expert)]);
+                    let (w, od) = (self.slots.slot_bytes / 4, per_g.div_ceil(4) * 4 + per_u.div_ceil(4) * 4);
+                    for (x, &sl) in grp.experts.iter().zip(&slot) {
+                        iq_gemm_grouped(g, tab, &mke(&self.slots.handles[sl], w, hl.gate_exps.ty, 2 * ff, ne, 0), &grp, (x.1, x.2), 0, kk, &wb.cur, nb * ne, 0, ne, &wb.eg, leg, 0, 2 * ff);
+                    }
+                    g.q4_b_silu_gu(&wb.eg, leg, &wb.eh, leh, ff, kk, wb.s_eg, wb.s_eh, n);
+                    for (x, &sl) in grp.experts.iter().zip(&slot) {
+                        iq_gemm_grouped(g, tab, &mke(&self.slots.handles[sl], w, hl.down_exps.ty, ne, ff, od), &grp, (x.1, x.2), 0, 1, &wb.eh, leh, 0, ff, &wb.ey, ley, 0, ne);
+                    }
+                }
+                g.q4_b_moe_combine(&wb.ey, ley, &wb.weights, nb * 64, &wb.sh_o, nb * ne, &wb.logits_r, nb * wb.s_rt, &wb.fo, ne, kk, n, 64, wb.s_ey, ne, wb.s_rt, c.n_expert);
+                g.q4_b_hc_combine(&wb.res, &wb.fo, nb * ne, &wb.lo, nb * wb.s_lo, ne, hc, n, c.hc_lr, wb.s_lo, ne);
+                lap(if li < self.res.len() { 4 } else { 5 });
+                continue;
+            }
             if li < self.res.len() {
                 let r = &self.res[li];
                 let mkm = |ty: GgmlType, rows: usize, cols: usize, off: usize| IqMat { w: r.h.clone(), w_words: r.words, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols, row_bytes: ty.row_bytes(cols).unwrap(), w_off: off };
@@ -1334,20 +2203,16 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 &q.bytes[e * per..(e + 1) * per]
             }
             // every expert any token of the batch uses is slot-resident (and protected) before the batch's expert kernels are queued
-            let mut prot: Vec<usize> = Vec::new();
-            let mut slot_of: Vec<Vec<usize>> = Vec::new();
+            let mut all: Vec<usize> = Vec::with_capacity(n * kk);
             for i in 0..n {
-                let mut so = Vec::new();
                 for k in 0..kk {
                     let e = r[i * 64 + 2 * k] as usize;
-                    let s = self.slots.ensure(&self.gpu, (il, e), [eb(&hl.gate_exps, e, c.n_expert), eb(&hl.up_exps, e, c.n_expert), eb(&hl.down_exps, e, c.n_expert)], &prot);
-                    if !prot.contains(&s) {
-                        prot.push(s);
-                    }
-                    so.push(s);
+                    self.count_route(il, e);
+                    all.push(e);
                 }
-                slot_of.push(so);
             }
+            let flat = self.slots.ensure_set(&self.gpu, il, &all, &|e| [eb(&hl.gate_exps, e, c.n_expert), eb(&hl.up_exps, e, c.n_expert), eb(&hl.down_exps, e, c.n_expert)]);
+            let slot_of: Vec<Vec<usize>> = flat.chunks(kk).map(|c| c.to_vec()).collect();
             self.job_mark(false);
             let mk = |ty: GgmlType, rows: usize, cols: usize, off: usize, s: usize| -> IqMat {
                 let rb = ty.row_bytes(cols).unwrap();
@@ -1386,10 +2251,64 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         let t0 = if want == Want::Last { n - 1 } else { 0 };
         self.hc_block_b(head, &wb.res, t0, n);
-        qmvn(g, tab, output, n - t0, &wb.cur, nb * ne, t0 * ne, ne, &wb.logits, nb * c.vocab, 0, c.vocab);
+        mm(g, tab, output, n - t0, &wb.cur, nb * ne, t0 * ne, ne, &wb.logits, nb.min(LOGIT_ROWS) * c.vocab, 0, c.vocab);
+        if matches!(want, Want::Argmax | Want::Check) {
+            let ix = g.qw_argmax_rows(&wb.logits, n, c.vocab);
+            let l = g.read_all(vec![(ix, n)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
+            self.job_mark(true);
+            return Ok(l);
+        }
         let l = g.read_all(vec![(wb.logits.clone(), (n - t0) * c.vocab)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
         self.job_mark(true);
         Ok(l)
+    }
+
+    /// Buffers for passes that check up to `n` tokens.
+    fn make_keep(&mut self, n: usize) -> Result<()> {
+        if self.simple_dn || !batch_rows() {
+            bail!("Want::Check needs the whole-batch delta-net kernels");
+        }
+        if self.keep.as_ref().is_some_and(|k| k.n >= n) {
+            return Ok(());
+        }
+        let c = &self.m.cfg;
+        let (ch, st) = (c.conv_channels(), c.n_v_heads * c.head_k * c.head_k);
+        let g = &self.gpu;
+        let lin = self.layers.iter().map(|l| matches!(l.mixer, DMixer::Lin { .. }).then(|| (zeros(g, 6 * ch), zeros(g, n * ch), zeros(g, (n - 1) * st)))).collect();
+        let ple = self.layers.iter().find_map(|l| l.ple.as_ref()).zip(c.ple.as_ref()).map(|(p, pc)| {
+            let len = pc.hist() * c.hc_dim();
+            (p.hist.clone(), zeros(g, len), len)
+        });
+        self.keep = Some(SpecKeep { n, lin, ple });
+        Ok(())
+    }
+
+    /// After a [`Want::Check`] pass of `n` tokens at `pos0`: make the state that of its first `keep` tokens (1 ..= n). Nothing is computed again.
+    /// The K/V cells past them need nothing: they are written before they are read.
+    pub fn keep_first(&self, pos0: usize, n: usize, keep: usize) {
+        assert!(keep >= 1 && keep <= n);
+        if keep == n {
+            return;
+        }
+        let c = &self.m.cfg;
+        let g = &self.gpu;
+        let (ch, st, hcd) = (c.conv_channels(), c.n_v_heads * c.head_k * c.head_k, c.hc_dim());
+        let k = self.keep.as_ref().expect("a Want::Check pass came before");
+        let pp = g.upload_u32(vec![pos0 as u32, keep as u32]);
+        for (l, kl) in self.layers.iter().zip(&k.lin) {
+            if let (DMixer::Lin { st2, s, .. }, Some((c0, q0, h))) = (&l.mixer, kl) {
+                g.q4_copy(c0, st2, 6 * ch, 6 * ch, 0);
+                g.qp_conv_state(q0, k.n, st2, &pp, ch);
+                g.q4_copy(&h.clone().offset_start(((keep - 1) * st * 4) as u64), s, st, st, 0);
+            }
+        }
+        if let (Some((live, saved, len)), Some(pc)) = (&k.ple, &c.ple) {
+            // the ring columns the dropped tokens overwrote
+            for t in pos0 + keep..pos0 + n {
+                let o = (t % pc.hist()) * hcd;
+                g.q4_copy(&saved.clone().offset_start((o * 4) as u64), live, hcd, *len, o);
+            }
+        }
     }
 
     pub fn has_mtp(&self) -> bool {
@@ -1424,12 +2343,12 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let (dl, hl) = (&mt.layer, &mm.layer);
         self.hc_block_b(&dl.hc_attn, &wb.res, 0, n);
         match &dl.mixer {
-            DMixer::Attn { q, k, v, o, qn, kn, kc, vc } => {
+            DMixer::Attn { q, k, v, o, qn, kn, kc, vc, ks, vs, idx: _ } => {
                 qmvn(g, tab, q, n, &wb.cur, nb * ne, 0, ne, &wb.qf, nb * wb.s_qf, 0, wb.s_qf);
                 qmvn(g, tab, k, n, &wb.cur, nb * ne, 0, ne, &wb.kraw, nb * wb.s_kv, 0, wb.s_kv);
                 qmvn(g, tab, v, n, &wb.cur, nb * ne, 0, ne, &wb.vraw, nb * wb.s_kv, 0, wb.s_kv);
                 for i in 0..n {
-                    let a = g.qw_attention(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, kc, vc, &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts);
+                    let a = if let (Some(ks), Some(vs)) = (ks, vs) { g.qw_attention_q8(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, (kc, ks, vc, vs), &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) } else { g.qw_attention(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, kc, vc, &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) };
                     g.q4_copy(&a, &wb.att, nh * hd, nb * wb.s_att, i * wb.s_att);
                 }
                 qmvn(g, tab, o, n, &wb.att, nb * wb.s_att, 0, wb.s_att, &wb.aout, nb * ne, 0, ne);
@@ -1461,9 +2380,13 @@ impl<'m, 'a> DevModel<'m, 'a> {
             let _ = g.sync_recycle();
             return Ok(Vec::new());
         }
-        let t0 = if want == Want::Last { n - 1 } else { 0 };
+        let t0 = if matches!(want, Want::Last | Want::Argmax) { n - 1 } else { 0 };
         self.hc_block_b(&mt.head, &wb.res, t0, n);
-        qmvn(g, tab, self.output.as_ref().unwrap(), n - t0, &wb.cur, nb * ne, t0 * ne, ne, &wb.logits, nb * c.vocab, 0, c.vocab);
+        qmvn(g, tab, self.output.as_ref().unwrap(), n - t0, &wb.cur, nb * ne, t0 * ne, ne, &wb.logits, nb.min(LOGIT_ROWS) * c.vocab, 0, c.vocab);
+        if want == Want::Argmax {
+            let ix = g.qw_argmax_p(&wb.logits, c.vocab);
+            return g.read_all(vec![(ix, 2)]).map(|mut v| v.remove(0)).map_err(|e| anyhow::anyhow!(e));
+        }
         let l = g.read_all(vec![(wb.logits.clone(), (n - t0) * c.vocab)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
         Ok(l)
     }
@@ -1485,105 +2408,92 @@ impl<'m, 'a> DevModel<'m, 'a> {
         Ok(())
     }
 
-    /// One draft step: `tok` at `pos`, paired with `hprev` (`first`) or the previous draft step's output. Returns the MTP block's greedy token.
-    pub fn mtp_draft(&self, tok: u32, pos: usize, first: bool) -> Result<u32> {
+    /// One draft step: `tok` at `pos`, paired with `hprev` (`first`) or the previous draft step's output. Returns the MTP block's greedy token
+    /// and the probability it gives it.
+    pub fn mtp_draft(&self, tok: u32, pos: usize, first: bool) -> Result<(u32, f32)> {
         let mt = self.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no MTP block loaded (LB_Q4_MTP=1)"))?;
         let hcd = self.m.cfg.hc_dim();
         let src = if first { &mt.hprev } else { &mt.hout };
         self.gpu.q4_copy(src, &mt.hsrc, hcd, self.wb.cap * hcd, 0);
-        let l = self.mtp_batch(&[tok], pos, Want::Last)?;
-        Ok(crate::argmax(&l) as u32)
+        let r = self.mtp_batch(&[tok], pos, Want::Argmax)?;
+        Ok((r[0].to_bits(), r[1]))
     }
 
-    /// Save the recurrent state (delta-net conv + state, PLE history) into device copies (made on first use).
-    pub fn snap_save(&self) {
-        let c = &self.m.cfg;
-        let mut sn = self.snap.borrow_mut();
-        if sn.is_empty() {
-            let ch = c.conv_channels();
-            for l in &self.layers {
-                if let DMixer::Lin { st2, s, .. } = &l.mixer {
-                    sn.push((st2.clone(), zeros(&self.gpu, 2 * 3 * ch), 2 * 3 * ch));
-                    sn.push((s.clone(), zeros(&self.gpu, c.n_v_heads * c.head_k * c.head_k), c.n_v_heads * c.head_k * c.head_k));
-                }
-                if let (Some(p), Some(pc)) = (&l.ple, &c.ple) {
-                    sn.push((p.hist.clone(), zeros(&self.gpu, pc.hist() * c.hc_dim()), pc.hist() * c.hc_dim()));
-                }
-            }
-        }
-        for (live, saved, n) in sn.iter() {
-            self.gpu.q4_copy(live, saved, *n, *n, 0);
-        }
-    }
-
-    pub fn snap_restore(&self) {
-        for (live, saved, n) in self.snap.borrow().iter() {
-            self.gpu.q4_copy(saved, live, *n, *n, 0);
-        }
-    }
-
-    /// Greedy speculative decoding with the MTP block, `k` drafts per verify step. `seq` = the tokens the trunk has processed (their MTP cells
-    /// filled by [`mtp_catchup`](Self::mtp_catchup)), `last_logits` = the trunk's logits after `seq`. Appends `n_new` greedy tokens to `seq`
-    /// (the last one is returned unprocessed in the second slot of the result: `seq` + that token = the full greedy continuation).
-    pub fn spec_decode(&mut self, seq: &mut Vec<u32>, last_logits: &[f32], n_new: usize, k: usize, st: &mut SpecStats) -> Result<u32> {
-        let v = self.m.cfg.vocab;
-        let len0 = seq.len();
-        let mut x = crate::argmax(last_logits) as u32;
+    /// One greedy step with the MTP block: at most `k` drafts after `x` (as long as the product of their probabilities stays at `floor` or
+    /// above), one checking pass over `x` and the drafts. `seq` = the tokens the trunk has processed (their MTP cells filled by
+    /// [`mtp_catchup`](Self::mtp_catchup)); `x` and the accepted drafts are appended. Returns the greedy token after each appended one.
+    pub fn spec_step(&mut self, seq: &mut Vec<u32>, x: u32, k: usize, floor: f32, st: &mut SpecStats) -> Result<Vec<u32>> {
         if st.per_pos.len() < k {
             st.per_pos.resize(k, (0, 0));
         }
+        let p1 = seq.len();
+        // the indexer's ring of raw keys holds one block: taking back one token never needs a key that a dropped one overwrote, two can
+        let k = if self.cap > self.m.cfg.idx_top_k { k.min(1) } else { k };
+        let t = std::time::Instant::now();
+        let mut batch = vec![x];
+        let (mut tok, mut chain) = (x, 1.0f32);
+        for j in 0..k.min(self.cap - p1 - 1) {
+            let (d, p) = self.mtp_draft(tok, p1 + j, j == 0)?;
+            // a draft is checked only while the whole chain is likely enough to be right
+            chain *= p;
+            if chain < floor {
+                st.dropped += 1;
+                break;
+            }
+            batch.push(d);
+            tok = d;
+        }
+        st.t_draft += t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        let kk = batch.len() - 1;
+        seq.extend_from_slice(&batch);
+        let mut g: Vec<u32> = self.forward_batch(&batch, p1, seq, Want::Check)?.iter().map(|v| v.to_bits()).collect();
+        self.last_pass = Some((p1, kk + 1));
+        st.t_verify += t.elapsed().as_secs_f64();
+        let mut a = 0;
+        while a < kk && batch[a + 1] == g[a] {
+            a += 1;
+        }
+        let t = std::time::Instant::now();
+        self.mtp_catchup(&batch[..=a], p1)?;
+        st.t_catchup += t.elapsed().as_secs_f64();
+        st.cycles += 1;
+        st.drafted += kk;
+        st.accepted += a;
+        for j in 0..kk {
+            st.per_pos[j].1 += 1;
+            st.per_pos[j].0 += (j < a) as usize;
+        }
+        if a < kk {
+            let t = std::time::Instant::now();
+            self.keep_first(p1, kk + 1, a + 1);
+            st.replays += 1;
+            st.t_replay += t.elapsed().as_secs_f64();
+        }
+        seq.truncate(p1 + a + 1);
+        g.truncate(a + 1);
+        Ok(g)
+    }
+
+    /// Take the last [`spec_step`](Self::spec_step) back to a sequence of `len` tokens (at least its first token stays). For a caller that
+    /// stops before the tokens accepted ahead. Only directly after that step. The next draft may be a poor guess, nothing else is affected.
+    pub fn take_back(&mut self, len: usize) {
+        let (p1, n) = self.last_pass.expect("a spec_step came before");
+        assert!(len > p1 && len <= p1 + n);
+        self.keep_first(p1, n, len - p1);
+    }
+
+    /// Greedy speculative decoding with the MTP block, at most `k` drafts per verify step, as long as the product of their
+    /// probabilities stays at `floor` or above (0 = always `k`). `seq` = the tokens the trunk has processed (their MTP cells
+    /// filled by [`mtp_catchup`](Self::mtp_catchup)), `last_logits` = the trunk's logits after `seq`. Appends `n_new` greedy tokens to `seq`
+    /// (the last one is returned unprocessed in the second slot of the result: `seq` + that token = the full greedy continuation).
+    pub fn spec_decode(&mut self, seq: &mut Vec<u32>, last_logits: &[f32], n_new: usize, k: usize, floor: f32, st: &mut SpecStats) -> Result<u32> {
+        let len0 = seq.len();
+        let mut x = crate::argmax(last_logits) as u32;
         // generated so far = (seq.len() - len0) processed + the pending x
         while seq.len() - len0 + 1 < n_new {
-            let p1 = seq.len();
-            let kk = k.min(n_new - (seq.len() - len0 + 1)).min(self.cap - p1 - 1);
-            let t = std::time::Instant::now();
-            let mut drafts = Vec::with_capacity(kk);
-            let mut tok = x;
-            for j in 0..kk {
-                let d = self.mtp_draft(tok, p1 + j, j == 0)?;
-                drafts.push(d);
-                tok = d;
-            }
-            st.t_draft += t.elapsed().as_secs_f64();
-            let t = std::time::Instant::now();
-            if kk > 0 {
-                self.snap_save();
-            }
-            st.t_snap += t.elapsed().as_secs_f64();
-            let t = std::time::Instant::now();
-            let mut batch = vec![x];
-            batch.extend_from_slice(&drafts);
-            let mut hist = seq.clone();
-            hist.extend_from_slice(&batch);
-            let logits = self.forward_batch(&batch, p1, &hist, Want::All)?;
-            st.t_verify += t.elapsed().as_secs_f64();
-            let g: Vec<u32> = (0..=kk).map(|j| crate::argmax(&logits[j * v..(j + 1) * v]) as u32).collect();
-            let mut a = 0;
-            while a < kk && drafts[a] == g[a] {
-                a += 1;
-            }
-            let t = std::time::Instant::now();
-            self.mtp_catchup(&batch[..=a], p1)?;
-            st.t_catchup += t.elapsed().as_secs_f64();
-            seq.extend_from_slice(&batch[..=a]);
-            x = g[a];
-            st.cycles += 1;
-            st.drafted += kk;
-            st.accepted += a;
-            for j in 0..kk {
-                st.per_pos[j].1 += 1;
-                if j < a {
-                    st.per_pos[j].0 += 1;
-                }
-            }
-            if a < kk {
-                let t = std::time::Instant::now();
-                self.snap_restore();
-                let hist = seq.clone();
-                self.forward_batch(&batch[..=a], p1, &hist, Want::None)?;
-                st.replays += 1;
-                st.t_replay += t.elapsed().as_secs_f64();
-            }
+            let left = n_new - (seq.len() - len0 + 1);
+            x = *self.spec_step(seq, x, k.min(left), floor, st)?.last().unwrap();
         }
         Ok(x)
     }
@@ -1636,11 +2546,19 @@ fn build_dlayer(gpu: &Gpu, c: &Config, l: &Layer<'_>, il: usize, cap: usize, byt
     let (nkv, hd, ch) = (c.n_head_kv, c.head_dim, c.conv_channels());
             let mixer = match &l.mixer {
                 Mixer::Attn(w) => {
-                    if w.idx.is_some() && cap > c.idx_top_k {
-                        bail!("layer {il}: QSA needs the indexer beyond {} tokens", c.idx_top_k);
-                    }
+                    let idx = match &w.idx {
+                        Some(iw) if cap > c.idx_top_k && c.ratios[il] > 0 => {
+                            if c.idx_dim != 128 {
+                                bail!("QSA on the device handles an indexer key length of 128; this file has {}", c.idx_dim);
+                            }
+                            let blocks = (cap / c.kpool).max(1);
+                            *bytes += (iw.q_norm.len() + iw.k_norm.len() + c.kpool * 128 + blocks * 128 + c.idx_top_k + c.kpool) * 4;
+                            Some(DIdx { kq: up(gpu, &iw.q_proj, bytes)?, kk: up(gpu, &iw.k_proj, bytes)?, qn: f32h(gpu, &iw.q_norm), kn: f32h(gpu, &iw.k_norm), ring: zeros(gpu, c.kpool * 128), pool: zeros(gpu, blocks * 128), sel: gpu.upload_u32(vec![0u32; c.idx_top_k + c.kpool]) })
+                        }
+                        _ => None,
+                    };
                     *bytes += (w.q_norm.len() + w.k_norm.len()) * 4 + 2 * cap * nkv * hd * 4;
-                    DMixer::Attn { q: up(gpu, &w.q, bytes)?, k: up(gpu, &w.k, bytes)?, v: up(gpu, &w.v, bytes)?, o: up(gpu, &w.o, bytes)?, qn: f32h(gpu, &w.q_norm), kn: f32h(gpu, &w.k_norm), kc: zeros(gpu, cap * nkv * hd), vc: zeros(gpu, cap * nkv * hd) }
+                    DMixer::Attn { q: up(gpu, &w.q, bytes)?, k: up(gpu, &w.k, bytes)?, v: up(gpu, &w.v, bytes)?, o: up(gpu, &w.o, bytes)?, qn: f32h(gpu, &w.q_norm), kn: f32h(gpu, &w.k_norm), kc: zeros(gpu, if kv_q8() { cap * nkv * hd / 4 } else { cap * nkv * hd }), vc: zeros(gpu, if kv_q8() { cap * nkv * hd / 4 } else { cap * nkv * hd }), ks: kv_q8().then(|| zeros(gpu, cap * nkv * hd / 32)), vs: kv_q8().then(|| zeros(gpu, cap * nkv * hd / 32)), idx }
                 }
                 Mixer::Lin(w) => {
                     let qz = up(gpu, &w.qkv_z, bytes)?;
@@ -1677,9 +2595,213 @@ fn up_ple(gpu: &Gpu, w: &PleW<'_>, hist_cols: usize, hcd: usize, bytes: &mut usi
 }
 
 #[allow(dead_code)]
+/// `LB_Q4_KV=q8`: K and V of the attention layers are kept as q8_0 (8.5 bits a value) instead of f32.
+pub fn kv_q8() -> bool {
+    std::env::var("LB_Q4_KV").is_ok_and(|v| v == "q8" || v == "q8_0")
+}
+
 fn _unused(_: &Config, _: &Layer<'_>) {}
 
 /// Open the card named by `LB_CUDA_DEVICE` (CUDA build) or `LB_WGPU_DEVICE` (wgpu / Vulkan), as every engine here does.
 pub fn open_gpu() -> Result<Gpu> {
     Gpu::open().map_err(|e| anyhow::anyhow!(e))
+}
+
+/// Routing profile file: "LBQ4PRF1", n_layer u32, n_expert u32, then `[layer][expert]` u32 counts (little endian).
+pub fn load_profile(path: &std::path::Path, n_layer: usize, n_expert: usize) -> Result<Vec<u32>> {
+    let b = std::fs::read(path).map_err(|e| anyhow::anyhow!("profile {}: {e}", path.display()))?;
+    if b.len() < 16 || &b[..8] != b"LBQ4PRF1" {
+        bail!("{} is not a routing profile", path.display());
+    }
+    let (nl, ne) = (u32::from_le_bytes(b[8..12].try_into()?) as usize, u32::from_le_bytes(b[12..16].try_into()?) as usize);
+    if nl != n_layer || ne != n_expert || b.len() != 16 + 4 * nl * ne {
+        bail!("profile is {nl} layers x {ne} experts, the model has {n_layer} x {n_expert}");
+    }
+    Ok(b[16..].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+}
+
+pub fn save_profile(path: &std::path::Path, n_layer: usize, n_expert: usize, counts: &[u32]) -> Result<()> {
+    let mut b = b"LBQ4PRF1".to_vec();
+    b.extend_from_slice(&(n_layer as u32).to_le_bytes());
+    b.extend_from_slice(&(n_expert as u32).to_le_bytes());
+    for c in counts {
+        b.extend_from_slice(&c.to_le_bytes());
+    }
+    std::fs::write(path, b)?;
+    Ok(())
+}
+
+impl Drop for DevModel<'_, '_> {
+    fn drop(&mut self) {
+        if let Ok(f) = std::env::var("LB_Q4_PROFILE_OUT") {
+            let mut c = self.counts.borrow().clone();
+            let n = c.len() / self.n_expert;
+            // accumulate onto an existing profile of the same shape (several runs make one profile)
+            if let Ok(old) = load_profile(std::path::Path::new(&f), n, self.n_expert) {
+                for (a, b) in c.iter_mut().zip(old) {
+                    *a += b;
+                }
+            }
+            match save_profile(std::path::Path::new(&f), n, self.n_expert, &c) {
+                Ok(()) => eprintln!("qwen4 device: routing profile of {} picks written to {f}", c.iter().map(|&x| x as u64).sum::<u64>()),
+                Err(e) => eprintln!("qwen4 device: profile not written: {e}"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod ckp_tests {
+    use super::*;
+
+    fn rnd(n: usize, seed: u64) -> Vec<f32> {
+        let mut st = seed | 1;
+        (0..n)
+            .map(|_| {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                ((st >> 40) as f32 / 16777216.0 * 2.0 - 1.0) * 3.0
+            })
+            .collect()
+    }
+
+    fn sample(len: usize) -> DevCheckpoint {
+        let cell = 512;
+        DevCheckpoint {
+            len,
+            lin: (0..3).map(|i| (rnd(96, 10 + i), rnd(640, 20 + i))).collect(),
+            ple: vec![rnd(72, 30)],
+            kv: (0..2).map(|i| (rnd(len * cell, 40 + i), rnd(len * cell, 50 + i))).collect(),
+            idx: Vec::new(),
+        }
+    }
+
+    fn round_trip(cp: &DevCheckpoint, enc: KvEnc) -> (DevCheckpoint, usize) {
+        let mut buf = Vec::new();
+        let n = cp.write_to(&mut buf, enc).unwrap();
+        assert_eq!(n as usize, buf.len());
+        let (back, e) = DevCheckpoint::read_from(&mut &buf[..]).unwrap();
+        assert_eq!(e, enc);
+        (back, buf.len())
+    }
+
+    #[test]
+    fn f32_file_is_bit_exact() {
+        let cp = sample(7);
+        let (b, n) = round_trip(&cp, KvEnc::F32);
+        assert_eq!(b.len, 7);
+        let bits = |v: &Vec<f32>| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for (x, y) in cp.lin.iter().zip(&b.lin) {
+            assert_eq!((bits(&x.0), bits(&x.1)), (bits(&y.0), bits(&y.1)));
+        }
+        assert_eq!(bits(&cp.ple[0]), bits(&b.ple[0]));
+        for (x, y) in cp.kv.iter().zip(&b.kv) {
+            assert_eq!((bits(&x.0), bits(&x.1)), (bits(&y.0), bits(&y.1)));
+        }
+        // header 8 + 5*4 + 8, one u64 count per vector, then the data
+        assert_eq!(n, 36 + 8 * (3 * 2 + 1 + 2 * 2) + cp.bytes());
+    }
+
+    #[test]
+    fn f16_and_q8_keep_the_fixed_state_exact_and_round_only_kv() {
+        let cp = sample(5);
+        let (fixed, kvb) = cp.bytes_split();
+        for (enc, kv_bytes) in [(KvEnc::F16, kvb / 2), (KvEnc::Q8, kvb / 4 / 32 * 34)] {
+            let (b, n) = round_trip(&cp, enc);
+            assert_eq!(n, 36 + 8 * 11 + fixed + kv_bytes);
+            assert_eq!(cp.lin[2].1.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), b.lin[2].1.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+            for (x, y) in cp.kv.iter().zip(&b.kv) {
+                for (orig, got) in [(&x.0, &y.0), (&x.1, &y.1)] {
+                    assert_eq!(orig.len(), got.len());
+                    for (blk_o, blk_g) in orig.chunks(32).zip(got.chunks(32)) {
+                        let amax = blk_o.iter().fold(0f32, |m, v| m.max(v.abs()));
+                        // f16: relative rounding 2^-11. q8_0 (ggml's): the value is rounded with the exact step d = amax/127 (half a step
+                        // at most) but decoded with d stored as f16, which is off by up to d * 2^-11; times |q| <= 127 that adds
+                        // 127 / 2048 = 0.062 of a step. Bound: 0.562 d, taken as 0.57.
+                        let tol = if enc == KvEnc::F16 { amax * 6e-4 } else { amax / 127.0 * 0.57 };
+                        for (o, g) in blk_o.iter().zip(blk_g) {
+                            assert!((o - g).abs() <= tol, "{enc:?}: {o} vs {g}, tol {tol}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn q8_matches_ggml_rounding_on_a_known_block() {
+        let mut x = vec![0f32; 32];
+        x[0] = 1.27;
+        x[1] = -0.635;
+        x[2] = 0.004; // below half a step (0.01 / 2): rounds to 0
+        let raw = KvEnc::Q8.encode(&x).unwrap();
+        assert_eq!(raw.len(), 34);
+        assert_eq!((raw[2] as i8, raw[3] as i8, raw[4] as i8), (127, -64, 0));
+        let back = KvEnc::Q8.decode(&raw, 32);
+        assert!((back[0] - 1.27).abs() < 1e-3 && (back[1] + 0.64).abs() < 1e-3 && back[2] == 0.0);
+    }
+
+    #[test]
+    fn conv_state_is_made_canonical() {
+        // 2 x 3 x ch with ch = 2: half 0 = 1..6, half 1 = 7..12
+        let st: Vec<f32> = (1..=12).map(|v| v as f32).collect();
+        let (mut a, mut b) = (st.clone(), st.clone());
+        canon_conv(&mut a, 0);
+        canon_conv(&mut b, 1);
+        assert_eq!(a, [1., 2., 3., 4., 5., 6., 1., 2., 3., 4., 5., 6.]);
+        assert_eq!(b, [7., 8., 9., 10., 11., 12., 7., 8., 9., 10., 11., 12.]);
+        // a version-1 file (fused path: live half = len % 2) comes back canonical; a version-2 file is taken as it is
+        let mut cp = sample(5);
+        cp.lin[0].0 = (1..=96).map(|v| v as f32).collect();
+        let mut buf = Vec::new();
+        cp.write_to(&mut buf, KvEnc::F32).unwrap();
+        let (v2, _) = DevCheckpoint::read_from(&mut &buf[..]).unwrap();
+        assert_eq!(v2.lin[0].0, cp.lin[0].0);
+        // the same bytes as a version-1 file: that header has three section counts (no indexer count at bytes 24..28)
+        buf[7] = b'1';
+        buf.drain(24..28);
+        let (v1, _) = DevCheckpoint::read_from(&mut &buf[..]).unwrap();
+        assert_eq!(v1.lin[0].0[..48], cp.lin[0].0[48..]); // len 5 is odd: half 1 is live
+        assert_eq!(v1.lin[0].0[48..], cp.lin[0].0[48..]);
+    }
+
+    #[test]
+    fn indexer_state_round_trips_and_stays_f32() {
+        let mut cp = sample(9);
+        cp.idx = vec![(rnd(4 * 128, 60), rnd(2 * 128, 61)), (Vec::new(), Vec::new())];
+        for enc in [KvEnc::F32, KvEnc::Q8] {
+            let (b, _) = round_trip(&cp, enc);
+            assert_eq!(b.idx.len(), 2);
+            let bits = |v: &Vec<f32>| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!((bits(&cp.idx[0].0), bits(&cp.idx[0].1)), (bits(&b.idx[0].0), bits(&b.idx[0].1)));
+            assert!(b.idx[1].0.is_empty() && b.idx[1].1.is_empty());
+        }
+        // the current block counts as fixed state, the pooled keys as growing state
+        let (fixed0, grow0) = sample(9).bytes_split();
+        let (fixed, grow) = cp.bytes_split();
+        assert_eq!((fixed - fixed0, grow - grow0), (4 * 4 * 128, 4 * 2 * 128));
+    }
+
+    #[test]
+    fn head_blocks_transpose_in_place() {
+        // two heads of 3 x 3
+        let mut s: Vec<f32> = (0..18).map(|v| v as f32).collect();
+        let orig = s.clone();
+        transpose_heads(&mut s, 2, 3);
+        assert_eq!(s, [0., 3., 6., 1., 4., 7., 2., 5., 8., 9., 12., 15., 10., 13., 16., 11., 14., 17.]);
+        transpose_heads(&mut s, 2, 3);
+        assert_eq!(s, orig);
+    }
+
+    #[test]
+    fn foreign_and_cut_files_are_refused() {
+        assert!(DevCheckpoint::read_from(&mut &b"GGUF\0\0\0\0rest"[..]).is_err());
+        let mut buf = Vec::new();
+        sample(4).write_to(&mut buf, KvEnc::F16).unwrap();
+        buf.truncate(buf.len() - 9);
+        assert!(DevCheckpoint::read_from(&mut &buf[..]).is_err());
+        assert!(KvEnc::Q8.encoded_len(33).is_err());
+        assert!(KvEnc::parse("q4").is_err());
+    }
 }

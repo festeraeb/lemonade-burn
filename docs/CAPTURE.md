@@ -158,8 +158,13 @@ Two faults found by these checks and fixed:
   file held 1672 rows, 836 of them the warm-up's). The server now drops them after the warm-up.
   Files from later requests are unchanged.
 
-Not checked on c1: the expert-cache decode with a capture armed (the `--cache-mb` layout
-`c1_agree.sh` uses was run only unarmed), the RX 570, and a capture armed mid-sequence.
+2026-12-06, RX 6700 XT (0c:00.0), same model: the E2 expert-cache decode with a capture armed
+(`lfm2-tapcheck --cache-mb 4096`, new option: no resident layers, 801 unseeded cache slots, misses on
+the host): PASS, 8 device decode tokens per run, no fallback, logits armed == unarmed bit for bit,
+28/28 tensors in tolerance, worst residual 9.2e-7, worst derived 1.9e-6; 3.11 s armed vs 3.22-3.26 s
+unarmed (one run each). Log: `docs/capture-results/c1-2026-12-06/rx6700xt-cache.log`.
+Not checked on c1: a capture armed mid-sequence. The RX 570 is no longer in c1 (a second MI25 took
+its slot on 12-06), so that item is dropped.
 
 ## Adding taps to a forward pass
 

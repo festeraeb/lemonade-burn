@@ -63,6 +63,16 @@ pub struct Config {
 }
 
 impl Config {
+    /// A config with only the QSA geometry set, for the unit tests of the selection.
+    #[cfg(test)]
+    pub(crate) fn for_qsa_test(kpool: usize, idx_top_k: usize) -> Self {
+        Config {
+            n_layer: 0, n_nextn: 0, n_embd: 0, n_head: 0, n_head_kv: 0, head_dim: 0, n_rot: 0, rope_base: 0.0, eps: 0.0, n_expert: 0, n_used: 0, ff_exp: 0,
+            ff_shexp: 0, d_conv: 0, head_k: 0, n_k_heads: 0, n_v_heads: 0, d_inner: 0, recurrent: Vec::new(), hc: 0, hc_lr: 0, idx_heads: 0, idx_dim: 0,
+            idx_top_k, ratios: Vec::new(), kpool, ple: None, vocab: 0,
+        }
+    }
+
     pub fn from_gguf(g: &GgufSet) -> Result<Self> {
         let arch = g.meta_str("general.architecture").unwrap_or("");
         if arch != "qwen4exp" {
@@ -128,7 +138,14 @@ impl Config {
         if c.hc <= 1 || c.n_v_heads % c.n_k_heads != 0 || c.d_inner != c.n_v_heads * c.head_k {
             bail!("hc / ssm geometry");
         }
-        if c.kpool == 1 || (c.kpool > 0 && c.idx_top_k % c.kpool != 0) {
+        let mut c = c;
+        // LB_Q4_QSA_TOPK=N: a smaller selection budget than the file's (2048), for TESTS ONLY: it makes the sparse-selection branch
+        // run on short sequences, so the CPU path and the device path can be compared without a 2,000-token run. Not the model.
+        if let Some(n) = std::env::var("LB_Q4_QSA_TOPK").ok().and_then(|v| v.parse::<usize>().ok()) {
+            eprintln!("qwen4: LB_Q4_QSA_TOPK={n}: QSA budget {} -> {n} cells (test setting, not the model's)", c.idx_top_k);
+            c.idx_top_k = n;
+        }
+        if c.kpool == 1 || (c.kpool > 0 && (c.idx_top_k % c.kpool != 0 || c.idx_top_k == 0)) {
             bail!("QSA needs a compress ratio above 1 that divides the budget");
         }
         Ok(c)
@@ -142,6 +159,11 @@ impl Config {
     fn geom(&self) -> DeltaGeom {
         DeltaGeom { d_conv: self.d_conv, head_k: self.head_k, n_k_heads: self.n_k_heads, n_v_heads: self.n_v_heads, eps: self.eps }
     }
+}
+
+/// One matrix of the file by tensor name (for checks that need single tensors, not the model).
+pub fn matrix<'a>(g: &'a GgufSet, name: &str) -> Result<QuantMat<'a>> {
+    qmat(g, name)
 }
 
 fn qmat<'a>(g: &'a GgufSet, name: &str) -> Result<QuantMat<'a>> {
@@ -642,9 +664,45 @@ impl<'a> Model<'a> {
         y
     }
 
+    /// One routed expert of layer `il` on the host for one token: `down(silu(gate h) * up h)`, `n_embd` floats, single thread (the CPU lane
+    /// of the expert streamer computes cold experts with this while the card works on the hot ones).
+    pub fn expert_cpu(&self, il: usize, e: usize, h: &[f32]) -> Vec<f32> {
+        let c = &self.cfg;
+        let (ne, ff) = (c.n_embd, c.ff_exp);
+        let lw = &self.layers[il];
+        let (rb_gu, rb_up, rb_dn) = (lw.gate_exps.ty.row_bytes(ne).unwrap(), lw.up_exps.ty.row_bytes(ne).unwrap(), lw.down_exps.ty.row_bytes(ff).unwrap());
+        let mut buf = vec![0f32; ne.max(ff)];
+        let mut hidden = vec![0f32; ff];
+        for (r, o) in hidden.iter_mut().enumerate() {
+            lw.gate_exps.ty.dequant_row(&lw.gate_exps.bytes[(e * ff + r) * rb_gu..(e * ff + r + 1) * rb_gu], &mut buf[..ne]);
+            let g = dot(&buf[..ne], h);
+            lw.up_exps.ty.dequant_row(&lw.up_exps.bytes[(e * ff + r) * rb_up..(e * ff + r + 1) * rb_up], &mut buf[..ne]);
+            let u = dot(&buf[..ne], h);
+            *o = silu(g) * u;
+        }
+        let mut y = vec![0f32; ne];
+        for (r, o) in y.iter_mut().enumerate() {
+            lw.down_exps.ty.dequant_row(&lw.down_exps.bytes[(e * ne + r) * rb_dn..(e * ne + r + 1) * rb_dn], &mut buf[..ff]);
+            *o = dot(&buf[..ff], &hidden);
+        }
+        y
+    }
+
     fn moe(&self, il: usize, lw: &Layer<'_>, h: &[f32], taps: &mut Option<&mut Taps>) -> Vec<f32> {
         let c = &self.cfg;
         let (ids, ws) = route(c, &lw.router, h);
+        // LB_Q4_TRACE_ROUTE=<margin>: print every routing decision whose 8th and 9th router logits are closer than the margin (a
+        // near tie: another engine's float noise can pick the other expert there). The call number gives the token: call / n_layer.
+        if let Some(thr) = route_trace_margin() {
+            let call = ROUTE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let lg: Vec<f32> = (0..c.n_expert).map(|e| dot(&lw.router[e * c.n_embd..(e + 1) * c.n_embd], h)).collect();
+            let mut order: Vec<usize> = (0..c.n_expert).collect();
+            order.sort_by(|&a, &b| lg[b].total_cmp(&lg[a]).then(a.cmp(&b)));
+            let gap = lg[order[c.n_used - 1]] - lg[order[c.n_used]];
+            if gap < thr {
+                eprintln!("route near-tie: token {} layer {il}: expert {} (logit {:.6}) in, expert {} ({:.6}) out, gap {:.2e}", call / c.n_layer, order[c.n_used - 1], lg[order[c.n_used - 1]], order[c.n_used], lg[order[c.n_used]], gap);
+            }
+        }
         let ne = c.n_embd;
         // all selected experts at once, rows in parallel (8 experts alone would leave most cores idle); each row's dot is the
         // same single dequantise-then-dot as `matvec`, so the result does not depend on how the rows are scheduled
@@ -778,6 +836,13 @@ pub fn hc_combine(c: &Config, res: &mut [f32], block: &[f32], inject: &[f32]) {
 }
 
 /// Softmax over all experts, top-k, weights renormalised.
+static ROUTE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn route_trace_margin() -> Option<f32> {
+    static M: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("LB_Q4_TRACE_ROUTE").ok().and_then(|v| v.parse().ok()))
+}
+
 pub fn route(c: &Config, router: &[f32], h: &[f32]) -> (Vec<usize>, Vec<f32>) {
     let logits: Vec<f32> = (0..c.n_expert).map(|e| dot(&router[e * c.n_embd..(e + 1) * c.n_embd], h)).collect();
     let m = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);

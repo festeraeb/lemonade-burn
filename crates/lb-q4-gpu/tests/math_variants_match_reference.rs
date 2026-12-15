@@ -98,7 +98,8 @@ fn block_value(math: Q4Math, blk: &[u8], x: &[f32]) -> f32 {
             let blk = (a01[0].to_f32() + a01[1].to_f32()) + (a23[0].to_f32() + a23[1].to_f32());
             d * s_x * blk
         }
-        Q4Math::Dp4a => {
+        // I8 (K1) quantises the same way (round(x*127/absmax)) and sums exactly in integers, so its per-block value is the dp4a one
+        Q4Math::Dp4a | Q4Math::I8 => {
             let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
             let dx = amax / 127.0;
             let qx: Vec<i32> = x.iter().map(|v| (v * inv).round() as i32).collect();

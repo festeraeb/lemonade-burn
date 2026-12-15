@@ -269,9 +269,9 @@ fn qp_dn_rows_kernel(
 
 /// The delta rule over the chunk with a plane a state row: the row lives in registers (4 values a lane) for the whole chunk, each token costs two
 /// plane sums; rows are independent (`d_i = (v_i - S_i . k) beta` needs only its own row), so a cube of 4 planes takes 4 rows of one head and the grid is
-/// `nv * hk / 4` cubes. Writes the raw (un-normed) head output `raw[t, h * hk + i]`. `hk` = 128, conv width of the buffer `ch`.
+/// `nv * hk / 4` cubes. `keep`: the whole state after every token but the last goes to `hist[token]`, so a rejected draft costs a copy, not a replay. Writes the raw (un-normed) head output `raw[t, h * hk + i]`. `hk` = 128, conv width of the buffer `ch`.
 #[cube(launch)]
-fn qp_dn_rec_kernel(s: &mut [f32], conv: &[f32], beta: &[f32], g: &[f32], raw: &mut [f32], mtok: &[u32], #[comptime] nk: usize, #[comptime] nv: usize, #[comptime] hk: usize, #[comptime] ch: usize) {
+fn qp_dn_rec_kernel(s: &mut [f32], conv: &[f32], beta: &[f32], g: &[f32], raw: &mut [f32], mtok: &[u32], hist: &mut [f32], #[comptime] nk: usize, #[comptime] nv: usize, #[comptime] hk: usize, #[comptime] ch: usize, #[comptime] keep: bool) {
     let cube = CUBE_POS as usize;
     let per_head = hk / 4usize;
     let hh = cube / per_head;
@@ -314,6 +314,14 @@ fn qp_dn_rec_kernel(s: &mut [f32], conv: &[f32], beta: &[f32], g: &[f32], raw: &
         if lane == 0usize {
             raw[tok * nv * hk + hh * hk + i] = o * qscale;
         }
+        if comptime!(keep) {
+            if tok + 1usize < m {
+                #[unroll]
+                for mm in 0..4usize {
+                    hist[tok * nv * hk * hk + base + lane + 32usize * mm] = sr[mm];
+                }
+            }
+        }
         tok += 1usize;
     }
     #[unroll]
@@ -322,9 +330,9 @@ fn qp_dn_rec_kernel(s: &mut [f32], conv: &[f32], beta: &[f32], g: &[f32], raw: &
     }
 }
 
-/// Gated RMS norm of each token's head output: `out = rms(raw) * w * silu(z)`; a cube (128 units) a (token, head).
+/// Gated RMS norm of each token's head output: `out = rms(raw) * w * silu(z)` (`sigmoid_gate`: `* sigmoid(z)`, the gate of qwen4exp); a cube (128 units) a (token, head).
 #[cube(launch)]
-fn qp_gnorm_rows_kernel(raw: &[f32], z: &[f32], nw: &[f32], out: &mut [f32], eps: &[f32], #[comptime] nv: usize, #[comptime] hk: usize) {
+fn qp_gnorm_rows_kernel(raw: &[f32], z: &[f32], nw: &[f32], out: &mut [f32], eps: &[f32], #[comptime] nv: usize, #[comptime] hk: usize, #[comptime] sigmoid_gate: bool) {
     let hh = CUBE_POS_X as usize;
     let tok = CUBE_POS_Y as usize;
     let u = UNIT_POS as usize;
@@ -333,7 +341,13 @@ fn qp_gnorm_rows_kernel(raw: &[f32], z: &[f32], nw: &[f32], out: &mut [f32], eps
     let ov = raw[idx];
     let so = lane_sum(&mut sm, ov * ov, false);
     let r = 1.0f32 / Sqrt::sqrt(so / (hk as f32) + eps[0]);
-    out[idx] = ov * r * nw[u] * silu_pub(z[idx]);
+    let mut gate = 0.0f32;
+    if comptime!(sigmoid_gate) {
+        gate = sigmoid_pub(z[idx]);
+    } else {
+        gate = silu_pub(z[idx]);
+    }
+    out[idx] = ov * r * nw[u] * gate;
 }
 
 /// Per-head norm + partial rotary for a chunk and the KV-cache append: a cube a (token, head); heads `0..nh` are query heads (`qf` `[m, nh*2*hd]`),
@@ -587,6 +601,13 @@ impl Gpu {
     /// `conv_state` (`2 * 3 * ch`, double buffered by position parity) and `s` are updated in place. Returns `[m, d_inner]` gated-normed.
     #[allow(clippy::too_many_arguments)]
     pub fn qp_delta_net(&self, qkv: &Handle, z: &Handle, ba: &Handle, conv_w: &Handle, dt: &Handle, a: &Handle, norm_w: &Handle, conv_state: &Handle, s: &Handle, pp: &Handle, m: usize, (ch, nk, nv, hk): (usize, usize, usize, usize), eps: f32) -> Handle {
+        self.qp_delta_net_gate(qkv, z, ba, conv_w, dt, a, norm_w, conv_state, s, pp, m, (ch, nk, nv, hk), eps, false, None)
+    }
+
+    /// [`qp_delta_net`](Self::qp_delta_net) with the output gate chosen: `sigmoid(z)` (qwen4exp) or `silu(z)` (qwen35). `hist`: `[m - 1][state]`,
+    /// filled with the state after each token but the last.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qp_delta_net_gate(&self, qkv: &Handle, z: &Handle, ba: &Handle, conv_w: &Handle, dt: &Handle, a: &Handle, norm_w: &Handle, conv_state: &Handle, s: &Handle, pp: &Handle, m: usize, (ch, nk, nv, hk): (usize, usize, usize, usize), eps: f32, sigmoid_gate: bool, hist: Option<&Handle>) -> Handle {
         let conv = self.scratch(m * ch * 4);
         let beta = self.scratch(m * nv * 4);
         let g = self.scratch(m * nv * 4);
@@ -594,6 +615,8 @@ impl Gpu {
         let raw = self.scratch(m * nv * hk * 4);
         let e = self.const_f32(&[eps]);
         let mh = self.const_u32(&[m as u32]);
+        let keep = hist.is_some() && m > 1;
+        let (hb, hn) = if keep { (hist.unwrap().clone(), (m - 1) * nv * hk * hk) } else { (self.scratch(4), 1) };
         unsafe {
             qp_conv_rows_kernel::launch(&self.client, crate::cube_count(m * ch, self.cube_dim), CubeDim::new_1d(self.cube_dim as u32), BufferArg::from_raw_parts(qkv.clone(), m * ch), BufferArg::from_raw_parts(conv_w.clone(), ch * 4), BufferArg::from_raw_parts(conv_state.clone(), 2 * 3 * ch), BufferArg::from_raw_parts(conv.clone(), m * ch), BufferArg::from_raw_parts(pp.clone(), 2), ch);
             qp_conv_state_kernel::launch(&self.client, crate::cube_count(ch, self.cube_dim), CubeDim::new_1d(self.cube_dim as u32), BufferArg::from_raw_parts(qkv.clone(), m * ch), BufferArg::from_raw_parts(conv_state.clone(), 2 * 3 * ch), BufferArg::from_raw_parts(pp.clone(), 2), ch);
@@ -602,11 +625,18 @@ impl Gpu {
             qp_dn_rec_kernel::launch(
                 &self.client, CubeCount::Static((nv * hk / 4) as u32, 1, 1), CubeDim::new_1d(128),
                 BufferArg::from_raw_parts(s.clone(), nv * hk * hk), BufferArg::from_raw_parts(conv.clone(), m * ch), BufferArg::from_raw_parts(beta.clone(), m * nv), BufferArg::from_raw_parts(g.clone(), m * nv),
-                BufferArg::from_raw_parts(raw.clone(), m * nv * hk), BufferArg::from_raw_parts(mh, 1), nk, nv, hk, ch,
+                BufferArg::from_raw_parts(raw.clone(), m * nv * hk), BufferArg::from_raw_parts(mh, 1), BufferArg::from_raw_parts(hb, hn), nk, nv, hk, ch, keep,
             );
-            qp_gnorm_rows_kernel::launch(&self.client, CubeCount::Static(nv as u32, m as u32, 1), CubeDim::new_1d(128), BufferArg::from_raw_parts(raw, m * nv * hk), BufferArg::from_raw_parts(z.clone(), m * nv * hk), BufferArg::from_raw_parts(norm_w.clone(), hk), BufferArg::from_raw_parts(out.clone(), m * nv * hk), BufferArg::from_raw_parts(e, 1), nv, hk);
+            qp_gnorm_rows_kernel::launch(&self.client, CubeCount::Static(nv as u32, m as u32, 1), CubeDim::new_1d(128), BufferArg::from_raw_parts(raw, m * nv * hk), BufferArg::from_raw_parts(z.clone(), m * nv * hk), BufferArg::from_raw_parts(norm_w.clone(), hk), BufferArg::from_raw_parts(out.clone(), m * nv * hk), BufferArg::from_raw_parts(e, 1), nv, hk, sigmoid_gate);
         }
         out
+    }
+
+    /// The conv state after the first `pp[1]` tokens of a chunk whose `qkv` rows are given, from the state before the chunk.
+    pub fn qp_conv_state(&self, qkv: &Handle, qkv_rows: usize, conv_state: &Handle, pp: &Handle, ch: usize) {
+        unsafe {
+            qp_conv_state_kernel::launch(&self.client, crate::cube_count(ch, self.cube_dim), CubeDim::new_1d(self.cube_dim as u32), BufferArg::from_raw_parts(qkv.clone(), qkv_rows * ch), BufferArg::from_raw_parts(conv_state.clone(), 2 * 3 * ch), BufferArg::from_raw_parts(pp.clone(), 2), ch);
+        }
     }
 
     /// Gated attention for a chunk; `pp` = `[p0]` (u32). `kc`/`vc` are the persistent `[cap][nkv][hd]` caches. Returns `[m, nh * hd]`.

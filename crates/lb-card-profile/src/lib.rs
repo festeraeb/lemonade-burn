@@ -54,6 +54,8 @@ pub const KNOBS: &[KnobDef] = &[
     KnobDef { name: "LB_Q4_XSHARED", default: "0", profile: false, about: "stage x in shared memory in the rows kernels" },
     KnobDef { name: "LB_TC_STAGE2", default: "off", profile: false, about: "two Q4_0 blocks per tensor-core stage (slower on the T10)" },
     KnobDef { name: "LB_GEMM_V4", default: "off", profile: false, about: "4-wide staged f32 GEMM (measured, not adopted)" },
+    KnobDef { name: "LB_Q4_QSA_PICK", default: "card", profile: false, about: "qwen4exp long context: where the block pick runs; host = scores read back and picked on the host (the reference)" },
+    KnobDef { name: "LB_Q4_QSA_ATTN", default: "as the dense attention", profile: false, about: "qwen4exp long context: portable = the one-cube-a-head gather kernel on a card that has the plane-wide ones" },
 ];
 
 pub fn knob_def(name: &str) -> Option<&'static KnobDef> {

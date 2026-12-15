@@ -695,7 +695,7 @@ pub fn act_quant_roundtrip(ty: GgmlType, x: &[f32]) -> Vec<f32> {
                 }
             }
         }
-        GgmlType::Q8_0 => {
+        GgmlType::Q8_0 | GgmlType::Q5_0 => {
             for blk in y.chunks_exact_mut(32) {
                 let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
                 let d = amax / 127.0;

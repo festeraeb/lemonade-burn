@@ -69,7 +69,7 @@ pub fn act_round(ty: GgmlType, x: &mut [f32], cols: usize) {
         GgmlType::F32 | GgmlType::Other(_) => {}
         GgmlType::BF16 => x.iter_mut().for_each(|v| *v = bf16r(*v)),
         GgmlType::F16 => x.iter_mut().for_each(|v| *v = f16r(*v)),
-        GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::IQ4NL | GgmlType::MXFP4 | GgmlType::NVFP4 => {
+        GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 | GgmlType::IQ4NL | GgmlType::MXFP4 | GgmlType::NVFP4 => {
             assert_eq!(cols % 32, 0);
             x.chunks_exact_mut(cols).for_each(q8_0_roundtrip)
         }

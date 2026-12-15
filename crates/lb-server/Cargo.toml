@@ -26,7 +26,14 @@ qwen4-gpu = ["qwen4", "lb-qwen4/gpu"]
 qwen4-cuda = ["qwen4-gpu", "lb-qwen4/cuda"]
 qwen4-vulkan = ["qwen4-gpu", "lb-qwen4/vulkan"]
 
+# Inkling 2 (`inkling2_loop`) on a card: LB_CUDA_DEVICE / LB_WGPU_DEVICE is the main one, LB_INK_FAR a second one for what does not fit.
+inkling2 = ["dep:lb-inkling2", "dep:lb-gguf", "dep:lb-q4-gpu", "lb-inkling2/gpu"]
+inkling2-cuda = ["inkling2", "lb-inkling2/cuda", "lb-q4-gpu/cuda"]
+inkling2-vulkan = ["inkling2", "lb-inkling2/vulkan", "lb-q4-gpu/vulkan"]
+
 [dependencies]
+lb-inkling2 = { path = "../lb-inkling2", optional = true }
+lb-q4-gpu = { workspace = true, optional = true }
 lb-qwen4 = { path = "../lb-qwen4", optional = true }
 lb-model.workspace = true
 lb-lfm2.workspace = true
