@@ -6,7 +6,15 @@ license.workspace = true
 publish.workspace = true
 description = "inkling2_loop (Inkling-2-Mini: 24-layer MoE transformer whose layers 6-17 run 3 loop passes with shared weights) CPU reference decoder"
 
+[features]
+default = []
+# the device forward (`dev.rs`; CubeCL: wgpu/Vulkan, or CUDA with `cuda`)
+gpu = ["dep:lb-q4-gpu"]
+cuda = ["gpu", "lb-q4-gpu/cuda"]
+vulkan = ["gpu", "lb-q4-gpu/vulkan"]
+
 [dependencies]
+lb-q4-gpu = { workspace = true, optional = true }
 lb-gguf.workspace = true
 rayon.workspace = true
 half = "2"
@@ -16,3 +24,8 @@ serde.workspace = true
 serde_json.workspace = true
 tokenizers.workspace = true
 ahash = "0.8"
+
+[[bin]]
+name = "inkling2-gpu"
+path = "src/bin/inkling2-gpu.rs"
+required-features = ["gpu"]

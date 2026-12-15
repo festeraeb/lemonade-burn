@@ -3,6 +3,8 @@
 pub mod attn;
 pub mod chat;
 pub mod config;
+#[cfg(feature = "gpu")]
+pub mod dev;
 pub mod math;
 pub mod model;
 pub mod moe;

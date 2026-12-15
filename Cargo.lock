@@ -3979,10 +3979,24 @@ dependencies = [
  "clap",
  "half",
  "lb-gguf",
+ "lb-q4-gpu",
  "rayon",
  "serde",
  "serde_json",
  "tokenizers",
+]
+
+[[package]]
+name = "lb-kimi-linear"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "half",
+ "lb-gguf",
+ "lb-q4-gpu",
+ "lb-qwen35",
+ "rayon",
 ]
 
 [[package]]
@@ -4114,8 +4128,10 @@ dependencies = [
  "lb-capture",
  "lb-card-profile",
  "lb-gguf",
+ "lb-inkling2",
  "lb-lfm2",
  "lb-model",
+ "lb-q4-gpu",
  "lb-qwen35",
  "lb-qwen4",
  "lb-ternary",

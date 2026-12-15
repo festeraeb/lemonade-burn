@@ -931,6 +931,11 @@ impl Gpu {
         cubecl::future::block_on(self.client.sync()).map_err(|e| format!("GPU sync failed: {e:?}"))
     }
 
+    /// Whether this is the CUDA runtime (f32 subnormals kept, so `fp4::nv_multi` may use them).
+    pub fn is_cuda(&self) -> bool {
+        self.profile.key.cuda_cc.is_some()
+    }
+
     /// A scratch buffer of `bytes`, reusing a recycled one when one is free.
     ///
     /// `GpuQ4Mat::launch` and `GpuExpert::launch` allocated a fresh buffer for every
@@ -965,7 +970,7 @@ impl Gpu {
 
     /// Return every scratch buffer handed out since the last sync. Only safe once the
     /// device has finished with them, which is why `read_all` is the one caller.
-    fn recycle(&self) {
+    pub fn recycle(&self) {
         let taken: Vec<(usize, Handle)> = std::mem::take(&mut *self.in_flight.lock().expect("scratch pool"));
         let mut free = self.free.lock().expect("scratch pool");
         for (bytes, h) in taken {
@@ -1431,6 +1436,11 @@ impl Gpu {
     /// Overwrite a whole device buffer of `u32`s, stream-ordered after what is queued.
     pub fn write_u32(&self, h: &Handle, v: &[u32]) {
         self.client.write(h, Bytes::from_elems(v.to_vec()));
+    }
+
+    /// [`Gpu::write_u32`] taking the words by value: no second host copy (an expert slot is 1.25 MB, so the copy is as slow as the PCIe transfer).
+    pub fn write_u32_owned(&self, h: &Handle, v: Vec<u32>) {
+        self.client.write(h, Bytes::from_elems(v));
     }
 
     /// Read buffers of any element type back in **one** synchronisation, then recycle this

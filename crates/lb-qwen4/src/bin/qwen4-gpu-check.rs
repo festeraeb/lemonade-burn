@@ -14,10 +14,15 @@ use std::time::Instant;
 struct Args {
     #[arg(long)]
     model: PathBuf,
+    /// token file(s), comma separated: each one is a fresh sequence (state reset), run in turn in this process (one model load)
     #[arg(long)]
     tokens: PathBuf,
+    /// logits file; with several token files `OUT.<i>`
     #[arg(long)]
     out: PathBuf,
+    /// reference logits (f32 `[pos][vocab]`), one per token file, comma separated: top-1 agreement and logit deltas are printed
+    #[arg(long)]
+    refs: Option<String>,
     #[arg(long)]
     limit: Option<usize>,
     #[arg(long, default_value_t = 9000)]
@@ -32,8 +37,12 @@ struct Args {
     batch: usize,
     /// speculative decoding test: `--tokens` is a PROMPT; greedy-decode `--gen` tokens without and with the MTP block (k drafts per verify step,
     /// needs LB_Q4_MTP=1) and compare the two token streams and the speed
-    #[arg(long, default_value_t = 0)]
-    spec: usize,
+    /// (several k, comma separated, run in turn; `--tokens` may name several prompts, comma separated)
+    #[arg(long, value_delimiter = ',')]
+    spec: Vec<usize>,
+    /// smallest probability of a chain of drafts that is still checked (several, comma separated: each k runs with each)
+    #[arg(long, value_delimiter = ',', default_value = "0")]
+    floor: Vec<f32>,
 }
 
 fn vram(tag: &str) {
@@ -44,7 +53,57 @@ fn vram(tag: &str) {
     }
 }
 
+/// `LB_Q4_KV_SELFTEST=1`: the f32-cache attention against the q8_0-cache attention on random inputs (no model): relative error per position.
+fn kv_selftest() -> Result<()> {
+    let gpu = lb_q4_gpu::Gpu::open().map_err(|e| anyhow::anyhow!(e))?;
+    let (nh, nkv, hd, half, cap) = (16usize, 2usize, 256usize, 32usize, 96usize);
+    let mut st = 0x1234_5678_9abc_def0u64;
+    let mut rnd = move || {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        (st >> 40) as f32 / 16777216.0 * 2.0 - 1.0
+    };
+    let mk = |n: usize, r: &mut dyn FnMut() -> f32| -> Vec<f32> { (0..n).map(|_| r()).collect() };
+    let qn = gpu.upload_f32(&vec![1.0f32; hd]);
+    let kn = gpu.upload_f32(&vec![1.0f32; hd]);
+    let kc = gpu.upload_f32(&vec![0.0f32; cap * nkv * hd]);
+    let vc = gpu.upload_f32(&vec![0.0f32; cap * nkv * hd]);
+    let kq = gpu.upload_u32(vec![0u32; cap * nkv * hd / 4]);
+    let vq = gpu.upload_u32(vec![0u32; cap * nkv * hd / 4]);
+    let ks = gpu.upload_f32(&vec![0.0f32; cap * nkv * hd / 32]);
+    let vs = gpu.upload_f32(&vec![0.0f32; cap * nkv * hd / 32]);
+    let pos = gpu.upload_u32(vec![0u32; 1]);
+    let (mut worst, mut sum_rel, mut n_rel) = (0f64, 0f64, 0usize);
+    for p in 0..cap {
+        let qf = gpu.upload_f32(&mk(nh * 2 * hd, &mut rnd));
+        let kraw = gpu.upload_f32(&mk(nkv * hd, &mut rnd));
+        let vraw = gpu.upload_f32(&mk(nkv * hd, &mut rnd));
+        gpu.qw_write_u32(&pos, &[p as u32]);
+        let a = gpu.qw_attention(&qf, &kraw, &vraw, &qn, &kn, &kc, &vc, &pos, (nh, nkv, hd, half, cap), 1e-6, 0.8);
+        let b = gpu.qw_attention_q8(&qf, &kraw, &vraw, &qn, &kn, (&kq, &ks, &vq, &vs), &pos, (nh, nkv, hd, half, cap), 1e-6, 0.8);
+        let r = gpu.read_all(vec![(a, nh * hd), (b, nh * hd)]).map_err(|e| anyhow::anyhow!(e))?;
+        let (mut num, mut den) = (0f64, 0f64);
+        for (x, y) in r[0].iter().zip(&r[1]) {
+            num += ((x - y) as f64).powi(2);
+            den += (*x as f64).powi(2);
+        }
+        let rel = (num / den.max(1e-30)).sqrt();
+        worst = worst.max(rel);
+        sum_rel += rel;
+        n_rel += 1;
+        if p % 16 == 0 || p == cap - 1 {
+            println!("pos {p}: relative L2 error of the attention output, q8_0 cache vs f32 cache: {rel:.3e}");
+        }
+    }
+    println!("q8_0 KV self-test: mean {:.3e}, worst {:.3e} over {n_rel} positions", sum_rel / n_rel as f64, worst);
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    if std::env::var_os("LB_Q4_KV_SELFTEST").is_some() {
+        return kv_selftest();
+    }
     let a = Args::parse();
     let g = GgufSet::open(&a.model).map_err(|e| anyhow::anyhow!("{e}"))?;
     let m = Model::load(&g)?;
@@ -62,12 +121,19 @@ fn main() -> Result<()> {
         dev.bench_batch();
         return Ok(());
     }
+    if std::env::var_os("LB_Q4_BENCH_STREAM").is_some() {
+        dev.bench_stream();
+        return Ok(());
+    }
     if std::env::var_os("LB_Q4_BENCH").is_some() {
         dev.bench_launch();
         return Ok(());
     }
-    if a.spec > 0 || std::env::var_os("LB_Q4_SPECBASE").is_some() {
-        let b = std::fs::read(&a.tokens).context("tokens")?;
+    if !a.spec.is_empty() || std::env::var_os("LB_Q4_SPECBASE").is_some() {
+        let mut cold = true;
+        for path in a.tokens.to_string_lossy().split(',') {
+        println!("prompt {path}");
+        let b = std::fs::read(path).context("tokens")?;
         let prompt: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         let nb = dev.batch_cap();
         let prefill = |dev: &mut DevModel, mtp: bool| -> Result<Vec<f32>> {
@@ -85,6 +151,19 @@ fn main() -> Result<()> {
             Ok(last)
         };
         vram("load");
+        if std::mem::take(&mut cold) {
+            // kernel compiles: every batch width and path once, not measured
+            let l = prefill(&mut dev, !a.spec.is_empty())?;
+            let mut seq = prompt.clone();
+            for &k in &a.spec {
+                for kk in 1..=k {
+                    dev.spec_decode(&mut seq, &l, 8, kk, 0.0, &mut Default::default())?;
+                    seq.truncate(prompt.len());
+                    prefill(&mut dev, true)?;
+                }
+            }
+            dev.forward(prompt[0], 0, &prompt[..1])?;
+        }
         // spec OFF
         let t = Instant::now();
         let mut logits = prefill(&mut dev, false)?;
@@ -100,7 +179,7 @@ fn main() -> Result<()> {
         let t_base = t.elapsed().as_secs_f64();
         vram("baseline decode");
         println!("spec OFF: prompt {} tokens {:.2}s ({:.1} tok/s); {} greedy tokens in {:.2}s = {:.2} tok/s", prompt.len(), t_pre, prompt.len() as f64 / t_pre, a.gen, t_base, a.gen as f64 / t_base);
-        if a.spec > 0 {
+        for (k, fl) in a.spec.iter().flat_map(|&k| a.floor.iter().map(move |&f| (k, f))) {
             let t = Instant::now();
             let logits = prefill(&mut dev, true)?;
             let t_pre2 = t.elapsed().as_secs_f64();
@@ -108,7 +187,7 @@ fn main() -> Result<()> {
             let mut seq = prompt.clone();
             let mut st = lb_qwen4::dev::SpecStats::default();
             let t = Instant::now();
-            let pending = dev.spec_decode(&mut seq, &logits, a.gen, a.spec, &mut st)?;
+            let pending = dev.spec_decode(&mut seq, &logits, a.gen, k, fl, &mut st)?;
             let t_spec = t.elapsed().as_secs_f64();
             vram("speculative decode");
             seq.push(pending);
@@ -116,19 +195,28 @@ fn main() -> Result<()> {
             seq.truncate(prompt.len() + a.gen);
             let same = seq == base;
             let first_diff = seq.iter().zip(&base).position(|(x, y)| x != y);
-            println!("spec ON k={}: prompt+MTP catch-up {:.2}s; {} greedy tokens in {:.2}s = {:.2} tok/s ({} generated, trimmed to {}); output identical to spec OFF: {} {}", a.spec, t_pre2, a.gen, t_spec, a.gen as f64 / t_spec, got, a.gen, same, first_diff.map(|d| format!("(first difference at generated token {})", d - prompt.len())).unwrap_or_default());
+            println!("spec ON k={} floor {fl}: prompt+MTP catch-up {:.2}s; {} greedy tokens in {:.2}s = {:.2} tok/s ({} generated, trimmed to {}); output identical to spec OFF: {} {}", k, t_pre2, a.gen, t_spec, a.gen as f64 / t_spec, got, a.gen, same, first_diff.map(|d| format!("(first difference at generated token {})", d - prompt.len())).unwrap_or_default());
             let pp: Vec<String> = st.per_pos.iter().map(|(x, y)| format!("{:.2} ({x}/{y})", *x as f64 / (*y).max(1) as f64)).collect();
-            println!("  cycles {}, drafted {}, accepted {} ({:.1}%), tokens per verify step {:.2}, replays {}; draft j accepted given j-1: {}", st.cycles, st.drafted, st.accepted, 100.0 * st.accepted as f64 / st.drafted.max(1) as f64, (st.accepted + st.cycles) as f64 / st.cycles.max(1) as f64, st.replays, pp.join(" "));
+            println!("  cycles {}, drafted {}, accepted {} ({:.1}%), tokens per verify step {:.2}, replays {}, dropped unchecked {}; draft j accepted given j-1: {}", st.cycles, st.drafted, st.accepted, 100.0 * st.accepted as f64 / st.drafted.max(1) as f64, (st.accepted + st.cycles) as f64 / st.cycles.max(1) as f64, st.replays, st.dropped, pp.join(" "));
             println!("  time: draft {:.2}s, snapshot {:.2}s, verify {:.2}s, MTP catch-up {:.2}s, replay {:.2}s", st.t_draft, st.t_snap, st.t_verify, st.t_catchup, st.t_replay);
+        }
         }
         return Ok(());
     }
-    let b = std::fs::read(&a.tokens).context("tokens")?;
+    let tfs: Vec<String> = a.tokens.to_string_lossy().split(',').map(|x| x.to_string()).collect();
+    let refs: Vec<String> = a.refs.as_deref().map(|r| r.split(',').map(|x| x.to_string()).collect()).unwrap_or_default();
+    let mut tot = (0usize, 0usize, 0f64, 0f64);
+    for (fi, tf) in tfs.iter().enumerate() {
+    let outp = if tfs.len() > 1 { PathBuf::from(format!("{}.{}", a.out.display(), fi)) } else { a.out.clone() };
+    if tfs.len() > 1 {
+        println!("== {tf}");
+    }
+    let b = std::fs::read(tf).context("tokens")?;
     let mut seq: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     if let Some(l) = a.limit {
         seq.truncate(l);
     }
-    let mut f = std::io::BufWriter::new(std::fs::File::create(&a.out)?);
+    let mut f = std::io::BufWriter::new(std::fs::File::create(&outp)?);
     let t1 = Instant::now();
     let prefill_only = std::env::var_os("LB_Q4_PREFILL_ONLY").is_some();
     let decode_only = std::env::var("LB_Q4_PROF_DECODE").is_ok();
@@ -145,12 +233,15 @@ fn main() -> Result<()> {
             s0 = e;
             if t_first.is_none() {
                 t_first = Some((t1.elapsed().as_secs_f64(), s0));
+                // the phase clocks start after the first batch (kernel compiles, cold experts)
+                dev.bprof.iter().for_each(|b| b.set(0.0));
+                dev.wait_s.set(0.0);
             }
             eprint!("\r{}/{} {:.2} tok/s", s0, seq.len(), s0 as f64 / t1.elapsed().as_secs_f64());
         }
         eprintln!();
         if let Some((tf, nf)) = t_first {
-            println!("host seconds per phase: ple {:.2}, hc blocks {:.2}, mixers {:.2}, route+shared {:.2}, resident experts {:.2}, slot layers {:.2}, waits {:.2}", dev.bprof[0].get(), dev.bprof[1].get(), dev.bprof[2].get(), dev.bprof[3].get(), dev.bprof[4].get(), dev.bprof[5].get(), dev.bprof[6].get());
+            println!("host seconds per phase: ple {:.2}, hc blocks {:.2}, mixers {:.2}, route+shared {:.2}, resident experts {:.2}, slot layers {:.2}, waits {:.2}, attention {:.2}", dev.bprof[0].get(), dev.bprof[1].get(), dev.bprof[2].get(), dev.bprof[3].get(), dev.bprof[4].get(), dev.bprof[5].get(), dev.bprof[6].get(), dev.bprof[7].get());
             println!("time inside pipeline waits {:.2}s of {:.2}s", dev.wait_s.get(), t1.elapsed().as_secs_f64());
             if seq.len() > nf {
                 println!("first batch of {nf}: {tf:.2}s (includes shader compile); the other {} tokens: {:.2} tok/s", seq.len() - nf, (seq.len() - nf) as f64 / (t1.elapsed().as_secs_f64() - tf));
@@ -208,6 +299,36 @@ fn main() -> Result<()> {
             print!("{}", dev.prof.gpu_report(a.gen + 1));
         }
     }
+    drop(f);
+    if let Some(r) = refs.get(fi) {
+        let (x, y) = (std::fs::read(&outp)?, std::fs::read(r)?);
+        let vocab = m.cfg.vocab;
+        let n = (x.len() / 4 / vocab).min(y.len() / 4 / vocab);
+        let fl = |b: &[u8], i: usize| f32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+        let (mut agree, mut sum, mut mx) = (0usize, 0f64, 0f64);
+        for p in 0..n {
+            let (mut ai, mut bi) = (0usize, 0usize);
+            for v in 0..vocab {
+                let (xv, yv) = (fl(&x, p * vocab + v), fl(&y, p * vocab + v));
+                if xv > fl(&x, p * vocab + ai) { ai = v; }
+                if yv > fl(&y, p * vocab + bi) { bi = v; }
+                let d = (xv - yv).abs() as f64;
+                sum += d;
+                if d > mx { mx = d; }
+            }
+            if ai == bi { agree += 1; }
+        }
+        println!("top-1 vs {r}: {agree}/{n}, mean |dlogit| {:.2e}, max |dlogit| {:.2e}", sum / (n * vocab) as f64, mx);
+        tot = (tot.0 + agree, tot.1 + n, tot.2 + sum, tot.3.max(mx));
+    }
+    }
+    if tot.1 > 0 {
+        println!("TOTAL top-1 {}/{} , mean |dlogit| {:.2e}, max |dlogit| {:.2e}", tot.0, tot.1, tot.2 / (tot.1 * m.cfg.vocab) as f64, tot.3);
+    }
+    let (ph, pb, pf) = dev.stream_stats();
+    let (h, mi) = dev.expert_stats();
+    println!("expert stream totals: {h} hits ({ph} on pinned slots), {mi} misses, {:.1} MB copied to the card, {:.2}s host time packing and queueing copies", pb as f64 / 1e6, pf);
+    eprintln!("QSA: {} attention steps (token x layer) gathered a selection instead of reading the whole cache", dev.qsa_tokens.get());
     Ok(())
 }
 

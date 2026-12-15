@@ -30,7 +30,7 @@ fn check_agrees_with_its_own_dump() {
     let ids = refd.join("ids.txt");
     let (l, l1, gj) = (refd.join("logits.f32"), refd.join("logits1.f32"), refd.join("greedy.jsonl"));
     let st = Command::new(bin)
-        .args(["--model", &model, "--ids", ids.to_str().unwrap(), "--line", "2", "--ref-dir", refd_s, "--isolate", "all"])
+        .args(["--model", &model, "--ids", ids.to_str().unwrap(), "--line", "2", "--names", "own", "--ref-dir", refd_s, "--isolate", "all"])
         .args(["--ref-logits", l.to_str().unwrap(), "--ref-logits1", l1.to_str().unwrap()])
         .args(["--gen", "3", "--expect", gj.to_str().unwrap(), "--out", out_s])
         .status()
@@ -92,7 +92,7 @@ fn check_agrees_with_its_own_dump() {
     // Negative controls on slot 7 (isolated ops only, no forward pass): the gate must not pass.
     let iso7 = |extra: &[&str]| -> Value {
         let st = Command::new(bin)
-            .args(["--model", &model, "--ids", ids.to_str().unwrap(), "--line", "2", "--ref-dir", refd_s, "--isolate", "7", "--skip-chain", "--out", out_s])
+            .args(["--model", &model, "--ids", ids.to_str().unwrap(), "--line", "2", "--names", "own", "--ref-dir", refd_s, "--isolate", "7", "--skip-chain", "--out", out_s])
             .args(extra)
             .status()
             .unwrap();
