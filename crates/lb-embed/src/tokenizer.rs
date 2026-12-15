@@ -317,7 +317,7 @@ impl SpmTokenizer {
 
         // one symbol per UTF-8 char, held in a doubly linked list
         const NONE: usize = usize::MAX;
-        let symbols: Vec<String> = normalized.chars().map(|c| c.to_string()).collect();
+        let mut symbols: Vec<String> = normalized.chars().map(|c| c.to_string()).collect();
         let n = symbols.len();
         let mut prev: Vec<usize> = vec![NONE; n];
         let mut next: Vec<usize> = vec![NONE; n];
@@ -349,12 +349,13 @@ impl SpmTokenizer {
             let p = prev[r];
             let nx = next[r];
 
-            symbols[p].push_str(&symbols[r]);
+            let tail_text = std::mem::take(&mut symbols[r]);
+            symbols[p].push_str(&tail_text);
             alive[r] = false;
             gen[p] += 1;
 
             if p != head {
-                self.push_pair(&mut pq, &symbols, p, p, &gen); // pair (prev[p], p)
+                self.push_pair(&mut pq, &symbols, prev[p], p, &gen); // pair (prev[p], p)
             }
             if nx != NONE {
                 self.push_pair(&mut pq, &symbols, p, nx, &gen); // pair (p, next)
@@ -363,7 +364,7 @@ impl SpmTokenizer {
             if p != head {
                 next[p] = NONE;
             } else {
-                head = r;
+                head = p;
             }
             if nx == NONE {
                 tail = p;
