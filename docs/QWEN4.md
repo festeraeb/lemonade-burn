@@ -401,3 +401,20 @@ same governor cost on one card (~30 %) and that `power_dpm_force_performance_lev
 run before only as an operator-approved test. Other open items: the 6700 XT reports subgroup width 64 to wgpu, so it also takes the portable
 delta-net kernel; the 2.2 GB of dense weights and the 6700 XT's 12 GB would also hold the UD-Q4_K_XL file's layers only if the split moves more
 layers to the MI25 (not measured).
+
+### Clock test (operator OK 2026-12-15: "upcap the mi25 power as long as you have a temp guard")
+
+`/mnt/models/q4split-20261215/clk-test.sh` on c1: MI25 `power1_cap` 185 -> 260 W and `power_dpm_force_performance_level=high`, 6700 XT level `high`
+(cap left at 203 W); a trap restores auto / 185 W / 203 W on any exit (checked by cat afterwards); guard tightened to stop at 80 C junction / 75 C edge.
+p3, all 40 layers resident, greedy 256 tokens; every run p3 144/144 vs the CPU path, max |dlogit| 1e-4; guard never fired, no ring timeout.
+
+| split (MI25 / 6700 XT) | DPM auto: decode tok/s | high: teacher-forced | high: decode tok/s | peak junction / power (MI25) |
+|---|---|---|---|---|
+| 10 / 30 | 18.4 | 18.6 | 20.4 | 37 C / 60 W |
+| 20 / 20 | 15.8 (32 tok) | 19.1 | **21.9** | 44 C / 86 W |
+| 30 / 10 | 16.3 (32 tok) | 18.8 | 19.6 | 46 C / 86 W |
+
+With `high` the MI25 holds 1500 MHz / 945 MHz throughout; the 6700 XT's core clock still drops between bursts (500-1655 MHz, mclk 1000). Two cards
+still decode slower than one MI25 with all 40 layers (26.6 tok/s at DPM auto): the cards run one after the other, each token pays two host hops, and
+the 6700 XT is not faster per layer (portable delta-net, subgroup width 64, core clock dropping). The pair's gains are prompt speed (47 tok/s batched)
+and room: 28 GB for files that do not fit one card.
