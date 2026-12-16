@@ -4293,6 +4293,7 @@ dependencies = [
  "http-body-util",
  "lb-capture",
  "lb-card-profile",
+ "lb-embed",
  "lb-gguf",
  "lb-inkling2",
  "lb-lfm2",

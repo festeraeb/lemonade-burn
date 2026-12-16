@@ -41,6 +41,8 @@ pub const RUNTIME_NAME: &str = "lemonade-burn";
 
 #[cfg(feature = "qwen")]
 mod qwen;
+#[cfg(feature = "embed")]
+mod embed;
 #[cfg(feature = "inkling2")]
 mod inkling2;
 #[cfg(feature = "qwen4")]
@@ -1160,6 +1162,11 @@ fn main() -> Result<()> {
     let t0 = Instant::now();
     let dev = Device::flex();
     let is_gguf = args.model.extension().map(|e| e.eq_ignore_ascii_case("gguf")).unwrap_or(false);
+    // an embedding model (gemma-embedding) gets its own small server: /v1/embeddings, no chat
+    #[cfg(feature = "embed")]
+    if is_gguf && embed::is_embedding_gguf(&args.model) {
+        return embed::serve(&args.model, args.model_id.clone(), &args.host, args.port);
+    }
     let (jtx, jrx) = std_mpsc::channel::<Job>();
     let default_max_tokens = Arc::new(AtomicUsize::new(args.default_max_tokens));
     // value captures: off unless LB_CAPTURE_DIR is set; the model thread hands the hub to the decoder
