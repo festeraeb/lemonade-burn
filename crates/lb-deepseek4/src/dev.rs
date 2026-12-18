@@ -64,6 +64,8 @@ pub struct CacheStats {
     pub hits: u64,
     pub cpu_misses: u64,
     pub promotions: u64,
+    pub lookahead_pins: u64,
+    pub lookahead_hits: u64,
 }
 
 struct DevComp {
@@ -121,20 +123,27 @@ struct ExpertCache {
     slots: Vec<Option<((usize, usize), CachedExpert)>>,
     map: HashMap<(usize, usize), usize>,
     lru: Vec<u64>,
+    pinned_until: Vec<u64>,
     tick: u64,
     hit_counts: HashMap<(usize, usize), u32>,
+    /// Online L -> L+1 conditional co-firing counts: `(layer_l, expert_l) -> { expert_{l+1} -> count }`
+    cofire: HashMap<(usize, usize), HashMap<usize, u32>>,
     // Persistent scratch buffers on `expert` card
-    x_buf: Handle,
     mid_buf: Handle,
+    hits_buf: Handle,
+    zero_buf: Handle,
     out_buf: Handle,
     id0: Handle,
+    max_k: usize,
     pub stats: CacheStats,
 }
 
 impl ExpertCache {
-    fn new(gpu: Arc<Gpu>, tab: Handle, max_slots: usize, promote_threshold: u32, d: usize, ff: usize) -> Self {
-        let x_buf = gpu.upload_f32(&vec![0f32; d]);
+    fn new(gpu: Arc<Gpu>, tab: Handle, max_slots: usize, promote_threshold: u32, d: usize, ff: usize, max_k: usize) -> Self {
+        let mk = max_k.max(1);
         let mid_buf = gpu.upload_f32(&vec![0f32; ff]);
+        let hits_buf = gpu.upload_f32(&vec![0f32; mk * d]);
+        let zero_buf = gpu.upload_f32(&vec![0f32; d]);
         let out_buf = gpu.upload_f32(&vec![0f32; d]);
         let id0 = gpu.upload_u32(vec![0u32, 0u32]);
         Self {
@@ -145,12 +154,16 @@ impl ExpertCache {
             slots: (0..max_slots).map(|_| None).collect(),
             map: HashMap::new(),
             lru: vec![0u64; max_slots],
+            pinned_until: vec![0u64; max_slots],
             tick: 0,
             hit_counts: HashMap::new(),
-            x_buf,
+            cofire: HashMap::new(),
             mid_buf,
+            hits_buf,
+            zero_buf,
             out_buf,
             id0,
+            max_k: mk,
             stats: CacheStats::default(),
         }
     }
@@ -158,11 +171,50 @@ impl ExpertCache {
     fn get_slot(&mut self, key: (usize, usize)) -> Option<usize> {
         if let Some(&slot) = self.map.get(&key) {
             self.tick += 1;
+            if self.pinned_until[slot] >= self.tick {
+                self.stats.lookahead_hits += 1;
+            }
             self.lru[slot] = self.tick;
-            self.stats.hits += 1;
-            Some(slot)
+            Some(slot).inspect(|_| self.stats.hits += 1)
         } else {
             None
+        }
+    }
+
+    /// Update online co-firing transitions from `prev_layer` picks -> `cur_layer` picks.
+    fn observe_transition(&mut self, prev_layer: usize, prev_eids: &[usize], cur_eids: &[usize]) {
+        for &pe in prev_eids {
+            let entry = self.cofire.entry((prev_layer, pe)).or_default();
+            for &ce in cur_eids {
+                *entry.entry(ce).or_insert(0) += 1;
+            }
+        }
+    }
+
+    /// Pin cached slots predicted to fire in `next_layer` so LRU eviction during `cur_layer` skips them.
+    fn pin_lookahead(&mut self, cur_layer: usize, cur_eids: &[usize], next_layer: usize, top_n: usize) {
+        if self.max_slots == 0 || top_n == 0 {
+            return;
+        }
+        let mut scores: HashMap<usize, u32> = HashMap::new();
+        for &ce in cur_eids {
+            if let Some(m) = self.cofire.get(&(cur_layer, ce)) {
+                for (&ne, &cnt) in m {
+                    *scores.entry(ne).or_insert(0) += cnt;
+                }
+            }
+        }
+        if scores.is_empty() {
+            return;
+        }
+        let mut ranked: Vec<(usize, u32)> = scores.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1));
+        let horizon = self.tick + (self.max_k as u64) * 2 + 4;
+        for (ne, _) in ranked.into_iter().take(top_n) {
+            if let Some(&slot) = self.map.get(&(next_layer, ne)) {
+                self.pinned_until[slot] = self.pinned_until[slot].max(horizon);
+                self.stats.lookahead_pins += 1;
+            }
         }
     }
 
@@ -176,13 +228,16 @@ impl ExpertCache {
         if *cnt < self.promote_threshold {
             return Ok(());
         }
-        // Evict LRU victim slot and upload expert weights to ReBAR VRAM
+        // Evict coldest unpinned LRU slot (fall back to global coldest if all slots are pinned)
         self.tick += 1;
+        let now = self.tick;
         let victim = self
             .lru
             .iter()
             .enumerate()
+            .filter(|&(i, _)| self.pinned_until[i] < now)
             .min_by_key(|&(_, &t)| t)
+            .or_else(|| self.lru.iter().enumerate().min_by_key(|&(_, &t)| t))
             .map(|(i, _)| i)
             .unwrap();
         if let Some((old_key, _)) = self.slots[victim].take() {
@@ -205,35 +260,49 @@ impl ExpertCache {
         self.slots[victim] = Some((key, exp));
         self.map.insert(key, victim);
         self.lru[victim] = self.tick;
+        self.pinned_until[victim] = 0;
         self.stats.promotions += 1;
         Ok(())
     }
 
-    fn run_slot(&self, slot: usize, x_host: &[f32], limit: f32) -> Result<Vec<f32>> {
-        let (_, exp) = self.slots[slot].as_ref().unwrap();
-        let d = exp.down.rows;
-        let ff = exp.gate.rows;
+    /// Execute all cached GPU hits for one layer in a single batched GPU pass:
+    /// 1 upload of `x_host`, `hits.len()` fused gate+up+down kernels into `hits_buf`,
+    /// 1 on-device `moe_combine_add` weighted reduction, and 1 single 20 KB readback.
+    fn run_hits_batched(&self, hits: &[(usize, f32)], x_host: &[f32], limit: f32, d: usize) -> Result<Vec<f32>> {
+        if hits.is_empty() {
+            return Ok(vec![0f32; d]);
+        }
+        let nh = hits.len();
+        debug_assert!(nh <= self.max_k);
         let xh = self.gpu.upload_f32(x_host);
-        qmv_gate_up_swiglu_clamp(
-            &self.gpu,
-            &self.tab,
-            &exp.gate,
-            &exp.up,
-            &xh,
-            d,
-            0,
-            &self.mid_buf,
-            ff,
-            0,
-            1,
-            0,
-            0,
-            &self.id0,
-            2,
-            limit,
-        );
-        qmv(&self.gpu, &self.tab, &exp.down, &self.mid_buf, ff, 0, &self.out_buf, d, 0);
-        let _ = &self.x_buf;
+        let mut ids_w = Vec::with_capacity(2 * nh);
+        for (j, &(slot, w)) in hits.iter().enumerate() {
+            let (_, exp) = self.slots[slot].as_ref().unwrap();
+            let ff = exp.gate.rows;
+            qmv_gate_up_swiglu_clamp(
+                &self.gpu,
+                &self.tab,
+                &exp.gate,
+                &exp.up,
+                &xh,
+                d,
+                0,
+                &self.mid_buf,
+                ff,
+                0,
+                1,
+                0,
+                0,
+                &self.id0,
+                2,
+                limit,
+            );
+            qmv(&self.gpu, &self.tab, &exp.down, &self.mid_buf, ff, 0, &self.hits_buf, self.max_k * d, j * d);
+            ids_w.push(f32::from_bits(j as u32));
+            ids_w.push(w);
+        }
+        let h_iw = self.gpu.upload_f32(&ids_w);
+        deepseek4_ops::moe_combine_add(&self.gpu, &self.zero_buf, &self.hits_buf, &h_iw, &self.out_buf, d, nh);
         Ok(self.gpu.read_all(vec![(self.out_buf.clone(), d)]).map_err(|e| anyhow!(e))?.remove(0))
     }
 }
@@ -389,7 +458,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let l0 = &model.layers[0];
         let one_exp_bytes = l0.gate_exps.row_bytes() * ff + l0.up_exps.row_bytes() * ff + l0.down_exps.row_bytes() * d;
         let max_slots = (cfg.expert_budget_mb * 1024 * 1024) / one_exp_bytes.max(1);
-        let experts = ExpertCache::new(expert_gpu, expert_tab, max_slots, cfg.promote_threshold, d, ff);
+        let experts = ExpertCache::new(expert_gpu, expert_tab, max_slots, cfg.promote_threshold, d, ff, c.n_used);
 
         let out_norm = head_gpu.upload_f32(&model.out_norm);
         let output = upload_qmat(&head_gpu, model.output)?;
@@ -491,6 +560,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         self.x_streams = self.dense.upload_f32(&init_x);
 
         let mut pre_prev_host: Option<[f32; 4]> = None;
+        let mut prev_eids: Vec<usize> = Vec::new();
 
         for il in 0..c.n_layer {
             // 1a. Engram (layers 1 and 14): host mmap gather of 24 rows -> 24 KB upload
@@ -702,9 +772,20 @@ impl<'m, 'a> DevModel<'m, 'a> {
             let mut acc = reads[3].clone();
 
             let mut picks: Vec<(usize, f32)> = Vec::with_capacity(k);
+            let mut cur_eids: Vec<usize> = Vec::with_capacity(k);
             for j in 0..k {
-                picks.push((iw_f[2 * j].to_bits() as usize, iw_f[2 * j + 1]));
+                let eid = iw_f[2 * j].to_bits() as usize;
+                picks.push((eid, iw_f[2 * j + 1]));
+                cur_eids.push(eid);
             }
+            if il > 0 && !prev_eids.is_empty() {
+                self.experts.observe_transition(il - 1, &prev_eids, &cur_eids);
+            }
+            if il + 1 < c.n_layer {
+                self.experts.pin_lookahead(il, &cur_eids, il + 1, k);
+            }
+            prev_eids = cur_eids;
+
             let mut gpu_hits: Vec<(usize, f32)> = Vec::new();
             let mut cpu_misses: Vec<(usize, f32)> = Vec::new();
             for &(eid, w) in &picks {
@@ -715,45 +796,49 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 }
             }
 
-            // Compute GPU hits on `expert_card` (MI25 ReBAR HBM2)
+            // Overlap batched GPU hits on `expert_card` (MI25 HBM2) with parallel CPU cold misses (Xeon rayon)
             let clamp_e = c.clamp_exp[il];
-            for &(slot, w) in &gpu_hits {
-                let eo = self.experts.run_slot(slot, x_host, clamp_e)?;
+            let (gpu_sum_res, miss_outs): (Result<Vec<f32>>, Vec<(f32, Vec<f32>)>) = std::thread::scope(|sc| {
+                let g_handle = sc.spawn(|| self.experts.run_hits_batched(&gpu_hits, x_host, clamp_e, d));
+                let misses = if cpu_misses.is_empty() {
+                    Vec::new()
+                } else {
+                    let l_cpu = &self.model.layers[il];
+                    cpu_misses
+                        .par_iter()
+                        .map(|&(eid, w)| {
+                            fn sub_qmat<'b>(mat: QuantMat<'b>, r0: usize, n: usize) -> QuantMat<'b> {
+                                let rb = mat.row_bytes();
+                                QuantMat::new(mat.ty, n, mat.cols, &mat.bytes[r0 * rb..(r0 + n) * rb])
+                            }
+                            let mut g = vec![0f32; ff];
+                            let mut u = vec![0f32; ff];
+                            matvec_f32(sub_qmat(l_cpu.gate_exps, eid * ff, ff), x_host, 1, &mut g);
+                            matvec_f32(sub_qmat(l_cpu.up_exps, eid * ff, ff), x_host, 1, &mut u);
+                            for i in 0..ff {
+                                g[i] = swiglu_clamp(g[i], u[i], clamp_e);
+                            }
+                            let mut o = vec![0f32; d];
+                            matvec_f32(sub_qmat(l_cpu.down_exps, eid * d, d), &g, 1, &mut o);
+                            (w, o)
+                        })
+                        .collect()
+                };
+                (g_handle.join().expect("gpu hit thread"), misses)
+            });
+            let gpu_sum = gpu_sum_res?;
+            if !gpu_hits.is_empty() {
+                for i in 0..d {
+                    acc[i] += gpu_sum[i];
+                }
+            }
+            for (w, eo) in miss_outs {
                 for i in 0..d {
                     acc[i] += eo[i] * w;
                 }
             }
-
-            // Compute cold misses in parallel on host CPUs (tandem-style), then promote if hit_count >= threshold
-            if !cpu_misses.is_empty() {
-                let l_cpu = &self.model.layers[il];
-                let miss_outs: Vec<(f32, Vec<f32>)> = cpu_misses
-                    .par_iter()
-                    .map(|&(eid, w)| {
-                        fn sub_qmat<'b>(mat: QuantMat<'b>, r0: usize, n: usize) -> QuantMat<'b> {
-                            let rb = mat.row_bytes();
-                            QuantMat::new(mat.ty, n, mat.cols, &mat.bytes[r0 * rb..(r0 + n) * rb])
-                        }
-                        let mut g = vec![0f32; ff];
-                        let mut u = vec![0f32; ff];
-                        matvec_f32(sub_qmat(l_cpu.gate_exps, eid * ff, ff), x_host, 1, &mut g);
-                        matvec_f32(sub_qmat(l_cpu.up_exps, eid * ff, ff), x_host, 1, &mut u);
-                        for i in 0..ff {
-                            g[i] = swiglu_clamp(g[i], u[i], clamp_e);
-                        }
-                        let mut o = vec![0f32; d];
-                        matvec_f32(sub_qmat(l_cpu.down_exps, eid * d, d), &g, 1, &mut o);
-                        (w, o)
-                    })
-                    .collect();
-                for (w, eo) in miss_outs {
-                    for i in 0..d {
-                        acc[i] += eo[i] * w;
-                    }
-                }
-                for &(eid, _) in &cpu_misses {
-                    self.experts.record_miss_and_maybe_promote((il, eid), self.model)?;
-                }
+            for &(eid, _) in &cpu_misses {
+                self.experts.record_miss_and_maybe_promote((il, eid), self.model)?;
             }
 
             self.ffn_out = self.dense.upload_f32(&acc);
