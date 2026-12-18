@@ -45,6 +45,8 @@ mod qwen;
 mod inkling2;
 #[cfg(feature = "qwen4")]
 mod qwen4;
+#[cfg(feature = "deepseek4")]
+mod deepseek4;
 pub mod saved;
 pub mod tunables;
 use tunables::{LiveTargets, Tunables};
@@ -1179,6 +1181,10 @@ fn main() -> Result<()> {
     let is_inkling2 = is_gguf && inkling2::is_inkling2(&args.model);
     #[cfg(not(feature = "inkling2"))]
     let is_inkling2 = false;
+    #[cfg(feature = "deepseek4")]
+    let is_deepseek4 = is_gguf && deepseek4::is_deepseek4(&args.model);
+    #[cfg(not(feature = "deepseek4"))]
+    let is_deepseek4 = false;
     let (codec, ctx, model_id, kernel, placement, timings, live): Loaded = if is_inkling2 {
         #[cfg(feature = "inkling2")]
         {
@@ -1202,6 +1208,34 @@ fn main() -> Result<()> {
             (codec, ctx, model_id, inkling2::KERNEL, None, None, live)
         }
         #[cfg(not(feature = "inkling2"))]
+        unreachable!()
+    } else if is_deepseek4 {
+        #[cfg(feature = "deepseek4")]
+        {
+            let (ltx, lrx) = std_mpsc::channel();
+            let (path, ctx_arg) = (args.model.clone(), args.ctx);
+            let (gpu_flag, budget_mb) = (args.gpu, args.gpu_budget_mb as usize);
+            let (whub, wok) = (hub.clone(), capture_ok.clone());
+            std::thread::Builder::new().name("lb-model".into()).spawn(move || match deepseek4::load(&path, ctx_arg, gpu_flag, budget_mb) {
+                Ok((model, codec, ctx)) => {
+                    let _ = ltx.send(Ok((codec.clone(), ctx)));
+                    worker(model, codec, jrx, whub, wok)
+                }
+                Err(e) => {
+                    let _ = ltx.send(Err(e.to_string()));
+                }
+            })?;
+            let (codec, ctx): (Arc<TextCodec>, usize) = lrx.recv()?.map_err(|e| anyhow::anyhow!("deepseek41 load: {e}"))?;
+            let model_id = args.model_id.clone().unwrap_or_else(|| args.model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "deepseek41".into()));
+            let kernel: &'static str = if gpu_flag {
+                "deepseek41 multi-GPU CubeCL (batched MoE + lookahead + host Engram)"
+            } else {
+                "deepseek41 CPU reference (f32 activations, mmap weights)"
+            };
+            let live = LiveTargets { knobs: None, scraper: None, capture: Some(hub.clone()), default_max_tokens: default_max_tokens.clone(), ctx };
+            (codec, ctx, model_id, kernel, None, None, live)
+        }
+        #[cfg(not(feature = "deepseek4"))]
         unreachable!()
     } else if is_qwen4 {
         #[cfg(feature = "qwen4")]
