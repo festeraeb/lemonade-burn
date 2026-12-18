@@ -80,10 +80,10 @@ struct DevEngram {
 }
 
 struct DevLayer {
-    hc_attn_fn: IqMat,
+    hc_attn_fn: Vec<IqMat>,
     hc_attn_scale: Handle,
     hc_attn_base: Handle,
-    hc_ffn_fn: IqMat,
+    hc_ffn_fn: Vec<IqMat>,
     hc_ffn_scale: Handle,
     hc_ffn_base: Handle,
     attn_norm: Handle,
@@ -328,6 +328,9 @@ pub struct DevModel<'m, 'a> {
     x_next: Handle,
     x_flat: Handle,
     ones_hc: Handle,
+    hc_mix_parts: Handle,
+    hc_zeros_24: Handle,
+    hc_ones_iw: Handle,
     hc_mix_raw: Handle,
     hc_mix_attn: Handle,
     hc_mix_ffn: Handle,
@@ -352,6 +355,26 @@ pub struct DevModel<'m, 'a> {
 
 fn upload_qmat(gpu: &Gpu, m: QuantMat<'_>) -> Result<IqMat> {
     IqMat::upload(gpu, m.ty, m.rows, m.cols, m.bytes).map_err(|e| anyhow!(e))
+}
+
+/// Split a wide matrix `[rows, n_chunks * chunk_cols]` (e.g. hyper-connection `[24, 20480]`) along columns
+/// into `n_chunks` matrices of `[rows, chunk_cols]` so each chunk fits inside `qmv`'s 8192-col shared memory.
+fn upload_qmat_cols_split(gpu: &Gpu, m: QuantMat<'_>, n_chunks: usize) -> Result<Vec<IqMat>> {
+    assert_eq!(m.cols % n_chunks, 0, "cols {} not divisible by {n_chunks}", m.cols);
+    let c_cols = m.cols / n_chunks;
+    let full_rb = m.row_bytes();
+    let chunk_rb = m.ty.row_bytes(c_cols).ok_or_else(|| anyhow!("chunk row_bytes"))?;
+    assert_eq!(full_rb, chunk_rb * n_chunks, "quant block boundary mismatch for col split");
+    let mut out = Vec::with_capacity(n_chunks);
+    for s in 0..n_chunks {
+        let mut buf = Vec::with_capacity(m.rows * chunk_rb);
+        for r in 0..m.rows {
+            let off = r * full_rb + s * chunk_rb;
+            buf.extend_from_slice(&m.bytes[off..off + chunk_rb]);
+        }
+        out.push(IqMat::upload(gpu, m.ty, m.rows, c_cols, &buf).map_err(|e| anyhow!(e))?);
+    }
+    Ok(out)
 }
 
 fn open_card(spec: &str) -> Result<Arc<Gpu>> {
@@ -424,10 +447,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
             };
             let is_kv_src = c.kv_src[il] == Some(il);
             layers.push(DevLayer {
-                hc_attn_fn: upload_qmat(&dense, l.hc_attn.0)?,
+                hc_attn_fn: upload_qmat_cols_split(&dense, l.hc_attn.0, hc)?,
                 hc_attn_scale: dense.upload_f32(&l.hc_attn.1),
                 hc_attn_base: dense.upload_f32(&l.hc_attn.2),
-                hc_ffn_fn: upload_qmat(&dense, l.hc_ffn.0)?,
+                hc_ffn_fn: upload_qmat_cols_split(&dense, l.hc_ffn.0, hc)?,
                 hc_ffn_scale: dense.upload_f32(&l.hc_ffn.1),
                 hc_ffn_base: dense.upload_f32(&l.hc_ffn.2),
                 attn_norm: dense.upload_f32(&l.attn_norm),
@@ -467,6 +490,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let x_next = dense.upload_f32(&vec![0f32; hc * d]);
         let x_flat = dense.upload_f32(&vec![0f32; hc * d]);
         let ones_hc = dense.upload_f32(&vec![1.0f32; hc * d]);
+        let hc_mix_parts = dense.upload_f32(&vec![0f32; hc * 24]);
+        let hc_zeros_24 = dense.upload_f32(&vec![0f32; 24]);
+        let hc_ones_iw_v: Vec<f32> = (0..hc).flat_map(|s| [f32::from_bits(s as u32), 1.0f32]).collect();
+        let hc_ones_iw = dense.upload_f32(&hc_ones_iw_v);
         let hc_mix_raw = dense.upload_f32(&vec![0f32; 24]);
         let hc_mix_attn = dense.upload_f32(&vec![0f32; 24]);
         let hc_mix_ffn = dense.upload_f32(&vec![0f32; 24]);
@@ -506,6 +533,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
             x_next,
             x_flat,
             ones_hc,
+            hc_mix_parts,
+            hc_zeros_24,
+            hc_ones_iw,
             hc_mix_raw,
             hc_mix_attn,
             hc_mix_ffn,
@@ -592,7 +622,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
 
             // 1b. Attention hyper-connection mixes + lagged pre collapse
             self.dense.q4_rms_rows(&self.x_streams, &self.ones_hc, &self.x_flat, 1, hc * d, hc * d, 0, c.eps);
-            qmv(&self.dense, &self.dense_tab, &self.layers[il].hc_attn_fn, &self.x_flat, hc * d, 0, &self.hc_mix_raw, 24, 0);
+            for s in 0..hc {
+                qmv(&self.dense, &self.dense_tab, &self.layers[il].hc_attn_fn[s], &self.x_flat, hc * d, s * d, &self.hc_mix_parts, hc * 24, s * 24);
+            }
+            deepseek4_ops::moe_combine_add(&self.dense, &self.hc_zeros_24, &self.hc_mix_parts, &self.hc_ones_iw, &self.hc_mix_raw, 24, hc);
             deepseek4_ops::hc_mix_params(
                 &self.dense,
                 &self.hc_mix_raw,
@@ -710,7 +743,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
 
             // 1d. FFN hyper-connection mixes + collapse with THIS layer's attention pre
             self.dense.q4_rms_rows(&self.x_streams, &self.ones_hc, &self.x_flat, 1, hc * d, hc * d, 0, c.eps);
-            qmv(&self.dense, &self.dense_tab, &self.layers[il].hc_ffn_fn, &self.x_flat, hc * d, 0, &self.hc_mix_raw, 24, 0);
+            for s in 0..hc {
+                qmv(&self.dense, &self.dense_tab, &self.layers[il].hc_ffn_fn[s], &self.x_flat, hc * d, s * d, &self.hc_mix_parts, hc * 24, s * 24);
+            }
+            deepseek4_ops::moe_combine_add(&self.dense, &self.hc_zeros_24, &self.hc_mix_parts, &self.hc_ones_iw, &self.hc_mix_raw, 24, hc);
             deepseek4_ops::hc_mix_params(
                 &self.dense,
                 &self.hc_mix_raw,
