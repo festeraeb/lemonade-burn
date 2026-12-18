@@ -1,4 +1,4 @@
-//! Generic quantised matvec at file density for the Qwen4 files: F32, Q8_0, Q4_K, Q5_K, Q6_K, IQ2_S, IQ3_XXS, IQ3_S, BF16.
+//! Generic quantised matvec at file density for the Qwen4 and DeepSeek V4.1 files: F32, Q8_0, Q4_K, Q5_K, Q6_K, IQ2_S, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ1_S, IQ1_M, BF16, F16.
 //!
 //! The weight bytes go to the device untouched (as little-endian u32 words; a row need not start on a word). Each output row is
 //! one group of 32 lanes; lane `l` takes the 32-value sub-blocks `l, l+32, ...` of the row, dequantises them exactly as
@@ -23,6 +23,10 @@ pub const K_IQ3XXS: u32 = 6;
 pub const K_IQ3S: u32 = 7;
 pub const K_BF16: u32 = 8;
 pub const K_F16: u32 = 9;
+pub const K_IQ2XXS: u32 = 10;
+pub const K_IQ2XS: u32 = 11;
+pub const K_IQ1S: u32 = 12;
+pub const K_IQ1M: u32 = 13;
 
 pub fn kind_of(t: GgmlType) -> Option<u32> {
     Some(match t {
@@ -36,6 +40,10 @@ pub fn kind_of(t: GgmlType) -> Option<u32> {
         GgmlType::IQ3S => K_IQ3S,
         GgmlType::BF16 => K_BF16,
         GgmlType::F16 => K_F16,
+        GgmlType::IQ2XXS => K_IQ2XXS,
+        GgmlType::IQ2XS => K_IQ2XS,
+        GgmlType::IQ1S => K_IQ1S,
+        GgmlType::IQ1M => K_IQ1M,
         _ => return None,
     })
 }
@@ -45,11 +53,15 @@ const T_KSIGNS: u32 = 0; // 128
 const T_G3XXS: u32 = 128; // 256 u32 (4 bytes each)
 const T_G3S: u32 = 384; // 512 u32
 const T_G2S: u32 = 896; // 1024 entries x 2 words (lo, hi)
+const T_G2XXS: u32 = 2944; // 256 entries x 2 words (lo, hi)
+const T_G2XS: u32 = 3456; // 512 entries x 2 words (lo, hi)
+const T_G1S: u32 = 4480; // 2048 entries x 2 words (lo, hi)
+pub const TAB_WORDS: usize = 8576;
 
 /// The lattice tables of the i-quants, uploaded once per device.
 pub fn tables(gpu: &Gpu) -> Handle {
     use lb_gguf::iq_grids::*;
-    let mut t: Vec<u32> = Vec::with_capacity(896 + 2048);
+    let mut t: Vec<u32> = Vec::with_capacity(TAB_WORDS);
     t.extend(KSIGNS_IQ2XS.iter().map(|&b| b as u32));
     t.extend(IQ3XXS_GRID.iter().copied());
     t.extend(IQ3S_GRID.iter().copied());
@@ -57,6 +69,19 @@ pub fn tables(gpu: &Gpu) -> Handle {
         t.push(*g as u32);
         t.push((*g >> 32) as u32);
     }
+    for g in IQ2XXS_GRID.iter() {
+        t.push(*g as u32);
+        t.push((*g >> 32) as u32);
+    }
+    for g in IQ2XS_GRID.iter() {
+        t.push(*g as u32);
+        t.push((*g >> 32) as u32);
+    }
+    for g in IQ1S_GRID.iter() {
+        t.push(*g as u32);
+        t.push((*g >> 32) as u32);
+    }
+    debug_assert_eq!(t.len(), TAB_WORDS);
     gpu.upload_u32(t)
 }
 
@@ -290,10 +315,110 @@ fn sub_dot(w: &[u32], tab: &[u32], xl: &Shared<[f32]>, base: usize, sb: usize, #
         for j in 0..32usize {
             acc += f32::reinterpret(b16(w, o + 2usize * j) << 16u32) * xl[xs + j];
         }
-    } else {
+    } else if kind == 9u32 {
         let o = base + sb * 64usize;
         for j in 0..32usize {
             acc += f16_to_f32(b16(w, o + 2usize * j)) * xl[xs + j];
+        }
+    } else if kind == 10u32 {
+        // IQ2_XXS: 66 bytes / 256 values
+        let blk = base + (sb / 8usize) * 66usize;
+        let ib = sb % 8usize;
+        let d = f16_to_f32(b16(w, blk));
+        let idx = ld32u(w, blk + 2usize + 8usize * ib);
+        let ss = ld32u(w, blk + 6usize + 8usize * ib);
+        let db = d * (0.5f32 + (ss >> 28u32) as f32) * 0.25f32;
+        for l in 0..4usize {
+            let lu = l as u32;
+            let gi = ((idx >> (8u32 * lu)) & 255u32) as usize;
+            let sg = tab[((ss >> (7u32 * lu)) & 127u32) as usize];
+            let lo = tab[2944usize + 2usize * gi];
+            let hw = tab[2944usize + 2usize * gi + 1usize];
+            let mut p = 0.0f32;
+            for j in 0..4u32 {
+                p += byte_of(lo, j) * sign_of(sg, j) * xl[xs + 8usize * l + j as usize];
+                p += byte_of(hw, j) * sign_of(sg, j + 4u32) * xl[xs + 8usize * l + 4usize + j as usize];
+            }
+            acc += db * p;
+        }
+    } else if kind == 11u32 {
+        // IQ2_XS: 74 bytes / 256 values
+        let blk = base + (sb / 8usize) * 74usize;
+        let ib = sb % 8usize;
+        let d = f16_to_f32(b16(w, blk));
+        let sc = b8(w, blk + 66usize + ib);
+        let q0 = ld32u(w, blk + 2usize + 8usize * ib);
+        let q1 = ld32u(w, blk + 6usize + 8usize * ib);
+        for l in 0..4usize {
+            let sv = if l < 2usize { sc & 15u32 } else { sc >> 4u32 };
+            let db = d * (0.5f32 + sv as f32) * 0.25f32;
+            let qa = if l < 2usize { q0 } else { q1 };
+            let q = (qa >> (16u32 * ((l % 2usize) as u32))) & 65535u32;
+            let gi = (q & 511u32) as usize;
+            let sg = tab[(q >> 9u32) as usize];
+            let lo = tab[3456usize + 2usize * gi];
+            let hw = tab[3456usize + 2usize * gi + 1usize];
+            let mut p = 0.0f32;
+            for j in 0..4u32 {
+                p += byte_of(lo, j) * sign_of(sg, j) * xl[xs + 8usize * l + j as usize];
+                p += byte_of(hw, j) * sign_of(sg, j + 4u32) * xl[xs + 8usize * l + 4usize + j as usize];
+            }
+            acc += db * p;
+        }
+    } else if kind == 12u32 {
+        // IQ1_S: 50 bytes / 256 values
+        let blk = base + (sb / 8usize) * 50usize;
+        let ib = sb % 8usize;
+        let d = f16_to_f32(b16(w, blk));
+        let h = b16(w, blk + 34usize + 2usize * ib);
+        let dl = d * (2u32 * ((h >> 12u32) & 7u32) + 1u32) as f32;
+        let delta = if (h & 32768u32) != 0u32 { -0.125f32 } else { 0.125f32 };
+        let qsw = ld32u(w, blk + 2usize + 4usize * ib);
+        let mut p = 0.0f32;
+        for l in 0..4usize {
+            let lu = l as u32;
+            let gi = (((qsw >> (8u32 * lu)) & 255u32) | (((h >> (3u32 * lu)) & 7u32) << 8u32)) as usize;
+            let lo = tab[4480usize + 2usize * gi];
+            let hw = tab[4480usize + 2usize * gi + 1usize];
+            for j in 0..4u32 {
+                p += (s8((lo >> (8u32 * j)) & 255u32) + delta) * xl[xs + 8usize * l + j as usize];
+                p += (s8((hw >> (8u32 * j)) & 255u32) + delta) * xl[xs + 8usize * l + 4usize + j as usize];
+            }
+        }
+        acc = dl * p;
+    } else {
+        // IQ1_M: 56 bytes / 256 values
+        let blk = base + (sb / 8usize) * 56usize;
+        let ib = sb % 8usize;
+        let sc0 = b16(w, blk + 48usize);
+        let sc1 = b16(w, blk + 50usize);
+        let sc2 = b16(w, blk + 52usize);
+        let sc3 = b16(w, blk + 54usize);
+        let dbits = (sc0 >> 12u32) | ((sc1 >> 8u32) & 0x00f0u32) | ((sc2 >> 4u32) & 0x0f00u32) | (sc3 & 0xf000u32);
+        let d = f16_to_f32(dbits);
+        let s = b16(w, blk + 48usize + 2usize * (ib / 2usize));
+        let shs = 6u32 * ((ib % 2usize) as u32);
+        let dl1 = d * (2u32 * ((s >> shs) & 7u32) + 1u32) as f32;
+        let dl2 = d * (2u32 * ((s >> (shs + 3u32)) & 7u32) + 1u32) as f32;
+        let h0 = b8(w, blk + 32usize + 2usize * ib);
+        let h1 = b8(w, blk + 33usize + 2usize * ib);
+        let qsw = ld32u(w, blk + 4usize * ib);
+        for l in 0..4usize {
+            let lu = l as u32;
+            let dl = if l < 2usize { dl1 } else { dl2 };
+            let hb = if l < 2usize { h0 } else { h1 };
+            let hi = if l % 2usize == 0usize { (hb << 8u32) & 0x700u32 } else { (hb << 4u32) & 0x700u32 };
+            let dsbit = if l % 2usize == 0usize { hb & 8u32 } else { hb & 128u32 };
+            let delta = if dsbit != 0u32 { -0.125f32 } else { 0.125f32 };
+            let gi = (((qsw >> (8u32 * lu)) & 255u32) | hi) as usize;
+            let lo = tab[4480usize + 2usize * gi];
+            let hw = tab[4480usize + 2usize * gi + 1usize];
+            let mut p = 0.0f32;
+            for j in 0..4u32 {
+                p += (s8((lo >> (8u32 * j)) & 255u32) + delta) * xl[xs + 8usize * l + j as usize];
+                p += (s8((hw >> (8u32 * j)) & 255u32) + delta) * xl[xs + 8usize * l + 4usize + j as usize];
+            }
+            acc += dl * p;
         }
     }
     acc
@@ -588,11 +713,107 @@ pub(crate) fn dec_sub(w: &[u32], tab: &[u32], base: usize, sb: usize, wv: &mut A
         for j in 0..32usize {
             wv[j] = f32::reinterpret(b16(w, o + 2usize * j) << 16u32);
         }
-    } else {
+    } else if kind == 9u32 {
         let o = base + sb * 64usize;
         #[unroll]
         for j in 0..32usize {
             wv[j] = f16_to_f32(b16(w, o + 2usize * j));
+        }
+    } else if kind == 10u32 {
+        let blk = base + (sb / 8usize) * 66usize;
+        let ib = sb % 8usize;
+        let d = f16_to_f32(b16(w, blk));
+        let idx = ld32u(w, blk + 2usize + 8usize * ib);
+        let ss = ld32u(w, blk + 6usize + 8usize * ib);
+        let db = d * (0.5f32 + (ss >> 28u32) as f32) * 0.25f32;
+        #[unroll]
+        for l in 0..4usize {
+            let lu = l as u32;
+            let gi = ((idx >> (8u32 * lu)) & 255u32) as usize;
+            let sg = tab[((ss >> (7u32 * lu)) & 127u32) as usize];
+            let lo = tab[2944usize + 2usize * gi];
+            let hw = tab[2944usize + 2usize * gi + 1usize];
+            #[unroll]
+            for j in 0..4u32 {
+                wv[8usize * l + j as usize] = db * byte_of(lo, j) * sign_of(sg, j);
+                wv[8usize * l + 4usize + j as usize] = db * byte_of(hw, j) * sign_of(sg, j + 4u32);
+            }
+        }
+    } else if kind == 11u32 {
+        let blk = base + (sb / 8usize) * 74usize;
+        let ib = sb % 8usize;
+        let d = f16_to_f32(b16(w, blk));
+        let sc = b8(w, blk + 66usize + ib);
+        let q0 = ld32u(w, blk + 2usize + 8usize * ib);
+        let q1 = ld32u(w, blk + 6usize + 8usize * ib);
+        #[unroll]
+        for l in 0..4usize {
+            let sv = if l < 2usize { sc & 15u32 } else { sc >> 4u32 };
+            let db = d * (0.5f32 + sv as f32) * 0.25f32;
+            let qa = if l < 2usize { q0 } else { q1 };
+            let q = (qa >> (16u32 * ((l % 2usize) as u32))) & 65535u32;
+            let gi = (q & 511u32) as usize;
+            let sg = tab[(q >> 9u32) as usize];
+            let lo = tab[3456usize + 2usize * gi];
+            let hw = tab[3456usize + 2usize * gi + 1usize];
+            #[unroll]
+            for j in 0..4u32 {
+                wv[8usize * l + j as usize] = db * byte_of(lo, j) * sign_of(sg, j);
+                wv[8usize * l + 4usize + j as usize] = db * byte_of(hw, j) * sign_of(sg, j + 4u32);
+            }
+        }
+    } else if kind == 12u32 {
+        let blk = base + (sb / 8usize) * 50usize;
+        let ib = sb % 8usize;
+        let d = f16_to_f32(b16(w, blk));
+        let h = b16(w, blk + 34usize + 2usize * ib);
+        let dl = d * (2u32 * ((h >> 12u32) & 7u32) + 1u32) as f32;
+        let delta = if (h & 32768u32) != 0u32 { -0.125f32 } else { 0.125f32 };
+        let qsw = ld32u(w, blk + 2usize + 4usize * ib);
+        #[unroll]
+        for l in 0..4usize {
+            let lu = l as u32;
+            let gi = (((qsw >> (8u32 * lu)) & 255u32) | (((h >> (3u32 * lu)) & 7u32) << 8u32)) as usize;
+            let lo = tab[4480usize + 2usize * gi];
+            let hw = tab[4480usize + 2usize * gi + 1usize];
+            #[unroll]
+            for j in 0..4u32 {
+                wv[8usize * l + j as usize] = dl * (s8((lo >> (8u32 * j)) & 255u32) + delta);
+                wv[8usize * l + 4usize + j as usize] = dl * (s8((hw >> (8u32 * j)) & 255u32) + delta);
+            }
+        }
+    } else {
+        let blk = base + (sb / 8usize) * 56usize;
+        let ib = sb % 8usize;
+        let sc0 = b16(w, blk + 48usize);
+        let sc1 = b16(w, blk + 50usize);
+        let sc2 = b16(w, blk + 52usize);
+        let sc3 = b16(w, blk + 54usize);
+        let dbits = (sc0 >> 12u32) | ((sc1 >> 8u32) & 0x00f0u32) | ((sc2 >> 4u32) & 0x0f00u32) | (sc3 & 0xf000u32);
+        let d = f16_to_f32(dbits);
+        let s = b16(w, blk + 48usize + 2usize * (ib / 2usize));
+        let shs = 6u32 * ((ib % 2usize) as u32);
+        let dl1 = d * (2u32 * ((s >> shs) & 7u32) + 1u32) as f32;
+        let dl2 = d * (2u32 * ((s >> (shs + 3u32)) & 7u32) + 1u32) as f32;
+        let h0 = b8(w, blk + 32usize + 2usize * ib);
+        let h1 = b8(w, blk + 33usize + 2usize * ib);
+        let qsw = ld32u(w, blk + 4usize * ib);
+        #[unroll]
+        for l in 0..4usize {
+            let lu = l as u32;
+            let dl = if l < 2usize { dl1 } else { dl2 };
+            let hb = if l < 2usize { h0 } else { h1 };
+            let hi = if l % 2usize == 0usize { (hb << 8u32) & 0x700u32 } else { (hb << 4u32) & 0x700u32 };
+            let dsbit = if l % 2usize == 0usize { hb & 8u32 } else { hb & 128u32 };
+            let delta = if dsbit != 0u32 { -0.125f32 } else { 0.125f32 };
+            let gi = (((qsw >> (8u32 * lu)) & 255u32) | hi) as usize;
+            let lo = tab[4480usize + 2usize * gi];
+            let hw = tab[4480usize + 2usize * gi + 1usize];
+            #[unroll]
+            for j in 0..4u32 {
+                wv[8usize * l + j as usize] = dl * (s8((lo >> (8u32 * j)) & 255u32) + delta);
+                wv[8usize * l + 4usize + j as usize] = dl * (s8((hw >> (8u32 * j)) & 255u32) + delta);
+            }
         }
     }
 }
@@ -703,7 +924,7 @@ fn qmvn_act(gpu: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len: usi
         if nt == 1 && act == 0 {
             qmv(gpu, tab, m, x, x_len, x_off + t0 * x_stride, out, out_len, o_off + t0 * o_stride);
         } else if nt == 1 {
-            qmv_multi_act(gpu, tab, m, x, x_len, x_off + t0 * x_stride, out, out_len, o_off + t0 * o_stride, 1, 0, 0, tab, 2944, act, xscale);
+            qmv_multi_act(gpu, tab, m, x, x_len, x_off + t0 * x_stride, out, out_len, o_off + t0 * o_stride, 1, 0, 0, tab, TAB_WORDS, act, xscale);
         } else {
             unsafe {
                 qmvn_kernel::launch(
@@ -711,7 +932,7 @@ fn qmvn_act(gpu: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len: usi
                     CubeCount::Static(gx as u32, gy as u32, 1),
                     CubeDim::new_1d(128),
                     BufferArg::from_raw_parts(m.w.clone(), m.w_words),
-                    BufferArg::from_raw_parts(tab.clone(), 2944),
+                    BufferArg::from_raw_parts(tab.clone(), TAB_WORDS),
                     BufferArg::from_raw_parts(x.clone(), x_len),
                     BufferArg::from_raw_parts(out.clone(), out_len),
                     m.rows as u32,
@@ -771,7 +992,7 @@ impl IqMat {
 /// Launch `out[o_off ..][r] = m.row(r) . x[x_off ..]`. `x_len` / `out_len` are the buffer lengths in floats.
 #[allow(clippy::too_many_arguments)]
 pub fn qmv(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize) {
-    qmv_multi(gpu, tab, m, x, x_len, x_off, out, out_len, o_off, 1, 0, 0, tab, 2944);
+    qmv_multi(gpu, tab, m, x, x_len, x_off, out, out_len, o_off, 1, 0, 0, tab, TAB_WORDS);
 }
 
 /// `nk` matrices at once: output block `k` (`out[o_off + k*rows ..]`) is the product of matrix `k` with `x[x_off + k*x_stride ..]`.
@@ -785,7 +1006,7 @@ pub fn qmv_multi(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x
 /// `out = m . silu(x * scale)`: the activation is applied while x is copied into shared memory (saves a dispatch).
 #[allow(clippy::too_many_arguments)]
 pub fn qmv_silu(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize, scale: f32) {
-    qmv_multi_act(gpu, tab, m, x, x_len, x_off, out, out_len, o_off, 1, 0, 0, tab, 2944, 1, scale);
+    qmv_multi_act(gpu, tab, m, x, x_len, x_off, out, out_len, o_off, 1, 0, 0, tab, TAB_WORDS, 1, scale);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -818,7 +1039,7 @@ fn qmv_multi_gen(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x
                     CubeCount::Static(gx as u32, gy as u32, 1),
                     CubeDim::new_1d(128),
                     BufferArg::from_raw_parts(m.w.clone(), m.w_words),
-                    BufferArg::from_raw_parts(tab.clone(), 2944),
+                    BufferArg::from_raw_parts(tab.clone(), TAB_WORDS),
                     BufferArg::from_raw_parts(x.clone(), x_len),
                     BufferArg::from_raw_parts(out.clone(), out_len),
                     BufferArg::from_raw_parts(ids.clone(), ids_len),
