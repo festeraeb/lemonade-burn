@@ -1098,11 +1098,12 @@ fn qmv_gate_up_swiglu_clamp_kernel(
     #[comptime] u_kind: u32,
     #[comptime] xlen: u32,
     #[comptime] lanes: u32,
+    #[comptime] cube_dim: u32,
 ) {
-    let mut sm_g = Shared::<[f32]>::new_slice(128usize);
-    let mut sm_u = Shared::<[f32]>::new_slice(128usize);
+    let mut sm_g = Shared::<[f32]>::new_slice(cube_dim as usize);
+    let mut sm_u = Shared::<[f32]>::new_slice(cube_dim as usize);
     let mut xl = Shared::<[f32]>::new_slice(xlen as usize);
-    let rperc = (128u32 / lanes) as usize;
+    let rperc = (cube_dim / lanes) as usize;
     let lane = (UNIT_POS % lanes) as usize;
     let rl = (UNIT_POS / lanes) as usize;
     let cube = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
@@ -1113,24 +1114,10 @@ fn qmv_gate_up_swiglu_clamp_kernel(
     let nsb = cols as usize / 32usize;
     // Load x once into bank-padded shared memory
     let xb = x_off as usize;
-    let nfull = (cols as usize / 512usize) * 512usize;
-    let mut c = UNIT_POS as usize - UNIT_POS as usize;
-    while c < nfull {
-        let i0 = c + UNIT_POS as usize;
-        let v0 = x[xb + i0];
-        let v1 = x[xb + i0 + 128usize];
-        let v2 = x[xb + i0 + 256usize];
-        let v3 = x[xb + i0 + 384usize];
-        xl[(i0 / 32usize) * 33usize + i0 % 32usize] = v0;
-        xl[((i0 + 128usize) / 32usize) * 33usize + (i0 + 128usize) % 32usize] = v1;
-        xl[((i0 + 256usize) / 32usize) * 33usize + (i0 + 256usize) % 32usize] = v2;
-        xl[((i0 + 384usize) / 32usize) * 33usize + (i0 + 384usize) % 32usize] = v3;
-        c += 512usize;
-    }
-    let mut i = nfull + UNIT_POS as usize;
+    let mut i = UNIT_POS as usize;
     while i < cols as usize {
         xl[(i / 32usize) * 33usize + i % 32usize] = x[xb + i];
-        i += 128usize;
+        i += cube_dim as usize;
     }
     sync_cube();
     let mut acc_g = 0.0f32;
@@ -1205,7 +1192,15 @@ pub fn qmv_gate_up_swiglu_clamp(
     assert_eq!(gate.rows, up.rows);
     assert_eq!(gate.cols, up.cols);
     let lanes: u32 = if gpu.plane_size.0 >= 64 { 64 } else { 32 };
-    let rperc = (128 / lanes) as usize;
+    let req_cube: u32 = std::env::var("LB_IQ_CUBE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(256);
+    let cube_dim: u32 = match req_cube {
+        64 | 128 | 256 if req_cube >= lanes => req_cube,
+        _ => 256,
+    };
+    let rperc = (cube_dim / lanes) as usize;
     assert!(nk == 1 || gate.rows % rperc == 0, "qmv_gate_up_swiglu_clamp: rows must divide {rperc}");
     let groups = (gate.rows * nk).div_ceil(rperc);
     let gx = groups.clamp(1, 32768);
@@ -1217,7 +1212,7 @@ pub fn qmv_gate_up_swiglu_clamp(
         qmv_gate_up_swiglu_clamp_kernel::launch(
             &gpu.client,
             CubeCount::Static(gx as u32, gy as u32, 1),
-            CubeDim::new_1d(128),
+            CubeDim::new_1d(cube_dim),
             BufferArg::from_raw_parts(gate.w.clone(), gate.w_words),
             BufferArg::from_raw_parts(up.w.clone(), up.w_words),
             BufferArg::from_raw_parts(tab.clone(), TAB_WORDS),
@@ -1240,6 +1235,7 @@ pub fn qmv_gate_up_swiglu_clamp(
             up.kind,
             xlen as u32,
             lanes,
+            cube_dim,
         );
     }
 }

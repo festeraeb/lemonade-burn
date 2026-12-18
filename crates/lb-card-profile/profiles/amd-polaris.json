@@ -26,7 +26,12 @@
       }
     ]
   },
-  "knobs": {},
+  "knobs": {
+    "LB_IQ_CUBE": {
+      "value": 256,
+      "source": "autotune_iq (2026-12-18, c1 WX 5100 0000:04:00.0, [2304x5120 -> 5120x2304], iters=30): IQ2_XXS 1938.4->996.7 us (1.94x), IQ1_S 1982.0->1038.9 us (1.91x), IQ2_XS 1986.3->1016.1 us (1.95x), IQ1_M 1986.3->1040.1 us (1.91x), rel_err 2.3e-6..7.4e-6."
+    }
+  },
   "notes": [
     "wave64; no subgroup surprises found. 24B Q4_0 on the RX 570: E2 router split over 64 cubes 5.09 -> 5.36 tok/s (LB_DD_FAST=0 turns it off), docs/ENGINE_VULKAN.md 10.2 table.",
     "the upload ring is a vendored cubecl-wgpu patch switched by CUBECL_WGPU_RING_MB / _RING_THREADS / _POLL_CALLER (RX 570: 3.95 -> 5.38 tok/s); those are read by the vendored crate at stream creation, outside this layer.",

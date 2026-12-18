@@ -17,6 +17,10 @@
     "LB_ROUTER_SPLIT_ANY": {
       "value": 1,
       "source": "docs/ENGINE_VULKAN.md section 10.2 (commit 126f07b): E2 router split over the plane range 32..64, 6700 XT 2 cards 14.18 -> 16.25 tok/s, parity 1590/1590 bit-identical. Same as the code default."
+    },
+    "LB_IQ_CUBE": {
+      "value": 256,
+      "source": "autotune_iq (2026-12-18, c1 RX 6700 XT 0000:0c:00.0, [2304x5120 -> 5120x2304], iters=30): IQ2_XXS 652.3->537.8 us (1.21x), IQ1_S 670.5->564.2 us (1.19x), IQ2_XS 661.2->556.7 us (1.19x), IQ1_M 665.4->583.2 us (1.14x), rel_err 2.3e-6..7.3e-6."
     }
   },
   "notes": [
