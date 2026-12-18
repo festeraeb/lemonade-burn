@@ -3972,6 +3972,7 @@ dependencies = [
  "half",
  "lb-capture",
  "lb-gguf",
+ "lb-q4-gpu",
  "rayon",
  "tokenizers",
 ]
