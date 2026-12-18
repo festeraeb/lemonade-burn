@@ -174,3 +174,85 @@ fn iq_deepseek41_types_match_cpu_dequant() {
         assert!(worst4 < 1e-5, "{} qmvn: {worst4}", ty.name());
     }
 }
+
+/// Fused `qmv_gate_up_swiglu_clamp` (Wave32 on RDNA2/CUDA, Wave64 on MI25/WX5100) with mixed IQ1_S / IQ2_XXS routed experts.
+#[test]
+fn iq_fused_gate_up_swiglu_clamp_matches_cpu() {
+    use lb_gguf::GgmlType;
+    use lb_q4_gpu::iq::qmv_gate_up_swiglu_clamp;
+    let gpu = Gpu::open().expect("device");
+    let tab = tables(&gpu);
+    let (n_exp, rows, cols, nk) = (4usize, 64usize, 512usize, 2usize);
+    let mut seed = 0x7777_beef_1214_9999u64;
+    let mut next_u64 = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut mk_bytes = |ty: GgmlType| -> Vec<u8> {
+        let rb = ty.row_bytes(cols).unwrap();
+        let bsz = ty.row_bytes(256).unwrap();
+        let mut bytes = vec![0u8; n_exp * rows * rb];
+        for r in 0..(n_exp * rows) {
+            for b in 0..(rb / bsz) {
+                let off = r * rb + b * bsz;
+                for j in 0..bsz {
+                    bytes[off + j] = (next_u64() & 0xff) as u8;
+                }
+                let f16_bits: u16 = 0x3400 | ((next_u64() & 0x07ff) as u16);
+                bytes[off..off + 2].copy_from_slice(&f16_bits.to_le_bytes());
+            }
+        }
+        bytes
+    };
+    let g_bytes = mk_bytes(GgmlType::IQ1S);
+    let u_bytes = mk_bytes(GgmlType::IQ2XXS);
+    let gm = IqMat::upload(&gpu, GgmlType::IQ1S, n_exp * rows, cols, &g_bytes).unwrap();
+    let um = IqMat::upload(&gpu, GgmlType::IQ2XXS, n_exp * rows, cols, &u_bytes).unwrap();
+    let mut gm_view = gm.clone();
+    gm_view.rows = rows;
+    let mut um_view = um.clone();
+    um_view.rows = rows;
+    let g_stride = rows * GgmlType::IQ1S.row_bytes(cols).unwrap();
+    let u_stride = rows * GgmlType::IQ2XXS.row_bytes(cols).unwrap();
+
+    let x: Vec<f32> = (0..cols).map(|_| ((next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0).collect();
+    let xh = gpu.upload_f32(&x);
+    let ids = gpu.upload_u32(vec![2u32, 0u32, 0u32, 0u32]); // experts 2 and 0
+    let out = gpu.upload_f32(&vec![0f32; nk * rows]);
+    let limit = 10.0f32;
+    qmv_gate_up_swiglu_clamp(&gpu, &tab, &gm_view, &um_view, &xh, cols, 0, &out, nk * rows, 0, nk, g_stride, u_stride, &ids, 4, limit);
+    let got = gpu.read_all(vec![(out, nk * rows)]).unwrap().remove(0);
+
+    let g_cpu = QuantMat::new(GgmlType::IQ1S, n_exp * rows, cols, &g_bytes);
+    let u_cpu = QuantMat::new(GgmlType::IQ2XXS, n_exp * rows, cols, &u_bytes);
+    let mut bg = vec![0f32; cols];
+    let mut bu = vec![0f32; cols];
+    let mut worst_rel = 0f64;
+    for (k, &eid) in [2usize, 0usize].iter().enumerate() {
+        for r in 0..rows {
+            g_cpu.dequant_row(eid * rows + r, &mut bg);
+            u_cpu.dequant_row(eid * rows + r, &mut bu);
+            let (mut gv64, mut mg64) = (0f64, 0f64);
+            let (mut uv64, mut mu64) = (0f64, 0f64);
+            for c in 0..cols {
+                let pg = bg[c] as f64 * x[c] as f64;
+                let pu = bu[c] as f64 * x[c] as f64;
+                gv64 += pg;
+                mg64 += pg.abs();
+                uv64 += pu;
+                mu64 += pu.abs();
+            }
+            let gv = gv64 as f32;
+            let uv = uv64 as f32;
+            let gc = gv.min(limit);
+            let want = (gc / (1.0 + (-gc).exp())) * uv.clamp(-limit, limit);
+            let scale = (mg64 * mu64.min(limit as f64)).max(1.0);
+            let rel = (got[k * rows + r] as f64 - want as f64).abs() / scale;
+            worst_rel = worst_rel.max(rel);
+        }
+    }
+    println!("fused IQ1_S+IQ2_XXS gate_up_swiglu_clamp (plane={:?}): worst_rel={worst_rel:.3e}", gpu.plane_size);
+    assert!(worst_rel < 1e-5, "fused gate_up_swiglu_clamp: {worst_rel}");
+}

@@ -1069,3 +1069,177 @@ fn qmv_multi_gen(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x
         go!(qmv_kernel);
     }
 }
+
+/// Fused `out[o_off + gr] = silu(min(gate[gr] . x, limit)) * clamp(up[gr] . x, -limit, limit)` for `nk` experts
+/// (or `nk = 1`, `g_e_stride = u_e_stride = 0` for the shared expert). Loads `x` into shared memory ONCE.
+/// `lanes` = 32 (4 rows/cube on Wave32: RX 6700 XT, P100) or 64 (2 rows/cube on Wave64: MI25, WX 5100).
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+fn qmv_gate_up_swiglu_clamp_kernel(
+    wg: &[u32],
+    wu: &[u32],
+    tab: &[u32],
+    x: &[f32],
+    out: &mut [f32],
+    ids: &[u32],
+    rows: u32,
+    cols: u32,
+    g_row_bytes: u32,
+    u_row_bytes: u32,
+    g_w_off: u32,
+    u_w_off: u32,
+    x_off: u32,
+    o_off: u32,
+    nk: u32,
+    g_e_stride: u32,
+    u_e_stride: u32,
+    limit: f32,
+    #[comptime] g_kind: u32,
+    #[comptime] u_kind: u32,
+    #[comptime] xlen: u32,
+    #[comptime] lanes: u32,
+) {
+    let mut sm_g = Shared::<[f32]>::new_slice(128usize);
+    let mut sm_u = Shared::<[f32]>::new_slice(128usize);
+    let mut xl = Shared::<[f32]>::new_slice(xlen as usize);
+    let rperc = (128u32 / lanes) as usize;
+    let lane = (UNIT_POS % lanes) as usize;
+    let rl = (UNIT_POS / lanes) as usize;
+    let cube = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
+    let gr = cube * rperc + rl;
+    let total = nk as usize * rows as usize;
+    let row = gr % rows as usize;
+    let kb = gr / rows as usize;
+    let nsb = cols as usize / 32usize;
+    // Load x once into bank-padded shared memory
+    let xb = x_off as usize;
+    let nfull = (cols as usize / 512usize) * 512usize;
+    let mut c = UNIT_POS as usize - UNIT_POS as usize;
+    while c < nfull {
+        let i0 = c + UNIT_POS as usize;
+        let v0 = x[xb + i0];
+        let v1 = x[xb + i0 + 128usize];
+        let v2 = x[xb + i0 + 256usize];
+        let v3 = x[xb + i0 + 384usize];
+        xl[(i0 / 32usize) * 33usize + i0 % 32usize] = v0;
+        xl[((i0 + 128usize) / 32usize) * 33usize + (i0 + 128usize) % 32usize] = v1;
+        xl[((i0 + 256usize) / 32usize) * 33usize + (i0 + 256usize) % 32usize] = v2;
+        xl[((i0 + 384usize) / 32usize) * 33usize + (i0 + 384usize) % 32usize] = v3;
+        c += 512usize;
+    }
+    let mut i = nfull + UNIT_POS as usize;
+    while i < cols as usize {
+        xl[(i / 32usize) * 33usize + i % 32usize] = x[xb + i];
+        i += 128usize;
+    }
+    sync_cube();
+    let mut acc_g = 0.0f32;
+    let mut acc_u = 0.0f32;
+    if gr < total {
+        let eid = ids[2usize * kb] as usize;
+        let gbase = g_w_off as usize + eid * g_e_stride as usize + row * g_row_bytes as usize;
+        let ubase = u_w_off as usize + eid * u_e_stride as usize + row * u_row_bytes as usize;
+        let mut sb = lane;
+        let step = lanes as usize;
+        while sb < nsb {
+            acc_g += sub_dot(wg, tab, &xl, gbase, sb, g_kind);
+            acc_u += sub_dot(wu, tab, &xl, ubase, sb, u_kind);
+            sb += step;
+        }
+    }
+    sm_g[UNIT_POS as usize] = acc_g;
+    sm_u[UNIT_POS as usize] = acc_u;
+    sync_cube();
+    if lanes == 64u32 {
+        if lane < 32usize {
+            sm_g[UNIT_POS as usize] += sm_g[UNIT_POS as usize + 32usize];
+            sm_u[UNIT_POS as usize] += sm_u[UNIT_POS as usize + 32usize];
+        }
+        sync_cube();
+    }
+    let mut s = 16usize;
+    while s > 0usize {
+        if lane < s {
+            sm_g[UNIT_POS as usize] += sm_g[UNIT_POS as usize + s];
+            sm_u[UNIT_POS as usize] += sm_u[UNIT_POS as usize + s];
+        }
+        sync_cube();
+        s = s / 2usize;
+    }
+    if lane == 0usize && gr < total {
+        let gv = sm_g[UNIT_POS as usize];
+        let uv = sm_u[UNIT_POS as usize];
+        let g = if gv > limit { limit } else { gv };
+        let u = if uv > limit {
+            limit
+        } else if uv < -limit {
+            -limit
+        } else {
+            uv
+        };
+        out[o_off as usize + gr] = (g / (1.0f32 + Exp::exp(-g))) * u;
+    }
+}
+
+/// Fused gate + up + SwiGLU-clamp for DeepSeek V4.1 MoE (`nk` routed experts) or shared expert (`nk = 1`, strides = 0).
+/// Automatically selects Wave64 (64 lanes/row) on Vega/Polaris (`plane_size.0 >= 64`) and Wave32 (32 lanes/row) on RDNA2/CUDA.
+#[allow(clippy::too_many_arguments)]
+pub fn qmv_gate_up_swiglu_clamp(
+    gpu: &Gpu,
+    tab: &Handle,
+    gate: &IqMat,
+    up: &IqMat,
+    x: &Handle,
+    x_len: usize,
+    x_off: usize,
+    out: &Handle,
+    out_len: usize,
+    o_off: usize,
+    nk: usize,
+    g_e_stride: usize,
+    u_e_stride: usize,
+    ids: &Handle,
+    ids_len: usize,
+    limit: f32,
+) {
+    assert_eq!(gate.rows, up.rows);
+    assert_eq!(gate.cols, up.cols);
+    let lanes: u32 = if gpu.plane_size.0 >= 64 { 64 } else { 32 };
+    let rperc = (128 / lanes) as usize;
+    assert!(nk == 1 || gate.rows % rperc == 0, "qmv_gate_up_swiglu_clamp: rows must divide {rperc}");
+    let groups = (gate.rows * nk).div_ceil(rperc);
+    let gx = groups.clamp(1, 32768);
+    let gy = groups.div_ceil(gx).max(1);
+    let nsb = gate.cols / 32;
+    assert!(nsb <= 256, "qmv_gate_up_swiglu_clamp: x does not fit shared memory");
+    let xlen = nsb.next_power_of_two().max(64) * 33;
+    unsafe {
+        qmv_gate_up_swiglu_clamp_kernel::launch(
+            &gpu.client,
+            CubeCount::Static(gx as u32, gy as u32, 1),
+            CubeDim::new_1d(128),
+            BufferArg::from_raw_parts(gate.w.clone(), gate.w_words),
+            BufferArg::from_raw_parts(up.w.clone(), up.w_words),
+            BufferArg::from_raw_parts(tab.clone(), TAB_WORDS),
+            BufferArg::from_raw_parts(x.clone(), x_len),
+            BufferArg::from_raw_parts(out.clone(), out_len),
+            BufferArg::from_raw_parts(ids.clone(), ids_len),
+            gate.rows as u32,
+            gate.cols as u32,
+            gate.row_bytes as u32,
+            up.row_bytes as u32,
+            gate.w_off as u32,
+            up.w_off as u32,
+            x_off as u32,
+            o_off as u32,
+            nk as u32,
+            g_e_stride as u32,
+            u_e_stride as u32,
+            limit,
+            gate.kind,
+            up.kind,
+            xlen as u32,
+            lanes,
+        );
+    }
+}
