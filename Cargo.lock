@@ -4216,6 +4216,7 @@ dependencies = [
  "http-body-util",
  "lb-capture",
  "lb-card-profile",
+ "lb-deepseek4",
  "lb-gguf",
  "lb-inkling2",
  "lb-lfm2",
