@@ -30,6 +30,8 @@
 #[cfg(feature = "gpu")]
 pub mod dev;
 pub mod math;
+pub mod csa2;
+pub mod tier;
 pub mod tokenizer;
 
 use anyhow::{anyhow, bail, Result};

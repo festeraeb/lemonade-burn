@@ -42,6 +42,9 @@ pub struct DevConfig {
     pub expert_budgets_mb: Vec<usize>,
     /// Host DDR4 RAM expert tier budget in MiB (`LB_DS4_RAM_MB`).
     pub ram_budget_mb: usize,
+    /// Optional shared disk/tmpfs expert tier path (`LB_DS4_TIER_PATH`) and budget (`LB_DS4_TIER_MB`).
+    pub disk_tier_path: Option<String>,
+    pub disk_tier_mb: usize,
     /// Optional persistent expert heat profile path (`LB_DS4_EXPERT_PROFILE`).
     pub expert_profile: Option<String>,
     /// Save updated expert heat profile on Drop (`LB_DS4_EXPERT_PROFILE_SAVE=1`).
@@ -78,6 +81,11 @@ impl Default for DevConfig {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0),
+            disk_tier_path: std::env::var("LB_DS4_TIER_PATH").ok().filter(|s| !s.is_empty()),
+            disk_tier_mb: std::env::var("LB_DS4_TIER_MB")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(8192),
             expert_profile: std::env::var("LB_DS4_EXPERT_PROFILE").ok().filter(|s| !s.is_empty()),
             expert_profile_save: std::env::var("LB_DS4_EXPERT_PROFILE_SAVE")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
