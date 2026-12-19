@@ -14,47 +14,79 @@
 use crate::math::{rms_norm, swiglu_clamp, Rope};
 use crate::{Model, MAX_CTX};
 use anyhow::{anyhow, bail, Result};
-use lb_gguf::{matvec_f32, QuantMat};
+use lb_gguf::{matvec_f32, GgmlType, QuantMat};
 use lb_q4_gpu::deepseek4_ops;
 use lb_q4_gpu::iq::{self, qmv, qmv_gate_up_swiglu_clamp, IqMat};
 use lb_q4_gpu::{Gpu, Handle};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+/// Maximum context length on the GPU device runner (`index_topk = 512` and `mqa_decode` covers 128 SWA + compressed KV).
+pub const DEV_MAX_CTX: usize = 512;
 
 /// Configuration for the multi-card DeepSeek V4.1 device runner.
 #[derive(Clone, Debug)]
 pub struct DevConfig {
-    /// Device spec (`LB_WGPU_DEVICE` syntax: `bus:0000:0c:00.0`, `default`, etc.) for dense attention/HC/shared/KV.
+    /// Device spec (`LB_WGPU_DEVICE` or `cuda:N`) for dense attention/HC/shared/KV.
     pub dense_card: String,
-    /// Optional separate ReBAR card (e.g. MI25 `bus:0000:23:00.0`) for the hot routed-expert LRU cache.
+    /// Optional separate card (`LB_DS4_EXPERT_CARD`) for the hot routed-expert LRU cache.
     pub expert_card: Option<String>,
-    /// Optional separate card (e.g. WX 5100 `bus:0000:04:00.0`) for the static LM head.
+    /// Optional list of cards (`LB_DS4_EXPERT_CARDS`, comma-separated) for balanced multi-card expert sharding.
+    pub expert_cards: Vec<String>,
+    /// Optional separate card (`LB_DS4_HEAD_CARD`) for the static LM head.
     pub head_card: Option<String>,
-    /// VRAM budget in MiB for cached routed experts on `expert_card`.
+    /// VRAM budget in MiB per expert card (`LB_DS4_EXPERT_MB`).
     pub expert_budget_mb: usize,
-    /// Number of hits before a cold expert is DMA-promoted into the VRAM LRU cache (`1` = promote on first miss,
-    /// `2` = tandem-style filter against one-off misses).
+    /// Optional per-card VRAM budgets in MiB (`LB_DS4_EXPERT_MBS`, comma-separated).
+    pub expert_budgets_mb: Vec<usize>,
+    /// Host DDR4 RAM expert tier budget in MiB (`LB_DS4_RAM_MB`).
+    pub ram_budget_mb: usize,
+    /// Optional persistent expert heat profile path (`LB_DS4_EXPERT_PROFILE`).
+    pub expert_profile: Option<String>,
+    /// Save updated expert heat profile on Drop (`LB_DS4_EXPERT_PROFILE_SAVE=1`).
+    pub expert_profile_save: bool,
+    /// Number of hits before a cold expert is DMA-promoted into VRAM (`0` = static preload only, `1` = first miss, `2` = tandem filter).
     pub promote_threshold: u32,
-    /// Maximum context length (capped at `MAX_CTX` = 128 until lightning indexer is wired on device).
+    /// Maximum context length (up to `DEV_MAX_CTX` = 512 on GPU).
     pub max_ctx: usize,
 }
 
 impl Default for DevConfig {
     fn default() -> Self {
+        let expert_card = std::env::var("LB_DS4_EXPERT_CARD").ok().filter(|s| !s.is_empty());
+        let expert_cards: Vec<String> = std::env::var("LB_DS4_EXPERT_CARDS")
+            .ok()
+            .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+            .filter(|v: &Vec<String>| !v.is_empty())
+            .unwrap_or_else(|| expert_card.clone().into_iter().collect());
+        let expert_budgets_mb: Vec<usize> = std::env::var("LB_DS4_EXPERT_MBS")
+            .ok()
+            .map(|s| s.split(',').filter_map(|x| x.trim().parse::<usize>().ok()).collect())
+            .unwrap_or_default();
         Self {
             dense_card: std::env::var("LB_DS4_DENSE_CARD").unwrap_or_else(|_| "default".into()),
-            expert_card: std::env::var("LB_DS4_EXPERT_CARD").ok().filter(|s| !s.is_empty()),
+            expert_card,
+            expert_cards,
             head_card: std::env::var("LB_DS4_HEAD_CARD").ok().filter(|s| !s.is_empty()),
             expert_budget_mb: std::env::var("LB_DS4_EXPERT_MB")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(13_500),
+            expert_budgets_mb,
+            ram_budget_mb: std::env::var("LB_DS4_RAM_MB")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            expert_profile: std::env::var("LB_DS4_EXPERT_PROFILE").ok().filter(|s| !s.is_empty()),
+            expert_profile_save: std::env::var("LB_DS4_EXPERT_PROFILE_SAVE")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
             promote_threshold: std::env::var("LB_DS4_PROMOTE_HITS")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(2),
-            max_ctx: MAX_CTX,
+            max_ctx: DEV_MAX_CTX.max(MAX_CTX),
         }
     }
 }
@@ -62,6 +94,7 @@ impl Default for DevConfig {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CacheStats {
     pub hits: u64,
+    pub ram_hits: u64,
     pub cpu_misses: u64,
     pub promotions: u64,
     pub lookahead_pins: u64,
@@ -150,7 +183,7 @@ impl ExpertCache {
             gpu,
             tab,
             max_slots,
-            promote_threshold: promote_threshold.max(1),
+            promote_threshold,
             slots: (0..max_slots).map(|_| None).collect(),
             map: HashMap::new(),
             lru: vec![0u64; max_slots],
@@ -218,14 +251,35 @@ impl ExpertCache {
         }
     }
 
-    fn record_miss_and_maybe_promote(&mut self, key: (usize, usize), m: &Model<'_>) -> Result<()> {
+    fn new_with_threshold_init(promote_threshold: u32) -> u32 {
+        promote_threshold
+    }
+
+    fn record_miss_and_maybe_promote(
+        &mut self,
+        key: (usize, usize),
+        m: &Model<'_>,
+        ram: Option<&RamExpert>,
+    ) -> Result<()> {
         self.stats.cpu_misses += 1;
-        if self.max_slots == 0 {
+        if self.max_slots == 0 || self.promote_threshold == 0 {
             return Ok(());
         }
         let cnt = self.hit_counts.entry(key).or_insert(0);
         *cnt += 1;
         if *cnt < self.promote_threshold {
+            return Ok(());
+        }
+        self.insert_vram_expert(key, m, ram)
+    }
+
+    fn insert_vram_expert(
+        &mut self,
+        key: (usize, usize),
+        m: &Model<'_>,
+        ram: Option<&RamExpert>,
+    ) -> Result<()> {
+        if self.max_slots == 0 || self.map.contains_key(&key) {
             return Ok(());
         }
         // Evict coldest unpinned LRU slot (fall back to global coldest if all slots are pinned)
@@ -246,16 +300,24 @@ impl ExpertCache {
         let (il, eid) = key;
         let l = &m.layers[il];
         let (d, ff) = (m.cfg.n_embd, m.cfg.ff_exp);
-        let slice_exp = |mat: QuantMat<'_>, rows_per_e: usize| -> Result<IqMat> {
-            let rb = mat.row_bytes();
-            let start = eid * rows_per_e * rb;
-            let end = start + rows_per_e * rb;
-            IqMat::upload(&self.gpu, mat.ty, rows_per_e, mat.cols, &mat.bytes[start..end]).map_err(|e| anyhow!(e))
-        };
-        let exp = CachedExpert {
-            gate: slice_exp(l.gate_exps, ff)?,
-            up: slice_exp(l.up_exps, ff)?,
-            down: slice_exp(l.down_exps, d)?,
+        let exp = if let Some(re) = ram {
+            CachedExpert {
+                gate: IqMat::upload(&self.gpu, l.gate_exps.ty, ff, l.gate_exps.cols, &re.gate).map_err(|e| anyhow!(e))?,
+                up: IqMat::upload(&self.gpu, l.up_exps.ty, ff, l.up_exps.cols, &re.up).map_err(|e| anyhow!(e))?,
+                down: IqMat::upload(&self.gpu, l.down_exps.ty, d, l.down_exps.cols, &re.down).map_err(|e| anyhow!(e))?,
+            }
+        } else {
+            let slice_exp = |mat: QuantMat<'_>, rows_per_e: usize| -> Result<IqMat> {
+                let rb = mat.row_bytes();
+                let start = eid * rows_per_e * rb;
+                let end = start + rows_per_e * rb;
+                IqMat::upload(&self.gpu, mat.ty, rows_per_e, mat.cols, &mat.bytes[start..end]).map_err(|e| anyhow!(e))
+            };
+            CachedExpert {
+                gate: slice_exp(l.gate_exps, ff)?,
+                up: slice_exp(l.up_exps, ff)?,
+                down: slice_exp(l.down_exps, d)?,
+            }
         };
         self.slots[victim] = Some((key, exp));
         self.map.insert(key, victim);
@@ -307,6 +369,278 @@ impl ExpertCache {
     }
 }
 
+/// Owned DDR4 RAM copy of one routed expert `(gate, up, down)` to avoid NFS page-fault stalls on CPU misses.
+struct RamExpert {
+    gate_ty: GgmlType,
+    up_ty: GgmlType,
+    down_ty: GgmlType,
+    gate_cols: usize,
+    up_cols: usize,
+    down_cols: usize,
+    gate: Vec<u8>,
+    up: Vec<u8>,
+    down: Vec<u8>,
+}
+
+impl RamExpert {
+    fn from_model(m: &Model<'_>, il: usize, eid: usize) -> Self {
+        let l = &m.layers[il];
+        let (d, ff) = (m.cfg.n_embd, m.cfg.ff_exp);
+        let copy_slice = |mat: QuantMat<'_>, rows: usize| -> Vec<u8> {
+            let rb = mat.row_bytes();
+            let start = eid * rows * rb;
+            mat.bytes[start..start + rows * rb].to_vec()
+        };
+        Self {
+            gate_ty: l.gate_exps.ty,
+            up_ty: l.up_exps.ty,
+            down_ty: l.down_exps.ty,
+            gate_cols: l.gate_exps.cols,
+            up_cols: l.up_exps.cols,
+            down_cols: l.down_exps.cols,
+            gate: copy_slice(l.gate_exps, ff),
+            up: copy_slice(l.up_exps, ff),
+            down: copy_slice(l.down_exps, d),
+        }
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.gate.len() + self.up.len() + self.down.len()
+    }
+}
+
+/// Balanced multi-card expert pool + host RAM expert tier + persistent heat profile.
+struct ExpertPool {
+    caches: Vec<ExpertCache>,
+    layer_card: Vec<usize>,
+    ram: HashMap<(usize, usize), RamExpert>,
+    ram_used_bytes: u64,
+    ram_budget_bytes: u64,
+    profile_path: Option<String>,
+    profile_save: bool,
+    global_hits: HashMap<(usize, usize), u64>,
+}
+
+/// Assign `n_layer` layers contiguously in proportion to each card's `max_slots` capacity.
+pub fn assign_layers_to_cards(n_layer: usize, capacities: &[usize]) -> Vec<usize> {
+    if capacities.is_empty() {
+        return vec![0; n_layer];
+    }
+    let total: usize = capacities.iter().sum();
+    if total == 0 {
+        return (0..n_layer).map(|il| (il * capacities.len()) / n_layer.max(1)).collect();
+    }
+    let mut out = Vec::with_capacity(n_layer);
+    let mut acc = 0usize;
+    let mut assigned = 0usize;
+    for (ci, &cap) in capacities.iter().enumerate() {
+        acc += cap;
+        let target_end = if ci + 1 == capacities.len() {
+            n_layer
+        } else {
+            ((acc * n_layer + total / 2) / total).min(n_layer)
+        };
+        while assigned < target_end {
+            out.push(ci);
+            assigned += 1;
+        }
+    }
+    while out.len() < n_layer {
+        out.push(capacities.len() - 1);
+    }
+    out
+}
+
+/// Parse `<layer> <expert> <hits>` lines from a Strata/Burn expert heat profile.
+pub fn parse_expert_profile(text: &str, n_layer: usize, n_expert: usize) -> Vec<((usize, usize), u64)> {
+    let mut merged: HashMap<(usize, usize), u64> = HashMap::new();
+    for line in text.lines() {
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        let mut it = s.split_whitespace();
+        let (Some(ls), Some(es), Some(hs)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        if let (Ok(il), Ok(eid), Ok(hits)) = (ls.parse::<usize>(), es.parse::<usize>(), hs.parse::<u64>()) {
+            if il < n_layer && eid < n_expert && hits > 0 {
+                let e = merged.entry((il, eid)).or_insert(0);
+                *e = (*e).max(hits);
+            }
+        }
+    }
+    let mut out: Vec<((usize, usize), u64)> = merged.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+impl ExpertPool {
+    fn new(
+        caches: Vec<ExpertCache>,
+        n_layer: usize,
+        ram_budget_mb: usize,
+        profile_path: Option<String>,
+        profile_save: bool,
+    ) -> Self {
+        let caps: Vec<usize> = caches.iter().map(|c| c.max_slots).collect();
+        let layer_card = assign_layers_to_cards(n_layer, &caps);
+        Self {
+            caches,
+            layer_card,
+            ram: HashMap::new(),
+            ram_used_bytes: 0,
+            ram_budget_bytes: (ram_budget_mb as u64).saturating_mul(1024 * 1024),
+            profile_path,
+            profile_save,
+            global_hits: HashMap::new(),
+        }
+    }
+
+    fn preload_from_profile(&mut self, m: &Model<'_>) -> Result<()> {
+        let Some(path) = self.profile_path.clone() else {
+            return Ok(());
+        };
+        let Ok(txt) = std::fs::read_to_string(&path) else {
+            eprintln!("ds4: expert profile {path} not found; starting cold");
+            return Ok(());
+        };
+        let entries = parse_expert_profile(&txt, m.cfg.n_layer, m.cfg.n_expert);
+        if entries.is_empty() {
+            return Ok(());
+        }
+        for &(k, h) in &entries {
+            self.global_hits.insert(k, h);
+        }
+
+        let mut vram_loaded: HashSet<(usize, usize)> = HashSet::new();
+        let mut per_card_counts = vec![0usize; self.caches.len()];
+        for &(key @ (il, _eid), _hits) in &entries {
+            let ci = self.layer_card[il];
+            let cache = &mut self.caches[ci];
+            if per_card_counts[ci] < cache.max_slots {
+                cache.insert_vram_expert(key, m, None)?;
+                vram_loaded.insert(key);
+                per_card_counts[ci] += 1;
+            }
+        }
+        eprintln!(
+            "ds4: preloaded {} experts into VRAM across {} card(s) from {path}: {:?}",
+            vram_loaded.len(),
+            self.caches.len(),
+            per_card_counts
+        );
+
+        if self.ram_budget_bytes > 0 {
+            let mut to_ram: Vec<(usize, usize)> = Vec::new();
+            let mut rem = self.ram_budget_bytes;
+            for &(key @ (il, _eid), _hits) in &entries {
+                if vram_loaded.contains(&key) || self.ram.contains_key(&key) {
+                    continue;
+                }
+                let l = &m.layers[il];
+                let (d, ff) = (m.cfg.n_embd, m.cfg.ff_exp);
+                let sz = (l.gate_exps.row_bytes() * ff + l.up_exps.row_bytes() * ff + l.down_exps.row_bytes() * d) as u64;
+                if let Some(next_rem) = rem.checked_sub(sz) {
+                    rem = next_rem;
+                    to_ram.push(key);
+                } else {
+                    break;
+                }
+            }
+            let built: Vec<((usize, usize), RamExpert)> = to_ram
+                .into_par_iter()
+                .map(|key @ (il, eid)| (key, RamExpert::from_model(m, il, eid)))
+                .collect();
+            for (k, re) in built {
+                self.ram_used_bytes = self.ram_used_bytes.saturating_add(re.total_bytes() as u64);
+                self.ram.insert(k, re);
+            }
+            eprintln!(
+                "ds4: preloaded {} experts into host RAM ({} MiB / {} MiB)",
+                self.ram.len(),
+                self.ram_used_bytes >> 20,
+                self.ram_budget_bytes >> 20
+            );
+        }
+        Ok(())
+    }
+
+    fn stats(&self) -> CacheStats {
+        let mut s = CacheStats::default();
+        for c in &self.caches {
+            s.hits += c.stats.hits;
+            s.ram_hits += c.stats.ram_hits;
+            s.cpu_misses += c.stats.cpu_misses;
+            s.promotions += c.stats.promotions;
+            s.lookahead_pins += c.stats.lookahead_pins;
+            s.lookahead_hits += c.stats.lookahead_hits;
+        }
+        s
+    }
+
+    fn get_slot(&mut self, key: (usize, usize)) -> Option<usize> {
+        let ci = self.layer_card[key.0];
+        *self.global_hits.entry(key).or_insert(0) += 1;
+        self.caches[ci].get_slot(key)
+    }
+
+    fn observe_transition(&mut self, prev_layer: usize, prev_eids: &[usize], cur_eids: &[usize]) {
+        let ci = self.layer_card[prev_layer];
+        if self.layer_card.get(prev_layer + 1) == Some(&ci) {
+            self.caches[ci].observe_transition(prev_layer, prev_eids, cur_eids);
+        }
+    }
+
+    fn pin_lookahead(&mut self, cur_layer: usize, cur_eids: &[usize], next_layer: usize, top_n: usize) {
+        let ci = self.layer_card[cur_layer];
+        if self.layer_card.get(next_layer) == Some(&ci) {
+            self.caches[ci].pin_lookahead(cur_layer, cur_eids, next_layer, top_n);
+        }
+    }
+
+    fn ram_get(&self, il: usize, eid: usize) -> Option<&RamExpert> {
+        self.ram.get(&(il, eid))
+    }
+
+    fn record_ram_hit(&mut self, il: usize) {
+        let ci = self.layer_card[il];
+        self.caches[ci].stats.ram_hits += 1;
+    }
+
+    fn record_miss_and_maybe_promote(&mut self, key: (usize, usize), m: &Model<'_>) -> Result<()> {
+        let ci = self.layer_card[key.0];
+        let ram_ref = self.ram.get(&key);
+        self.caches[ci].record_miss_and_maybe_promote(key, m, ram_ref)
+    }
+
+    fn run_hits_batched(&self, il: usize, hits: &[(usize, f32)], x_host: &[f32], limit: f32, d: usize) -> Result<Vec<f32>> {
+        let ci = self.layer_card[il];
+        self.caches[ci].run_hits_batched(hits, x_host, limit, d)
+    }
+}
+
+impl Drop for ExpertPool {
+    fn drop(&mut self) {
+        if !self.profile_save {
+            return;
+        }
+        let Some(ref path) = self.profile_path else {
+            return;
+        };
+        let mut lines: Vec<((usize, usize), u64)> = self.global_hits.iter().map(|(&k, &v)| (k, v)).collect();
+        lines.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut buf = String::new();
+        for ((il, eid), hits) in lines {
+            buf.push_str(&format!("{il} {eid} {hits}\n"));
+        }
+        let tmp = format!("{path}.tmp");
+        if std::fs::write(&tmp, buf).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
 /// Multi-card DeepSeek V4.1 Flash device runner.
 pub struct DevModel<'m, 'a> {
     pub model: &'m Model<'a>,
@@ -318,7 +652,7 @@ pub struct DevModel<'m, 'a> {
     layers: Vec<DevLayer>,
     out_norm: Handle,
     output: IqMat,
-    experts: ExpertCache,
+    experts: ExpertPool,
     ropes: Vec<Rope>,
     // Sequence state
     pub pos: usize,
@@ -351,6 +685,11 @@ pub struct DevModel<'m, 'a> {
     sh_out: Handle,
     ffn_out: Handle,
     id0: Handle,
+    engram_kv: Handle,
+    ckv_tmp: Handle,
+    csc_tmp: Handle,
+    lat_tmp: Handle,
+    head_logits: Handle,
 }
 
 fn upload_qmat(gpu: &Gpu, m: QuantMat<'_>) -> Result<IqMat> {
@@ -380,6 +719,17 @@ fn upload_qmat_cols_split(gpu: &Gpu, m: QuantMat<'_>, n_chunks: usize) -> Result
 fn open_card(spec: &str) -> Result<Arc<Gpu>> {
     let gpu = if spec == "default" {
         Gpu::open().map_err(|e| anyhow!("open default gpu: {e}"))?
+    } else if let Some(idx_s) = spec.strip_prefix("cuda:") {
+        #[cfg(feature = "cuda")]
+        {
+            let idx: usize = idx_s.parse().map_err(|_| anyhow!("invalid cuda index in {spec}"))?;
+            Gpu::open_cuda(idx).map_err(|e| anyhow!("open {spec}: {e}"))?
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = idx_s;
+            bail!("spec {spec} requires building lb-deepseek4 with feature `cuda`");
+        }
     } else {
         Gpu::open_wgpu(spec).map_err(|e| anyhow!("open {spec}: {e}"))?
     };
@@ -389,28 +739,24 @@ fn open_card(spec: &str) -> Result<Arc<Gpu>> {
 impl<'m, 'a> DevModel<'m, 'a> {
     pub fn new(model: &'m Model<'a>, cfg: DevConfig) -> Result<Self> {
         let c = &model.cfg;
-        if cfg.max_ctx > MAX_CTX {
-            bail!("max_ctx {} exceeds short-context limit {MAX_CTX} (indexer not yet wired)", cfg.max_ctx);
+        if cfg.max_ctx > DEV_MAX_CTX {
+            bail!("max_ctx {} exceeds GPU short-context limit {DEV_MAX_CTX} (indexer not yet wired)", cfg.max_ctx);
         }
-        let dense = open_card(&cfg.dense_card)?;
-        let dense_tab = iq::tables(&dense);
-
-        let (expert_gpu, expert_tab) = match &cfg.expert_card {
-            Some(spec) if spec != &cfg.dense_card => {
-                let g = open_card(spec)?;
-                let t = iq::tables(&g);
-                (g, t)
+        let mut opened: HashMap<String, (Arc<Gpu>, Handle)> = HashMap::new();
+        let mut get_gpu = |spec: &str| -> Result<(Arc<Gpu>, Handle)> {
+            if let Some(pair) = opened.get(spec) {
+                return Ok(pair.clone());
             }
-            _ => (Arc::clone(&dense), dense_tab.clone()),
+            let g = open_card(spec)?;
+            let t = iq::tables(&g);
+            opened.insert(spec.to_string(), (Arc::clone(&g), t.clone()));
+            Ok((g, t))
         };
 
+        let (dense, dense_tab) = get_gpu(&cfg.dense_card)?;
         let (head_gpu, head_tab) = match &cfg.head_card {
-            Some(spec) if spec != &cfg.dense_card => {
-                let g = open_card(spec)?;
-                let t = iq::tables(&g);
-                (g, t)
-            }
-            _ => (Arc::clone(&dense), dense_tab.clone()),
+            Some(spec) => get_gpu(spec)?,
+            None => (Arc::clone(&dense), dense_tab.clone()),
         };
 
         let (d, nh, hd, hc, ff) = (c.n_embd, c.n_head, c.head_dim, c.hc, c.ff_exp);
@@ -480,8 +826,26 @@ impl<'m, 'a> DevModel<'m, 'a> {
         // Compute expert slot count from layer 0 expert byte size (~7.4-8.5 MB per expert in UD-IQ1_M)
         let l0 = &model.layers[0];
         let one_exp_bytes = l0.gate_exps.row_bytes() * ff + l0.up_exps.row_bytes() * ff + l0.down_exps.row_bytes() * d;
-        let max_slots = (cfg.expert_budget_mb * 1024 * 1024) / one_exp_bytes.max(1);
-        let experts = ExpertCache::new(expert_gpu, expert_tab, max_slots, cfg.promote_threshold, d, ff, c.n_used);
+        let expert_specs: Vec<String> = if cfg.expert_cards.is_empty() {
+            vec![cfg.dense_card.clone()]
+        } else {
+            cfg.expert_cards.clone()
+        };
+        let mut caches = Vec::with_capacity(expert_specs.len());
+        for (idx, spec) in expert_specs.iter().enumerate() {
+            let (egpu, etab) = get_gpu(spec)?;
+            let budget_mb = cfg.expert_budgets_mb.get(idx).copied().unwrap_or(cfg.expert_budget_mb);
+            let max_slots = (budget_mb * 1024 * 1024) / one_exp_bytes.max(1);
+            caches.push(ExpertCache::new(egpu, etab, max_slots, cfg.promote_threshold, d, ff, c.n_used));
+        }
+        let mut experts = ExpertPool::new(
+            caches,
+            c.n_layer,
+            cfg.ram_budget_mb,
+            cfg.expert_profile.clone(),
+            cfg.expert_profile_save,
+        );
+        experts.preload_from_profile(model)?;
 
         let out_norm = head_gpu.upload_f32(&model.out_norm);
         let output = upload_qmat(&head_gpu, model.output)?;
@@ -514,6 +878,11 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let sh_out = dense.upload_f32(&vec![0f32; d]);
         let ffn_out = dense.upload_f32(&vec![0f32; d]);
         let id0 = dense.upload_u32(vec![0u32, 0u32]);
+        let engram_kv = dense.upload_f32(&vec![0f32; (hc + 1) * d]);
+        let ckv_tmp = dense.upload_f32(&vec![0f32; hd]);
+        let csc_tmp = dense.upload_f32(&vec![0f32; hd]);
+        let lat_tmp = dense.upload_f32(&vec![0f32; hd]);
+        let head_logits = head_gpu.upload_f32(&vec![0f32; c.vocab]);
 
         Ok(Self {
             model,
@@ -556,11 +925,16 @@ impl<'m, 'a> DevModel<'m, 'a> {
             sh_out,
             ffn_out,
             id0,
+            engram_kv,
+            ckv_tmp,
+            csc_tmp,
+            lat_tmp,
+            head_logits,
         })
     }
 
     pub fn stats(&self) -> CacheStats {
-        self.experts.stats
+        self.experts.stats()
     }
 
     pub fn reset(&mut self) {
@@ -615,9 +989,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 }
                 let h_rows = self.dense.upload_f32(&rows);
                 let eg = self.layers[il].engram.as_ref().unwrap();
-                let h_kv = self.dense.upload_f32(&vec![0f32; (hc + 1) * d]);
-                qmv(&self.dense, &self.dense_tab, &eg.kv, &h_rows, rows.len(), 0, &h_kv, (hc + 1) * d, 0);
-                deepseek4_ops::engram_apply(&self.dense, &self.x_streams, &h_kv, &eg.gate, d, c.eps);
+                qmv(&self.dense, &self.dense_tab, &eg.kv, &h_rows, rows.len(), 0, &self.engram_kv, (hc + 1) * d, 0);
+                deepseek4_ops::engram_apply(&self.dense, &self.x_streams, &self.engram_kv, &eg.gate, d, c.eps);
             }
 
             // 1b. Attention hyper-connection mixes + lagged pre collapse
@@ -661,34 +1034,36 @@ impl<'m, 'a> DevModel<'m, 'a> {
             // KV compressor at KV-source layers (2, 8, 14, 20)
             let ratio = c.ratio[il];
             if self.layers[il].comp.is_some() {
-                let ckv = self.dense.upload_f32(&vec![0f32; hd]);
-                let csc = self.dense.upload_f32(&vec![0f32; hd]);
                 let cp = self.layers[il].comp.as_ref().unwrap();
-                qmv(&self.dense, &self.dense_tab, &cp.kv, &self.xn, d, 0, &ckv, hd, 0);
-                if let Some(gm) = &cp.gate {
-                    qmv(&self.dense, &self.dense_tab, gm, &self.xn, d, 0, &csc, hd, 0);
-                }
-                if ratio == 1 {
-                    let lat = self.dense.upload_f32(&vec![0f32; hd]);
-                    self.dense.q4_rms_rows(&ckv, &cp.norm, &lat, 1, hd, hd, 0, c.eps);
-                    deepseek4_ops::rope_norm(&self.dense, &lat, &h_cs_fwd, 1, hd, hd - c.n_rot, c.n_rot);
-                    let comp_h = self.layers[il].comp_kv.as_ref().unwrap();
-                    self.dense.q4_copy(&lat, comp_h, hd, self.cfg.max_ctx * hd, p * hd);
-                } else if ratio == 2 {
-                    if p % 2 == 0 {
-                        self.layers[il].comp_pending_v = Some(ckv);
-                        self.layers[il].comp_pending_s = Some(csc);
-                    } else {
+                if ratio == 2 && p % 2 == 0 {
+                    let ckv = self.dense.upload_f32(&vec![0f32; hd]);
+                    let csc = self.dense.upload_f32(&vec![0f32; hd]);
+                    qmv(&self.dense, &self.dense_tab, &cp.kv, &self.xn, d, 0, &ckv, hd, 0);
+                    if let Some(gm) = &cp.gate {
+                        qmv(&self.dense, &self.dense_tab, gm, &self.xn, d, 0, &csc, hd, 0);
+                    }
+                    self.layers[il].comp_pending_v = Some(ckv);
+                    self.layers[il].comp_pending_s = Some(csc);
+                } else {
+                    qmv(&self.dense, &self.dense_tab, &cp.kv, &self.xn, d, 0, &self.ckv_tmp, hd, 0);
+                    if let Some(gm) = &cp.gate {
+                        qmv(&self.dense, &self.dense_tab, gm, &self.xn, d, 0, &self.csc_tmp, hd, 0);
+                    }
+                    if ratio == 1 {
+                        self.dense.q4_rms_rows(&self.ckv_tmp, &cp.norm, &self.lat_tmp, 1, hd, hd, 0, c.eps);
+                        deepseek4_ops::rope_norm(&self.dense, &self.lat_tmp, &h_cs_fwd, 1, hd, hd - c.n_rot, c.n_rot);
+                        let comp_h = self.layers[il].comp_kv.as_ref().unwrap();
+                        self.dense.q4_copy(&self.lat_tmp, comp_h, hd, self.cfg.max_ctx * hd, p * hd);
+                    } else if ratio == 2 {
                         let v0 = self.layers[il].comp_pending_v.as_ref().unwrap();
                         let s0 = self.layers[il].comp_pending_s.as_ref().unwrap();
-                        let lat = self.dense.upload_f32(&vec![0f32; hd]);
-                        deepseek4_ops::kv_compress_ratio2(&self.dense, v0, &ckv, s0, &csc, &cp.norm, &lat, hd, 0, c.eps);
+                        deepseek4_ops::kv_compress_ratio2(&self.dense, v0, &self.ckv_tmp, s0, &self.csc_tmp, &cp.norm, &self.lat_tmp, hd, 0, c.eps);
                         let cs_start: Vec<f32> = self.ropes[il].cache((p - 1) as i64, 1.0).into_iter().flat_map(|(co, si)| [co, si]).collect();
                         let h_cs_start = self.dense.upload_f32(&cs_start);
-                        deepseek4_ops::rope_norm(&self.dense, &lat, &h_cs_start, 1, hd, hd - c.n_rot, c.n_rot);
+                        deepseek4_ops::rope_norm(&self.dense, &self.lat_tmp, &h_cs_start, 1, hd, hd - c.n_rot, c.n_rot);
                         let row_idx = p / 2;
                         let comp_h = self.layers[il].comp_kv.as_ref().unwrap();
-                        self.dense.q4_copy(&lat, comp_h, hd, self.cfg.max_ctx * hd, row_idx * hd);
+                        self.dense.q4_copy(&self.lat_tmp, comp_h, hd, self.cfg.max_ctx * hd, row_idx * hd);
                     }
                 }
             }
@@ -831,11 +1206,15 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     cpu_misses.push((eid, w));
                 }
             }
+            let ram_map = &self.experts.ram;
+            let ram_hit_cnt = cpu_misses.iter().filter(|&&(eid, _)| ram_map.contains_key(&(il, eid))).count();
+            let ci = self.experts.layer_card[il];
+            let card_cache = &self.experts.caches[ci];
 
-            // Overlap batched GPU hits on `expert_card` (MI25 HBM2) with parallel CPU cold misses (Xeon rayon)
+            // Overlap batched GPU hits on `expert` card with parallel CPU cold misses (DDR4 RAM tier first, then mmap)
             let clamp_e = c.clamp_exp[il];
             let (gpu_sum_res, miss_outs): (Result<Vec<f32>>, Vec<(f32, Vec<f32>)>) = std::thread::scope(|sc| {
-                let g_handle = sc.spawn(|| self.experts.run_hits_batched(&gpu_hits, x_host, clamp_e, d));
+                let g_handle = sc.spawn(|| card_cache.run_hits_batched(&gpu_hits, x_host, clamp_e, d));
                 let misses = if cpu_misses.is_empty() {
                     Vec::new()
                 } else {
@@ -847,15 +1226,28 @@ impl<'m, 'a> DevModel<'m, 'a> {
                                 let rb = mat.row_bytes();
                                 QuantMat::new(mat.ty, n, mat.cols, &mat.bytes[r0 * rb..(r0 + n) * rb])
                             }
+                            let (gm, um, dm) = if let Some(re) = ram_map.get(&(il, eid)) {
+                                (
+                                    QuantMat::new(re.gate_ty, ff, re.gate_cols, &re.gate),
+                                    QuantMat::new(re.up_ty, ff, re.up_cols, &re.up),
+                                    QuantMat::new(re.down_ty, d, re.down_cols, &re.down),
+                                )
+                            } else {
+                                (
+                                    sub_qmat(l_cpu.gate_exps, eid * ff, ff),
+                                    sub_qmat(l_cpu.up_exps, eid * ff, ff),
+                                    sub_qmat(l_cpu.down_exps, eid * d, d),
+                                )
+                            };
                             let mut g = vec![0f32; ff];
                             let mut u = vec![0f32; ff];
-                            matvec_f32(sub_qmat(l_cpu.gate_exps, eid * ff, ff), x_host, 1, &mut g);
-                            matvec_f32(sub_qmat(l_cpu.up_exps, eid * ff, ff), x_host, 1, &mut u);
+                            matvec_f32(gm, x_host, 1, &mut g);
+                            matvec_f32(um, x_host, 1, &mut u);
                             for i in 0..ff {
                                 g[i] = swiglu_clamp(g[i], u[i], clamp_e);
                             }
                             let mut o = vec![0f32; d];
-                            matvec_f32(sub_qmat(l_cpu.down_exps, eid * d, d), &g, 1, &mut o);
+                            matvec_f32(dm, &g, 1, &mut o);
                             (w, o)
                         })
                         .collect()
@@ -872,6 +1264,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 for i in 0..d {
                     acc[i] += eo[i] * w;
                 }
+            }
+            for _ in 0..ram_hit_cnt {
+                self.experts.record_ram_hit(il);
             }
             for &(eid, _) in &cpu_misses {
                 self.experts.record_miss_and_maybe_promote((il, eid), self.model)?;
@@ -892,11 +1287,35 @@ impl<'m, 'a> DevModel<'m, 'a> {
         rms_norm(&hc_out, Some(&self.model.out_norm), d, c.eps, &mut xo);
         let _ = &self.out_norm;
         let h_xo = self.head_gpu.upload_f32(&xo);
-        let h_logits = self.head_gpu.upload_f32(&vec![0f32; c.vocab]);
-        qmv(&self.head_gpu, &self.head_tab, &self.output, &h_xo, d, 0, &h_logits, c.vocab, 0);
-        let logits = self.head_gpu.read_all(vec![(h_logits, c.vocab)]).map_err(|e| anyhow!(e))?.remove(0);
+        qmv(&self.head_gpu, &self.head_tab, &self.output, &h_xo, d, 0, &self.head_logits, c.vocab, 0);
+        let logits = self.head_gpu.read_all(vec![(self.head_logits.clone(), c.vocab)]).map_err(|e| anyhow!(e))?.remove(0);
 
         self.pos += 1;
         Ok(logits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assign_layers_proportional_and_balanced() {
+        // E.g. 4 P100s: card 0 (6 GB) + cards 1..3 (12.5 GB each)
+        let map = assign_layers_to_cards(40, &[600, 1250, 1250, 1250]);
+        assert_eq!(map.len(), 40);
+        let counts: Vec<usize> = (0..4).map(|c| map.iter().filter(|&&x| x == c).count()).collect();
+        assert_eq!(counts.iter().sum::<usize>(), 40);
+        assert!(counts[0] >= 5 && counts[0] <= 7, "card 0 count: {:?}", counts);
+        for &c in &counts[1..] {
+            assert!(c >= 10 && c <= 13, "card 1..3 count: {:?}", counts);
+        }
+    }
+
+    #[test]
+    fn parse_profile_dedup_and_sort() {
+        let txt = "# comment\n0 12 5\n1 3 10\n0 12 8\n99 1 100\n2 bad line\n";
+        let out = parse_expert_profile(txt, 40, 384);
+        assert_eq!(out, vec![((1, 3), 10), ((0, 12), 8)]);
     }
 }

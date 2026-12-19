@@ -27,6 +27,8 @@ pub const K_IQ2XXS: u32 = 10;
 pub const K_IQ2XS: u32 = 11;
 pub const K_IQ1S: u32 = 12;
 pub const K_IQ1M: u32 = 13;
+pub const K_Q3K: u32 = 14;
+pub const K_IQ4NL: u32 = 15;
 
 pub fn kind_of(t: GgmlType) -> Option<u32> {
     Some(match t {
@@ -44,6 +46,8 @@ pub fn kind_of(t: GgmlType) -> Option<u32> {
         GgmlType::IQ2XS => K_IQ2XS,
         GgmlType::IQ1S => K_IQ1S,
         GgmlType::IQ1M => K_IQ1M,
+        GgmlType::Q3K => K_Q3K,
+        GgmlType::IQ4NL => K_IQ4NL,
         _ => return None,
     })
 }
@@ -56,7 +60,8 @@ const T_G2S: u32 = 896; // 1024 entries x 2 words (lo, hi)
 const T_G2XXS: u32 = 2944; // 256 entries x 2 words (lo, hi)
 const T_G2XS: u32 = 3456; // 512 entries x 2 words (lo, hi)
 const T_G1S: u32 = 4480; // 2048 entries x 2 words (lo, hi)
-pub const TAB_WORDS: usize = 8576;
+const T_IQ4NL: u32 = 8576; // 16 signed i8 levels
+pub const TAB_WORDS: usize = 8592;
 
 /// The lattice tables of the i-quants, uploaded once per device.
 pub fn tables(gpu: &Gpu) -> Handle {
@@ -80,6 +85,9 @@ pub fn tables(gpu: &Gpu) -> Handle {
     for g in IQ1S_GRID.iter() {
         t.push(*g as u32);
         t.push((*g >> 32) as u32);
+    }
+    for &v in &[-127i8, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113] {
+        t.push(v as u8 as u32);
     }
     debug_assert_eq!(t.len(), TAB_WORDS);
     gpu.upload_u32(t)
@@ -386,7 +394,7 @@ fn sub_dot(w: &[u32], tab: &[u32], xl: &Shared<[f32]>, base: usize, sb: usize, #
             }
         }
         acc = dl * p;
-    } else {
+    } else if kind == 13u32 {
         // IQ1_M: 56 bytes / 256 values
         let blk = base + (sb / 8usize) * 56usize;
         let ib = sb % 8usize;
@@ -420,6 +428,53 @@ fn sub_dot(w: &[u32], tab: &[u32], xl: &Shared<[f32]>, base: usize, sb: usize, #
             }
             acc += dl * p;
         }
+    } else if kind == 14u32 {
+        // Q3_K: 110 bytes / 256 values
+        let blk = base + (sb / 8usize) * 110usize;
+        let s = sb % 8usize;
+        let n = s / 4usize;
+        let j = s % 4usize;
+        let shift = (2usize * j) as u32;
+        let m = 1u32 << ((4usize * n + j) as u32);
+        let d = f16_to_f32(b16(w, blk + 108usize));
+        let a0 = ld32u(w, blk + 96usize);
+        let a1 = ld32u(w, blk + 100usize);
+        let tmp = ld32u(w, blk + 104usize);
+        let aux_idx = s / 2usize;
+        let a_base = if (aux_idx & 1usize) == 0usize { a0 } else { a1 };
+        let a_hi = if aux_idx >= 2usize { a_base >> 4u32 } else { a_base };
+        let tmp_sh = (2usize * aux_idx) as u32;
+        let aux = (a_hi & 0x0f0f_0f0fu32) | (((tmp >> tmp_sh) & 0x0303_0303u32) << 4u32);
+        let sc_sh = ((s % 2usize) * 16usize) as u32;
+        let sc0 = ((aux >> sc_sh) & 255u32) as f32 - 32.0f32;
+        let sc1 = ((aux >> (sc_sh + 8u32)) & 255u32) as f32 - 32.0f32;
+        let dl0 = d * sc0;
+        let dl1 = d * sc1;
+        let mut p0 = 0.0f32;
+        let mut p1 = 0.0f32;
+        for l in 0..16usize {
+            let q0 = b8(w, blk + 32usize + 32usize * n + l);
+            let hm0 = b8(w, blk + l);
+            let hi0 = if (hm0 & m) != 0u32 { 0.0f32 } else { 4.0f32 };
+            p0 += (((q0 >> shift) & 3u32) as f32 - hi0) * xl[xs + l];
+            let q1 = b8(w, blk + 32usize + 32usize * n + 16usize + l);
+            let hm1 = b8(w, blk + 16usize + l);
+            let hi1 = if (hm1 & m) != 0u32 { 0.0f32 } else { 4.0f32 };
+            p1 += (((q1 >> shift) & 3u32) as f32 - hi1) * xl[xs + 16usize + l];
+        }
+        acc = dl0 * p0 + dl1 * p1;
+    } else {
+        // IQ4_NL: 18 bytes / 32 values
+        let blk = base + sb * 18usize;
+        let d = f16_to_f32(b16(w, blk));
+        let mut p = 0.0f32;
+        for j in 0..16usize {
+            let byte = b8(w, blk + 2usize + j);
+            let lo = s8(tab[8576usize + (byte & 15u32) as usize]);
+            let hi = s8(tab[8576usize + (byte >> 4u32) as usize]);
+            p += lo * xl[xs + j] + hi * xl[xs + j + 16usize];
+        }
+        acc = d * p;
     }
     acc
 }
@@ -782,7 +837,7 @@ pub(crate) fn dec_sub(w: &[u32], tab: &[u32], base: usize, sb: usize, wv: &mut A
                 wv[8usize * l + 4usize + j as usize] = dl * (s8((hw >> (8u32 * j)) & 255u32) + delta);
             }
         }
-    } else {
+    } else if kind == 13u32 {
         let blk = base + (sb / 8usize) * 56usize;
         let ib = sb % 8usize;
         let sc0 = b16(w, blk + 48usize);
@@ -814,6 +869,45 @@ pub(crate) fn dec_sub(w: &[u32], tab: &[u32], base: usize, sb: usize, wv: &mut A
                 wv[8usize * l + j as usize] = dl * (s8((lo >> (8u32 * j)) & 255u32) + delta);
                 wv[8usize * l + 4usize + j as usize] = dl * (s8((hw >> (8u32 * j)) & 255u32) + delta);
             }
+        }
+    } else if kind == 14u32 {
+        let blk = base + (sb / 8usize) * 110usize;
+        let s = sb % 8usize;
+        let n = s / 4usize;
+        let j = s % 4usize;
+        let shift = (2usize * j) as u32;
+        let m = 1u32 << ((4usize * n + j) as u32);
+        let d = f16_to_f32(b16(w, blk + 108usize));
+        let a0 = ld32u(w, blk + 96usize);
+        let a1 = ld32u(w, blk + 100usize);
+        let tmp = ld32u(w, blk + 104usize);
+        let aux_idx = s / 2usize;
+        let a_base = if (aux_idx & 1usize) == 0usize { a0 } else { a1 };
+        let a_hi = if aux_idx >= 2usize { a_base >> 4u32 } else { a_base };
+        let tmp_sh = (2usize * aux_idx) as u32;
+        let aux = (a_hi & 0x0f0f_0f0fu32) | (((tmp >> tmp_sh) & 0x0303_0303u32) << 4u32);
+        let sc_sh = ((s % 2usize) * 16usize) as u32;
+        let dl0 = d * (((aux >> sc_sh) & 255u32) as f32 - 32.0f32);
+        let dl1 = d * (((aux >> (sc_sh + 8u32)) & 255u32) as f32 - 32.0f32);
+        #[unroll]
+        for l in 0..16usize {
+            let q0 = b8(w, blk + 32usize + 32usize * n + l);
+            let hm0 = b8(w, blk + l);
+            let hi0 = if (hm0 & m) != 0u32 { 0.0f32 } else { 4.0f32 };
+            wv[l] = dl0 * (((q0 >> shift) & 3u32) as f32 - hi0);
+            let q1 = b8(w, blk + 32usize + 32usize * n + 16usize + l);
+            let hm1 = b8(w, blk + 16usize + l);
+            let hi1 = if (hm1 & m) != 0u32 { 0.0f32 } else { 4.0f32 };
+            wv[16usize + l] = dl1 * (((q1 >> shift) & 3u32) as f32 - hi1);
+        }
+    } else {
+        let blk = base + sb * 18usize;
+        let d = f16_to_f32(b16(w, blk));
+        #[unroll]
+        for j in 0..16usize {
+            let byte = b8(w, blk + 2usize + j);
+            wv[j] = d * s8(tab[8576usize + (byte & 15u32) as usize]);
+            wv[16usize + j] = d * s8(tab[8576usize + (byte >> 4u32) as usize]);
         }
     }
 }

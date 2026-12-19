@@ -256,3 +256,57 @@ fn iq_fused_gate_up_swiglu_clamp_matches_cpu() {
     println!("fused IQ1_S+IQ2_XXS gate_up_swiglu_clamp (plane={:?}): worst_rel={worst_rel:.3e}", gpu.plane_size);
     assert!(worst_rel < 1e-5, "fused gate_up_swiglu_clamp: {worst_rel}");
 }
+
+#[test]
+fn q3k_and_iq4nl_match_cpu_dequant() {
+    use lb_gguf::GgmlType;
+    let gpu = Gpu::open().expect("device");
+    let tab = tables(&gpu);
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u32 = || -> u32 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 32) as u32
+    };
+    let (rows, cols) = (16usize, 512usize);
+    let x: Vec<f32> = (0..cols).map(|_| ((next_u32() & 0xffff) as f32 / 32768.0) - 1.0).collect();
+    let xh = gpu.upload_f32(&x);
+
+    for ty in [GgmlType::Q3K, GgmlType::IQ4NL] {
+        let rb = ty.row_bytes(cols).unwrap();
+        let mut bytes = vec![0u8; rows * rb];
+        for b in &mut bytes {
+            *b = (next_u32() & 0xff) as u8;
+        }
+        // Put sane non-NaN f16 scales in the d field of every block
+        let (bsz, bb) = ty.block().unwrap();
+        let d_off = if ty == GgmlType::Q3K { 108 } else { 0 };
+        for r in 0..rows {
+            for blk in 0..(cols / bsz) {
+                let off = r * rb + blk * bb + d_off;
+                bytes[off] = 0x00;
+                bytes[off + 1] = 0x38; // f16 0.5
+            }
+        }
+        let m = IqMat::upload(&gpu, ty, rows, cols, &bytes).unwrap();
+        let out = gpu.upload_f32(&vec![0f32; rows]);
+        qmv(&gpu, &tab, &m, &xh, cols, 0, &out, rows, 0);
+        let got = gpu.read_all(vec![(out, rows)]).unwrap().remove(0);
+        let cpu = QuantMat::new(ty, rows, cols, &bytes);
+        let mut buf = vec![0f32; cols];
+        let mut worst_rel = 0f64;
+        for r in 0..rows {
+            cpu.dequant_row(r, &mut buf);
+            let (mut want, mut mag) = (0f64, 0f64);
+            for (a, b) in buf.iter().zip(&x) {
+                want += *a as f64 * *b as f64;
+                mag += (*a as f64 * *b as f64).abs();
+            }
+            let rel = (got[r] as f64 - want).abs() / mag.max(1e-30);
+            worst_rel = worst_rel.max(rel);
+        }
+        println!("{} ({rows}x{cols}): worst_rel={worst_rel:.3e}", ty.name());
+        assert!(worst_rel < 1e-5, "{}: {worst_rel}", ty.name());
+    }
+}

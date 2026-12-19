@@ -46,15 +46,25 @@ pub fn load(path: &Path, ctx: usize, gpu: bool, budget_mb: usize) -> Result<(Ds4
     }
     let g: &'static GgufSet = Box::leak(Box::new(GgufSet::open(path).map_err(|e| anyhow::anyhow!("{e}"))?));
     let model: &'static Model<'static> = Box::leak(Box::new(Model::load(g)?));
-    let cap = if ctx == 0 { MAX_CTX } else { ctx.min(MAX_CTX) };
+    #[cfg(feature = "deepseek4-gpu")]
+    let max_cap = if gpu { lb_deepseek4::dev::DEV_MAX_CTX } else { MAX_CTX };
+    #[cfg(not(feature = "deepseek4-gpu"))]
+    let max_cap = MAX_CTX;
+    let cap = if ctx == 0 { max_cap } else { ctx.min(max_cap) };
     let tok = lb_deepseek4::tokenizer::from_gguf(g.first())?;
     let bos = g.meta_u64("tokenizer.ggml.bos_token_id").unwrap_or(0) as u32;
     let eos = g.meta_u64("tokenizer.ggml.eos_token_id").unwrap_or(1) as u32;
+    let mut stops = vec![eos];
+    if let Some(im_end) = tok.token_to_id("<|im_end|>") {
+        if !stops.contains(&im_end) {
+            stops.push(im_end);
+        }
+    }
     let codec = Arc::new(TextCodec {
         tok,
         bos,
         style: ChatStyle::ChatMl,
-        stops: vec![eos],
+        stops,
     });
     let vocab = model.cfg.vocab;
     #[cfg(feature = "deepseek4-gpu")]
