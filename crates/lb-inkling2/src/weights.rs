@@ -288,14 +288,8 @@ impl<'a> Model<'a> {
             if gu_nv && gus.is_none() {
                 bail!("blk.{il}: NVFP4 gate_up experts without ffn_gate_up_exps.scale");
             }
-            if !gu_nv && gus.is_some() {
-                bail!("blk.{il}: ffn_gate_up_exps.scale on {} (non-NVFP4) experts", gu.ty.name());
-            }
             if dn_nv && dns.is_none() {
                 bail!("blk.{il}: NVFP4 down experts without ffn_down_exps.scale");
-            }
-            if !dn_nv && dns.is_some() {
-                bail!("blk.{il}: ffn_down_exps.scale on {} (non-NVFP4) experts", dn.ty.name());
             }
             let in_loop = (cfg.loop_start..cfg.loop_end).contains(&il);
             let loop_ctrl = if in_loop {
