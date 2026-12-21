@@ -39,19 +39,30 @@ pub fn from_gguf(g: &Gguf) -> Result<Tokenizer> {
     tk.with_pre_tokenizer(Some(Sequence::new(vec![split.into(), ByteLevel::new(false, false, false).into()])));
     tk.with_decoder(Some(ByteLevelDec::default()));
     if let Some(types) = types {
-        let mut special = Vec::new();
-        let mut user = Vec::new();
-        for (i, t) in types.iter().enumerate() {
-            match t.as_u64() {
-                Some(3) => special.push(AddedToken::from(toks[i].as_str().unwrap_or("").to_string(), true)),
-                Some(4) => user.push(AddedToken::from(toks[i].as_str().unwrap_or("").to_string(), false)),
-                _ => {}
-            }
-        }
-        tk.add_special_tokens(special);
-        tk.add_tokens(user);
+        let toks: Vec<&str> = toks.iter().map(|t| t.as_str().unwrap_or("")).collect();
+        let types: Vec<u64> = types.iter().map(|t| t.as_u64().unwrap_or(0)).collect();
+        add_marked(&mut tk, &toks, &types);
     }
     Ok(tk)
+}
+
+/// Tags a reader of the reply needs to see (they split thinking and tool calls from the answer). The qwen35 files mark them user-defined
+/// (type 4), the qwen4 files control (type 3); as control tokens a decode drops them and the whole reply stays "thinking".
+const REPLY_TAGS: [&str; 4] = ["<think>", "</think>", "<tool_call>", "</tool_call>"];
+
+/// Control tokens (type 3) are dropped by a decode, user-defined ones (type 4) and [`REPLY_TAGS`] are kept; all are matched in text.
+fn add_marked(tk: &mut Tokenizer, toks: &[&str], types: &[u64]) {
+    let mut special = Vec::new();
+    let mut user = Vec::new();
+    for (t, ty) in toks.iter().zip(types) {
+        match ty {
+            3 if !REPLY_TAGS.contains(t) => special.push(AddedToken::from(t.to_string(), true)),
+            3 | 4 => user.push(AddedToken::from(t.to_string(), false)),
+            _ => {}
+        }
+    }
+    tk.add_special_tokens(special);
+    tk.add_tokens(user);
 }
 
 pub fn encode(tk: &Tokenizer, text: &str) -> Result<Vec<u32>> {
@@ -60,4 +71,21 @@ pub fn encode(tk: &Tokenizer, text: &str) -> Result<Vec<u32>> {
 
 pub fn decode(tk: &Tokenizer, ids: &[u32]) -> Result<String> {
     tk.decode(ids, false).map_err(|e| anyhow!("decode: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_decode_keeps_the_reply_tags_and_drops_control_tokens() {
+        let toks = ["a", "b", "<|im_end|>", "<think>", "</think>", "<mine>"];
+        let vocab: HashMap<String, u32> = toks.iter().enumerate().map(|(i, t)| (t.to_string(), i as u32)).collect();
+        let bpe = BPE::builder().vocab_and_merges(vocab.into_iter().collect::<ahash::AHashMap<_, _>>(), vec![]).build().unwrap();
+        let mut tk = Tokenizer::new(bpe);
+        tk.with_decoder(Some(ByteLevelDec::default()));
+        add_marked(&mut tk, &toks, &[1, 1, 3, 3, 3, 4]);
+        assert_eq!(tk.encode("<think>a</think>b<|im_end|>", false).unwrap().get_ids(), &[3, 0, 4, 1, 2]);
+        assert_eq!(tk.decode(&[3, 0, 4, 1, 5, 2], true).unwrap(), "<think>a</think>b<mine>");
+    }
 }
