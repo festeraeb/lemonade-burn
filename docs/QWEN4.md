@@ -1014,8 +1014,26 @@ not drafting; the path without `LB_Q4_LANE` still 267/267.
 * Batches under 64 tokens skipped the new path and copied every miss: 410 ms to check two tokens (now about 60).
 * A read of a batch's rows fetched the whole 512-row buffer, 0.5 ms a layer.
 
+### The server with measured misses (12-21, evening)
+`LB_Q4_LANE=1 LB_Q4_RES=6 LB_Q4_PROFILE=packing/qwen4-35b-a3b.lbq4prf lemonade-burn-server --model <UD-Q4_K_XL shard 1> --gpu --gpu-budget-mb 11000 --ctx 12288`
+on one P100 (15.0 GB of the card; 15.4 GB with `--ctx 20480`).
+
+Fault found: with thinking on, `content` came back empty and the whole reply sat in `reasoning_content`. The qwen4 files mark `<think>`, `</think>`,
+`<tool_call>` and `</tool_call>` as control tokens (type 3; the qwen35 files mark them user-defined), and a decode drops control tokens. The tokenizer now
+keeps these four. The questions that failed for it (4 of 4) pass with the same token counts.
+
+A fixed set of questions a program checks (thinking on, temperature as the client sends it, one run each), same file and card:
+
+| | reasoning | JSON | long text | code | write speed |
+|---|---|---|---|---|---|
+| this server | 8/8 | 5/5 | 4/4 (17,500-token prompts, `--ctx 20480`, about 100 tok/s read) | 6/8 | 25.7 tok/s |
+| llama.cpp (`--fit on`) | 8/8 | 5/5 | 4/4 | 6/8 | 30.2 tok/s |
+
+Streaming a 2,759-token prompt: 117-121 tok/s read, 20-21 tok/s written; the same prompt asked again answers in 1.3 s (kept state).
+Missing: the server does not take `tools`, and it does not read pictures.
+
 ### Not done
-* The server with this on; contexts beyond 4,096 cells; AMD cards; a machine where the copy wins (the rule is unit-tested, not run there).
+* AMD cards; a machine where the copy wins (the rule is unit-tested, not run there).
 * The CPU reads the experts from the page cache of one NUMA node; nobody has placed them.
 
 ### Where the rest of the gap is
