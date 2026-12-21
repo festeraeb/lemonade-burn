@@ -1017,3 +1017,8 @@ not drafting; the path without `LB_Q4_LANE` still 267/267.
 ### Not done
 * The server with this on; contexts beyond 4,096 cells; AMD cards; a machine where the copy wins (the rule is unit-tested, not run there).
 * The CPU reads the experts from the page cache of one NUMA node; nobody has placed them.
+
+### Where the rest of the gap is
+Nauti-Strata, same file, same card (`--no-graphs --kv fp16`, 40K context, `strata_bench` short chat, medians of 6): 53.0 tok/s, and still 48.6 with its draft
+block off. Burn without drafts: 23-25. Burn with every layer on the card is 29.4, so what is left is the card's own work a layer (stream mixing, delta-net,
+router, head), not the experts. Strata with a flat profile instead of ours: 40.9 (agent turns 39.2 against 53.8). Strata at 8K / 128K context: 53.5 / 49.9.
