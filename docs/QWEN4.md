@@ -1001,7 +1001,7 @@ So here the CPU takes every miss of a single token, a swap must gain 4 to 7 uses
 | read 2,600 tokens | 38.1 tok/s | **141.9** |
 | decode after the 2,600 tokens | 14.4 | **23.1** |
 
-One run each. All layers on the card is 29.4 tok/s on this card (round 10, a smaller file), so the misses are no longer the main cost: of 48-55 ms a token
+One run each. All layers on the card is 29.4 tok/s on this card (round 11, a smaller file), so the misses are no longer the main cost: of 48-55 ms a token
 (synchronised phases) the expert step takes 17-20, the CPU 7-10 of it.
 
 What the parts give (decode after p1 / p2, before the early hand-off): with the profile 22.1 / 20.6; without any profile 20.3 / 20.5 (99 misses a token instead of 56);
