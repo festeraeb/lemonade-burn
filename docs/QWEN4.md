@@ -971,3 +971,49 @@ Qwen3.6-35B (`qwen35moe`, shares `qprefill`): installed engine 20261121 against 
 * Attention past 2,048 cells still runs token by token in a batch: the main cost of long reads now (263 tok/s warm below the budget, 177 over 8,000 tokens).
 * A drafting server that runs out of card memory fails the request; it should refuse the setting at start.
 * Drafts for sampled (not greedy) requests; AMD cards (the whole-batch kernels need 32-wide subgroups); a GPU-side wait on the host for off-card experts.
+
+## Round 12 (2026-12-21): what does a missed expert cost? Measure it, take the cheaper side (`LB_Q4_LANE=1`)
+For a model that does not fit the card. At load the engine times, on the machine it runs on and for each expert size in the file, 1..8 experts computed on
+the CPU and 1..8 copied to the card. Then:
+* **A miss goes to the cheaper side.** Alone or split; in a batch per expert, by how many tokens use it (`Costs::copy_from`). The CPU's part runs while the
+  card computes its own experts.
+* **Experts start on the card by milliseconds saved per byte**: uses in the profile x the cost of missing one / its size. Slots have the exact size of the
+  layer's experts (UD-Q4_K_XL: 1.90, 2.04 and 2.30 MB), a layer's slots are one buffer allocated at its exact size (the pools rounded it up to a 465 MiB page).
+* **Loading ahead only when it pays.** Uses are counted and fade (`LB_Q4_HEAT_HALF`, 128 tokens); an expert is brought in for coming tokens when it is ahead of
+  the coldest one on the card by more uses than a copy costs. No constant of one machine is in this rule.
+* CPU side: exact AVX-512 rows for Q4_K, Q5_K and Q6_K (`lb_gguf::kernels_k`), checked against dequantise-then-dot. Other CPUs take the slow row path; the
+  measurement then sends the misses over the bus.
+
+Knobs: `LB_Q4_LANE=1`, `LB_Q4_PROFILE`, `LB_Q4_RES` (whole layers), `LB_Q4_CPU_THREADS` (else measured), `LB_Q4_SWAPS` (4 a token), `LB_Q4_HEAT_HALF`, `LB_Q4_FLUSH=0`.
+
+### Measured (c4: Xeon Gold 6148, P100 16 GB on PCIe x8, process on the card's NUMA node, UD-Q4_K_XL 36 GB, `--cap 4096`, other seats answering on the machine)
+| | CPU, 20 threads | copy to the card |
+|---|---|---|
+| 1 expert | 0.15 - 0.31 ms | 1.06 - 1.51 ms |
+| 8 experts | 0.52 - 0.73 ms | 6.1 - 10.1 ms |
+
+So here the CPU takes every miss of a single token, a swap must gain 4 to 7 uses, and an expert is copied for a batch when about 12 of its tokens use it.
+
+| | before: 9 whole layers + ring | measured misses, 6 whole layers |
+|---|---|---|
+| decode after p1 / p2 | 17.1 / 12.9 tok/s | **25.5 / 23.2** |
+| the same with one draft (floor 0.3; layout as above, budget 11,000) | - | 24.2 / **28.4** (24.6 / 23.8 without) |
+| read 2,600 tokens | 38.1 tok/s | **141.9** |
+| decode after the 2,600 tokens | 14.4 | **23.1** |
+
+One run each. All layers on the card is 29.4 tok/s on this card (round 10, a smaller file), so the misses are no longer the main cost: of 48-55 ms a token
+(synchronised phases) the expert step takes 17-20, the CPU 7-10 of it.
+
+What the parts give (decode after p1 / p2, before the early hand-off): with the profile 22.1 / 20.6; without any profile 20.3 / 20.5 (99 misses a token instead of 56);
+no swaps 124 misses a token; process on the other NUMA node 18.2 / 17.7; 0, 6 or 10 whole layers: within 3 %.
+
+Checks: 267/267 top-1 against the engine without it, one token at a time, in pairs and in batches of 64, max |dlogit| 4.4e-5; drafting gives the same 128 tokens as
+not drafting; the path without `LB_Q4_LANE` still 267/267.
+
+### Faults found on the way
+* Batches under 64 tokens skipped the new path and copied every miss: 410 ms to check two tokens (now about 60).
+* A read of a batch's rows fetched the whole 512-row buffer, 0.5 ms a layer.
+
+### Not done
+* The server with this on; contexts beyond 4,096 cells; AMD cards; a machine where the copy wins (the rule is unit-tested, not run there).
+* The CPU reads the experts from the page cache of one NUMA node; nobody has placed them.
