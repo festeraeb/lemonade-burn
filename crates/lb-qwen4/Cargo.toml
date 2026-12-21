@@ -19,6 +19,7 @@ lb-q4-gpu = { workspace = true, optional = true }
 lb-gguf.workspace = true
 lb-capture.workspace = true
 lb-qwen35 = { path = "../lb-qwen35" }
+lb-expert-host = { path = "../lb-expert-host" }
 rayon.workspace = true
 half = "2"
 anyhow.workspace = true

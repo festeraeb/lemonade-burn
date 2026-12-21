@@ -20,6 +20,8 @@ pub mod qsa;
 #[cfg(feature = "gpu")]
 pub mod dev;
 #[cfg(feature = "gpu")]
+pub mod lane;
+#[cfg(feature = "gpu")]
 pub mod pipe;
 
 use anyhow::{anyhow, bail, Result};

@@ -325,6 +325,9 @@ fn main() -> Result<()> {
     if tot.1 > 0 {
         println!("TOTAL top-1 {}/{} , mean |dlogit| {:.2e}, max |dlogit| {:.2e}", tot.0, tot.1, tot.2 / (tot.1 * m.cfg.vocab) as f64, tot.3);
     }
+    if let Some(r) = dev.lane_report() {
+        println!("{r}");
+    }
     let (ph, pb, pf) = dev.stream_stats();
     let (h, mi) = dev.expert_stats();
     println!("expert stream totals: {h} hits ({ph} on pinned slots), {mi} misses, {:.1} MB copied to the card, {:.2}s host time packing and queueing copies", pb as f64 / 1e6, pf);
