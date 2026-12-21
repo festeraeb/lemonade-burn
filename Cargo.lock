@@ -3915,6 +3915,7 @@ dependencies = [
  "clap",
  "lb-gguf",
  "lb-lfm2",
+ "rayon",
  "serde",
  "serde_json",
 ]

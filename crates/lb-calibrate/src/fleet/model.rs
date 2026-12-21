@@ -40,6 +40,32 @@ pub struct ModelDesc {
     pub type_bytes: BTreeMap<String, u64>,
     #[serde(default)]
     pub files: Vec<String>,
+    /// Real bytes of ONE routed expert per layer (0 = no routed experts there): quants with mixed types give the
+    /// layers different expert sizes, which the mean in `expert_bytes` hides.
+    #[serde(default)]
+    pub layer_expert_bytes: Vec<u64>,
+    /// Real non-expert bytes per layer.
+    #[serde(default)]
+    pub layer_dense_bytes: Vec<u64>,
+    /// Per-layer input / n-gram tables: row lookups by token, read through the file mapping, never on the card.
+    #[serde(default)]
+    pub table_bytes: u64,
+    /// The token embedding (row lookups, host RAM); part of `head_bytes`.
+    #[serde(default)]
+    pub token_embd_bytes: u64,
+    /// No separate output matrix: the head reads the token embedding.
+    #[serde(default)]
+    pub tied_head: bool,
+    /// K+V per attention pass of a token: `(bytes per position at f16, positions kept)`, 0 = the whole context.
+    /// Knows layers without attention, sliding windows and looped layers, which `kv_bytes_per_token` does not.
+    #[serde(default)]
+    pub kv_layers: Vec<(u64, usize)>,
+    /// Trailing draft (MTP / nextn) layers, not needed to answer.
+    #[serde(default)]
+    pub n_draft_layer: usize,
+    /// Looped models: `(start, end, count)`; layers start..end run `count` times per token.
+    #[serde(default)]
+    pub layer_loop: Option<(usize, usize, usize)>,
 }
 
 impl ModelDesc {
@@ -57,7 +83,46 @@ impl ModelDesc {
         self.dense_layer_bytes * self.n_layer as u64
     }
     pub fn kv_bytes(&self, ctx: usize) -> u64 {
-        self.kv_bytes_per_token.unwrap_or(0) * ctx as u64
+        if self.kv_layers.is_empty() {
+            return self.kv_bytes_per_token.unwrap_or(0) * ctx as u64;
+        }
+        self.kv_layers.iter().map(|&(b, keep)| b * if keep == 0 { ctx } else { keep.min(ctx) } as u64).sum()
+    }
+    /// Layers that answer a token (without draft layers).
+    pub fn n_answer_layer(&self) -> usize {
+        self.n_layer - self.n_draft_layer
+    }
+    /// Bytes of one routed expert of physical layer `l` (0 for a layer without routed experts).
+    pub fn expert_bytes_at(&self, l: usize) -> u64 {
+        match self.layer_expert_bytes.get(l) {
+            Some(&b) => b,
+            None if self.n_expert > 0 && l >= self.n_dense_lead && l < self.n_layer => self.expert_bytes,
+            None => 0,
+        }
+    }
+    /// Expert bytes per answering layer: what a placement chooses from.
+    pub fn expert_sizes(&self) -> Vec<usize> {
+        (0..self.n_answer_layer()).map(|l| self.expert_bytes_at(l) as usize).collect()
+    }
+    /// Non-expert bytes the card must hold: the answering layers, the output matrix and the small end tensors.
+    pub fn dense_card_bytes(&self) -> u64 {
+        let layers = match self.layer_dense_bytes.len() {
+            0 => self.dense_layer_bytes * self.n_answer_layer() as u64,
+            _ => self.layer_dense_bytes[..self.n_answer_layer()].iter().sum(),
+        };
+        let embd = if self.tied_head { 0 } else { self.token_embd_bytes };
+        layers + self.head_bytes - self.table_bytes - embd
+    }
+    /// Physical layer of a routing slot (a looped model routes in more slots than it has layers).
+    pub fn phys(&self, slot: usize) -> usize {
+        match self.layer_loop {
+            Some((a, b, _)) if slot >= self.n_layer && b > a => a + (slot - self.n_layer) % (b - a),
+            _ => slot,
+        }
+    }
+    /// Routing slots per token.
+    pub fn n_slots(&self) -> usize {
+        self.n_answer_layer() + self.layer_loop.map_or(0, |(a, b, c)| (b - a) * c.saturating_sub(1))
     }
     pub fn load_json(p: &Path) -> Result<Self> {
         serde_json::from_str(&std::fs::read_to_string(p).with_context(|| p.display().to_string())?).context("model json")
@@ -128,6 +193,7 @@ pub fn from_gguf(path: &Path) -> Result<ModelDesc> {
     let mut exp_bytes: BTreeMap<usize, u64> = BTreeMap::new();
     let mut dense_bytes: BTreeMap<usize, u64> = BTreeMap::new();
     let (mut head, mut p_dense, mut p_exp) = (0u64, 0u64, 0u64);
+    let (mut table_bytes, mut token_embd_bytes, mut has_output) = (0u64, 0u64, false);
     let mut n_expert_t = 0usize;
     for f in &files {
         let g = Gguf::open(f).with_context(|| f.display().to_string())?;
@@ -150,6 +216,13 @@ pub fn from_gguf(path: &Path) -> Result<ModelDesc> {
                     p_dense += elems;
                 }
                 None => {
+                    // `head_bytes` keeps its old meaning (everything outside the layers); the parts are listed beside it
+                    match t.name.as_str() {
+                        "token_embd.weight" => token_embd_bytes += bytes,
+                        "output.weight" => has_output = true,
+                        n if n.starts_with("per_layer_token_embd") || n.contains("ngram") || n.contains("ple_table") => table_bytes += bytes,
+                        _ => {}
+                    }
                     head += bytes;
                     p_dense += elems;
                 }
@@ -190,7 +263,45 @@ pub fn from_gguf(path: &Path) -> Result<ModelDesc> {
         }
     };
     let name = g.meta_str("general.name").map(|s| s.to_string()).unwrap_or_else(|| path.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string());
+    let layer_expert_bytes = (0..n_layer).map(|l| exp_bytes.get(&l).copied().unwrap_or(0) / n_expert.max(1) as u64).collect();
+    let layer_dense_bytes = (0..n_layer).map(|l| dense_bytes.get(&l).copied().unwrap_or(0)).collect();
+    let layer_loop = match (k("loop.start"), k("loop.end"), k("loop.count")) {
+        (Some(a), Some(b), Some(c)) if b > a && b as usize <= n_layer => Some((a as usize, b as usize, c as usize)),
+        _ => None,
+    };
+    let n_draft_layer = k("nextn_predict_layers").unwrap_or(0) as usize;
+    let a = |key: &str| format!("{arch}.attention.{key}");
+    let per_layer = |key: &str| -> Option<Vec<u64>> { g.meta_u64_array(&a(key)).or_else(|| g.meta_u64(&a(key)).map(|v| vec![v; n_layer])) };
+    let kv_layers = match (per_layer("head_count_kv"), k("attention.key_length").or(hidden.zip(k("attention.head_count")).map(|(h, n)| h as u64 / n.max(1)))) {
+        (Some(heads), Some(kl)) => {
+            let vl = k("attention.value_length").unwrap_or(kl);
+            let (ks, vs) = (k("attention.key_length_swa").unwrap_or(kl), k("attention.value_length_swa").unwrap_or(vl));
+            let every = k("full_attention_interval").unwrap_or(1).max(1) as usize;
+            let window = k("attention.sliding_window").unwrap_or(0) as usize;
+            let slides = |l: usize| match g.meta.get(&a("sliding_window_pattern")).and_then(|v| v.as_array()).and_then(|v| v.get(l)) {
+                Some(lb_gguf::MetaValue::Bool(b)) => *b,
+                Some(v) => v.as_u64() == Some(1),
+                None => false,
+            };
+            let one = |l: usize| {
+                let sw = slides(l) && window > 0;
+                let (kl, vl) = if sw { (ks, vs) } else { (kl, vl) };
+                ((l + 1) % every == 0).then(|| (heads.get(l).copied().unwrap_or(0) * (kl + vl) * 2, if sw { window } else { 0 }))
+            };
+            let loops = layer_loop.map_or(Vec::new(), |(a, b, c): (usize, usize, usize)| (1..c).flat_map(|_| a..b).collect());
+            (0..n_layer - n_draft_layer).chain(loops).filter_map(one).filter(|x| x.0 > 0).collect()
+        }
+        _ => Vec::new(),
+    };
     Ok(ModelDesc {
+        kv_layers,
+        layer_expert_bytes,
+        layer_dense_bytes,
+        table_bytes,
+        token_embd_bytes,
+        tied_head: !has_output,
+        n_draft_layer,
+        layer_loop,
         name,
         arch,
         n_layer,

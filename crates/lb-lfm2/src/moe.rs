@@ -87,6 +87,33 @@ impl Histogram {
         }
         Self { model_id: model_id.to_string(), counts }
     }
+
+    /// From a folder of scrapes, or from a file of use counts with lines `layer expert count` (what `lb-pack plan`
+    /// writes and Nauti-Strata's `--expert-profile` reads).
+    pub fn from_path(model_id: &str, n_layer: usize, n_expert: usize, path: &std::path::Path) -> std::io::Result<Self> {
+        if path.is_dir() {
+            return Ok(Self::from_scrapes(model_id, n_layer, n_expert, &read_scrape_dir(path)?));
+        }
+        let bad = |l: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: not a `layer expert count` line for {n_layer} layers of {n_expert} experts: {l:?}", path.display()));
+        let mut counts = vec![vec![0u64; n_expert]; n_layer];
+        for line in std::fs::read_to_string(path)?.lines().filter(|l| !l.trim().is_empty()) {
+            let v: Vec<u64> = line.split_whitespace().map(|x| x.parse().map_err(|_| bad(line))).collect::<Result<_, _>>()?;
+            let [l, e, c] = v[..] else { return Err(bad(line)) };
+            *counts.get_mut(l as usize).and_then(|r| r.get_mut(e as usize)).ok_or_else(|| bad(line))? = c;
+        }
+        Ok(Self { model_id: model_id.to_string(), counts })
+    }
+
+    /// The counts as lines `layer expert count`, experts never used left out.
+    pub fn to_lines(&self) -> String {
+        let mut o = String::new();
+        for (l, r) in self.counts.iter().enumerate() {
+            for (e, c) in r.iter().enumerate().filter(|(_, c)| **c > 0) {
+                o += &format!("{l} {e} {c}\n");
+            }
+        }
+        o
+    }
 }
 
 impl Histogram {
@@ -120,16 +147,28 @@ impl Placement {
     /// layer (see [`Placement::fill_unseen`]), because an arbitrary resident expert still
     /// beats serving a miss from the model file.
     pub fn plan(hist: &Histogram, bytes_per_expert: &[usize], budget_bytes: usize) -> Self {
+        Self::plan_with_passes(hist, bytes_per_expert, budget_bytes, None)
+    }
+
+    /// [`Placement::plan`] for models whose layers do not all have the same expert size or do not all run once a
+    /// token: an expert's value is its share of the layer's picks, times how often the layer runs per token
+    /// (`passes`, 1 when `None`; a looped model runs its middle layers several times), per byte. With equal sizes
+    /// and one pass a layer the order is the one `plan` always had.
+    pub fn plan_with_passes(hist: &Histogram, bytes_per_expert: &[usize], budget_bytes: usize, passes: Option<&[usize]>) -> Self {
         let n_layer = hist.counts.len();
+        let mean = bytes_per_expert.iter().sum::<usize>().max(1) as f64 / bytes_per_expert.iter().filter(|b| **b > 0).count().max(1) as f64;
         let mut cands: Vec<(f64, usize, usize)> = Vec::new();
         for (l, row) in hist.counts.iter().enumerate() {
             let total: u64 = row.iter().sum();
-            if total == 0 {
+            let b = bytes_per_expert.get(l).copied().unwrap_or(0);
+            if total == 0 || b == 0 {
                 continue;
             }
+            let runs = passes.and_then(|p| p.get(l)).copied().unwrap_or(1) as f64;
+            let scale = if b as f64 == mean { runs } else { runs * mean / b as f64 };
             for (e, &c) in row.iter().enumerate() {
                 if c > 0 {
-                    cands.push((c as f64 / total as f64, l, e));
+                    cands.push((c as f64 / total as f64 * scale, l, e));
                 }
             }
         }
@@ -1055,6 +1094,29 @@ mod tests {
         };
         let h = Histogram::from_scrapes("m", 4, 4, &[sc]);
         assert_eq!(h.counts[3], vec![0, 1, 1, 0]);
+    }
+
+    #[test]
+    fn use_counts_round_trip_and_a_foreign_shape_is_refused() {
+        let h = Histogram { model_id: "m".into(), counts: vec![vec![0, 7, 0], vec![1, 0, 90]] };
+        let p = std::env::temp_dir().join(format!("lb-use-{}.txt", std::process::id()));
+        std::fs::write(&p, h.to_lines()).unwrap();
+        let back = Histogram::from_path("m", 2, 3, &p).unwrap();
+        let foreign = Histogram::from_path("m", 2, 2, &p);
+        std::fs::remove_file(&p).ok();
+        assert_eq!(back.counts, h.counts);
+        assert!(foreign.is_err());
+    }
+
+    #[test]
+    fn placement_counts_runs_and_bytes() {
+        let h = Histogram { model_id: "m".into(), counts: vec![vec![6, 4], vec![6, 4]] };
+        // the same shares, layer 1 runs twice a token: its experts come first
+        let p = Placement::plan_with_passes(&h, &[10, 10], 20, Some(&[1, 2]));
+        assert_eq!(p.homes, vec![vec![Home::Cpu; 2], vec![Home::Gpu; 2]]);
+        // the same shares, layer 0 costs a third of the bytes: its experts come first
+        let p = Placement::plan(&h, &[10, 30], 20);
+        assert_eq!((p.homes[0].clone(), p.resident_bytes), (vec![Home::Gpu; 2], 20));
     }
 
     #[test]

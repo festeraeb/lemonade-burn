@@ -13,3 +13,4 @@ serde_json.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 lb-gguf.workspace = true
+rayon.workspace = true

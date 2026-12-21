@@ -4,6 +4,7 @@
 //! (`trace`), a discrete-event model of the layer pipeline (`sim`), and the tuner that
 //! picks the staging config for this hardware and writes it for the engine (`tune`).
 pub mod fleet;
+pub mod pack;
 pub mod sim;
 pub mod timings;
 pub mod topology;

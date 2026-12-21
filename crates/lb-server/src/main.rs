@@ -1286,8 +1286,7 @@ fn main() -> Result<()> {
         if cache_on {
             // no static residents: the cache takes the whole expert budget; scrapes only seed it
             if let Some(dir) = &args.placement_from_scrapes {
-                let scrapes = lb_lfm2::moe::read_scrape_dir(dir)?;
-                cache_seed = lb_lfm2::moe::Histogram::from_scrapes("lfm2", cfg.n_layer, cfg.n_expert, &scrapes).heat_order();
+                cache_seed = lb_lfm2::moe::Histogram::from_path("lfm2", cfg.n_layer, cfg.n_expert, dir)?.heat_order();
             }
             if std::env::var("LB_EXPERT_CACHE_SEED").is_ok_and(|v| v == "0") {
                 cache_seed.clear();
@@ -1301,11 +1300,10 @@ fn main() -> Result<()> {
                 eprintln!("uploaded {n} experts ({:.0} MB) to the GPU", model.store.bytes as f64 / 1e6);
             }
         } else if let Some(dir) = &args.placement_from_scrapes {
-            let scrapes = lb_lfm2::moe::read_scrape_dir(dir)?;
-            let hist = lb_lfm2::moe::Histogram::from_scrapes("lfm2", cfg.n_layer, cfg.n_expert, &scrapes);
+            let hist = lb_lfm2::moe::Histogram::from_path("lfm2", cfg.n_layer, cfg.n_expert, dir)?;
             let bytes: Vec<usize> = (0..cfg.n_layer).map(|l| model.w.expert_bytes(l)).collect();
             model.placement = lb_lfm2::moe::Placement::plan(&hist, &bytes, resident_budget);
-            eprintln!("placement: {} experts planned resident ({:.0} MB) from {} scrape files", model.placement.n_resident(), model.placement.resident_bytes as f64 / 1e6, scrapes.len());
+            eprintln!("placement: {} experts planned resident ({:.0} MB) from {}", model.placement.n_resident(), model.placement.resident_bytes as f64 / 1e6, dir.display());
             if args.gpu {
                 let n = model.load_residents().map_err(|e| anyhow::anyhow!(e))?;
                 eprintln!("uploaded {n} experts ({:.0} MB) to the GPU", model.store.bytes as f64 / 1e6);

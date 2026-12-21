@@ -34,6 +34,9 @@ pub struct QuantRow {
 
 pub fn reprice(m: &ModelDesc, bpw: f64) -> ModelDesc {
     let mut r = m.clone();
+    // the per-layer sizes belong to the file's own quant; the means below are re-priced
+    r.layer_expert_bytes.clear();
+    r.layer_dense_bytes.clear();
     let moe = m.moe_layers().max(1) as f64;
     let ppe = if m.n_expert > 0 { m.params_expert as f64 / (m.n_expert as f64 * moe) } else { 0.0 };
     r.expert_bytes = (ppe * bpw / 8.0) as u64;
