@@ -1139,11 +1139,11 @@ pass), against jinja2 and the file's tokenizer.
   template's message, both in the module and through the HTTP route (the request struct, the handler, a tokenizer of one token a
   byte, a worker thread that records the prompt). `LB_CHAT_CASES=<file>` checks more cases of the same form; 16 further prompts
   from a question file outside this repository were equal.
-* Random requests: `scripts/qwen4/chat_fuzz.py` (seeds 1 to 6, and 77 with `ctl`; 4,000 requests, 134 of them refused by the
-  template) against the Rust render: all 4,000 equal. Before the three changes named above, 70 of the first 400 differed, each in
+* Random requests: `scripts/qwen4/chat_fuzz.py` (seed 1 with 400 requests, seeds 2 to 6 and seed 77 with `ctl` with 600 each;
+  4,000 in all, 134 of them refused by the template) against the Rust render: all 4,000 equal. Before the three changes named above, 70 of the first 400 differed, each in
   the last digit of a 16 or 17 digit float. The reply reader over the 7,169 assistant turns of those prompts: the same result
   whole, cut in two at every character (1,161,611 cuts) and one character at a time.
-* Replies: every assistant turn of those jinja2 renders (24 calls) reads back as the calls it was written from. One call, two
+* Replies: every assistant turn of the 31 reference renders (24 calls) reads back as the calls it was written from. One call, two
   calls, a call after reasoning, nested JSON and non-ASCII, text before a call, blocks that are not calls, a reply cut inside a
   block, and the reply cut into chunks at every position (two chunks everywhere, three around the tags, one character at a time).
   Through the route: plain and streamed replies, `tool_choice` none, required and named, and each refusal.
@@ -1156,6 +1156,10 @@ pass), against jinja2 and the file's tokenizer.
 * No run with the model. Whether it writes its calls in exactly this form, with thinking on and off, is what the first run on a
   card has to show; so is whether it goes on correctly inside a call the prompt opened.
 * A call the model writes inside an unclosed reasoning block stays reasoning.
+* The reply is read as text, so a reply that spells `<tool_call>` without closing it is held back until it ends (and is then
+  sent as content), and a text value that itself holds `</parameter>` or `</tool_call>` ends there. A parameter with an empty
+  name makes its block no call.
+* An integer above 2^64 - 1 in a request is written as a float (Python keeps every digit).
 * `parallel_tool_calls` is not read. No constrained sampling, so nothing forces the arguments to fit the schema; a call to a
   function that is not in `tools` is passed on as a call.
 * Content parts that are not text are left out, as in requests without tools: the server does not read pictures.
