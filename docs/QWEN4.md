@@ -1079,3 +1079,80 @@ lb sits inside llama.cpp's own batch-size spread on this file. The one disagreem
 against ubatch 1 (lead 3.20 there, 1.39 at ubatch 32): an open question, not looked into.
 
 Not done yet: the card kernels for the new types on a real card (`iq_matvec` with `LB_CUDA_DEVICE`), and the server with the GSQ file on a card.
+
+## Round 14 (2026-12-22): tool calls in the server
+
+Branch `cesarops/qwen4-tools-2026-12-22`. Not yet run with the model on a card: everything below was checked without one (no forward
+pass), against jinja2 and the file's tokenizer.
+
+### What the file's template asks for
+`tokenizer.chat_template` of the UD-Q4_K_XL file (11,373 bytes; `gguf_facts <file> --key tokenizer.chat_template` prints it; a copy is
+`crates/lb-server/tests/data/qwen4-chat-template.jinja`):
+* Tools go into the first system turn, after the effort line: `# Tools`, then one line of JSON per tool between `<tools>` and
+  `</tools>` (Python `json.dumps`: key order as sent, `", "` and `": "`), then the call format.
+* A call, after `<think>..</think>` and the turn's text: `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>`.
+  A text value is written as it is, any other value as JSON. Several calls follow each other with nothing between them.
+* A tool result is its own turn: `<|im_start|>tool\nCONTENT\n<|im_end|>\n`. The results after one assistant turn are put in the
+  order of its calls when every `tool_call_id` names one of them, else left as sent.
+* `<tool_call>` and `</tool_call>` are single control tokens (248058, 248059; kept in decoded text since round 12). The function and
+  parameter tags are plain text. The vocabulary also has `<tool_response>` tokens; this template does not use them.
+
+### What was built (`crates/lb-server`)
+* `chat_template.rs`: the file's own template, rendered with minijinja 3.1 set up the way transformers sets up jinja2 (`trim_blocks`,
+  `lstrip_blocks`, `raise_exception`, Python methods on values from minijinja-contrib, the `{% generation %}` tag passed through, and
+  a `tojson` that writes what `json.dumps` writes, floats included: `1e-05`, `1e+16`, `0.0`). It is used for a request that has
+  `tools`, asks for a call, or carries tool calls or tool results. Any other request gets the built-in prompt as before.
+* `tool_calls.rs`: reads the calls out of the reply. A value is text when the tool's schema declares the parameter a string
+  (an id `0042` stays `"0042"`); otherwise it is kept as JSON when it parses as JSON, and is text when it does not. One
+  newline on each side of a value belongs to the format, the rest to the value. A `<tool_call>` block holding a JSON object
+  `{"name": .., "arguments": {..}}` is read too. A block that is not a call comes back as content, unchanged.
+* Request: `tools` (function tools), `tool_choice`, `role: "tool"` messages, assistant `tool_calls` (`arguments` as the JSON string
+  OpenAI clients send, or as an object). Key order is kept from the request body to the prompt.
+* Reply: `message.tool_calls` (`id`, `type: "function"`, `function.name`, `function.arguments` as a JSON string, keys in the order
+  the model wrote them), `finish_reason: "tool_calls"`, `content` without the call text (`null` when there is no other text),
+  `reasoning_content` as before. Streaming: each call whole in one `delta.tool_calls` chunk (with `index`) once its closing tag is
+  there; text that may be the start of a tag is held back until it is known; the last chunk says `tool_calls`.
+* `tool_choice`: `"auto"` (default); `"none"` (the tools are not listed, the reply is not searched); `"required"` and a named
+  function only with thinking off: there is no constrained sampling, so the prompt itself opens the call (`<tool_call>\n<function`,
+  or `<tool_call>\n<function=NAME>\n`) and the model goes on inside it.
+* Refused with 400 and the reason: `"required"` or a named function with thinking on, or without tools, or naming a function that
+  is not in `tools`; any other `tool_choice`; tools that are not function tools; `arguments` that hold no JSON object; whatever the
+  template itself refuses (an unknown role). 501 when the file has no template the server can compile.
+* MCP needs nothing in the server: the agent program speaks MCP and hands its tools over as `tools`; the model only has to write calls.
+
+### Crates looked at first
+| crate | result |
+|---|---|
+| minijinja 3.1.0 + minijinja-contrib 3.1.0 (Apache-2.0) | used: 31 of 31 reference cases equal to jinja2; 2 new packages in `Cargo.lock`, no new ones below them |
+| hf-chat-template 1.0.0 (MIT OR Apache-2.0) | not used: 19 of the 31 cases equal (it writes `0.00001` where Python writes `1e-05`), and it turns on `preserve_order` of serde_json for the whole workspace |
+| tool-parser 1.11.0 (Apache-2.0) | not used: it has a parser for this format, but brings 46 new packages (a Python parser, tokio, an OpenAI protocol crate) |
+| dynamo-parsers 13.1.2 (Apache-2.0) | not used: 85 new packages (reqwest, quinn, jsonschema, ...) |
+
+### How it was checked
+* Prompts: `scripts/qwen4/chat_cases.py` renders 31 requests with jinja2 3.1.2 (no tools; tools; a system turn and tools; a call, its
+  result and a follow-up; two calls with the results swapped; every JSON type and text with newlines, quotes and non-ASCII; content
+  as parts; `tool_choice`; thinking on and off; one request the template refuses) into
+  `crates/lb-server/tests/data/qwen4_chat_cases.json`. The Rust render is the same text in all 30, and the refusal has the
+  template's message, both in the module and through the HTTP route (the request struct, the handler, a tokenizer of one token a
+  byte, a worker thread that records the prompt). `LB_CHAT_CASES=<file>` checks more cases of the same form; 16 further prompts
+  from a question file outside this repository were equal.
+* Replies: every assistant turn of those jinja2 renders (24 calls) reads back as the calls it was written from. One call, two
+  calls, a call after reasoning, nested JSON and non-ASCII, text before a call, blocks that are not calls, a reply cut inside a
+  block, and the reply cut into chunks at every position (two chunks everywhere, three around the tags, one character at a time).
+  Through the route: plain and streamed replies, `tool_choice` none, required and named, and each refusal.
+* The file itself, metadata only (`LB_QWEN4_GGUF=<file> cargo test --release -p lb-server --features qwen4 a_model_file`): its
+  template is the copy in `tests/data`; the two tags are one token each and survive a decode; a reply with reasoning and a call,
+  fed token by token through the stream decoder, gives the call; a prompt that opens a call ends in tokens the call itself starts
+  with. `=get` and `=find` are single tokens, which is why the "required" prompt stops at `<function` and not at `<function=`.
+
+### Not done, not checked
+* No run with the model. Whether it writes its calls in exactly this form, with thinking on and off, is what the first run on a
+  card has to show; so is whether it goes on correctly inside a call the prompt opened.
+* A call the model writes inside an unclosed reasoning block stays reasoning.
+* `parallel_tool_calls` is not read. No constrained sampling, so nothing forces the arguments to fit the schema; a call to a
+  function that is not in `tools` is passed on as a call.
+* Content parts that are not text are left out, as in requests without tools: the server does not read pictures.
+* `strftime_now` is not provided (this template does not call it). Other families do not read `tools` yet; the qwen35moe loader
+  would have to hand over its file's template, and that template's call format be checked against `tool_calls.rs`.
+* Text in a message that spells a control token (`<|im_end|>`, `<tool_call>`) becomes that token, as before; the template's own
+  note says the encoder it was written for does not allow that.
