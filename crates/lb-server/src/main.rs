@@ -1,7 +1,8 @@
 //! lemonade-burn-server: OpenAI-compatible server for the Burn + ternary BitNet runtime.
 //!
 //! Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (blocking and
-//! SSE), `POST /v1/completions` (blocking and SSE), `GET /api/v1/topology` (single-node
+//! SSE; with OpenAI function tools for qwen4exp files, see `chat_template.rs` and
+//! `tool_calls.rs`), `POST /v1/completions` (blocking and SSE), `GET /api/v1/topology` (single-node
 //! description, so the lemonade bridge's topology proxy has something to return),
 //! `GET /v1/placement` (where expert calls went), `GET`/`POST /v1/tunables` (every knob the
 //! engine reads; the live ones change without a restart, see `tunables.rs`).
@@ -47,8 +48,12 @@ mod inkling2;
 mod qwen4;
 #[cfg(feature = "deepseek4")]
 mod deepseek4;
+pub mod chat_template;
 pub mod saved;
+pub mod tool_calls;
 pub mod tunables;
+use chat_template::ChatTemplate;
+use tool_calls::{tag_prefix_len, ToolCall, ToolSplit};
 use tunables::{LiveTargets, Tunables};
 
 #[derive(Parser, Debug, Clone)]
@@ -143,6 +148,9 @@ struct AppState {
     /// Live (`/v1/tunables`): `max_tokens` for a request that gives none.
     default_max_tokens: Arc<AtomicUsize>,
     codec: Arc<TextCodec>,
+    /// The model file's own chat template (qwen4exp): it writes the prompt of a request with tools, tool calls or tool results.
+    /// `None`: the family has none here, or the file's template could not be compiled; such requests are then refused.
+    template: Option<Arc<ChatTemplate>>,
     jobs: std_mpsc::Sender<Job>,
     started: u64,
     kernel: &'static str,
@@ -627,8 +635,18 @@ struct ChatReq {
     /// `lb_capture` names the file. Needs a server started with `LB_CAPTURE_DIR`.
     #[serde(default)]
     capture: Option<lb_capture::Spec>,
+    /// Kept with the key order of the request (a `serde_json::Value` would sort the keys): the chat template writes tool call
+    /// arguments in the order they were sent.
     #[serde(default)]
-    messages: Vec<Value>,
+    messages: Vec<minijinja::Value>,
+    /// OpenAI function tools (qwen4exp files; other families do not read them). The model file's chat template lists them in the
+    /// prompt, key order as sent, and the reply's tool calls come back as `tool_calls`.
+    #[serde(default)]
+    tools: Option<minijinja::Value>,
+    /// "auto" (default), "none" (the tools are not listed), "required" or `{"type": "function", "function": {"name": ..}}` (the
+    /// prompt opens the call; thinking must be off). See `ChatTemplate::chat_prompt`.
+    #[serde(default)]
+    tool_choice: Option<Value>,
     #[serde(default)]
     prompt: Option<Value>,
     #[serde(default)]
@@ -746,11 +764,6 @@ impl ThinkSplit {
     }
 }
 
-/// Length of the longest suffix of `s` that is a proper prefix of `tag`.
-fn tag_prefix_len(s: &str, tag: &str) -> usize {
-    (1..tag.len()).rev().find(|&n| s.len() >= n && s.is_char_boundary(s.len() - n) && tag.starts_with(&s[s.len() - n..])).unwrap_or(0)
-}
-
 fn err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({"error": {"message": msg.into(), "type": "invalid_request_error"}}))).into_response()
 }
@@ -798,9 +811,33 @@ impl AppState {
     }
 }
 
+/// Whether a chat request needs the model file's template: it has tools, asks for a tool call, or carries tool calls or tool
+/// results from earlier turns. Without any of these (an empty `tools` list is none) the prompt is written as it always was.
+fn uses_tools(req: &ChatReq, plain: &[Value]) -> bool {
+    req.tools.as_ref().is_some_and(|t| t.len() != Some(0))
+        || req.tool_choice.as_ref().is_some_and(|c| !c.is_null() && c != "auto" && c != "none")
+        || plain.iter().any(|m| m.get("role").and_then(Value::as_str) == Some("tool") || m.get("tool_calls").is_some_and(|c| !c.is_null()))
+}
+
+/// The prompt of a request with tools ([`uses_tools`]) and the reader of its reply's tool calls (`None`: the reply is not searched,
+/// there are no tools or `tool_choice` is "none").
+fn tool_prompt(tmpl: &ChatTemplate, req: &ChatReq, think: bool) -> Result<(String, Option<ToolSplit>), String> {
+    let p = tmpl.chat_prompt(&req.messages, req.tools.as_ref(), req.tool_choice.as_ref(), think)?;
+    let split = p.tools_on.then(|| {
+        let mut sp = ToolSplit::new(req.tools.as_ref().and_then(|t| serde_json::to_value(t).ok()).as_ref());
+        // a call the prompt already opened: the reply goes on inside it
+        if let Some(f) = &p.forced {
+            sp.push(f, false);
+        }
+        sp
+    });
+    Ok((p.text, split))
+}
+
 async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<ChatReq>) -> Response {
-    let msgs: Vec<ChatMessage> = req
-        .messages
+    // the messages as plain JSON (key order does not matter for role and content)
+    let plain: Vec<Value> = req.messages.iter().map(|m| serde_json::to_value(m).unwrap_or(Value::Null)).collect();
+    let msgs: Vec<ChatMessage> = plain
         .iter()
         .map(|m| ChatMessage { role: m.get("role").and_then(Value::as_str).unwrap_or("user").to_string(), content: message_text(m.get("content").unwrap_or(&Value::Null)) })
         .collect();
@@ -816,7 +853,22 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<ChatReq>) -> Resp
         None => req.chat_template_kwargs.as_ref().and_then(|k| k.get("enable_thinking")).and_then(Value::as_bool) == Some(false),
     };
     let t_enc = std::time::Instant::now();
-    let enc_res = st.codec.encode_chat_suffix(&msgs, if no_think { "<think></think>" } else { "" });
+    // qwen4exp with tools, tool calls or tool results: the model file's own template writes the prompt. Anything else: as before.
+    let mut tools = None;
+    let enc_res = if st.codec.style == ChatStyle::Qwen4 && uses_tools(&req, &plain) {
+        let Some(tmpl) = st.template.as_ref() else {
+            return err(StatusCode::NOT_IMPLEMENTED, "tools need the model file's chat template (tokenizer.chat_template), and this file has none the server could compile");
+        };
+        match tool_prompt(tmpl, &req, !no_think) {
+            Ok((text, split)) => {
+                tools = split;
+                st.codec.tok.encode(text.as_str(), false).map(|e| e.get_ids().to_vec()).map_err(|e| anyhow::anyhow!("encode: {e}"))
+            }
+            Err(e) => return err(StatusCode::BAD_REQUEST, e),
+        }
+    } else {
+        st.codec.encode_chat_suffix(&msgs, if no_think { "<think></think>" } else { "" })
+    };
     if std::env::var("LB_TRACE_REQ").is_ok() {
         eprintln!("lb-server: tokenisation of the chat prompt took {:.0} ms", t_enc.elapsed().as_secs_f64() * 1e3);
     }
@@ -826,7 +878,7 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<ChatReq>) -> Resp
     };
     // Inkling 2 opens its reasoning block itself, so its reply starts outside one
     let opened = think.map(|t| t && st.codec.style != ChatStyle::Inkling2);
-    respond(st, req, prompt, true, opened).await
+    respond(st, req, prompt, true, opened, tools).await
 }
 
 async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<ChatReq>) -> Response {
@@ -839,10 +891,31 @@ async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<ChatReq>) 
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    respond(st, req, prompt, false, None).await
+    respond(st, req, prompt, false, None, None).await
 }
 
-async fn respond(st: Arc<AppState>, req: ChatReq, prompt: Vec<u32>, chat: bool, think: Option<bool>) -> Response {
+/// One tool call as OpenAI clients read it. `id` is the reply's id without its prefix plus the call's number: unique for this
+/// server run, so a tool result can name its call. `index` is set in stream chunks only.
+fn tool_call_json(reply_id: &str, n: usize, call: &ToolCall, stream: bool) -> Value {
+    let mut v = json!({"id": format!("call_{}{n:02}", reply_id.trim_start_matches("chatcmpl-")), "type": "function", "function": {"name": call.name, "arguments": call.arguments}});
+    if stream {
+        v["index"] = json!(n);
+    }
+    v
+}
+
+/// The reason a reply ended, as the client sees it: a reply that ended by itself and carries tool calls says "tool_calls".
+fn finish_for(finish_reason: &'static str, n_calls: usize) -> &'static str {
+    if n_calls > 0 && finish_reason == "stop" {
+        "tool_calls"
+    } else {
+        finish_reason
+    }
+}
+
+/// `think`: split reasoning from content, and whether the reply starts inside the reasoning block. `tools`: take tool calls out of
+/// the content (chat requests with tools).
+async fn respond(st: Arc<AppState>, req: ChatReq, prompt: Vec<u32>, chat: bool, think: Option<bool>, mut tools: Option<ToolSplit>) -> Response {
     let (mut rx, _n) = match st.submit(&req, prompt) {
         Ok(v) => v,
         Err(r) => return r,
@@ -855,29 +928,42 @@ async fn respond(st: Arc<AppState>, req: ChatReq, prompt: Vec<u32>, chat: bool, 
     if !req.stream {
         let mut text = String::new();
         let mut reasoning = String::new();
+        let mut calls: Vec<ToolCall> = Vec::new();
         let mut split = think.map(ThinkSplit::new);
+        // reply text -> reasoning and content -> content and tool calls; `last` flushes what the splitters hold back
+        let mut take = |t: &str, last: bool, text: &mut String, reasoning: &mut String, calls: &mut Vec<ToolCall>| {
+            let content = match split.as_mut() {
+                Some(sp) => {
+                    let (r, c) = sp.push(t, last);
+                    reasoning.push_str(&r);
+                    c
+                }
+                None => t.to_string(),
+            };
+            match tools.as_mut() {
+                Some(ts) => {
+                    let (c, mut k) = ts.push(&content, last);
+                    text.push_str(&c);
+                    calls.append(&mut k);
+                }
+                None => text.push_str(&content),
+            }
+        };
         loop {
             match rx.recv().await {
-                Some(Gen::Text(t)) => match split.as_mut() {
-                    Some(sp) => {
-                        let (r, c) = sp.push(&t, false);
-                        reasoning.push_str(&r);
-                        text.push_str(&c);
-                    }
-                    None => text.push_str(&t),
-                },
+                Some(Gen::Text(t)) => take(&t, false, &mut text, &mut reasoning, &mut calls),
                 Some(Gen::Done { finish_reason, prompt_tokens, cached_tokens, completion_tokens, prefill_s, decode_s, saved, capture }) => {
-                    if let Some(sp) = split.as_mut() {
-                        let (r, c) = sp.push("", true);
-                        reasoning.push_str(&r);
-                        text.push_str(&c);
-                    }
+                    take("", true, &mut text, &mut reasoning, &mut calls);
                     let choice = if chat {
-                        let mut msg = json!({"role": "assistant", "content": text});
+                        // as OpenAI: no text beside the calls is `content: null`
+                        let mut msg = json!({"role": "assistant", "content": if calls.is_empty() || !text.is_empty() { json!(text) } else { Value::Null }});
                         if !reasoning.is_empty() {
                             msg["reasoning_content"] = json!(reasoning);
                         }
-                        json!({"index": 0, "message": msg, "finish_reason": finish_reason})
+                        if !calls.is_empty() {
+                            msg["tool_calls"] = calls.iter().enumerate().map(|(n, c)| tool_call_json(&id, n, c, false)).collect();
+                        }
+                        json!({"index": 0, "message": msg, "finish_reason": finish_for(finish_reason, calls.len())})
                     } else {
                         json!({"index": 0, "text": text, "finish_reason": finish_reason})
                     };
@@ -906,10 +992,48 @@ async fn respond(st: Arc<AppState>, req: ChatReq, prompt: Vec<u32>, chat: bool, 
     } else {
         None
     };
-    let s = stream_events(rx, first, id, created, model, chat, think.map(ThinkSplit::new));
+    let s = stream_events(rx, first, id, created, model, chat, think.map(ThinkSplit::new), tools);
     Sse::new(s).keep_alive(KeepAlive::default()).into_response()
 }
 
+/// The splitters of a streamed reply and the number of tool calls sent so far.
+struct StreamSplit {
+    think: Option<ThinkSplit>,
+    tools: Option<ToolSplit>,
+    n_calls: usize,
+}
+
+impl StreamSplit {
+    /// Reply text to the deltas it completes, in order: reasoning, content, then each finished tool call whole (`delta.tool_calls`
+    /// with its `index`, id, name and arguments in one chunk).
+    fn deltas(&mut self, t: &str, last: bool, reply_id: &str) -> Vec<Value> {
+        let mut out = Vec::new();
+        let content = match self.think.as_mut() {
+            Some(sp) => {
+                let (r, c) = sp.push(t, last);
+                if !r.is_empty() {
+                    out.push(json!({"reasoning_content": r}));
+                }
+                c
+            }
+            None => t.to_string(),
+        };
+        let (content, calls) = match self.tools.as_mut() {
+            Some(ts) => ts.push(&content, last),
+            None => (content, Vec::new()),
+        };
+        if !content.is_empty() {
+            out.push(json!({"content": content}));
+        }
+        for c in &calls {
+            out.push(json!({"tool_calls": [tool_call_json(reply_id, self.n_calls, c, true)]}));
+            self.n_calls += 1;
+        }
+        out
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn stream_events(
     rx: mpsc::UnboundedReceiver<Gen>,
     first: Option<Value>,
@@ -917,8 +1041,10 @@ fn stream_events(
     created: u64,
     model: String,
     chat: bool,
-    split: Option<ThinkSplit>,
+    think: Option<ThinkSplit>,
+    tools: Option<ToolSplit>,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
+    let reply_id = id.clone();
     let chunk = move |delta: Value, finish: Value| -> Value {
         if chat {
             json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
@@ -927,37 +1053,25 @@ fn stream_events(
         }
     };
     let queue: VecDeque<Event> = first.map(|f| Event::default().data(f.to_string())).into_iter().collect();
-    // state: receiver (None once finished), queued events, chunk builder
-    stream::unfold((Some(rx), queue, chunk, split), |(mut rx, mut queue, chunk, mut split)| async move {
+    let split = StreamSplit { think, tools, n_calls: 0 };
+    // state: receiver (None once finished), queued events, chunk builder, the reply splitters
+    stream::unfold((Some(rx), queue, chunk, split, reply_id), |(mut rx, mut queue, chunk, mut split, reply_id)| async move {
         loop {
             if let Some(ev) = queue.pop_front() {
-                return Some((Ok(ev), (rx, queue, chunk, split)));
+                return Some((Ok(ev), (rx, queue, chunk, split, reply_id)));
             }
             let r = rx.as_mut()?;
             match r.recv().await {
-                Some(Gen::Text(t)) => match split.as_mut() {
-                    Some(sp) => {
-                        let (r, c) = sp.push(&t, false);
-                        if !r.is_empty() {
-                            queue.push_back(Event::default().data(chunk(json!({"reasoning_content": r}), Value::Null).to_string()));
-                        }
-                        if !c.is_empty() {
-                            queue.push_back(Event::default().data(chunk(json!({"content": c}), Value::Null).to_string()));
-                        }
+                Some(Gen::Text(t)) => {
+                    for d in split.deltas(&t, false, &reply_id) {
+                        queue.push_back(Event::default().data(chunk(d, Value::Null).to_string()));
                     }
-                    None => queue.push_back(Event::default().data(chunk(json!({"content": t}), Value::Null).to_string())),
-                },
+                }
                 Some(Gen::Done { finish_reason, prompt_tokens, cached_tokens, completion_tokens, capture, .. }) => {
-                    if let Some(sp) = split.as_mut() {
-                        let (r, c) = sp.push("", true);
-                        if !r.is_empty() {
-                            queue.push_back(Event::default().data(chunk(json!({"reasoning_content": r}), Value::Null).to_string()));
-                        }
-                        if !c.is_empty() {
-                            queue.push_back(Event::default().data(chunk(json!({"content": c}), Value::Null).to_string()));
-                        }
+                    for d in split.deltas("", true, &reply_id) {
+                        queue.push_back(Event::default().data(chunk(d, Value::Null).to_string()));
                     }
-                    let mut last = chunk(json!({}), json!(finish_reason));
+                    let mut last = chunk(json!({}), json!(finish_for(finish_reason, split.n_calls)));
                     last["usage"] = json!({"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": prompt_tokens + completion_tokens,
                                            "prompt_tokens_details": {"cached_tokens": cached_tokens}});
                     if let Some(c) = &capture {
@@ -1169,6 +1283,9 @@ fn main() -> Result<()> {
     let capture_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
     type Loaded = (Arc<TextCodec>, usize, String, &'static str, Option<Arc<lb_lfm2::moe::PlacementStats>>, Option<Arc<lb_lfm2::model::Timings>>, LiveTargets);
     let mut w2w: Option<Arc<lb_lfm2::remote::RemoteTier>> = None;
+    // the chat template of the model file, for requests with tools (qwen4exp)
+    #[allow(unused_mut)]
+    let mut template: Option<Arc<ChatTemplate>> = None;
     #[cfg(feature = "qwen")]
     let is_qwen = is_gguf && qwen::is_qwen(&args.model);
     #[cfg(not(feature = "qwen"))]
@@ -1246,15 +1363,16 @@ fn main() -> Result<()> {
             let (gpu_flag, budget_mb) = (args.gpu, if args.gpu_budget_mb > 0 { args.gpu_budget_mb as usize } else { 9000 });
             let (whub, wok) = (hub.clone(), capture_ok.clone());
             std::thread::Builder::new().name("lb-model".into()).spawn(move || match qwen4::load(&path, ctx_arg, gpu_flag, budget_mb) {
-                Ok((model, codec, ctx)) => {
-                    let _ = ltx.send(Ok((codec.clone(), ctx)));
+                Ok((model, codec, ctx, chat_template)) => {
+                    let _ = ltx.send(Ok((codec.clone(), ctx, chat_template)));
                     worker(model, codec, jrx, whub, wok)
                 }
                 Err(e) => {
                     let _ = ltx.send(Err(e.to_string()));
                 }
             })?;
-            let (codec, ctx): (Arc<TextCodec>, usize) = lrx.recv()?.map_err(|e| anyhow::anyhow!("qwen4exp load: {e}"))?;
+            let (codec, ctx, chat_template): (Arc<TextCodec>, usize, Option<String>) = lrx.recv()?.map_err(|e| anyhow::anyhow!("qwen4exp load: {e}"))?;
+            template = qwen4::compile_template(chat_template.as_deref()).map(Arc::new);
             let model_id = args.model_id.clone().unwrap_or_else(|| args.model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "qwen4exp".into()));
             let kernel: &'static str = if gpu_flag { "qwen4exp device forward (CubeCL), experts cached from the host" } else { "qwen4exp CPU reference (f32 activations, quantised weights from the mmap)" };
             let live = LiveTargets { knobs: None, scraper: None, capture: Some(hub.clone()), default_max_tokens: default_max_tokens.clone(), ctx };
@@ -1476,6 +1594,7 @@ fn main() -> Result<()> {
         ctx,
         default_max_tokens,
         codec,
+        template,
         jobs: jtx,
         started: now(),
         kernel,
@@ -1695,5 +1814,361 @@ mod think_tests {
         assert!(thinking_on(&req(json!({"reasoning_budget": -1}))));
         assert!(thinking_on(&req(json!({"reasoning_effort": "high"}))));
         assert!(!thinking_on(&req(json!({"reasoning_effort": "none"}))));
+    }
+}
+
+#[cfg(test)]
+mod tool_tests {
+    //! Tool calls through the chat route: the real handler, request struct, template and reply code, with a tokenizer that
+    //! writes one token a byte and a worker thread that answers with fixed text (no model).
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use serde::Deserialize;
+    use std::sync::Mutex;
+    use tower::ServiceExt;
+
+    const TEMPLATE: &str = include_str!("../tests/data/qwen4-chat-template.jinja");
+    const CASES: &str = include_str!("../tests/data/qwen4_chat_cases.json");
+
+    /// A case of `scripts/qwen4/chat_cases.py`; the request keeps its key order.
+    #[derive(Deserialize)]
+    struct Case {
+        name: String,
+        request: minijinja::Value,
+        expected: Option<String>,
+        error: Option<String>,
+    }
+
+    /// One token a byte: a decode gives the prompt text back.
+    fn byte_codec(style: ChatStyle) -> Arc<TextCodec> {
+        let mut chars: Vec<char> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet().into_iter().collect();
+        chars.sort();
+        let vocab: serde_json::Map<String, Value> = chars.iter().enumerate().map(|(i, c)| (c.to_string(), json!(i))).collect();
+        let byte_level = json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false});
+        let file = json!({
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [], "normalizer": null, "post_processor": null,
+            "pre_tokenizer": byte_level, "decoder": byte_level,
+            "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null, "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false, "ignore_merges": false, "vocab": vocab, "merges": []}
+        });
+        let tok: tokenizers::Tokenizer = file.to_string().parse().unwrap();
+        Arc::new(TextCodec { tok, bos: 0, style, stops: vec![] })
+    }
+
+    /// The chat route over a worker that records each prompt (as text) and answers with the chunks of `reply`.
+    struct Rig {
+        app: Router,
+        prompts: Arc<Mutex<Vec<String>>>,
+        reply: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn rig(style: ChatStyle, template: bool) -> Rig {
+        let codec = byte_codec(style);
+        let (jtx, jrx) = std_mpsc::channel::<Job>();
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let reply = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (wc, wp, wr) = (codec.clone(), prompts.clone(), reply.clone());
+        std::thread::spawn(move || {
+            while let Ok(job) = jrx.recv() {
+                wp.lock().unwrap().push(wc.decode(&job.prompt).unwrap());
+                let chunks = wr.lock().unwrap().clone();
+                for c in &chunks {
+                    let _ = job.tx.send(Gen::Text(c.clone()));
+                }
+                let _ = job.tx.send(Gen::Done { finish_reason: "stop", prompt_tokens: job.prompt.len(), cached_tokens: 0, completion_tokens: chunks.len(), prefill_s: 0.0, decode_s: 0.0, saved: saved::Used::default(), capture: None });
+            }
+        });
+        let state = Arc::new(AppState {
+            model_id: "m".into(),
+            ctx: 1 << 20,
+            default_max_tokens: Arc::new(AtomicUsize::new(64)),
+            codec,
+            template: template.then(|| Arc::new(ChatTemplate::new(TEMPLATE).unwrap())),
+            jobs: jtx,
+            started: 0,
+            kernel: "none",
+            threads: 1,
+            placement: None,
+            w2w: None,
+            timings: None,
+            capture: Arc::new(lb_capture::Hub::from_env("", "")),
+            capture_ok: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        Rig { app: Router::new().route("/v1/chat/completions", post(chat)).with_state(state), prompts, reply }
+    }
+
+    impl Rig {
+        fn answer(&self, chunks: &[&str]) {
+            *self.reply.lock().unwrap() = chunks.iter().map(|c| c.to_string()).collect();
+        }
+        fn last_prompt(&self) -> String {
+            self.prompts.lock().unwrap().last().cloned().unwrap_or_default()
+        }
+        /// POST a request body; the status and the body (JSON, or the text of an event stream).
+        async fn post(&self, body: String) -> (u16, String) {
+            let req = Request::builder().method("POST").uri("/v1/chat/completions").header("content-type", "application/json").body(Body::from(body)).unwrap();
+            let resp = self.app.clone().oneshot(req).await.unwrap();
+            let status = resp.status().as_u16();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+        async fn ask(&self, body: Value) -> (u16, Value) {
+            let (status, text) = self.post(body.to_string()).await;
+            (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+        }
+        /// A streamed request: the `data:` payloads in order.
+        async fn stream(&self, mut body: Value) -> Vec<String> {
+            body["stream"] = json!(true);
+            let (status, text) = self.post(body.to_string()).await;
+            assert_eq!(status, 200, "{text}");
+            text.lines().filter_map(|l| l.strip_prefix("data: ")).map(String::from).collect()
+        }
+    }
+
+    fn tools() -> Value {
+        json!([
+            {"type": "function", "function": {"name": "get_weather", "description": "Weather in a city for one day.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "day": {"type": "string"}}, "required": ["city", "day"]}}},
+            {"type": "function", "function": {"name": "find_files", "description": "Find files.", "parameters": {"type": "object", "properties": {"folder": {"type": "string"}, "pattern": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["folder", "pattern"]}}}
+        ])
+    }
+
+    fn body(extra: Value) -> Value {
+        let mut b = json!({"messages": [{"role": "user", "content": "Weather in Oslo on 2026-12-24?"}], "tools": tools(), "enable_thinking": false});
+        for (k, v) in extra.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        b
+    }
+
+    const CALL: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=day>\n2026-12-24\n</parameter>\n</function>\n</tool_call>";
+    const CALL2: &str = "<tool_call>\n<function=find_files>\n<parameter=folder>\n/srv/logs\n</parameter>\n<parameter=pattern>\n*.log\n</parameter>\n<parameter=limit>\n20\n</parameter>\n</function>\n</tool_call>";
+
+    /// Every case of the jinja2 reference through the route: the prompt the worker gets is the jinja2 render (requests without
+    /// tools take the built-in prompt, the others the file's template), and what the template refuses is a 400 with its message.
+    #[tokio::test]
+    async fn the_route_writes_the_prompts_jinja2_writes() {
+        let r = rig(ChatStyle::Qwen4, true);
+        let cases: Vec<Case> = serde_json::from_str(CASES).unwrap();
+        assert_eq!(cases.len(), 31);
+        let (mut plain, mut refused) = (0, 0);
+        for c in &cases {
+            let sent = serde_json::to_string(&c.request).unwrap();
+            let req: ChatReq = serde_json::from_str(&sent).unwrap();
+            let msgs: Vec<Value> = req.messages.iter().map(|m| serde_json::to_value(m).unwrap()).collect();
+            plain += !uses_tools(&req, &msgs) as usize;
+            let before = r.prompts.lock().unwrap().len();
+            let (status, text) = r.post(sent).await;
+            match (&c.expected, &c.error) {
+                (Some(want), _) => {
+                    assert_eq!(status, 200, "case {}: {text}", c.name);
+                    assert_eq!(&r.last_prompt(), want, "case {}", c.name);
+                }
+                (None, Some(why)) => {
+                    assert_eq!(status, 400, "case {}", c.name);
+                    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["error"]["message"], json!(why), "case {}", c.name);
+                    assert_eq!(r.prompts.lock().unwrap().len(), before, "case {}: nothing may reach the model", c.name);
+                    refused += 1;
+                }
+                (None, None) => panic!("case {}", c.name),
+            }
+        }
+        assert_eq!((plain, refused), (4, 1), "the four cases without tools take the built-in prompt");
+        // an empty tools list is no tools; a tool result alone, or asking for a call, is enough to need the template
+        let needs = |body: Value| {
+            let req: ChatReq = serde_json::from_value(body).unwrap();
+            let msgs: Vec<Value> = req.messages.iter().map(|m| serde_json::to_value(m).unwrap()).collect();
+            uses_tools(&req, &msgs)
+        };
+        assert!(!needs(json!({"messages": [{"role": "user", "content": "hi"}], "tools": [], "tool_choice": "auto"})));
+        assert!(!needs(json!({"messages": [{"role": "assistant", "content": "x", "tool_calls": null}], "tools": null, "tool_choice": "none"})));
+        assert!(needs(json!({"messages": [{"role": "tool", "content": "42"}]})));
+        assert!(needs(json!({"messages": [{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{}"}}]}]})));
+        assert!(needs(json!({"messages": [{"role": "user", "content": "hi"}], "tool_choice": "required"})));
+        assert!(needs(json!({"messages": [{"role": "user", "content": "hi"}], "tools": "x"})));
+    }
+
+    #[tokio::test]
+    async fn a_call_comes_back_as_tool_calls() {
+        let r = rig(ChatStyle::Qwen4, true);
+        // thinking on: reasoning, a line of text, then the call; the tags arrive in pieces
+        r.answer(&["Need the wea", "ther.</thi", "nk>\n\nI will check.\n\n<tool_", "call>\n<function=get_weather>\n<parameter=city>\nOslo\n</par", "ameter>\n<parameter=day>\n2026-12-24\n</parameter>\n</function>\n</tool_call>"]);
+        let (status, v) = r.ask(body(json!({"enable_thinking": true}))).await;
+        assert_eq!(status, 200, "{v}");
+        // the tools are listed with their keys in the order sent (this test's `json!` sorts them; the jinja2 cases send other orders)
+        assert!(r.last_prompt().contains("<tools>\n{\"function\": {\"description\": \"Weather in a city for one day.\", \"name\": \"get_weather\", ") && r.last_prompt().ends_with("<|im_start|>assistant\n<think>"), "{}", r.last_prompt());
+        let (choice, msg) = (&v["choices"][0], &v["choices"][0]["message"]);
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert_eq!(msg["content"], "I will check.");
+        assert_eq!(msg["reasoning_content"], "Need the weather.");
+        let calls = msg["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["type"], "function");
+        assert!(calls[0]["id"].as_str().unwrap().starts_with("call_") && calls[0].get("index").is_none(), "{}", calls[0]);
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        // `arguments` is a JSON string
+        let args: Value = serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args, json!({"city": "Oslo", "day": "2026-12-24"}));
+
+        // two calls and nothing else: content is null, typed arguments, different ids
+        r.answer(&[CALL, CALL2]);
+        let (_, v) = r.ask(body(json!({}))).await;
+        let msg = &v["choices"][0]["message"];
+        assert_eq!((&msg["content"], &v["choices"][0]["finish_reason"]), (&Value::Null, &json!("tool_calls")));
+        assert!(msg.get("reasoning_content").is_none());
+        let calls = msg["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_ne!(calls[0]["id"], calls[1]["id"]);
+        assert_eq!(calls[1]["function"]["arguments"], r#"{"folder": "/srv/logs", "pattern": "*.log", "limit": 20}"#);
+    }
+
+    #[tokio::test]
+    async fn a_reply_without_a_call_and_a_block_that_is_none() {
+        let r = rig(ChatStyle::Qwen4, true);
+        r.answer(&["It is 144.", " No tool needed.\n"]);
+        let (_, v) = r.ask(body(json!({}))).await;
+        let msg = &v["choices"][0]["message"];
+        assert_eq!((&msg["content"], &v["choices"][0]["finish_reason"]), (&json!("It is 144. No tool needed.\n"), &json!("stop")));
+        assert!(msg.get("tool_calls").is_none());
+        // not a call: the text comes back as it was written
+        let bad = "Calling: <tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \n</tool_call>";
+        r.answer(&[bad]);
+        let (status, v) = r.ask(body(json!({}))).await;
+        assert_eq!((status, &v["choices"][0]["message"]["content"], &v["choices"][0]["finish_reason"]), (200, &json!(bad), &json!("stop")));
+        assert!(v["choices"][0]["message"].get("tool_calls").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stream_sends_each_call_whole_and_no_tag_text() {
+        let r = rig(ChatStyle::Qwen4, true);
+        // one character a chunk: every tag is split at every place
+        let reply = format!("Two things.</think>\n\nOn it. \n{CALL}\n{CALL2}");
+        let chars: Vec<String> = reply.chars().map(String::from).collect();
+        r.answer(&chars.iter().map(String::as_str).collect::<Vec<_>>());
+        let events = r.stream(body(json!({"enable_thinking": true}))).await;
+        assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+        let chunks: Vec<Value> = events[..events.len() - 1].iter().map(|e| serde_json::from_str(e).unwrap()).collect();
+        let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
+        for c in &chunks[..chunks.len() - 1] {
+            let d = &c["choices"][0]["delta"];
+            assert_eq!(c["choices"][0]["finish_reason"], Value::Null);
+            reasoning += d["reasoning_content"].as_str().unwrap_or("");
+            content += d["content"].as_str().unwrap_or("");
+            calls.extend(d["tool_calls"].as_array().into_iter().flatten().cloned());
+        }
+        assert_eq!((reasoning.as_str(), content.as_str()), ("Two things.", "On it."), "no tag text, no whitespace around the calls");
+        assert_eq!(calls.len(), 2);
+        assert_eq!((&calls[0]["index"], &calls[1]["index"]), (&json!(0), &json!(1)));
+        assert_eq!(calls[0]["type"], "function");
+        assert!(calls[0]["id"].as_str().unwrap().starts_with("call_") && calls[0]["id"] != calls[1]["id"]);
+        assert_eq!(calls[0]["function"], json!({"name": "get_weather", "arguments": r#"{"city": "Oslo", "day": "2026-12-24"}"#}));
+        assert_eq!(calls[1]["function"], json!({"name": "find_files", "arguments": r#"{"folder": "/srv/logs", "pattern": "*.log", "limit": 20}"#}));
+        let last = chunks.last().unwrap();
+        assert_eq!((&last["choices"][0]["finish_reason"], &last["choices"][0]["delta"]), (&json!("tool_calls"), &json!({})));
+
+        // no call: plain content chunks and "stop"
+        r.answer(&["a < b, ", "so <tool is text"]);
+        let events = r.stream(body(json!({}))).await;
+        let chunks: Vec<Value> = events[..events.len() - 1].iter().map(|e| serde_json::from_str(e).unwrap()).collect();
+        let content: String = chunks.iter().filter_map(|c| c["choices"][0]["delta"]["content"].as_str()).collect();
+        assert_eq!(content, "a < b, so <tool is text");
+        assert_eq!(chunks.last().unwrap()["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[tokio::test]
+    async fn tool_choice_none_required_and_named() {
+        let r = rig(ChatStyle::Qwen4, true);
+        // none: no tools in the prompt, and a block in the reply stays text
+        r.answer(&[CALL]);
+        let (status, v) = r.ask(body(json!({"tool_choice": "none"}))).await;
+        assert_eq!(status, 200);
+        assert!(!r.last_prompt().contains("<tools>"));
+        assert_eq!((&v["choices"][0]["message"]["content"], &v["choices"][0]["finish_reason"]), (&json!(CALL), &json!("stop")));
+        assert!(v["choices"][0]["message"].get("tool_calls").is_none());
+        // required: the prompt opens the call, the reply goes on inside it
+        r.answer(&["=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=day>\n2026-12-24\n</parameter>\n</function>\n</tool_call>"]);
+        let (status, v) = r.ask(body(json!({"tool_choice": "required"}))).await;
+        assert_eq!(status, 200, "{v}");
+        assert!(r.last_prompt().ends_with("<|im_start|>assistant\n<think></think><tool_call>\n<function"), "{}", r.last_prompt());
+        assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"], json!({"name": "get_weather", "arguments": r#"{"city": "Oslo", "day": "2026-12-24"}"#}));
+        assert_eq!((&v["choices"][0]["message"]["content"], &v["choices"][0]["finish_reason"]), (&Value::Null, &json!("tool_calls")));
+        // named: the function name is in the prompt too; streamed
+        r.answer(&["<parameter=folder>\n/srv\n</parameter>\n<parameter=pattern>\n*\n</para", "meter>\n</function>\n</tool_call>"]);
+        let events = r.stream(body(json!({"tool_choice": {"type": "function", "function": {"name": "find_files"}}}))).await;
+        assert!(r.last_prompt().ends_with("<think></think><tool_call>\n<function=find_files>\n"), "{}", r.last_prompt());
+        let chunks: Vec<Value> = events[..events.len() - 1].iter().map(|e| serde_json::from_str(e).unwrap()).collect();
+        let calls: Vec<&Value> = chunks.iter().filter_map(|c| c["choices"][0]["delta"]["tool_calls"].as_array()).flatten().collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"], json!({"name": "find_files", "arguments": r#"{"folder": "/srv", "pattern": "*"}"#}));
+        assert_eq!(chunks.last().unwrap()["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[tokio::test]
+    async fn what_is_refused() {
+        let r = rig(ChatStyle::Qwen4, true);
+        let refused = |v: Value| v["error"]["message"].as_str().unwrap_or("").to_string();
+        let n = || r.prompts.lock().unwrap().len();
+        for (extra, why) in [
+            (json!({"tool_choice": "required", "enable_thinking": true}), "thinking off"),
+            (json!({"tool_choice": {"type": "function", "function": {"name": "nope"}}}), "not in tools"),
+            (json!({"tool_choice": "any"}), "not supported"),
+            (json!({"tools": [{"type": "code_interpreter"}]}), "only function tools"),
+            (json!({"tools": {"name": "f"}}), "must be an array"),
+            (json!({"tools": [], "tool_choice": "required"}), "no tools"),
+            (json!({"messages": [{"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "f", "arguments": "[1]"}}]}]}), "must hold a JSON object"),
+        ] {
+            let (status, v) = r.ask(body(extra.clone())).await;
+            assert_eq!(status, 400, "{extra}");
+            assert!(refused(v.clone()).contains(why), "{extra}: {v}");
+        }
+        assert_eq!(n(), 0, "a refused request does not reach the model");
+        // a file without a template it could compile: tools are refused, plain chat goes on
+        let r = rig(ChatStyle::Qwen4, false);
+        let (status, v) = r.ask(body(json!({}))).await;
+        assert_eq!(status, 501, "{v}");
+        r.answer(&["hi"]);
+        let (status, v) = r.ask(json!({"messages": [{"role": "user", "content": "Hello there"}], "enable_thinking": false})).await;
+        assert_eq!((status, &v["choices"][0]["message"]["content"]), (200, &json!("hi")));
+        assert_eq!(r.last_prompt(), "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHello there<|im_end|>\n<|im_start|>assistant\n<think></think>");
+    }
+
+    /// Other families do not read `tools` (as before): the prompt has none and a block in the reply is text.
+    #[tokio::test]
+    async fn other_families_are_unchanged() {
+        let r = rig(ChatStyle::ChatMl, false);
+        r.answer(&[CALL]);
+        let (status, v) = r.ask(body(json!({}))).await;
+        assert_eq!(status, 200, "{v}");
+        assert!(r.last_prompt().ends_with("<|im_start|>user\nWeather in Oslo on 2026-12-24?<|im_end|>\n<|im_start|>assistant\n") && !r.last_prompt().contains("get_weather"), "{}", r.last_prompt());
+        assert_eq!((&v["choices"][0]["message"]["content"], &v["choices"][0]["finish_reason"]), (&json!(CALL), &json!("stop")));
+    }
+
+    /// Reasoning, text and calls cut into two chunks at every place: the deltas add up to the same reply.
+    #[test]
+    fn a_call_after_reasoning_at_every_split() {
+        let reply = format!("Think <tool_call> twice. </think>\n\nOn it.\n{CALL}\n{CALL2}\n");
+        let run = |chunks: &[&str]| {
+            let mut sp = StreamSplit { think: Some(ThinkSplit::new(true)), tools: Some(ToolSplit::new(Some(&tools()))), n_calls: 0 };
+            let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
+            for (i, ch) in chunks.iter().enumerate() {
+                for d in sp.deltas(ch, false, "chatcmpl-ab").into_iter().chain(if i + 1 == chunks.len() { sp.deltas("", true, "chatcmpl-ab") } else { vec![] }) {
+                    reasoning += d["reasoning_content"].as_str().unwrap_or("");
+                    content += d["content"].as_str().unwrap_or("");
+                    assert!(!d["content"].as_str().unwrap_or("").contains('<'), "tag text in content: {d}");
+                    calls.extend(d["tool_calls"].as_array().into_iter().flatten().map(|c| (c["index"].as_u64().unwrap(), c["id"].as_str().unwrap().to_string(), c["function"]["name"].as_str().unwrap().to_string(), c["function"]["arguments"].as_str().unwrap().to_string())));
+                }
+            }
+            (reasoning, content, calls)
+        };
+        let whole = run(&[&reply]);
+        // a tool-call tag inside the reasoning is reasoning
+        assert_eq!((whole.0.as_str(), whole.1.as_str()), ("Think <tool_call> twice. ", "On it."));
+        assert_eq!(whole.2, vec![
+            (0, "call_ab00".to_string(), "get_weather".to_string(), r#"{"city": "Oslo", "day": "2026-12-24"}"#.to_string()),
+            (1, "call_ab01".to_string(), "find_files".to_string(), r#"{"folder": "/srv/logs", "pattern": "*.log", "limit": 20}"#.to_string()),
+        ]);
+        for a in 1..reply.len() {
+            assert_eq!(run(&[&reply[..a], &reply[a..]]), whole, "cut at {a}");
+        }
     }
 }

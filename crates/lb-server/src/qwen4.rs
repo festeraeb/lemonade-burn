@@ -73,7 +73,42 @@ pub fn is_qwen4(p: &Path) -> bool {
     lb_gguf::Gguf::open(p).ok().and_then(|g| g.meta_str("general.architecture").map(|a| a == "qwen4exp")) == Some(true)
 }
 
-pub fn load(path: &Path, ctx: usize, gpu: bool, budget_mb: usize) -> Result<(Qwen4Dev, Arc<TextCodec>, usize)> {
+/// The file's chat template (`tokenizer.chat_template`) ready to write the prompts of requests with tools; `None` (and a line on
+/// stderr saying why) when the file has none or it does not compile: such requests are then refused. Requests without tools do not
+/// use it (`TextCodec::render_qwen4` writes their prompt); a file whose template writes a plain turn differently is reported.
+pub fn compile_template(source: Option<&str>) -> Option<crate::chat_template::ChatTemplate> {
+    use lb_model::text::ChatMessage;
+    let Some(source) = source else {
+        eprintln!("qwen4: the file has no tokenizer.chat_template: requests with tools will be refused");
+        return None;
+    };
+    let t = match crate::chat_template::ChatTemplate::new(source) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("qwen4: the file's chat template does not compile ({e}): requests with tools will be refused");
+            return None;
+        }
+    };
+    let turn = [ChatMessage { role: "user".into(), content: "Hi".into() }];
+    let msg: Vec<minijinja::Value> = serde_json::from_str(r#"[{"role": "user", "content": "Hi"}]"#).unwrap_or_default();
+    for think in [false, true] {
+        if t.render(&msg, None, think).ok().as_deref() != Some(TextCodec::render_qwen4(&turn, think).as_str()) {
+            eprintln!("qwen4: the file's chat template writes a plain user turn (thinking {think}) differently from the built-in prompt; requests without tools use the built-in one, requests with tools the file's");
+        }
+    }
+    Some(t)
+}
+
+/// The tokenizer and stop tokens of a qwen4exp file (its metadata only).
+fn text_codec(g: &GgufSet) -> Result<TextCodec> {
+    let tok = lb_qwen4::tokenizer::from_gguf(g.first())?;
+    // the template adds no BOS; ids as in the GGUF: eos 248046 (<|im_end|>), padding / end of text 248044
+    let eos = g.meta_u64("tokenizer.ggml.eos_token_id").unwrap_or(248046) as u32;
+    let pad = g.meta_u64("tokenizer.ggml.padding_token_id").unwrap_or(248044) as u32;
+    Ok(TextCodec { tok, bos: pad, style: ChatStyle::Qwen4, stops: vec![eos, pad] })
+}
+
+pub fn load(path: &Path, ctx: usize, gpu: bool, budget_mb: usize) -> Result<(Qwen4Dev, Arc<TextCodec>, usize, Option<String>)> {
     // the CPU pass runs about one token per second: the default 96-token warm-up would cost minutes
     if std::env::var("LB_WARMUP").is_err() {
         std::env::set_var("LB_WARMUP", "4");
@@ -82,11 +117,9 @@ pub fn load(path: &Path, ctx: usize, gpu: bool, budget_mb: usize) -> Result<(Qwe
     let model: &'static Model<'static> = Box::leak(Box::new(Model::load(g)?));
     let train_ctx = g.meta_u64("qwen4exp.context_length").unwrap_or(32768) as usize;
     let cap = if ctx == 0 { train_ctx.min(32768) } else { ctx.min(train_ctx) };
-    let tok = lb_qwen4::tokenizer::from_gguf(g.first())?;
-    // the template adds no BOS; ids as in the GGUF: eos 248046 (<|im_end|>), padding / end of text 248044
-    let eos = g.meta_u64("tokenizer.ggml.eos_token_id").unwrap_or(248046) as u32;
-    let pad = g.meta_u64("tokenizer.ggml.padding_token_id").unwrap_or(248044) as u32;
-    let codec = Arc::new(TextCodec { tok, bos: pad, style: ChatStyle::Qwen4, stops: vec![eos, pad] });
+    let codec = Arc::new(text_codec(g)?);
+    let pad = codec.bos;
+    let chat_template = g.meta_str("tokenizer.chat_template").map(str::to_string);
     let vocab = model.cfg.vocab;
     #[cfg(feature = "qwen4-gpu")]
     let dev = if gpu {
@@ -114,7 +147,7 @@ pub fn load(path: &Path, ctx: usize, gpu: bool, budget_mb: usize) -> Result<(Qwe
         }
         RefCell::new(Ahead { next: Default::default(), k, floor, st: Default::default() })
     };
-    Ok((Qwen4Dev { model, st: RefCell::new(model.new_state()), #[cfg(feature = "qwen4-gpu")] ahead, #[cfg(feature = "qwen4-gpu")] dev, cap, bos: pad, vocab, hub: Mutex::new(None), ident }, codec, cap))
+    Ok((Qwen4Dev { model, st: RefCell::new(model.new_state()), #[cfg(feature = "qwen4-gpu")] ahead, #[cfg(feature = "qwen4-gpu")] dev, cap, bos: pad, vocab, hub: Mutex::new(None), ident }, codec, cap, chat_template))
 }
 
 impl Qwen4Dev {
@@ -365,5 +398,64 @@ impl Decoder for Qwen4Dev {
         hub.set_model("qwen4exp", "qwen4exp", lb_capture::Shape { n_layer: c.n_layer as u32, n_embd: c.hc_dim() as u32, n_expert: c.n_expert as u32, top_k: c.n_used as u32 }, None);
         *self.hub.lock().unwrap() = Some(hub);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tool_calls::{ToolCall, ToolSplit};
+    use lb_model::text::StreamDecoder;
+
+    /// With `LB_QWEN4_GGUF=<a qwen4exp file>` (nothing to do without it). Reads the file's metadata only: no weights, no forward
+    /// pass. The file's template is the one the pinned prompts were rendered from, a tool call written the template's way comes
+    /// back whole through the tokenizer and the stream decoder, and a prompt that opens a call (`tool_choice` "required" or a named
+    /// function) ends in tokens the same call starts with when the model writes it by itself.
+    #[test]
+    fn a_model_file_agrees_with_the_tool_call_test_data() {
+        let Ok(path) = std::env::var("LB_QWEN4_GGUF") else { return };
+        let g = GgufSet::open(Path::new(&path)).unwrap();
+        let codec = text_codec(&g).unwrap();
+        let source = g.meta_str("tokenizer.chat_template").expect("the file has a chat template");
+        assert!(source == include_str!("../tests/data/qwen4-chat-template.jinja"), "the file has another template than tests/data: render the cases again (scripts/qwen4/chat_cases.py)");
+        let tmpl = compile_template(Some(source)).expect("the template compiles");
+
+        let ids = |text: &str| codec.tok.encode(text, false).unwrap().get_ids().to_vec();
+        let call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>";
+        let call_ids = ids(call);
+        // the two tags are one token each, and a decode keeps them
+        assert_eq!(codec.decode(&call_ids[..1]).unwrap(), "<tool_call>");
+        assert_eq!(codec.decode(&call_ids[call_ids.len() - 1..]).unwrap(), "</tool_call>");
+        // token by token, as the server sends a reply: reasoning first, then the call
+        let mut dec = StreamDecoder::new();
+        let mut think = crate::ThinkSplit::new(true);
+        let mut sp = ToolSplit::new(None);
+        let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
+        let mut feed = |piece: &str, last: bool| {
+            let (r, c) = think.push(piece, last);
+            let (c, mut k) = sp.push(&c, last);
+            reasoning += &r;
+            content += &c;
+            calls.append(&mut k);
+        };
+        for id in ids(&format!("I need the weather.</think>\n\n{call}")) {
+            feed(&dec.push(&codec, id).unwrap(), false);
+        }
+        feed("", true);
+        assert_eq!((reasoning.as_str(), content.as_str()), ("I need the weather.", ""));
+        assert_eq!(calls, vec![ToolCall { name: "get_weather".into(), arguments: r#"{"city": "Oslo"}"#.into() }]);
+
+        // a prompt that opens the call ends in the tokens the call itself starts with
+        let msgs: Vec<minijinja::Value> = serde_json::from_str(r#"[{"role": "user", "content": "Weather in Oslo?"}]"#).unwrap();
+        let tools: minijinja::Value = serde_json::from_str(r#"[{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]"#).unwrap();
+        let prompt = |choice: &str| tmpl.chat_prompt(&msgs, Some(&tools), Some(&serde_json::from_str(choice).unwrap()), false).unwrap().text;
+        let auto = prompt(r#""auto""#);
+        let whole = ids(&format!("{auto}{call}"));
+        for choice in [r#""required""#, r#"{"type": "function", "function": {"name": "get_weather"}}"#] {
+            let opened = ids(&prompt(choice));
+            assert!(opened.len() > ids(&auto).len() && whole.starts_with(&opened), "tool_choice {choice}: the opened call is not a start of the call's own tokens");
+        }
+        // and the form with `=` at the end is not (why "required" stops before it)
+        assert!(!whole.starts_with(&ids(&format!("{auto}<tool_call>\n<function="))));
     }
 }

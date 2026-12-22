@@ -55,9 +55,14 @@ serde.workspace = true
 serde_json.workspace = true
 rayon.workspace = true
 axum = "0.8"
+# the model file's own Jinja chat template, for requests with tools (chat_template.rs); `preserve_order` keeps JSON key order
+minijinja = { version = "3.1", default-features = false, features = ["builtins", "macros", "serde", "preserve_order", "loop_controls", "adjacent_loop_items"] }
+minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal"] }
 futures-util = "0.3"
 
 [dev-dependencies]
+# a byte-level tokenizer for the chat route tests
+tokenizers.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
