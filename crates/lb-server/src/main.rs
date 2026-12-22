@@ -122,6 +122,45 @@ struct Job {
     /// A value capture to arm for this request (`lb_capture`).
     capture: Option<lb_capture::Spec>,
     tx: mpsc::UnboundedSender<Gen>,
+    /// The request as it was received, for its request record (`None`: not an HTTP chat or completion request).
+    asked: Option<Arc<Received>>,
+    /// How the request went so far; the model thread fills it in, the record is written from it however the request ends.
+    told: std::sync::Mutex<lb_capture::scrape::Told>,
+}
+
+/// A request as the HTTP layer received it (`keep_asked`), before anything read it.
+pub struct Received {
+    at: f64,
+    endpoint: String,
+    user_agent: Option<String>,
+    remote: Option<String>,
+    headers: std::collections::BTreeMap<String, String>,
+    body: axum::body::Bytes,
+}
+
+/// Keeps the request as it was received (body, caller, a few headers) for the request record NautiBurn files beside the
+/// routing scrapes. The handler gets the same body back; a body over the handler's own limit is still refused by the handler.
+async fn keep_asked(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let (mut parts, body) = req.into_parts();
+    let at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let bytes = match axum::body::to_bytes(body, 64 << 20).await {
+        Ok(b) => b,
+        Err(e) => return err(StatusCode::PAYLOAD_TOO_LARGE, format!("request body: {e}")),
+    };
+    let head = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok()).map(String::from);
+    let headers = parts
+        .headers
+        .iter()
+        .filter(|(k, _)| {
+            let k = k.as_str();
+            (k.starts_with("x-") || matches!(k, "forwarded" | "origin" | "referer" | "host")) && !lb_capture::scrape::secret_header(k)
+        })
+        .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
+        .collect();
+    let remote = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_string());
+    let received = Received { at, endpoint: parts.uri.path().to_string(), user_agent: head("user-agent"), remote, headers, body: bytes.clone() };
+    parts.extensions.insert(Arc::new(received));
+    next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes))).await
 }
 
 #[derive(Debug)]
@@ -196,6 +235,10 @@ pub trait Decoder: Send + 'static {
     /// per-request state so it cannot leak into the next request. A no-op after a normal
     /// finish, which already consumed it.
     fn discard_request(&self) {}
+    /// The routing scraper of this decoder, when it has one: the request record is written beside its scrape files.
+    fn scraper(&self) -> Option<&lb_capture::scrape::Scraper> {
+        None
+    }
     /// Take the hub that requests arm value captures on; the decoder's forward passes then hand it the tapped values of an armed
     /// request and tell it the model's sizes. False: this decoder has no capture taps (a capture request is refused).
     fn attach_capture(&mut self, _hub: Arc<lb_capture::Hub>) -> bool {
@@ -300,6 +343,9 @@ impl Decoder for lb_lfm2::Lfm2 {
     fn discard_request(&self) {
         self.scraper.take();
     }
+    fn scraper(&self) -> Option<&lb_capture::scrape::Scraper> {
+        Some(&self.scraper)
+    }
     fn attach_capture(&mut self, hub: Arc<lb_capture::Hub>) -> bool {
         self.attach_hub(hub);
         true
@@ -371,7 +417,7 @@ fn worker<D: Decoder>(mut model: D, codec: Arc<TextCodec>, rx: std_mpsc::Receive
     // (measured on c1: a 22-token prompt's prefill file held 1672 rows, 836 of them the warm-up's)
     model.discard_request();
     READY.store(true, Ordering::Release);
-    while let Ok(job) = rx.recv() {
+    while let Ok(mut job) = rx.recv() {
         // the session is taken out for the job: a panic mid-pass leaves none behind
         // a capture request runs its whole prompt: positions answered from the kept session would never reach the taps
         let prev = if prompt_cache_on() && job.capture.is_none() { session.take() } else { None };
@@ -379,6 +425,17 @@ fn worker<D: Decoder>(mut model: D, codec: Arc<TextCodec>, rx: std_mpsc::Receive
         let t_job = Instant::now();
         let res = guarded(&model, || run_job(&model, &codec, &job, prev, &hub, store.as_ref().filter(|_| job.capture.is_none())));
         hub.disarm(); // a no-op after a normal finish; a request that ended early must not leave a capture armed
+        // The request record: what was asked and how it went, beside the scrape files of this request. Written however the
+        // request ended. The scrape ids are taken every time, so one request's files never count for the next.
+        if let Some(s) = model.scraper() {
+            let scrapes = s.take_written();
+            if let (Some(r), true) = (job.asked.take(), s.requests_on()) {
+                let told = job.told.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Err(e) = write_request_record(s, &codec, &r, &job.prompt, told, &scrapes) {
+                    eprintln!("lb-server: request record not written: {e}");
+                }
+            }
+        }
         if std::env::var("LB_TRACE_REQ").is_ok() {
             eprintln!("lb-server: job of {} prompt tokens took {:.0} ms in the model thread", job.prompt.len(), t_job.elapsed().as_secs_f64() * 1e3);
         }
@@ -388,6 +445,22 @@ fn worker<D: Decoder>(mut model: D, codec: Arc<TextCodec>, rx: std_mpsc::Receive
             let _ = job.tx.send(Gen::Error(format!("generation panicked: {msg}")));
         }
     }
+}
+
+/// The request record of a job that ended: the request as received, the prompt as the model read it (its tokens put back
+/// into text), how it went, and the ids of its scrape files. `None`: request records are off.
+fn write_request_record(s: &lb_capture::scrape::Scraper, codec: &TextCodec, r: &Received, prompt: &[u32], mut told: lb_capture::scrape::Told, scrapes: &[String]) -> std::io::Result<Option<std::path::PathBuf>> {
+    let asked = lb_capture::scrape::Asked {
+        received_unix: r.at,
+        endpoint: r.endpoint.clone(),
+        user_agent: r.user_agent.clone(),
+        remote: r.remote.clone(),
+        headers: r.headers.clone(),
+        body: String::from_utf8_lossy(&r.body).into_owned(),
+        prompt: codec.tok.decode(prompt, false).unwrap_or_default(),
+    };
+    told.n_prompt_tokens = prompt.len();
+    s.write_request(&asked, &told, scrapes)
 }
 
 /// Run one job's work; whatever happens (return, early return, panic) the decoder's
@@ -523,6 +596,17 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
     if let Some(st) = store {
         st.note_read(rest, read_s);
     }
+    // for the request record: the prompt is read; the answer is filled in wherever the request ends
+    let tell = |answer: &str, n: usize, finish: &str, decode: Option<Instant>| {
+        let mut t = job.told.lock().unwrap_or_else(|e| e.into_inner());
+        t.n_cached_tokens = cached_tokens;
+        t.ms_prompt = Some(prefill_s * 1e3);
+        t.answer = answer.to_string();
+        t.n_answer_tokens = n;
+        t.finish = finish.to_string();
+        t.ms_answer = decode.map(|d| d.elapsed().as_secs_f64() * 1e3);
+    };
+    tell("", 0, "unfinished", None);
     let mut dec = StreamDecoder::new();
     let mut text = String::new();
     let mut sent = 0usize; // bytes of `text` already sent
@@ -542,6 +626,7 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
             Ok(piece) => text.push_str(&piece),
             Err(e) => {
                 let _ = job.tx.send(Gen::Error(e.to_string()));
+                tell(&text, n, "unfinished", Some(t1));
                 return Some(Session { cache, seq, cps });
             }
         }
@@ -561,6 +646,7 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
         }
         if safe > sent {
             if job.tx.send(Gen::Text(text[sent..safe].to_string())).is_err() {
+                tell(&text, n, "unfinished", Some(t1));
                 return Some(Session { cache, seq, cps }); // client went away
             }
             sent = safe;
@@ -579,6 +665,7 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
         let _ = job.tx.send(Gen::Text(text[sent..].to_string()));
     }
     model.after_request(&job.prompt, &generated);
+    tell(&text, n, finish, Some(t1));
     let capture = job.capture.as_ref().map(|_| match hub.finish(&job.prompt, &generated) {
         Ok(Some(w)) => Ok(w),
         Ok(None) => Err("no capture was armed when the request ended".to_string()),
@@ -778,7 +865,7 @@ fn message_text(content: &Value) -> String {
 }
 
 impl AppState {
-    fn submit(&self, req: &ChatReq, prompt: Vec<u32>) -> Result<(mpsc::UnboundedReceiver<Gen>, usize), Response> {
+    fn submit(&self, req: &ChatReq, prompt: Vec<u32>, asked: Option<Arc<Received>>) -> Result<(mpsc::UnboundedReceiver<Gen>, usize), Response> {
         if prompt.len() >= self.ctx {
             return Err(err(StatusCode::BAD_REQUEST, format!("prompt has {} tokens; context is {}", prompt.len(), self.ctx)));
         }
@@ -805,7 +892,7 @@ impl AppState {
         let (tx, rx) = mpsc::unbounded_channel();
         let n = prompt.len();
         self.jobs
-            .send(Job { prompt, max_tokens, params, stop, capture: req.capture.clone(), tx })
+            .send(Job { prompt, max_tokens, params, stop, capture: req.capture.clone(), tx, asked, told: std::sync::Mutex::new(lb_capture::scrape::Told { finish: "unfinished".into(), ..Default::default() }) })
             .map_err(|_| err(StatusCode::SERVICE_UNAVAILABLE, "model worker stopped"))?;
         Ok((rx, n))
     }
@@ -834,7 +921,8 @@ fn tool_prompt(tmpl: &ChatTemplate, req: &ChatReq, think: bool) -> Result<(Strin
     Ok((p.text, split))
 }
 
-async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<ChatReq>) -> Response {
+async fn chat(State(st): State<Arc<AppState>>, received: Option<axum::Extension<Arc<Received>>>, Json(req): Json<ChatReq>) -> Response {
+    let asked = received.map(|r| r.0);
     // the messages as plain JSON (key order does not matter for role and content)
     let plain: Vec<Value> = req.messages.iter().map(|m| serde_json::to_value(m).unwrap_or(Value::Null)).collect();
     let msgs: Vec<ChatMessage> = plain
@@ -878,10 +966,11 @@ async fn chat(State(st): State<Arc<AppState>>, Json(req): Json<ChatReq>) -> Resp
     };
     // Inkling 2 opens its reasoning block itself, so its reply starts outside one
     let opened = think.map(|t| t && st.codec.style != ChatStyle::Inkling2);
-    respond(st, req, prompt, true, opened, tools).await
+    respond(st, req, prompt, true, opened, tools, asked).await
 }
 
-async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<ChatReq>) -> Response {
+async fn completions(State(st): State<Arc<AppState>>, received: Option<axum::Extension<Arc<Received>>>, Json(req): Json<ChatReq>) -> Response {
+    let asked = received.map(|r| r.0);
     let text = match &req.prompt {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(a)) if a.len() == 1 => a[0].as_str().unwrap_or("").to_string(),
@@ -891,7 +980,7 @@ async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<ChatReq>) 
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    respond(st, req, prompt, false, None, None).await
+    respond(st, req, prompt, false, None, None, asked).await
 }
 
 /// One tool call as OpenAI clients read it. `id` is the reply's id without its prefix plus the call's number: unique for this
@@ -915,8 +1004,8 @@ fn finish_for(finish_reason: &'static str, n_calls: usize) -> &'static str {
 
 /// `think`: split reasoning from content, and whether the reply starts inside the reasoning block. `tools`: take tool calls out of
 /// the content (chat requests with tools).
-async fn respond(st: Arc<AppState>, req: ChatReq, prompt: Vec<u32>, chat: bool, think: Option<bool>, mut tools: Option<ToolSplit>) -> Response {
-    let (mut rx, _n) = match st.submit(&req, prompt) {
+async fn respond(st: Arc<AppState>, req: ChatReq, prompt: Vec<u32>, chat: bool, think: Option<bool>, mut tools: Option<ToolSplit>, asked: Option<Arc<Received>>) -> Response {
+    let (mut rx, _n) = match st.submit(&req, prompt, asked) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1128,7 +1217,7 @@ async fn capture(State(st): State<Arc<AppState>>, Json(req): Json<CaptureReq>) -
         return err(StatusCode::BAD_REQUEST, "capture: /v1/capture generates nothing, so scope \"generated\" would be empty; use \"prompt\" or \"all\"");
     }
     let creq = ChatReq { max_tokens: Some(0), capture: Some(req.capture), ..Default::default() };
-    let (mut rx, _) = match st.submit(&creq, prompt) {
+    let (mut rx, _) = match st.submit(&creq, prompt, None) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1610,8 +1699,8 @@ fn main() -> Result<()> {
         .route("/v1/placement", get(placement_stats))
         .route("/v1/health", get(health))
         .route("/v1/models", get(models))
-        .route("/v1/chat/completions", post(chat))
-        .route("/v1/completions", post(completions))
+        .route("/v1/chat/completions", post(chat).layer(axum::middleware::from_fn(keep_asked)))
+        .route("/v1/completions", post(completions).layer(axum::middleware::from_fn(keep_asked)))
         .route("/v1/capture", post(capture))
         .route("/api/v1/topology", get(topology))
         .with_state(state)
@@ -1621,7 +1710,8 @@ fn main() -> Result<()> {
         let addr = format!("{}:{}", args.host, args.port);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         eprintln!("lemonade-burn-server: listening on http://{addr}");
-        axum::serve(listener, app)
+        // with the caller's address, for the request record
+        axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .with_graceful_shutdown(async {
                 #[cfg(unix)]
                 {
@@ -1861,6 +1951,8 @@ mod tool_tests {
         app: Router,
         prompts: Arc<Mutex<Vec<String>>>,
         reply: Arc<Mutex<Vec<String>>>,
+        /// What each job carried as "the request as received".
+        asked: Arc<Mutex<Vec<Option<Arc<Received>>>>>,
     }
 
     fn rig(style: ChatStyle, template: bool) -> Rig {
@@ -1868,9 +1960,11 @@ mod tool_tests {
         let (jtx, jrx) = std_mpsc::channel::<Job>();
         let prompts = Arc::new(Mutex::new(Vec::new()));
         let reply = Arc::new(Mutex::new(Vec::<String>::new()));
-        let (wc, wp, wr) = (codec.clone(), prompts.clone(), reply.clone());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (wc, wp, wr, wa) = (codec.clone(), prompts.clone(), reply.clone(), asked.clone());
         std::thread::spawn(move || {
             while let Ok(job) = jrx.recv() {
+                wa.lock().unwrap().push(job.asked.clone());
                 wp.lock().unwrap().push(wc.decode(&job.prompt).unwrap());
                 let chunks = wr.lock().unwrap().clone();
                 for c in &chunks {
@@ -1895,7 +1989,8 @@ mod tool_tests {
             capture: Arc::new(lb_capture::Hub::from_env("", "")),
             capture_ok: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
-        Rig { app: Router::new().route("/v1/chat/completions", post(chat)).with_state(state), prompts, reply }
+        // the route as the server mounts it: with the layer that keeps the request as received
+        Rig { app: Router::new().route("/v1/chat/completions", post(chat).layer(axum::middleware::from_fn(keep_asked))).with_state(state), prompts, reply, asked }
     }
 
     impl Rig {
@@ -2133,6 +2228,58 @@ mod tool_tests {
     }
 
     /// Other families do not read `tools` (as before): the prompt has none and a block in the reply is text.
+    #[tokio::test]
+    async fn a_job_carries_the_request_as_received_and_its_record_is_written_beside_the_scrapes() {
+        let r = rig(ChatStyle::Qwen4, true);
+        r.answer(&["Rayleigh ", "scattering."]);
+        let body = r#"{"messages":[{"role":"user","content":"why is the sky blue"}], "max_tokens": 8, "unknown_field": [1, 2]}"#;
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .header("user-agent", "forge/1")
+            .header("x-forge-role", "coder")
+            .header("authorization", "Bearer abc")
+            .header("x-api-key", "k")
+            .header("accept", "*/*")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = r.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "the handler still reads the body after the layer took a copy");
+        let got = r.asked.lock().unwrap().last().cloned().flatten().expect("the job carries the request");
+        // byte for byte, with the field the server itself does not know and the spacing of the sender
+        assert_eq!(&got.body[..], body.as_bytes());
+        assert_eq!(got.endpoint, "/v1/chat/completions");
+        assert_eq!(got.user_agent.as_deref(), Some("forge/1"));
+        assert_eq!(got.headers.keys().map(String::as_str).collect::<Vec<_>>(), ["x-forge-role"], "no secret header, no header outside the list");
+        assert!(got.at > 1.7e9);
+
+        // the record of that job, as the model thread writes it
+        let dir = std::env::temp_dir().join(format!("lb-server-request-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = lb_capture::scrape::Scraper::new(Some(dir.clone()), "m".into(), "live-test".into());
+        s.set_requests(true, 4 << 20);
+        let codec = byte_codec(ChatStyle::Qwen4);
+        // the tokens of the prompt as the model reads them (no start token added here: the record shows exactly the tokens it is given)
+        let prompt: Vec<u32> = codec.tok.encode("<|im_start|>user\nwhy is the sky blue", false).unwrap().get_ids().to_vec();
+        let told = lb_capture::scrape::Told { answer: "Rayleigh scattering.".into(), n_cached_tokens: 3, n_answer_tokens: 2, finish: "stop".into(), ms_prompt: Some(1.0), ms_answer: Some(2.0), ..Default::default() };
+        let path = write_request_record(&s, &codec, &got, &prompt, told, &["lb-lfm2-1-0".to_string()]).unwrap().expect("requests are on");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("Bearer") && !text.contains("api-key"), "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["body"], body);
+        assert_eq!(v["prompt"], "<|im_start|>user\nwhy is the sky blue");
+        assert_eq!(v["n_prompt_tokens"], prompt.len());
+        assert_eq!(v["n_cached_tokens"], 3);
+        assert_eq!(v["answer"], "Rayleigh scattering.");
+        assert_eq!(v["caller"], json!({"user_agent": "forge/1", "headers": {"x-forge-role": "coder"}}));
+        assert_eq!(v["scrapes"], json!(["lb-lfm2-1-0"]));
+        // off: no file
+        s.set_requests(false, 4 << 20);
+        assert_eq!(write_request_record(&s, &codec, &got, &prompt, Default::default(), &[]).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn other_families_are_unchanged() {
         let r = rig(ChatStyle::ChatMl, false);

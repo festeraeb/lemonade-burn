@@ -375,6 +375,12 @@ impl Decoder for Qwen4Dev {
         #[cfg(feature = "qwen4-gpu")]
         lb_qwen4::dev::scraper().take();
     }
+    fn scraper(&self) -> Option<&lb_capture::scrape::Scraper> {
+        #[cfg(feature = "qwen4-gpu")]
+        return Some(lb_qwen4::dev::scraper());
+        #[cfg(not(feature = "qwen4-gpu"))]
+        None
+    }
     fn max_context(&self) -> usize {
         self.cap
     }

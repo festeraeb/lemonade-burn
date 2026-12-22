@@ -254,6 +254,9 @@ impl Decoder for QwenDev {
         cache.len += 1;
         Some(tok)
     }
+    fn scraper(&self) -> Option<&lb_capture::scrape::Scraper> {
+        Some(&self.scraper)
+    }
     fn after_request(&self, prompt: &[u32], generated: &[u32]) {
         if let (Some(sp), true) = (&self.spec, trace() || std::env::var("LB_MTP_LOG").is_ok()) {
             let sp = sp.borrow();

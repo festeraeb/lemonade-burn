@@ -1,8 +1,16 @@
 //! The NautiBurn routing scrape: which experts each token was routed to, one JSON file per
 //! request phase. Moved here unchanged from `lb_lfm2::moe` (which re-exports it) so that
 //! every model family writes the same files; NautiBurn's consumer ingests them as they are.
+//!
+//! Beside the scrape files of a request goes its request record (`run-<epoch>-<seq>-request.json`, kind
+//! "request", schema 1): what was asked (the body as received, the caller, the prompt after the chat
+//! template), the answer, the token counts and times, and the `request_id` of each scrape file written
+//! for it. NautiBurn files it in its request log. On whenever the scrape is on;
+//! `NAUTIBURN_SCRAPE_REQUESTS=0` switches it off, `NAUTIBURN_SCRAPE_REQUEST_MAX_BYTES` (default
+//! 4194304) cuts body, prompt and answer, each. Headers that can hold a secret are never written.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -87,6 +95,59 @@ pub struct Scraper {
     /// 2 (default): ids plus weights, logit scores and runners-up; 1: ids only, for an ingest
     /// that does not read v2 yet (`NAUTIBURN_SCRAPE_SCHEMA=1`).
     schema: std::sync::atomic::AtomicU32,
+    /// `request_id` of each scrape file written since the last `take_written`.
+    written: Mutex<Vec<String>>,
+    /// Request records on (`NAUTIBURN_SCRAPE_REQUESTS`), and where body, prompt and answer are cut.
+    requests: std::sync::atomic::AtomicBool,
+    request_max_bytes: std::sync::atomic::AtomicUsize,
+}
+
+/// A request as the server received it, for its request record.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Asked {
+    /// Unix seconds when the request arrived.
+    pub received_unix: f64,
+    pub endpoint: String,
+    pub user_agent: Option<String>,
+    /// Address the request came from.
+    pub remote: Option<String>,
+    /// Other request headers (any that can hold a secret are dropped when the record is written).
+    pub headers: BTreeMap<String, String>,
+    /// The request body as it was received.
+    pub body: String,
+    /// The text the model was given (after the chat template).
+    pub prompt: String,
+}
+
+/// How a request went, for its request record.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Told {
+    pub answer: String,
+    pub n_prompt_tokens: usize,
+    pub n_cached_tokens: usize,
+    pub n_answer_tokens: usize,
+    /// stop, length, or unfinished (the request ended without a full answer: client gone, error, panic).
+    pub finish: String,
+    pub ms_prompt: Option<f64>,
+    pub ms_answer: Option<f64>,
+}
+
+/// True for a header that may carry a key, a login or a cookie.
+pub fn secret_header(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["auth", "key", "token", "secret", "cookie", "password", "credential", "session"].iter().any(|w| n.contains(w))
+}
+
+/// `text` cut at `max` bytes, on a character boundary.
+fn cut(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut at = max;
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    &text[..at]
 }
 
 impl Scraper {
@@ -100,7 +161,105 @@ impl Scraper {
 
     pub fn new(dir: Option<PathBuf>, model_id: String, class_id: String) -> Self {
         let schema = if std::env::var("NAUTIBURN_SCRAPE_SCHEMA").is_ok_and(|v| v.trim() == "1") { 1 } else { 2 };
-        Self { dir: Mutex::new(dir), model_id: Mutex::new(model_id), class_id: Mutex::new(class_id), seq: AtomicU64::new(0), pending: Mutex::new(Vec::new()), schema: std::sync::atomic::AtomicU32::new(schema) }
+        let requests = !std::env::var("NAUTIBURN_SCRAPE_REQUESTS").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+        let max_bytes = std::env::var("NAUTIBURN_SCRAPE_REQUEST_MAX_BYTES").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4 << 20).max(1024);
+        Self {
+            dir: Mutex::new(dir),
+            model_id: Mutex::new(model_id),
+            class_id: Mutex::new(class_id),
+            seq: AtomicU64::new(0),
+            pending: Mutex::new(Vec::new()),
+            schema: std::sync::atomic::AtomicU32::new(schema),
+            written: Mutex::new(Vec::new()),
+            requests: std::sync::atomic::AtomicBool::new(requests),
+            request_max_bytes: std::sync::atomic::AtomicUsize::new(max_bytes),
+        }
+    }
+
+    /// Are request records written (the scrape is on and they were not switched off)?
+    pub fn requests_on(&self) -> bool {
+        self.enabled() && self.requests.load(Ordering::Relaxed)
+    }
+
+    pub fn set_requests(&self, on: bool, max_bytes: usize) {
+        self.requests.store(on, Ordering::Relaxed);
+        self.request_max_bytes.store(max_bytes.max(1024), Ordering::Relaxed);
+    }
+
+    /// The `request_id` of each scrape file written since the last call. The server takes them when a
+    /// request ends, whether or not a record is written, so one request's files never count for the next.
+    pub fn take_written(&self) -> Vec<String> {
+        std::mem::take(&mut *self.written.lock().unwrap())
+    }
+
+    /// Write one request record beside the scrape files; `scrapes` are the ids `take_written` gave for
+    /// this request. Returns the path, or `None` when request records are off.
+    pub fn write_request(&self, asked: &Asked, told: &Told, scrapes: &[String]) -> std::io::Result<Option<PathBuf>> {
+        if !self.requests_on() {
+            return Ok(None);
+        }
+        let Some(dir) = self.dir() else { return Ok(None) };
+        let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        self.write_request_at(epoch, dir, asked, told, scrapes).map(Some)
+    }
+
+    /// `write_request` with the clock given, so a test can pin the bytes of a file.
+    fn write_request_at(&self, epoch: u64, dir: PathBuf, asked: &Asked, told: &Told, scrapes: &[String]) -> std::io::Result<PathBuf> {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let max = self.request_max_bytes.load(Ordering::Relaxed);
+        let mut caller = serde_json::Map::new();
+        if let Some(u) = &asked.user_agent {
+            caller.insert("user_agent".into(), u.as_str().into());
+        }
+        if let Some(r) = &asked.remote {
+            caller.insert("remote".into(), r.as_str().into());
+        }
+        let headers: serde_json::Map<String, serde_json::Value> =
+            asked.headers.iter().filter(|(k, _)| !secret_header(k)).map(|(k, v)| (k.to_ascii_lowercase(), cut(v, 512).into())).collect();
+        if !headers.is_empty() {
+            caller.insert("headers".into(), headers.into());
+        }
+        let mut rec = serde_json::Map::new();
+        let mut put = |k: &str, v: serde_json::Value| {
+            rec.insert(k.to_string(), v);
+        };
+        put("kind", "request".into());
+        put("schema_version", 1.into());
+        put("request_id", format!("lb-req-{epoch}-{seq}").into());
+        put("model_id", self.model_id().into());
+        put("class_id", self.class_id().into());
+        put("engine", "lemonade-burn".into());
+        put("received_unix", asked.received_unix.into());
+        put("endpoint", asked.endpoint.as_str().into());
+        put("caller", caller.into());
+        put("body", cut(&asked.body, max).into());
+        put("body_bytes", asked.body.len().into());
+        put("prompt", cut(&asked.prompt, max).into());
+        if asked.prompt.len() > max {
+            put("prompt_bytes", asked.prompt.len().into());
+        }
+        put("n_prompt_tokens", told.n_prompt_tokens.into());
+        put("n_cached_tokens", told.n_cached_tokens.into());
+        put("answer", cut(&told.answer, max).into());
+        if told.answer.len() > max {
+            put("answer_bytes", told.answer.len().into());
+        }
+        put("n_answer_tokens", told.n_answer_tokens.into());
+        put("finish", told.finish.as_str().into());
+        if let Some(ms) = told.ms_prompt.filter(|v| v.is_finite()) {
+            put("ms_prompt", ms.into());
+        }
+        if let Some(ms) = told.ms_answer.filter(|v| v.is_finite()) {
+            put("ms_answer", ms.into());
+        }
+        put("scrapes", scrapes.to_vec().into());
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("run-{epoch}-{seq}-request.json"));
+        let tmp = dir.join(format!(".run-{epoch}-{seq}-request.json.tmp"));
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(serde_json::to_string(&serde_json::Value::Object(rec))?.as_bytes())?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(path)
     }
 
     /// Scrape schema written: 1 (ids only) or 2.
@@ -244,6 +403,7 @@ impl Scraper {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(serde_json::to_string(&s)?.as_bytes())?;
         std::fs::rename(&tmp, &path)?;
+        self.written.lock().unwrap().push(s.request_id);
         Ok(Some(path))
     }
 }
@@ -251,6 +411,59 @@ impl Scraper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_record_names_its_scrape_files_and_never_holds_a_secret_header() {
+        let dir = std::env::temp_dir().join(format!("lb-capture-request-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = Scraper::new(Some(dir.clone()), "qwen4-35b-a3b".into(), "live-test".into());
+        s.set_requests(true, 1024);
+        let r = |e: usize| Route { experts: vec![e, e + 1], ..Default::default() };
+        s.record(0, 0, &[r(1), r(2)]);
+        s.record(0, 2, &[r(3)]);
+        s.flush_request(&[5, 6], &[7]).unwrap();
+        let scrapes = s.take_written();
+        assert_eq!(scrapes.len(), 2, "one prefill and one decode file: {scrapes:?}");
+        assert!(s.take_written().is_empty(), "taken once");
+        let asked = Asked {
+            received_unix: 1797910204.25,
+            endpoint: "/v1/chat/completions".into(),
+            user_agent: Some("forge/1".into()),
+            remote: Some("192.168.4.10".into()),
+            headers: [("X-Forge-Role", "coder"), ("Authorization", "Bearer abc"), ("x-api-key", "k")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: r#"{"messages":[{"role":"user","content":"why is the sky blue"}]}"#.into(),
+            prompt: "é".repeat(600), // 1200 bytes: cut at 1024, on a character
+        };
+        let told = Told { answer: "Rayleigh scattering.".into(), n_prompt_tokens: 2, n_cached_tokens: 0, n_answer_tokens: 1, finish: "stop".into(), ms_prompt: Some(12.5), ms_answer: Some(f64::NAN) };
+        let path = s.write_request_at(1797910204, dir.clone(), &asked, &told, &scrapes).unwrap();
+        assert!(path.file_name().unwrap().to_str().unwrap().ends_with("-request.json"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("abc") && !text.contains("api-key"), "{text}");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["kind"], "request");
+        assert_eq!(v["schema_version"], 1);
+        assert_eq!(v["request_id"], "lb-req-1797910204-2");
+        assert_eq!(v["engine"], "lemonade-burn");
+        assert_eq!(v["model_id"], "qwen4-35b-a3b");
+        assert_eq!(v["class_id"], "live-test");
+        assert_eq!(v["caller"], serde_json::json!({"user_agent": "forge/1", "remote": "192.168.4.10", "headers": {"x-forge-role": "coder"}}));
+        assert_eq!(v["body"], asked.body.as_str());
+        assert_eq!(v["body_bytes"], asked.body.len());
+        assert_eq!(v["prompt"].as_str().unwrap().len(), 1024);
+        assert_eq!(v["prompt_bytes"], 1200);
+        assert_eq!(v["answer"], "Rayleigh scattering.");
+        assert_eq!(v["finish"], "stop");
+        assert_eq!(v["ms_prompt"], 12.5);
+        assert!(v.get("ms_answer").is_none(), "a time that is not a number is left out");
+        assert_eq!(v["scrapes"], serde_json::json!(scrapes));
+        // the scrape reader skips the record: a folder of scrapes with records in it reads as before
+        let n_scrapes = std::fs::read_dir(&dir).unwrap().filter_map(|e| serde_json::from_str::<Scrape>(&std::fs::read_to_string(e.ok()?.path()).ok()?).ok()).count();
+        assert_eq!(n_scrapes, 2);
+        // off: nothing is written
+        s.set_requests(false, 1024);
+        assert_eq!(s.write_request(&asked, &told, &[]).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn keep_last_per_position_drops_the_earlier_pass() {
