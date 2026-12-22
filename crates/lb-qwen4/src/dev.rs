@@ -2501,6 +2501,13 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 lap(if li < self.res.len() { 4 } else { 5 });
                 continue;
             }
+            if li < self.res.len() && scraper().enabled() {
+                // a resident layer keeps its picks on the card; for the scrape they come back here (one wait a resident layer, only
+                // with the scrape on; the buffer is shared by every layer, so a read that finishes later could see the next layer's)
+                let rt = g.read_u32(&wb.routes, n * 64).map_err(|e| anyhow::anyhow!(e))?;
+                let ids: Vec<usize> = (0..n * kk).map(|s| rt[(s / kk) * 64 + 2 * (s % kk)] as usize).collect();
+                self.scrape_routes(il, pos0, &ids, kk);
+            }
             if li < self.res.len() {
                 let r = &self.res[li];
                 let mkm = |ty: GgmlType, rows: usize, cols: usize, off: usize| IqMat { w: r.h.clone(), w_words: r.words, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols, row_bytes: ty.row_bytes(cols).unwrap(), w_off: off };
