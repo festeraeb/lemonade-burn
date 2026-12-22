@@ -79,7 +79,33 @@ pub fn cost_of(card_kind: &str) -> (Cost, &'static str) {
 pub enum Place {
     Card,
     Ram,
+    /// A fast disk between RAM and the model file (Optane, or an SSD when the file is on spinning disks).
+    Optane,
     Disk,
+}
+
+/// The experts that are not on the card, by use: how many one tier holds and how often they are picked.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Tier {
+    pub place: Place,
+    pub experts: usize,
+    pub bytes: u64,
+    /// Their share of all recorded picks, and picks a recorded token.
+    pub picks_share: f64,
+    pub picks_a_token: f64,
+    pub never_picked: usize,
+    /// Per physical layer, for the tiers below RAM (RAM holds the rest).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub list: Vec<Vec<u16>>,
+}
+
+/// How unevenly the experts are used: how many of them take a given share of the picks.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Heat {
+    pub experts: usize,
+    pub never_picked: usize,
+    /// (share of the picks, experts that take it, most used first)
+    pub need: Vec<(f64, usize)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -97,6 +123,9 @@ pub struct Ask {
     pub card_source: String,
     pub card_free_bytes: u64,
     pub ram_free_bytes: u64,
+    /// Room on a fast disk for experts the RAM does not hold (0: none).
+    #[serde(default)]
+    pub optane_free_bytes: u64,
     pub ctx: usize,
     pub kv: Kv,
     pub reserve_bytes: u64,
@@ -157,6 +186,14 @@ pub struct Profile {
     /// Settings to start the engine with.
     pub settings: Vec<String>,
     pub speeds: Vec<Speed>,
+    /// The experts off the card, most used first, over RAM, the fast disk and the file (empty without use counts).
+    #[serde(default)]
+    pub host: Vec<Tier>,
+    /// The least used half of the experts off the card: what a smaller RAM would send to disk first.
+    #[serde(default)]
+    pub cold_half: Option<Tier>,
+    #[serde(default)]
+    pub heat: Option<Heat>,
 }
 
 /// Engine's own rule (`DevModel::new_range`): the most leading layers whose experts, plus a ring of at least half
@@ -302,11 +339,79 @@ pub fn plan(m: &ModelDesc, ask: Ask, hist: Option<(&Histogram, Evidence)>, recs:
     }
     let away = total - whole_bytes - placed.resident_bytes as u64;
     let ram = away.min(ask.ram_free_bytes.saturating_sub(embd));
-    if ram > 0 {
-        lines.push(line(Place::Ram, if slots > 0 { "experts of the layers that are not whole (the ring holds copies)" } else { "experts not on the card" }.into(), ram));
+    let optane = (away - ram).min(ask.optane_free_bytes);
+    let disk = away - ram - optane;
+    // Which of them go where: the most used stay in RAM, the next go to the fast disk, the least used stay in the file.
+    let uses = |l: usize, e: usize| h.counts.get(l).and_then(|r| r.get(e)).copied().unwrap_or(0);
+    let picks_all: u64 = (0..s.n_layer).map(|l| (0..s.n_expert).map(|e| uses(l, e)).sum::<u64>()).sum();
+    // a counts file names no tokens: every token picks `top_k` experts in a layer each time the layer runs
+    let tokens = match hist.as_ref().map_or(0, |x| x.1.tokens) {
+        0 => (0..s.n_layer).map(|l| (0..s.n_expert).map(|e| uses(l, e)).sum::<u64>() / (s.passes[l].max(1) * m.top_k.max(1)) as u64).max().unwrap_or(0),
+        n => n,
+    };
+    let (mut host, mut cold_half, mut heat) = (Vec::new(), None, None);
+    if hist.is_some() && picks_all > 0 {
+        let mut off: Vec<(usize, usize)> = Vec::new();
+        for l in (0..s.n_layer).filter(|&l| s.sizes[l] > 0 && !is_whole(l)) {
+            off.extend((0..s.n_expert).filter(|&e| slots > 0 || placed.homes[l][e] != Home::Gpu).map(|e| (l, e)));
+        }
+        // the planner's own order (`Placement::plan_with_passes`): share of the layer's picks, times the layer's runs a token, per byte
+        let layer_picks: Vec<u64> = (0..s.n_layer).map(|l| (0..s.n_expert).map(|e| uses(l, e)).sum()).collect();
+        let worth = |&(l, e): &(usize, usize)| uses(l, e) as f64 / layer_picks[l].max(1) as f64 * s.passes[l] as f64 / s.sizes[l] as f64;
+        off.sort_by(|a, b| worth(b).total_cmp(&worth(a)).then(a.cmp(b)));
+        let tier = |place: Place, part: &[(usize, usize)], listed: bool| {
+            let picks: u64 = part.iter().map(|&(l, e)| uses(l, e)).sum();
+            let mut list = vec![Vec::new(); if listed && !part.is_empty() { s.n_layer } else { 0 }];
+            if listed {
+                part.iter().for_each(|&(l, e)| list[l].push(e as u16));
+                list.iter_mut().for_each(|v| v.sort_unstable());
+            }
+            Tier { place, experts: part.len(), bytes: part.iter().map(|&(l, _)| s.sizes[l] as u64).sum(), picks_share: picks as f64 / picks_all as f64, picks_a_token: if tokens > 0 { picks as f64 / tokens as f64 } else { 0.0 }, never_picked: part.iter().filter(|&&(l, e)| uses(l, e) == 0).count(), list }
+        };
+        let mut next = 0usize;
+        for (place, room) in [(Place::Ram, ram), (Place::Optane, optane), (Place::Disk, disk)] {
+            let (from, mut bytes) = (next, 0u64);
+            // whole experts only; the file takes what is left
+            while next < off.len() && (place == Place::Disk || bytes + s.sizes[off[next].0] as u64 <= room) {
+                bytes += s.sizes[off[next].0] as u64;
+                next += 1;
+            }
+            host.push(tier(place, &off[from..next], place != Place::Ram));
+        }
+        cold_half = Some(tier(Place::Ram, &off[off.len() / 2..], false));
+        let mut every: Vec<u64> = (0..s.n_layer).filter(|&l| s.sizes[l] > 0).flat_map(|l| (0..s.n_expert).map(move |e| (l, e))).map(|(l, e)| uses(l, e)).collect();
+        every.sort_unstable_by(|a, b| b.cmp(a));
+        let need = [0.5, 0.8, 0.95, 0.99]
+            .iter()
+            .map(|&share| {
+                let (mut sum, mut n) = (0u64, 0usize);
+                while n < every.len() && (sum as f64) < share * picks_all as f64 {
+                    sum += every[n];
+                    n += 1;
+                }
+                (share, n)
+            })
+            .collect();
+        heat = Some(Heat { experts: every.len(), never_picked: every.iter().filter(|&&c| c == 0).count(), need });
     }
-    if away > ram {
-        lines.push(line(Place::Disk, "experts the free RAM does not hold, read from the file when picked".into(), away - ram));
+    let said = |t: &Tier| format!("{:.1} % of the recorded picks, {:.1} a token", 100.0 * t.picks_share, t.picks_a_token);
+    let by_place = |p: Place| host.iter().find(|t| t.place == p && t.experts > 0);
+    if ram > 0 {
+        let what = if slots > 0 { "experts of the layers that are not whole (the ring holds copies)" } else { "experts not on the card" };
+        let more = match by_place(Place::Ram) {
+            Some(t) if optane + disk == 0 => format!(": all {} of them, {}; {} were never picked", t.experts, said(t), t.never_picked),
+            Some(t) => format!(": the {} most used of them, {}", t.experts, said(t)),
+            None => String::new(),
+        };
+        lines.push(line(Place::Ram, format!("{what}{more}"), ram));
+    }
+    if optane > 0 {
+        let more = by_place(Place::Optane).map_or(String::new(), |t| format!(": the next {} by use, {}", t.experts, said(t)));
+        lines.push(line(Place::Optane, format!("experts the free RAM does not hold{more}"), optane));
+    }
+    if disk > 0 {
+        let more = by_place(Place::Disk).map_or(String::new(), |t| format!(": the {} least used, {}; {} of them were never picked", t.experts, said(t), t.never_picked));
+        lines.push(line(Place::Disk, format!("experts the free RAM does not hold, read from the file when picked{more}"), disk));
     }
     if m.table_bytes > 0 {
         lines.push(line(Place::Disk, "per-layer input table (a few rows a token, read through the file mapping)".into(), m.table_bytes));
@@ -336,6 +441,9 @@ pub fn plan(m: &ModelDesc, ask: Ask, hist: Option<(&Histogram, Evidence)>, recs:
         engine_default,
         settings,
         speeds: Vec::new(),
+        host,
+        cold_half,
+        heat,
         ask,
     }
 }
@@ -462,10 +570,17 @@ impl Profile {
             o += "  DOES NOT FIT: the weights outside the experts, the context and the reserve need more than the free memory\n";
         }
         o += &format!("  layout {:?}: {}\n", self.layout, self.layout_reason);
-        for (p, n) in [(Place::Card, "card"), (Place::Ram, "RAM"), (Place::Disk, "disk")] {
+        for (p, n) in [(Place::Card, "card"), (Place::Ram, "RAM"), (Place::Optane, "fast"), (Place::Disk, "disk")] {
             for l in self.lines.iter().filter(|l| l.place == p) {
                 o += &format!("  {n:<4} {}  {}\n", gb(l.bytes), l.what);
             }
+        }
+        if let Some(h) = &self.heat {
+            let need: Vec<String> = h.need.iter().map(|(share, n)| format!("{:.0} % of the picks go to {n} ({:.0} % of them)", share * 100.0, 100.0 * *n as f64 / h.experts.max(1) as f64)).collect();
+            o += &format!("  use of the {} experts: {}; never picked: {}\n", h.experts, need.join(", "), h.never_picked);
+        }
+        if let Some(t) = self.cold_half.as_ref().filter(|t| t.experts > 0) {
+            o += &format!("  the least used half of the experts off the card ({} experts, {:.3} GB): {:.1} % of the recorded picks, {:.1} a token; {} never picked\n", t.experts, t.bytes as f64 / 1e9, 100.0 * t.picks_share, t.picks_a_token, t.never_picked);
         }
         match &self.evidence {
             Some(e) => o += &format!("  use counts: {} recorded tokens, {}..{}, {}\n", e.tokens, e.first_day, e.last_day, e.source),
@@ -513,7 +628,7 @@ mod tests {
         }
     }
     fn ask(free: u64) -> Ask {
-        Ask { model_id: "m".into(), card_kind: "mi25".into(), card_source: "test".into(), card_free_bytes: free, ram_free_bytes: 10_000, ctx: 16, kv: Kv::F16, reserve_bytes: 6, layout: Layout::Auto }
+        Ask { model_id: "m".into(), card_kind: "mi25".into(), card_source: "test".into(), card_free_bytes: free, ram_free_bytes: 10_000, optane_free_bytes: 0, ctx: 16, kv: Kv::F16, reserve_bytes: 6, layout: Layout::Auto }
     }
     fn sum(p: &Profile, at: Place) -> u64 {
         p.lines.iter().filter(|l| l.place == at).map(|l| l.bytes).sum()
@@ -541,6 +656,36 @@ mod tests {
         a.ram_free_bytes = 150;
         let p = plan(&moe("gemma4"), a, None, &[], 0);
         assert_eq!((sum(&p, Place::Ram), sum(&p, Place::Disk)), (150, 50 + 320 - 100 - 50));
+    }
+
+    #[test]
+    fn experts_off_the_card_go_to_ram_the_fast_disk_and_the_file_by_use() {
+        // 4 layers of 8 experts of 10 bytes; in every layer the picks over 10 tokens are 40, 30, 20, 10, 8, 6, 4 and none
+        let h = Histogram { model_id: "m".into(), counts: vec![vec![40, 30, 20, 10, 8, 6, 4, 0]; 4] };
+        let seen = Evidence { tokens: 10, first_day: "d".into(), last_day: "d".into(), source: "test".into() };
+        // the card holds the 10 most used (expert 0 and 1 of every layer, expert 2 of layers 0 and 1);
+        // RAM has room for 5 beside the embedding, the fast disk for 4
+        let mut a = ask(300);
+        (a.ram_free_bytes, a.optane_free_bytes) = (150, 40);
+        let p = plan(&moe("gemma4"), a, Some((&h, seen)), &[], 0);
+        assert_eq!(p.experts, vec![vec![0, 1, 2], vec![0, 1, 2], vec![0, 1], vec![0, 1]]);
+        assert_eq!((sum(&p, Place::Ram), sum(&p, Place::Optane), sum(&p, Place::Disk)), (150, 40, 130 + 50));
+        let tier = |at: Place| p.host.iter().find(|t| t.place == at).unwrap();
+        let (ram, fast, file) = (tier(Place::Ram), tier(Place::Optane), tier(Place::Disk));
+        assert_eq!((ram.experts, fast.experts, file.experts), (5, 4, 13));
+        assert_eq!(ram.picks_a_token, 7.0, "20 + 20 + 10 + 10 + 10 picks over 10 tokens");
+        assert_eq!(fast.list, vec![vec![4], vec![4], vec![4], vec![3]], "the next four by use");
+        assert!((file.picks_share - 48.0 / 472.0).abs() < 1e-12);
+        assert_eq!(file.never_picked, 4);
+        assert!(ram.picks_a_token / 5.0 > fast.picks_a_token / 4.0 && fast.picks_a_token / 4.0 > file.picks_a_token / 13.0, "each tier is used less than the one above");
+        let heat = p.heat.as_ref().unwrap();
+        assert_eq!((heat.experts, heat.never_picked, heat.need[0]), (32, 4, (0.5, 7)));
+        assert_eq!(p.cold_half.as_ref().unwrap().experts, 11);
+        assert!(p.text().contains("fast") && p.text().contains("never picked"));
+        // without use counts nothing is said about which experts go where
+        let mut a = ask(300);
+        a.ram_free_bytes = 150;
+        assert!(plan(&moe("gemma4"), a, None, &[], 0).host.is_empty());
     }
 
     #[test]

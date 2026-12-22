@@ -225,3 +225,41 @@ most used, and how many experts it copies to the card per token. *swaps*: fixed 
 
 `packing/speed-test-qwen4.sh` runs Qwen4 UD-IQ2_M with 8000 MB of experts on one card, before (engine's rule) and after (planned split), twice each.
 Until it has run, the only speeds behind the planned split are the MI25 rows of docs/QWEN4.md round 7.
+
+## 2026-12-22: the experts off the card by use (RAM, a fast disk, the file), how uneven the use is, and a fault in the fold
+
+Operator: "build histograms for all MoEs that suggest what experts to pin to the cards ... what ones to keep in memory and what ones on SSD or Optane".
+The card's part was there (above). The plan gave the rest as one size; now it says which experts:
+
+* `lb-pack plan` ranks the experts that are not on the card with the planner's own order (`Placement::plan_with_passes`) and fills RAM
+  (`--ram-mib`), then a fast disk (`--optane-mib`: Optane, or an SSD beside a file on spinning disks), and leaves the least used in the file.
+  Each line gives the number of experts, their share of the recorded picks and picks a token. The profile keeps the lists of the two lower
+  tiers (`host[].list`, per physical layer); RAM holds the rest.
+* One line says how uneven the use is (experts that take 50, 80, 95 and 99 % of the picks, and how many were never picked), one what the
+  least used half of the experts off the card gets: what a smaller RAM would send to disk first.
+* A file of counts (`.use.txt`) names no tokens; picks a token then come from the counts (a token picks `top_k` experts each time a layer runs).
+
+| model, card (recordings) | experts that take 50 / 80 / 95 / 99 % of the picks | never picked |
+|---|---|---|
+| Qwen4 UD-Q4_K_XL, lemonade-burn on c1 (12-22, 56,660 generated tokens) | 16 / 39 / 65 / 83 % of 10,240 | 87 |
+| Qwen4 UD-IQ2_M, llama.cpp on c3 (12-19..12-21, 63,030) | 10 / 27 / 52 / 72 % of 10,240 | 268 |
+| Inkling 2 mini UD-Q3_K_XL (11-24..12-09, 187,647) | 16 / 44 / 74 / 90 % of 3,072 | 0 |
+
+With room made short on purpose (the fleet's machines hold these files in RAM):
+
+| model, card, RAM and fast disk given | RAM | fast disk | file |
+|---|---|---|---|
+| Qwen4 UD-Q4_K_XL, P100 (15 whole layers + ring), 8 GB + 4 GB | 3,681 experts, 185.0 picks a token | 1,901 experts, 14.1 a token | 818 experts, 0.9 a token (65 never picked) |
+| Qwen4 UD-IQ2_M, GTX 1070 (ring only), 6 GB + 3 GB | 4,956 experts, 300.5 a token | 2,582 experts, 16.9 a token | 2,702 experts, 2.6 a token (268 never picked) |
+
+These are counts of recorded picks, not speeds: what a pick from Optane or from the file costs was not measured here.
+
+**Fault found in `lb-pack fold`:** a record's tokens were taken as its highest position + 1. lemonade-burn numbers positions from the start
+of the kept context, so its records came out with thousands of empty tokens (c1, 12-22: 2,186,754 tokens folded where 355,356 were computed),
+and every rate a token was too low by that factor. The plan for c1 changed from 25 whole layers + 164 ring slots (1.0 copies a token) to
+15 whole layers + 2,446 slots (13.3 copies a token). llama.cpp records number from 0: the tables above this section are not touched by it.
+
+Not done: the plan does not know the measured-miss mode of docs/QWEN4.md round 12 (pins from the profile, misses on the CPU): its whole-layers
+and ring split is the mode before it. Recordings are folded per model id, so two seats with different quants of one model share counts;
+on 12-22 the experts c3's llama.cpp seat used most served 62 % of the picks of c1's Burn seat (`nautiburn-histodb` tallies). Nano Chonk
+(three seats, llama.cpp) has no recordings: its adapter sets no scrape folder.

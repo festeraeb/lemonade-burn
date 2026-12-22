@@ -92,14 +92,20 @@ pub fn time_of(request_id: &str) -> Option<(u64, u32)> {
 fn to_rec(r: &Raw, topics: &TopicTable) -> Option<Rec> {
     let k = r.activations.iter().map(|a| a.expert_ids.len()).max()?;
     let n_layer = r.activations.iter().map(|a| a.layer).max()? + 1;
-    let n_tok = r.activations.iter().map(|a| a.token_pos).max()? + 1;
-    if k == 0 || k > 64 || n_layer > 512 || n_tok > 1 << 20 {
+    // The tokens of a record are the positions it has picks for. A recording that continues a kept context numbers its
+    // positions from the start of that context (lemonade-burn does), so the highest position is not the number of tokens.
+    let mut positions: Vec<usize> = r.activations.iter().map(|a| a.token_pos).collect();
+    positions.sort_unstable();
+    positions.dedup();
+    let n_tok = positions.len();
+    if k == 0 || k > 64 || n_layer > 512 || n_tok == 0 || n_tok > 1 << 20 {
         return None;
     }
     let mut rows = vec![NONE; n_tok * n_layer * k];
     for a in &r.activations {
+        let t = positions.binary_search(&a.token_pos).ok()?;
         for (j, &e) in a.expert_ids.iter().enumerate() {
-            rows[(a.token_pos * n_layer + a.layer) * k + j] = u16::try_from(e).ok()?;
+            rows[(t * n_layer + a.layer) * k + j] = u16::try_from(e).ok()?;
         }
     }
     let (epoch, seq) = time_of(&r.request_id).unwrap_or((0, 0));
@@ -291,6 +297,16 @@ mod tests {
     use super::*;
 
     const A: &str = r#"{"schema_version":1,"model_id":"m","request_id":"nb-server-1793819984-454","phase":"decode","n_tokens":1,"activations":[{"layer":0,"token_pos":0,"expert_ids":[3,1]},{"layer":2,"token_pos":0,"expert_ids":[0,2],"weights":[0.6,0.4]}]}"#;
+
+    #[test]
+    fn a_record_that_continues_a_context_has_only_the_tokens_it_computed() {
+        // lemonade-burn numbers positions from the start of the kept context: two tokens at positions 546 and 547
+        let burn = r#"{"schema_version":1,"model_id":"m","request_id":"lb-lfm2-1797916632-27","phase":"decode","n_tokens":548,"activations":[{"layer":0,"token_pos":546,"expert_ids":[3,1]},{"layer":1,"token_pos":546,"expert_ids":[0,2]},{"layer":0,"token_pos":547,"expert_ids":[5,1]},{"layer":1,"token_pos":547,"expert_ids":[4,2]}]}"#;
+        let r = to_rec(&serde_json::from_str(burn).unwrap(), &TopicTable::default()).unwrap();
+        assert_eq!((r.n_tok, r.n_layer, r.k), (2, 2, 2));
+        assert_eq!(r.rows, vec![3, 1, 0, 2, 5, 1, 4, 2]);
+        assert!(r.decode);
+    }
 
     #[test]
     fn folds_a_tar_with_a_broken_file_and_a_foreign_model() {

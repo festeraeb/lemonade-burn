@@ -58,6 +58,9 @@ struct PlanArgs {
     /// Free host RAM (default: this machine's now)
     #[arg(long)]
     ram_mib: Option<u64>,
+    /// Room on a fast disk (Optane, or an SSD beside a file on spinning disks) for experts the RAM does not hold
+    #[arg(long, default_value_t = 0)]
+    optane_mib: u64,
     #[arg(long, default_value_t = 16384)]
     ctx: usize,
     #[arg(long, value_enum, default_value = "f16")]
@@ -240,7 +243,7 @@ fn run_plan(a: PlanArgs) -> Result<()> {
         }
     }
     let ram = a.ram_mib.map(|x| x << 20).or_else(load::ram_free).context("--ram-mib")?;
-    let ask = load::Ask { model_id: id, card_kind: kind, card_source: source, card_free_bytes: free, ram_free_bytes: ram, ctx: a.ctx, kv: a.kv, reserve_bytes: a.reserve_mib << 20, layout: a.layout };
+    let ask = load::Ask { model_id: id, card_kind: kind, card_source: source, card_free_bytes: free, ram_free_bytes: ram, optane_free_bytes: a.optane_mib << 20, ctx: a.ctx, kv: a.kv, reserve_bytes: a.reserve_mib << 20, layout: a.layout };
     let mut p = load::plan(&m, ask, hist.as_ref().map(|(h, e)| (h, e.clone())), &recs, a.sample_tokens);
     p.speeds = load::speeds(&a.speeds, &a.outside, &p.ask.model_id, &p.file, &p.ask.card_kind)?;
     print!("{}", p.text());
