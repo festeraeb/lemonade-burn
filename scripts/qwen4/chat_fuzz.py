@@ -17,6 +17,7 @@ import sys
 
 import jinja2
 
+sys.dont_write_bytecode = True  # no __pycache__ beside the scripts
 spec = importlib.util.spec_from_file_location("chat_cases", os.path.join(os.path.dirname(os.path.abspath(__file__)), "chat_cases.py"))
 cc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cc)
