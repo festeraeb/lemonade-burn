@@ -128,6 +128,11 @@ impl ToolSplit {
     /// The calls of one block (the text between the tags), or `None` when it is not a well-formed call.
     fn parse_block(&self, body: &str) -> Option<Vec<ToolCall>> {
         let mut rest = body.trim();
+        // The model sometimes writes the opening tag twice ("...for you.<tool_call><tool_call>\n<function=..."; Qwen4 on
+        // c1, 2026-12-22, 3 of 3 runs of one prompt): the block then starts with a second tag. It is still one call.
+        while let Some(inner) = rest.strip_prefix(OPEN) {
+            rest = inner.trim_start();
+        }
         if rest.starts_with('{') {
             return json_call(rest).map(|c| vec![c]);
         }
@@ -287,6 +292,18 @@ mod tests {
         assert_eq!((content.as_str(), calls.len()), ("Before.After.", 1));
         // no call: the text is untouched, trailing whitespace and angle brackets included
         assert_eq!(run(&["a < b and <tool is not a tag \n", " \n"]), ("a < b and <tool is not a tag \n \n".to_string(), vec![]));
+    }
+
+    #[test]
+    fn an_opening_tag_written_twice_is_still_one_call() {
+        // The reply c1 returned as plain text on 2026-12-22.
+        let reply = "I'll check the current weather in Marquette for you.<tool_call><tool_call>\n<function=get_weather>\n<parameter=place>\nMarquette\n</parameter>\n</function>\n</tool_call>";
+        let (content, calls) = run(&[reply]);
+        assert_eq!(content, "I'll check the current weather in Marquette for you.");
+        assert_eq!(calls, vec![call("get_weather", r#"{"place": "Marquette"}"#)]);
+        // The same in pieces, as a stream delivers it, and with three tags.
+        assert_eq!(run(&["ok <tool_", "call><tool_call>\n<function=ping>\n</func", "tion>\n</tool_call>"]).1, vec![call("ping", "{}")]);
+        assert_eq!(run(&["<tool_call><tool_call> <tool_call><function=ping></function></tool_call>"]).1, vec![call("ping", "{}")]);
     }
 
     #[test]
