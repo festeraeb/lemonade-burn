@@ -1102,6 +1102,9 @@ pass), against jinja2 and the file's tokenizer.
   `lstrip_blocks`, `raise_exception`, Python methods on values from minijinja-contrib, the `{% generation %}` tag passed through, and
   a `tojson` that writes what `json.dumps` writes, floats included: `1e-05`, `1e+16`, `0.0`). It is used for a request that has
   `tools`, asks for a call, or carries tool calls or tool results. Any other request gets the built-in prompt as before.
+  Three places where Rust and Python part were found by comparing random requests and closed: serde_json reads a long float to a
+  neighbouring double unless `float_roundtrip` is on (now on for lb-server); a value exactly half way between two shortest forms
+  is written with the even digit by Python and the upper one by Rust; Python's `strip` also takes off U+001C to U+001F.
 * `tool_calls.rs`: reads the calls out of the reply. A value is text when the tool's schema declares the parameter a string
   (an id `0042` stays `"0042"`); otherwise it is kept as JSON when it parses as JSON, and is text when it does not. One
   newline on each side of a value belongs to the format, the rest to the value. A `<tool_call>` block holding a JSON object
@@ -1136,6 +1139,10 @@ pass), against jinja2 and the file's tokenizer.
   template's message, both in the module and through the HTTP route (the request struct, the handler, a tokenizer of one token a
   byte, a worker thread that records the prompt). `LB_CHAT_CASES=<file>` checks more cases of the same form; 16 further prompts
   from a question file outside this repository were equal.
+* Random requests: `scripts/qwen4/chat_fuzz.py` (seeds 1 to 6, and 77 with `ctl`; 4,000 requests, 134 of them refused by the
+  template) against the Rust render: all 4,000 equal. Before the three changes named above, 70 of the first 400 differed, each in
+  the last digit of a 16 or 17 digit float. The reply reader over the 7,169 assistant turns of those prompts: the same result
+  whole, cut in two at every character (1,161,611 cuts) and one character at a time.
 * Replies: every assistant turn of those jinja2 renders (24 calls) reads back as the calls it was written from. One call, two
   calls, a call after reasoning, nested JSON and non-ASCII, text before a call, blocks that are not calls, a reply cut inside a
   block, and the reply cut into chunks at every position (two chunks everywhere, three around the tags, one character at a time).

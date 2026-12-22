@@ -52,7 +52,8 @@ burn.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# float_roundtrip: a number in a request is read to the nearest double, so the chat template writes the digits Python writes
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 rayon.workspace = true
 axum = "0.8"
 # the model file's own Jinja chat template, for requests with tools (chat_template.rs); `preserve_order` keeps JSON key order

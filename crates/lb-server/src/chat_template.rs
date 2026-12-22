@@ -38,7 +38,16 @@ impl ChatTemplate {
         let mut env = Environment::new();
         env.set_syntax(SyntaxConfig::builder().trim_blocks(true).lstrip_blocks(true).build().map_err(|e| e.to_string())?);
         env.set_auto_escape_callback(|_| AutoEscape::None);
-        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.set_unknown_method_callback(|state, value, method, args| match (value.as_str(), method, args.is_empty()) {
+            (Some(s), "strip", true) => Ok(Value::from(py_strip(s))),
+            (Some(s), "lstrip", true) => Ok(Value::from(s.trim_start_matches(py_space))),
+            (Some(s), "rstrip", true) => Ok(Value::from(s.trim_end_matches(py_space))),
+            _ => minijinja_contrib::pycompat::unknown_method_callback(state, value, method, args),
+        });
+        env.add_filter("trim", |s: String, chars: Option<String>| match chars {
+            Some(chars) => s.trim_matches(|c| chars.contains(c)).to_string(),
+            None => py_strip(&s).to_string(),
+        });
         env.add_function("raise_exception", |msg: String| -> Result<Value, Error> { Err(Error::new(ErrorKind::InvalidOperation, msg)) });
         env.add_filter("tojson", tojson);
         env.add_template_owned("chat", pass_generation_tags(source)).map_err(|e| format!("{e:#}"))?;
@@ -170,7 +179,7 @@ pub fn template_messages(messages: &[Value]) -> Result<Vec<Value>, String> {
                 new_calls.push(c);
                 continue;
             };
-            let parsed = if text.trim().is_empty() {
+            let parsed = if py_strip(text).is_empty() {
                 Value::from_pairs(Vec::<(Value, Value)>::new())
             } else {
                 let v: Value = serde_json::from_str(text).map_err(|e| format!("messages[{i}].tool_calls[{j}]: arguments is not JSON: {e}"))?;
@@ -184,6 +193,15 @@ pub fn template_messages(messages: &[Value]) -> Result<Vec<Value>, String> {
         out.push(with_key(m, "tool_calls", Value::from(new_calls)));
     }
     Ok(out)
+}
+
+/// What Python's `str.strip()` takes off: Unicode white space and, unlike Rust's `trim`, the separators U+001C to U+001F.
+fn py_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+fn py_strip(s: &str) -> &str {
+    s.trim_matches(py_space)
 }
 
 fn attr(v: &Value, key: &str) -> Value {
@@ -317,17 +335,33 @@ fn py_float(f: f64) -> String {
     if f.is_infinite() {
         return if f > 0.0 { "Infinity" } else { "-Infinity" }.into();
     }
-    let sci = format!("{f:e}");
+    let sci = format!("{:e}", f.abs());
     let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
-    if (-4..16).contains(&exp) {
-        let mut s = format!("{f}");
-        if !s.contains('.') {
-            s.push_str(".0");
+    let mut digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    // Where the value lies exactly half way between two shortest forms, Rust's digits go up and Python's go to the even one
+    // (642036133561539.25 is `...539.3` here and `...539.2` there). Only 16 and 17 digit forms can be such a tie.
+    let last = digits.as_bytes()[digits.len() - 1];
+    if digits.len() >= 16 && last % 2 == 1 {
+        let exact: String = format!("{:.800e}", f.abs()).chars().take_while(|c| *c != 'e').filter(char::is_ascii_digit).collect();
+        let mut lower = digits.clone().into_bytes();
+        *lower.last_mut().unwrap() = last - 1;
+        let (head, tail) = exact.split_at(digits.len());
+        if head.as_bytes() == &lower[..] && tail.starts_with('5') && tail[1..].bytes().all(|b| b == b'0') {
+            digits = String::from_utf8(lower).unwrap_or(digits);
         }
-        s
+    }
+    let sign = if f.is_sign_negative() { "-" } else { "" };
+    let n = digits.len() as i32;
+    if exp >= 16 || exp < -4 {
+        let frac = digits[1..].trim_end_matches('0');
+        format!("{sign}{}{}{frac}e{}{:02}", &digits[..1], if frac.is_empty() { "" } else { "." }, if exp < 0 { '-' } else { '+' }, exp.abs())
+    } else if exp < 0 {
+        format!("{sign}0.{}{digits}", "0".repeat((-exp - 1) as usize))
+    } else if n <= exp + 1 {
+        format!("{sign}{digits}{}.0", "0".repeat((exp + 1 - n) as usize))
     } else {
-        format!("{mantissa}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
+        format!("{sign}{}.{}", &digits[..(exp + 1) as usize], &digits[(exp + 1) as usize..])
     }
 }
 
@@ -376,7 +410,8 @@ mod tests {
         assert_eq!(check(CASES), 31);
     }
 
-    /// More cases of the same form from a file outside the repository (`LB_CHAT_CASES=<file>`); nothing to do without it.
+    /// More cases of the same form from a file outside the repository (`LB_CHAT_CASES=<file>`, for one written by
+    /// `scripts/qwen4/chat_fuzz.py`); nothing to do without it.
     #[test]
     fn prompts_match_extra_cases() {
         if let Ok(p) = std::env::var("LB_CHAT_CASES") {
@@ -392,6 +427,34 @@ mod tests {
         let env = ChatTemplate::new("{{ v | tojson(indent=2) }}").unwrap().env;
         let got = env.get_template("chat").unwrap().render(context! { v => v }).unwrap();
         assert_eq!(got, "{\n  \"b\": [\n    1,\n    2.5,\n    -0.0,\n    1e+16,\n    1e-05,\n    123456.789,\n    1.5e+300,\n    0.0001,\n    1000000000000000.0\n  ],\n  \"a\": {\n    \"x\": null,\n    \"y\": true,\n    \"é\": \"q\\\"\\n\\u0001<&'>\u{7f}\"\n  },\n  \"e\": [],\n  \"o\": {}\n}");
+    }
+
+    /// Values with their Python `repr` (each line checked with python3): notation switch points, 17-digit forms, and ties
+    /// between two shortest forms, where Python takes the even digit.
+    #[test]
+    fn floats_are_written_as_python_writes_them() {
+        for (f, want) in [
+            (0.0, "0.0"), (-0.0, "-0.0"), (1.0, "1.0"), (-2.5, "-2.5"), (100.0, "100.0"), (0.1, "0.1"), (0.30000000000000004, "0.30000000000000004"),
+            (1e15, "1000000000000000.0"), (9999999999999998.0, "9999999999999998.0"), (1e16, "1e+16"), (1.5e16, "1.5e+16"), (1e22, "1e+22"),
+            (0.0001, "0.0001"), (0.00012345, "0.00012345"), (1e-5, "1e-05"), (1.5e-7, "1.5e-07"), (5e-324, "5e-324"), (1.7976931348623157e308, "1.7976931348623157e+308"),
+            (123456789.12345679, "123456789.12345679"), (96783426.79409721, "96783426.79409721"), (0.9258128470566863, "0.9258128470566863"),
+            (642036133561539.25, "642036133561539.2"), (-642036133561539.25, "-642036133561539.2"), (642036133561539.75, "642036133561539.8"),
+            (9007199254740993.0, "9007199254740992.0"), (4503599627370497.5, "4503599627370498.0"), (1.2345678901234567e-5, "1.2345678901234568e-05"),
+        ] {
+            assert_eq!(py_float(f), want, "{f:e}");
+        }
+    }
+
+    /// `trim` and `.strip()` take off what Python takes off (the expected text is jinja2's).
+    #[test]
+    fn trimming_is_pythons() {
+        let t = ChatTemplate::new("[{{ x | trim }}][{{ x.strip() }}][{{ x.lstrip() }}][{{ x.rstrip() }}][{{ x | trim('ab') }}][{{ x.strip('a ') }}]").unwrap();
+        let x = "a\u{1c} \n\u{a0}b c\u{3000}\u{1f}\u{85}\tb";
+        let got = t.env.get_template("chat").unwrap().render(context! { x => x }).unwrap();
+        assert_eq!(got, "[a\u{1c} \n\u{a0}b c\u{3000}\u{1f}\u{85}\tb][a\u{1c} \n\u{a0}b c\u{3000}\u{1f}\u{85}\tb][a\u{1c} \n\u{a0}b c\u{3000}\u{1f}\u{85}\tb][a\u{1c} \n\u{a0}b c\u{3000}\u{1f}\u{85}\tb][\u{1c} \n\u{a0}b c\u{3000}\u{1f}\u{85}\t][\u{1c} \n\u{a0}b c\u{3000}\u{1f}\u{85}\tb]");
+        let y = "\u{1c} \n\u{a0}b c\u{3000}\u{1f}\u{85}\t";
+        let got = t.env.get_template("chat").unwrap().render(context! { x => y }).unwrap();
+        assert_eq!(got, "[b c][b c][b c\u{3000}\u{1f}\u{85}\t][\u{1c} \n\u{a0}b c][\u{1c} \n\u{a0}b c\u{3000}\u{1f}\u{85}\t][\u{1c} \n\u{a0}b c\u{3000}\u{1f}\u{85}\t]");
     }
 
     #[test]

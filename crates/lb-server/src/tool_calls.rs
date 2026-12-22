@@ -439,6 +439,45 @@ mod tests {
         assert_eq!(n_calls, 24);
     }
 
+    /// With `LB_CHAT_CASES=<file>` (cases as `scripts/qwen4/chat_cases.py` or `chat_fuzz.py` write them; nothing to do without
+    /// it): every assistant turn of the prompts, whatever text it holds, reads the same whole, cut in two at every character
+    /// and one character at a time, and every call's arguments are a JSON object.
+    #[test]
+    fn extra_cases_read_the_same_at_every_cut() {
+        let Ok(path) = std::env::var("LB_CHAT_CASES") else { return };
+        let cases: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let read = |tools: Option<&Json>, chunks: &[&str]| {
+            let mut sp = ToolSplit::new(tools);
+            let (mut content, mut calls) = (String::new(), Vec::new());
+            for (i, ch) in chunks.iter().enumerate() {
+                let (c, mut k) = sp.push(ch, i + 1 == chunks.len());
+                content += &c;
+                calls.append(&mut k);
+            }
+            (content, calls)
+        };
+        let (mut turns, mut n_calls, mut cuts) = (0, 0, 0usize);
+        for c in cases.as_array().unwrap() {
+            let (tools, prompt) = (c["request"].get("tools"), c["expected"].as_str().unwrap_or(""));
+            for turn in prompt.split("<|im_start|>assistant\n").skip(1).filter_map(|t| t.split_once("<|im_end|>").map(|x| x.0)) {
+                let body = turn.split_once("</think>").map_or(turn, |x| x.1);
+                let whole = read(tools, &[body]);
+                for k in &whole.1 {
+                    assert!(serde_json::from_str::<Json>(&k.arguments).is_ok_and(|v| v.is_object()), "{}: {}", c["name"], k.arguments);
+                }
+                for a in (1..body.len()).filter(|&a| body.is_char_boundary(a)) {
+                    assert_eq!(read(tools, &[&body[..a], &body[a..]]), whole, "{} cut at {a}", c["name"]);
+                    cuts += 1;
+                }
+                let chars: Vec<String> = body.chars().map(String::from).collect();
+                assert_eq!(read(tools, &chars.iter().map(String::as_str).collect::<Vec<_>>()), whole, "{} by characters", c["name"]);
+                turns += 1;
+                n_calls += whole.1.len();
+            }
+        }
+        eprintln!("{path}: {turns} assistant turns, {n_calls} calls, {cuts} cuts read the same as the whole");
+    }
+
     #[test]
     fn string_only_schemas() {
         for (schema, want) in [
