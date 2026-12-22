@@ -25,7 +25,7 @@
   },
   "notes": [
     "wave32 (plane range 32..64): kernels read the plane size at run time, nothing is assumed (c1-gemini-lessons lesson 6).",
-    "no f16 / int-dot Q4 math yet on Vulkan (docs/ENGINE_VULKAN.md ranked item 10, estimate only)."
+    "LB_Q4_MATH stays f32. RADV (Mesa 26.3.2) reports shaderFloat16 = true and the 8-bit integer dot product as accelerated on the 6700 XT. Measured 2026-12-22 on c4 through Vulkan (docs/WORK_TO_WEIGHTS.md, X7a on the AMD cards; ENGINE_VULKAN.md ranked item 10 was an estimate of 1.3x): math_variants_match_reference passes for f32m, f16 and dp4a; rows_bench, 9 rounds, GB/s of weights f32 / f16 / dp4a: 24 distinct experts 71 / 65 / 73, ffn_up 83 / 89 / 91, ffn_down 91 / 89 / 90, in_proj 57 / 63 / 66, one 65536x2048 matrix 246 / 250 / 257. dp4a is 1.00x to 1.15x by shape (1.03x on the expert headline), below the 1.10x end-to-end gate, and it carries the quality cost X7a measured (the arithmetic is the same on every card). A first run of 3 rounds showed 1.27x on the expert headline; 9 rounds did not. The card's speed moved more between runs (f32 on the expert headline: 40 in one run, 71 in the next) than between maths."
   ],
   "not_measured": [
     "LB_Q4_ROWS / LB_PREFILL_UBATCH on RDNA2",

@@ -879,6 +879,54 @@ What this says, plainly:
   block) costs KLD 1.45e-2 and 8 of 215 top-1; dp4a (int8 activations, llama.cpp's MMVQ scheme) costs 3.3e-2 and
   18 of 215. X7q puts those next to what each weight quant costs.
 
+### X7a on the AMD cards through Vulkan (2026-12-22) [measured]
+
+The 11-11 run covered the four NVIDIA classes. The MI25 and the RX 6700 XT had never been run; both sat idle in c4 on
+12-22. Same programs, built with `--features vulkan` (SPIR-V), card by `LB_WGPU_DEVICE=name:Vega` / `name:6700`:
+`cargo test --release -p lb-q4-gpu --features vulkan --test math_variants_match_reference` and
+`examples/rows_bench` with `LB_BENCH_MATHS`. Raw files: `/mnt/fast/load-signals-20261222/kernel-bench-c4/` on t440.
+
+What the driver says (vulkaninfo, RADV, Mesa 26.3.2), read on c4:
+
+| card | shaderFloat16 | 8-bit integer dot product accelerated |
+|---|---|---|
+| Instinct MI25 (Vega 10) | true | false (signed, unsigned and packed) |
+| RX 6700 XT (Navi 22) | true | true (signed, unsigned, 4x8 packed signed) |
+
+**Kernel parity: PASS on both cards** (3 of 3 tests each). f32m bit-identical; f16 and dp4a reproduce the host emulation of
+their own arithmetic to 9e-8 - 1.2e-7 of the block sum; normalised error vs f32: f16 5.9e-4 - 7.9e-4, dp4a 9.2e-3 - 1.2e-2.
+The same numbers as on the NVIDIA cards: the arithmetic is the same on every card and through both runtimes.
+
+**Kernel speed per math**, rows 4, median GB/s of weight bytes (chain of 16 launches except the 24 experts):
+
+| card | rounds | shape | f32 | f32m | f16 | dp4a |
+|---|---|---|---|---|---|---|
+| MI25 | 3 | one 65536x2048 matrix | 227 | 238 | 225 | 230 |
+| MI25 | 3 | 24 distinct experts | 63 | 53 | 64 | 66 |
+| MI25 | 3 | ffn_up 11776x2048 | 109 | 110 | 106 | 111 |
+| MI25 | 3 | ffn_down 2048x11776 | 108 | 110 | 113 | 111 |
+| RX 6700 XT | 9 | one 65536x2048 matrix | 246 | - | 250 | 257 |
+| RX 6700 XT | 9 | 24 distinct experts | 71 | - | 65 | 73 |
+| RX 6700 XT | 9 | ffn_up 11776x2048 | 83 | - | 89 | 91 |
+| RX 6700 XT | 9 | ffn_down 2048x11776 | 91 | - | 89 | 90 |
+| RX 6700 XT | 9 | in_proj 6144x2048 | 57 | - | 63 | 66 |
+| RX 6700 XT | 9 | out_proj 2048x2048 | 31 | - | 32 | 33 |
+
+What this says, plainly:
+* **MI25: no math is faster than f32** beyond the spread of the rounds. Its big matrix streams at 227 GB/s, 47 % of the
+  card's 484 GB/s [spec], the same share as the NVIDIA cards: bytes in flight, not arithmetic.
+* **RX 6700 XT: dp4a is 1.00x to 1.15x by shape, 1.03x on the expert headline**, and beat f32 in 6 of 9 rounds there
+  (7 of 9 on ffn_up). That is under the 1.10x end-to-end gate, and dp4a failed the quality gate on the model
+  (top-1 91.6 - 93.4 %). f16 is 0.92x to 1.10x.
+* **A first run of 3 rounds showed dp4a at 1.27x on the expert headline. Nine rounds did not.** The card's own speed
+  moved more between two runs (f32 on the expert headline: 40 GB/s, then 71) than any math moved it, so three rounds
+  on this card prove nothing. Why the card's speed moved between runs was not looked for (clocks and power state were
+  not read during the runs; docs/QWEN4.md has governor numbers for an AMD card that may be the same thing).
+* `Q4Math::for_card` has no rule for a Vulkan card and gives f32. With these numbers that is the right answer for both
+  cards, so no rule was added. ENGINE_VULKAN.md ranked item 10 (an estimate of 1.3x on the 6700 XT) is answered: 1.03x.
+* Not measured: the model end to end on either card in any math (no LFM2 Q4_0 seat runs there), and the K-quant and
+  IQ kernels, which have no math switch.
+
 ### X7b: transcode on residency, host and device [measured]
 
 * `lb_gguf` decodes **IQ4_NL and IQ4_XS** (`types.rs`, the 16-level table is part of the format).

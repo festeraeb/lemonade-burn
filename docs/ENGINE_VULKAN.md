@@ -195,7 +195,7 @@ f16 and int dot through RADV, untested because it needs `vulkan` + an engine pat
 | 7 | Q4_K / Q5_K / Q6_K (have) / IQ4_XS device kernels + arch loaders (qwen3moe, gemma4) so models other than LFM2 run | the actual "larger MoE" enabler (section 8) | L per model family |
 | 8 | VRAM slack: find the ~5 GB of pool pages beyond the slots and dense | a card holds 4-5 GB more | S-M |
 | 9 | without AVX2 (c1 CPU): scalar/SSE path for `kernels_f32x`, check the CPU-miss tier | CPU tier usable on c1 | S |
-| 10 | f16/int-dot Q4 math for RDNA2 through SPIR-V (the X7a math switch, per card from the Vulkan features instead of the CUDA compute capability) | [estimate] 1.3x kernel time on the 6700 XT | M |
+| 10 | f16/int-dot Q4 math for RDNA2 through SPIR-V (the X7a math switch, per card from the Vulkan features instead of the CUDA compute capability) | [estimate] 1.3x kernel time on the 6700 XT. **[measured 2026-12-22]** the switch already runs through SPIR-V (parity passes); dp4a is 1.00x to 1.15x by shape, 1.03x on the expert headline, f16 0.92x to 1.10x; nothing on the MI25. Not worth a rule (WORK_TO_WEIGHTS.md, X7a on the AMD cards) | done: measured, no change |
 
 Done in this branch: #4 partly (the `vulkan` feature exists, off by default), an interim for #1's host side (borrowed mapping, 2.2x).
 

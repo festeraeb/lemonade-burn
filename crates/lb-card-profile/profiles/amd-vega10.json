@@ -31,9 +31,9 @@
     }
   },
   "notes": [
-    "no integer dot product (dp4a-like) instruction on gfx8/gfx9 (docs/ENGINE_VULKAN.md capability table); the Vulkan path has no compute capability, so LB_Q4_MATH stays f32.",
+    "LB_Q4_MATH stays f32. The card has packed fp16 and no accelerated integer dot product: RADV (Mesa 26.3.2) reports shaderFloat16 = true and every integerDotProduct...Accelerated = false; no dp4a-like instruction on gfx8/gfx9 (docs/ENGINE_VULKAN.md capability table). Measured 2026-12-22 on c4's MI25 through Vulkan (docs/WORK_TO_WEIGHTS.md, X7a on the AMD cards): math_variants_match_reference passes for f32m, f16 and dp4a; rows_bench GB/s of weights, f32 / f32m / f16 / dp4a: one 65536x2048 matrix 227 / 238 / 225 / 230, 24 distinct experts 63 / 53 / 64 / 66, ffn_up 109 / 110 / 106 / 111. No math is faster than f32 beyond the spread of the rounds. The picker has no rule for a Vulkan card (auto = f32), which is the right answer here.",
     "power cap moves decode: MI25 LFM2-2.6B Q4_K_M tg128 107 / 124 / 129 tok/s at 110 / 140 / 170 W (antigravity-t440, c1-gemini-lessons finding E). The engine logs the cap at open (card_facts) and does not schedule on it.",
-    "wave64: kernels read the plane size at run time (docs/ENGINE_VULKAN.md). No ReBAR (BAR0 256 MiB of 16 GiB); the engine reports it and does not depend on it."
+    "wave64: kernels read the plane size at run time (docs/ENGINE_VULKAN.md). ReBAR depends on the host: in c1 BAR0 was 256 MiB of 16 GiB, in c4 (2026-12-22) the engine logs BAR0 16.0 GiB of 16.0 GiB; it reports it and does not depend on it."
   ],
   "not_measured": [
     "decode / prefill speed of our engine on the MI25 (tiel-c1 holds it)",
