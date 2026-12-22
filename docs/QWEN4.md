@@ -1078,4 +1078,29 @@ Measured (t440 CPU, nothing on a card):
 lb sits inside llama.cpp's own batch-size spread on this file. The one disagreement at a lead above 2 logits is position 11 (in the prompt)
 against ubatch 1 (lead 3.20 there, 1.39 at ubatch 32): an open question, not looked into.
 
-Not done yet: the card kernels for the new types on a real card (`iq_matvec` with `LB_CUDA_DEVICE`), and the server with the GSQ file on a card.
+Card kernels on a real card (Tesla P100, CUDA, `tests/iq_matvec.rs` with `QWEN4_MODEL` = the GSQ file): 5 of 5 tests pass. Seeded rows: IQ2_XXS,
+IQ2_XS, IQ1_S, IQ1_M, IQ4_XS `qmv` and `qmvn` within 3.3e-8 of the CPU dequantisation (relative to sum|w x|); real tensors of the file, one per
+type (F32, Q8_0, BF16, IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ1_M, IQ2_XS, IQ4_NL, Q4_K, Q5_K, Q6_K): within 5.9e-8.
+
+Not done yet: the server with the GSQ file on a card (speed, exam).
+
+### Routing scrape on the card path (`NAUTIBURN_SCRAPE_DIR`)
+The qwen4 device forward now records the router's picks for the NautiBurn histogram (`lb_capture::scrape`, the files the other families
+write): decode, the lane batch path and the slot batch path, resident layers included (a non-blocking read in decode, one read a layer a
+batch in prefill, only when the scrape is on). The server writes a prefill and a decode file after each request and drops the rows of a
+broken one; a position computed twice (a rejected draft) keeps its last pass. `NAUTIBURN_MODEL_ID` defaults to `qwen4-35b-a3b`,
+`NAUTIBURN_CLASS_ID` to `lb-qwen4`. Checked on a P100 through the server: a 39-token prompt gave 1,560 prefill rows (40 layers x 39
+positions) and 3 generated tokens 120 decode rows. Not covered: resident layers of the non-lane batch path.
+
+### CPU side on processors without AVX-512 (`lb_gguf::kernels_k`, `KLevel`)
+The exact K-quant rows (the CPU's share of missed experts) had an AVX-512 version only; an Ivy Bridge Xeon (AVX, no AVX2, no FMA) and every
+AVX2 machine ran dequantise-then-scalar-dot. Added an AVX set for Q4_K, Q5_K, Q6_K (bytes unpacked in SSE registers, 8 float lanes) and a
+level of its own (`k_level()`: Reference, Avx, Avx512); the unit test runs every kernel the CPU has against dequantise-then-dot.
+`cargo run --release -p lb-gguf --example k_bench`, one thread, 512 rows x 2048:
+
+| CPU | type | reference | AVX | AVX-512 |
+|---|---|---|---|---|
+| Xeon with AVX-512 | Q4_K / Q5_K / Q6_K | 3611 / 3928 / 4092 ns a row | 593 / 671 / 670 | 221 / 272 / 294 |
+| Xeon E5-2680 v2 (AVX only) | Q4_K / Q5_K / Q6_K | 2983 / 3553 / 3801 ns a row | 581 / 634 / 725 | none |
+
+The i-quants (the experts of the GSQ files) have no fast CPU row yet on any processor.
