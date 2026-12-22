@@ -324,11 +324,23 @@ impl Decoder for Qwen4Dev {
     fn after_request(&self, _prompt: &[u32], _generated: &[u32]) {
         #[cfg(feature = "qwen4-gpu")]
         {
+            // the routes of this request, prompt and generated tokens in their own files (a draft position recomputed: last pass kept)
+            let s = lb_qwen4::dev::scraper();
+            if s.enabled() {
+                s.keep_last_per_position();
+                if let Err(e) = s.flush_request(_prompt, _generated) {
+                    eprintln!("qwen4 scrape flush failed: {e}");
+                }
+            }
             let st = std::mem::take(&mut self.ahead.borrow_mut().st);
             if st.cycles > 0 && std::env::var_os("LB_MTP_LOG").is_some() {
                 eprintln!("qwen4 mtp: {} passes, {} drafts checked, {} accepted, {} dropped unchecked, {:.2} tokens a pass", st.cycles, st.drafted, st.accepted, st.dropped, (st.accepted + st.cycles) as f64 / st.cycles as f64);
             }
         }
+    }
+    fn discard_request(&self) {
+        #[cfg(feature = "qwen4-gpu")]
+        lb_qwen4::dev::scraper().take();
     }
     fn max_context(&self) -> usize {
         self.cap

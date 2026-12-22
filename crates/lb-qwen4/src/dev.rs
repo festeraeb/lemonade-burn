@@ -1448,6 +1448,16 @@ impl<'m, 'a> DevModel<'m, 'a> {
         self.counts.borrow_mut()[il * self.n_expert + e] += 1;
     }
 
+    /// The router's picks of layer `il` for consecutive positions `pos0..`, `kk` experts a token, into the NautiBurn scrape (when on).
+    fn scrape_routes(&self, il: usize, pos0: usize, ids: &[usize], kk: usize) {
+        let s = scraper();
+        if !s.enabled() || kk == 0 {
+            return;
+        }
+        let routes: Vec<lb_capture::scrape::Route> = ids.chunks(kk).map(|c| lb_capture::scrape::Route { experts: c.to_vec(), ..Default::default() }).collect();
+        s.record(il, pos0, &routes);
+    }
+
     /// Reset the hit / miss / byte counters (not the routing profile).
     pub fn reset_stream_stats(&mut self) {
         self.slots.hits = 0;
@@ -1785,6 +1795,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let pipe = pipe_depth > 0;
         let gref: &Gpu = &self.gpu;
         let mut pend: std::collections::VecDeque<lb_q4_gpu::PendingRead<'_>> = std::collections::VecDeque::new();
+        // resident layers keep the router's ids on the card; with the scrape on, their ids come back without a wait, after the layers
+        let scraping = scraper().enabled();
+        let mut res_reads: Vec<(usize, lb_q4_gpu::PendingRead<'_>)> = Vec::new();
         for il in self.l0..self.l1 {
             // li: index into this card's layers (= il on a single card)
             let li = il - self.l0;
@@ -1842,6 +1855,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
             qmv(g, tab, &dl.shgu, &w.cur, ne, 0, &w.sh_g, 2 * c.ff_shexp, 0);
             g.q4_silu_mul(&w.sh_g, &w.sh_u, &w.sh_h, c.ff_shexp);
             qmv(g, tab, &dl.sh_down, &w.sh_h, c.ff_shexp, 0, &w.sh_o, ne, 0);
+            if scraping && li < self.res.len() {
+                res_reads.push((il, gref.read_begin(vec![(routes.clone(), 8 * c.n_used)])));
+            }
             if li < self.res.len() {
                 let rl = &self.res;
                 // no read-back: the router's ids stay on the card and index the layer's expert buffer
@@ -1907,6 +1923,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             for &e in &ids {
                 self.count_route(il, e);
             }
+            self.scrape_routes(il, pos, &ids, c.n_used);
             if banked {
                 Self::measured_moe(self.m, (&self.gpu, &self.ws, &self.tab, &self.pin_routes), self.pins[il].as_mut().expect("a banked layer"), self.lane.as_mut().expect("measured costs"), &mut self.slots, (il, li == self.res.len()), &ids, &act);
                 self.prof.mark(&self.gpu, "moe_measured");
@@ -1985,6 +2002,13 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         while let Some(p) = pend.pop_front() {
             let _ = gref.read_finish(p);
+        }
+        for (il, p) in res_reads {
+            if let Ok(v) = gref.read_finish(p) {
+                // the ids are the even words, as the read-backs above take them
+                let ids: Vec<usize> = v[0].chunks_exact(4).step_by(2).take(c.n_used).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).collect();
+                self.scrape_routes(il, pos, &ids, c.n_used);
+            }
         }
         // a stage that does not end the model hands its streams to the next card (whether or not anyone wants logits)
         let (Some(head), Some(output)) = (&self.head, &self.output) else {
@@ -2307,6 +2331,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 self.wait_s.set(self.wait_s.get() + tw.elapsed().as_secs_f64());
                 self.job_mark(true);
                 let ids: Vec<u32> = (0..n * kk).map(|s| rt[(s / kk) * 64 + 2 * (s % kk)]).collect();
+                // every layer, resident or not, into the scrape (the profile counts above stay the slot-path layers' only)
+                self.scrape_routes(il, pos0, &ids.iter().map(|&e| e as usize).collect::<Vec<_>>(), kk);
                 // with a bank the slots are numbered another way below, and only when the batch is long enough for the grouped kernel
                 let grp = if banked { None } else { Some(Groups::new(g, &ids, c.n_expert)) };
                 lap(6);
@@ -2524,6 +2550,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     all.push(e);
                 }
             }
+            self.scrape_routes(il, pos0, &all, kk);
             let flat = self.slots.ensure_set(&self.gpu, il, &all, &|e| [eb(&hl.gate_exps, e, c.n_expert), eb(&hl.up_exps, e, c.n_expert), eb(&hl.down_exps, e, c.n_expert)]);
             let slot_of: Vec<Vec<usize>> = flat.chunks(kk).map(|c| c.to_vec()).collect();
             self.job_mark(false);
@@ -2918,6 +2945,20 @@ fn _unused(_: &Config, _: &Layer<'_>) {}
 /// Open the card named by `LB_CUDA_DEVICE` (CUDA build) or `LB_WGPU_DEVICE` (wgpu / Vulkan), as every engine here does.
 pub fn open_gpu() -> Result<Gpu> {
     Gpu::open().map_err(|e| anyhow::anyhow!(e))
+}
+
+/// The NautiBurn routing scrape of this process (`NAUTIBURN_SCRAPE_DIR` switches it on; `NAUTIBURN_MODEL_ID`, default `qwen4-35b-a3b`,
+/// the name the routing store already keeps Qwen4 under; `NAUTIBURN_CLASS_ID`, default `lb-qwen4`). One for every DevModel of a pipe,
+/// so the stages of a split model write one file a request. The server flushes it after each request.
+pub fn scraper() -> &'static lb_capture::scrape::Scraper {
+    static S: std::sync::OnceLock<lb_capture::scrape::Scraper> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        let s = lb_capture::scrape::Scraper::from_env("qwen4-35b-a3b");
+        if std::env::var_os("NAUTIBURN_CLASS_ID").is_none() {
+            s.set_class_id("lb-qwen4".into());
+        }
+        s
+    })
 }
 
 /// Routing profile file: "LBQ4PRF1", n_layer u32, n_expert u32, then `[layer][expert]` u32 counts (little endian).

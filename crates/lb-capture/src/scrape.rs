@@ -171,6 +171,16 @@ impl Scraper {
         }
     }
 
+    /// Keep only the last activation of every (layer, position): a decoder that recomputes a position (a speculative draft that was
+    /// rejected, then run again with the right token) records it twice, and the later pass is the one that produced the output.
+    pub fn keep_last_per_position(&self) {
+        let mut p = self.pending.lock().unwrap();
+        let mut seen = std::collections::HashSet::new();
+        let mut kept: Vec<Activation> = p.drain(..).rev().filter(|a| seen.insert((a.layer, a.token_pos))).collect();
+        kept.reverse();
+        *p = kept;
+    }
+
     /// Take the recorded activations (also used by tests and by the histogram builder).
     pub fn take(&self) -> Vec<Activation> {
         std::mem::take(&mut *self.pending.lock().unwrap())
@@ -241,6 +251,20 @@ impl Scraper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_last_per_position_drops_the_earlier_pass() {
+        let s = Scraper::new(Some(std::env::temp_dir()), "m".into(), "c".into());
+        let r = |e: usize| Route { experts: vec![e, e + 1], ..Default::default() };
+        s.record(0, 5, &[r(1)]);
+        s.record(1, 5, &[r(2)]);
+        s.record(0, 5, &[r(7)]); // position 5 of layer 0 again (a rejected draft run once more)
+        s.record(0, 6, &[r(3)]);
+        s.keep_last_per_position();
+        let a = s.take();
+        let got: Vec<(u32, u32, Vec<u32>)> = a.iter().map(|x| (x.layer, x.token_pos, x.expert_ids.clone())).collect();
+        assert_eq!(got, vec![(1, 5, vec![2, 3]), (0, 5, vec![7, 8]), (0, 6, vec![3, 4])]);
+    }
 
     /// The bytes NautiBurn ingests. If this changes, the consumer's schema changed.
     #[test]
