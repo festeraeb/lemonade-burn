@@ -34,3 +34,11 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Qwen4 chat template (test data)
+
+`crates/lb-server/tests/data/qwen4-chat-template.jinja` is the `tokenizer.chat_template` metadata value of the
+Qwen4-35B-A3B GGUF (UD-Q4_K_XL; the file states `general.license = apache-2.0`), copied unchanged. It is test data
+only: the lb-server tests render it and compare the result with jinja2 renders of the same text
+(`scripts/qwen4/chat_cases.py`, `crates/lb-server/tests/data/qwen4_chat_cases.json`). It is not built into the
+server, which reads the template from the model file it loads.

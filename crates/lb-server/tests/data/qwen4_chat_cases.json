@@ -1,0 +1,2608 @@
+[
+ {
+  "name": "plain_off",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello there"
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHello there<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "plain_on",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello there"
+    }
+   ],
+   "enable_thinking": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello there<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "system_history_off",
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "Hi  there\n"
+    },
+    {
+     "role": "assistant",
+     "content": " Hello! \n"
+    },
+    {
+     "role": "user",
+     "content": "Name a lake."
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi  there\n<|im_end|>\n<|im_start|>assistant\n<think></think>Hello!<|im_end|>\n<|im_start|>user\nName a lake.<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "system_history_on",
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "Hi  there\n"
+    },
+    {
+     "role": "assistant",
+     "content": " Hello! \n"
+    },
+    {
+     "role": "user",
+     "content": "Name a lake."
+    }
+   ],
+   "enable_thinking": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi  there\n<|im_end|>\n<|im_start|>assistant\n<think></think>Hello!<|im_end|>\n<|im_start|>user\nName a lake.<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tools_user_off",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Oslo on 2026-12-24?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWhat is the weather in Oslo on 2026-12-24?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "tools_user_on",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Oslo on 2026-12-24?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWhat is the weather in Oslo on 2026-12-24?<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "system_tools_user_off",
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helper with tools. Call a tool when it is needed."
+    },
+    {
+     "role": "user",
+     "content": "List at most 20 files ending in .log in /srv/logs."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nYou are a helper with tools. Call a tool when it is needed.<|im_end|>\n<|im_start|>user\nList at most 20 files ending in .log in /srv/logs.<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "system_tools_user_on",
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helper with tools. Call a tool when it is needed."
+    },
+    {
+     "role": "user",
+     "content": "List at most 20 files ending in .log in /srv/logs."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nYou are a helper with tools. Call a tool when it is needed.<|im_end|>\n<|im_start|>user\nList at most 20 files ending in .log in /srv/logs.<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "developer_tools_user",
+  "request": {
+   "messages": [
+    {
+     "role": "developer",
+     "content": "Answer in one line."
+    },
+    {
+     "role": "user",
+     "content": "Weather in Lima tomorrow?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nAnswer in one line.<|im_end|>\n<|im_start|>user\nWeather in Lima tomorrow?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "call_result_off",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Find the engine log under /srv/logs and show me its lines 100 to 140."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "find_files",
+        "arguments": "{\"folder\": \"/srv/logs\", \"pattern\": \"*engine*\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "[\"/srv/logs/engine-1.log\",\"/srv/logs/engine-2.log\"]"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nFind the engine log under /srv/logs and show me its lines 100 to 140.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=find_files>\n<parameter=folder>\n/srv/logs\n</parameter>\n<parameter=pattern>\n*engine*\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n[\"/srv/logs/engine-1.log\",\"/srv/logs/engine-2.log\"]\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "call_result_on",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Find the engine log under /srv/logs and show me its lines 100 to 140."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "find_files",
+        "arguments": "{\"folder\": \"/srv/logs\", \"pattern\": \"*engine*\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "[\"/srv/logs/engine-1.log\",\"/srv/logs/engine-2.log\"]"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nFind the engine log under /srv/logs and show me its lines 100 to 140.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=find_files>\n<parameter=folder>\n/srv/logs\n</parameter>\n<parameter=pattern>\n*engine*\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n[\"/srv/logs/engine-1.log\",\"/srv/logs/engine-2.log\"]\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "call_result_user_off",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Find the engine log under /srv/logs and show me its lines 100 to 140."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "find_files",
+        "arguments": "{\"folder\": \"/srv/logs\", \"pattern\": \"*engine*\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "[\"/srv/logs/engine-1.log\",\"/srv/logs/engine-2.log\"]"
+    },
+    {
+     "role": "user",
+     "content": "The second one, please."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nFind the engine log under /srv/logs and show me its lines 100 to 140.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=find_files>\n<parameter=folder>\n/srv/logs\n</parameter>\n<parameter=pattern>\n*engine*\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n[\"/srv/logs/engine-1.log\",\"/srv/logs/engine-2.log\"]\n<|im_end|>\n<|im_start|>user\nThe second one, please.<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "call_result_user_on",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Find the engine log under /srv/logs and show me its lines 100 to 140."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "find_files",
+        "arguments": "{\"folder\": \"/srv/logs\", \"pattern\": \"*engine*\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "[\"/srv/logs/engine-1.log\",\"/srv/logs/engine-2.log\"]"
+    },
+    {
+     "role": "user",
+     "content": "The second one, please."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nFind the engine log under /srv/logs and show me its lines 100 to 140.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=find_files>\n<parameter=folder>\n/srv/logs\n</parameter>\n<parameter=pattern>\n*engine*\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n[\"/srv/logs/engine-1.log\",\"/srv/logs/engine-2.log\"]\n<|im_end|>\n<|im_start|>user\nThe second one, please.<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "call_result_no_tools_field",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Find the engine log under /srv/logs and show me its lines 100 to 140."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "find_files",
+        "arguments": "{\"folder\": \"/srv/logs\", \"pattern\": \"*engine*\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "[\"/srv/logs/engine-1.log\",\"/srv/logs/engine-2.log\"]"
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nFind the engine log under /srv/logs and show me its lines 100 to 140.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=find_files>\n<parameter=folder>\n/srv/logs\n</parameter>\n<parameter=pattern>\n*engine*\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n[\"/srv/logs/engine-1.log\",\"/srv/logs/engine-2.log\"]\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "call_content_null",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Oslo today?"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "a",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Oslo\", \"day\": \"2026-12-22\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "{\"temp_c\": -3.5, \"sky\": \"snow\"}"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Oslo today?<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=day>\n2026-12-22\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n{\"temp_c\": -3.5, \"sky\": \"snow\"}\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "two_calls_results_swapped_off",
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Use the tools."
+    },
+    {
+     "role": "user",
+     "content": "Compare the weather in Oslo and Lima on 2026-12-24."
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "\nTwo cities, so two calls.\n",
+     "content": "I will look both up.\n",
+     "tool_calls": [
+      {
+       "id": "call_a",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Oslo\", \"day\": \"2026-12-24\"}"
+       }
+      },
+      {
+       "id": "call_b",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"day\": \"2026-12-24\", \"city\": \"Lima\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_b",
+     "content": "{\"temp_c\": 24}"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_a",
+     "content": "{\"temp_c\": -6}"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nUse the tools.<|im_end|>\n<|im_start|>user\nCompare the weather in Oslo and Lima on 2026-12-24.<|im_end|>\n<|im_start|>assistant\n<think>Two cities, so two calls.</think>I will look both up.<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=day>\n2026-12-24\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=get_weather>\n<parameter=day>\n2026-12-24\n</parameter>\n<parameter=city>\nLima\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n{\"temp_c\": -6}\n<|im_end|>\n<|im_start|>tool\n{\"temp_c\": 24}\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "two_calls_results_swapped_on",
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Use the tools."
+    },
+    {
+     "role": "user",
+     "content": "Compare the weather in Oslo and Lima on 2026-12-24."
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "\nTwo cities, so two calls.\n",
+     "content": "I will look both up.\n",
+     "tool_calls": [
+      {
+       "id": "call_a",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Oslo\", \"day\": \"2026-12-24\"}"
+       }
+      },
+      {
+       "id": "call_b",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"day\": \"2026-12-24\", \"city\": \"Lima\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_b",
+     "content": "{\"temp_c\": 24}"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_a",
+     "content": "{\"temp_c\": -6}"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nUse the tools.<|im_end|>\n<|im_start|>user\nCompare the weather in Oslo and Lima on 2026-12-24.<|im_end|>\n<|im_start|>assistant\n<think>Two cities, so two calls.</think>I will look both up.<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=day>\n2026-12-24\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=get_weather>\n<parameter=day>\n2026-12-24\n</parameter>\n<parameter=city>\nLima\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n{\"temp_c\": -6}\n<|im_end|>\n<|im_start|>tool\n{\"temp_c\": 24}\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "two_calls_then_user",
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Use the tools."
+    },
+    {
+     "role": "user",
+     "content": "Compare the weather in Oslo and Lima on 2026-12-24."
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "\nTwo cities, so two calls.\n",
+     "content": "I will look both up.\n",
+     "tool_calls": [
+      {
+       "id": "call_a",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Oslo\", \"day\": \"2026-12-24\"}"
+       }
+      },
+      {
+       "id": "call_b",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"day\": \"2026-12-24\", \"city\": \"Lima\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_b",
+     "content": "{\"temp_c\": 24}"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_a",
+     "content": "{\"temp_c\": -6}"
+    },
+    {
+     "role": "assistant",
+     "content": "Oslo is 30 degrees colder."
+    },
+    {
+     "role": "user",
+     "content": "And Cairo?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": true
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nUse the tools.<|im_end|>\n<|im_start|>user\nCompare the weather in Oslo and Lima on 2026-12-24.<|im_end|>\n<|im_start|>assistant\n<think>Two cities, so two calls.</think>I will look both up.<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=day>\n2026-12-24\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=get_weather>\n<parameter=day>\n2026-12-24\n</parameter>\n<parameter=city>\nLima\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n{\"temp_c\": -6}\n<|im_end|>\n<|im_start|>tool\n{\"temp_c\": 24}\n<|im_end|>\n<|im_start|>assistant\n<think></think>Oslo is 30 degrees colder.<|im_end|>\n<|im_start|>user\nAnd Cairo?<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "result_ids_unknown",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Both, please."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "x1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"A\", \"day\": \"d\"}"
+       }
+      },
+      {
+       "id": "x2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"B\", \"day\": \"d\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "x2",
+     "content": "second"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "nope",
+     "content": "first"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nBoth, please.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nA\n</parameter>\n<parameter=day>\nd\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=get_weather>\n<parameter=city>\nB\n</parameter>\n<parameter=day>\nd\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nsecond\n<|im_end|>\n<|im_start|>tool\nfirst\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "result_id_twice",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Both, please."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "x1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"A\", \"day\": \"d\"}"
+       }
+      },
+      {
+       "id": "x2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"B\", \"day\": \"d\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "x2",
+     "content": "r1"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "x1",
+     "content": "r2"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "x2",
+     "content": "r3"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "x1",
+     "content": "r4"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nBoth, please.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nA\n</parameter>\n<parameter=day>\nd\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=get_weather>\n<parameter=city>\nB\n</parameter>\n<parameter=day>\nd\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nr2\n<|im_end|>\n<|im_start|>tool\nr4\n<|im_end|>\n<|im_start|>tool\nr1\n<|im_end|>\n<|im_start|>tool\nr3\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "argument_types",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Open valve 7 a quarter."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "v1",
+       "type": "function",
+       "function": {
+        "name": "set_valve",
+        "arguments": "{\"open\": true, \"id\": 7, \"ratio\": 0.25, \"tags\": [\"a b\", \"éè 温度\", \"<x> & 'y' \\\"z\\\"\"], \"options\": {\"mode\": \"slow\", \"steps\": [1, 2.5, null, false], \"deep\": {\"k\": \"v\"}}, \"note\": null, \"limit\": 1e-07}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "v1",
+     "content": "ok"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nOpen valve 7 a quarter.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=set_valve>\n<parameter=open>\ntrue\n</parameter>\n<parameter=id>\n7\n</parameter>\n<parameter=ratio>\n0.25\n</parameter>\n<parameter=tags>\n[\"a b\", \"éè 温度\", \"<x> & 'y' \\\"z\\\"\"]\n</parameter>\n<parameter=options>\n{\"mode\": \"slow\", \"steps\": [1, 2.5, null, false], \"deep\": {\"k\": \"v\"}}\n</parameter>\n<parameter=note>\nnull\n</parameter>\n<parameter=limit>\n1e-07\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nok\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "argument_text_shapes",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write the note."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "n1",
+       "type": "function",
+       "function": {
+        "name": "find_files",
+        "arguments": "{\"folder\": \"line one\\nline two\\n\", \"pattern\": \"  spaced  \", \"limit\": 20}"
+       }
+      },
+      {
+       "id": "n2",
+       "type": "function",
+       "function": {
+        "name": "find_files",
+        "arguments": "{\"folder\": \"\", \"pattern\": \"12\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "n1",
+     "content": "done"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "n2",
+     "content": ""
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWrite the note.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=find_files>\n<parameter=folder>\nline one\nline two\n\n</parameter>\n<parameter=pattern>\n  spaced  \n</parameter>\n<parameter=limit>\n20\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=find_files>\n<parameter=folder>\n\n</parameter>\n<parameter=pattern>\n12\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\ndone\n<|im_end|>\n<|im_start|>tool\n\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "arguments_object_and_empty",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Go."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "o1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "day": "2026-12-24",
+         "city": "Oslo"
+        }
+       }
+      },
+      {
+       "id": "o2",
+       "type": "function",
+       "function": {
+        "name": "ping",
+        "arguments": "{}"
+       }
+      },
+      {
+       "id": "o3",
+       "type": "function",
+       "function": {
+        "name": "ping",
+        "arguments": ""
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "o1",
+     "content": "cold"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "o2",
+     "content": "pong"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "o3",
+     "content": "pong"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping",
+      "description": "No arguments."
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"ping\", \"description\": \"No arguments.\"}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nGo.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=day>\n2026-12-24\n</parameter>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=ping>\n</function>\n</tool_call><tool_call>\n<function=ping>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\ncold\n<|im_end|>\n<|im_start|>tool\npong\n<|im_end|>\n<|im_start|>tool\npong\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "content_parts",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Weather in "
+      },
+      {
+       "type": "text",
+       "text": "Oslo today?"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "Looking."
+      }
+     ],
+     "tool_calls": [
+      {
+       "id": "p1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Oslo\", \"day\": \"2026-12-22\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "p1",
+     "content": [
+      {
+       "type": "text",
+       "text": "snow, "
+      },
+      {
+       "type": "text",
+       "text": "-3"
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Oslo today?<|im_end|>\n<|im_start|>assistant\n<think></think>Looking.<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=day>\n2026-12-22\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nsnow, -3\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "media_parts_left_out",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,AAAA"
+       }
+      },
+      {
+       "type": "text",
+       "text": "What is in the picture? "
+      },
+      "Use a tool.",
+      {
+       "type": "input_audio",
+       "input_audio": {
+        "data": "AAAA",
+        "format": "wav"
+       }
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "m1",
+       "type": "function",
+       "function": {
+        "name": "find_files",
+        "arguments": "{\"folder\": \"/srv\", \"pattern\": \"*.png\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "m1",
+     "content": [
+      {
+       "type": "image",
+       "image": "x"
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWhat is in the picture? Use a tool.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=find_files>\n<parameter=folder>\n/srv\n</parameter>\n<parameter=pattern>\n*.png\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "bare_function_tool",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Oslo today?"
+    }
+   ],
+   "tools": [
+    {
+     "name": "get_weather",
+     "description": "Weather in a city for one day.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "day": {
+        "type": "string",
+        "description": "YYYY-MM-DD"
+       }
+      },
+      "required": [
+       "city",
+       "day"
+      ]
+     }
+    },
+    {
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Oslo today?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "choice_none",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 12 times 12?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false,
+   "tool_choice": "none"
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nWhat is 12 times 12?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "choice_auto",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 12 times 12?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false,
+   "tool_choice": "auto"
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWhat is 12 times 12?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "choice_required",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Oslo today?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false,
+   "tool_choice": "required"
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Oslo today?<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function"
+ },
+ {
+  "name": "choice_named",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Oslo today?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false,
+   "tool_choice": {
+    "type": "function",
+    "function": {
+     "name": "find_files"
+    }
+   }
+  },
+  "expected": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Oslo today?<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=find_files>\n"
+ },
+ {
+  "name": "refused_role",
+  "request": {
+   "messages": [
+    {
+     "role": "narrator",
+     "content": "x"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "error": "Unexpected message role narrator. Supported roles are system, developer, user, assistant and tool."
+ }
+]
