@@ -1048,10 +1048,11 @@ experts IQ1_M (2 tensors), IQ2_XXS (11), IQ2_XS (9), IQ2_S (22), IQ3_XXS (10), I
 Q4_K (31), Q5_K (37), Q6_K (10), Q8_0, BF16, F32.
 
 What changed:
-* Merged `cesarops/deepseek41-iq-gpu-2026-12-18` (its rescue copy, which adds the missing `pub mod gguf_mmvq`): the card kernels for IQ2_XXS,
-  IQ2_XS, IQ1_S, IQ1_M, Q3_K, IQ4_NL in `iq.rs`, the Q8_1 MMVQ set, the DeepSeek 4.1 runner. No conflicts.
-* `iq.rs`: IQ4_XS (kind 16) in the fused dot (`sub_dot`) and the decoder (`dec_sub`); `gguf_mmvq.rs` now calls that decoder instead of its own
-  copy. With it every type of the GSQ file has a card kernel.
+* Merged `cesarops/deepseek41-iq-gpu-2026-12-18` (its rescue copy): the card kernels for IQ2_XXS, IQ2_XS, IQ1_S, IQ1_M, Q3_K, IQ4_NL in
+  `iq.rs`, the DeepSeek 4.1 runner. No conflicts. That branch's `gguf_mmvq.rs` (kernels ported from another project, used by nothing
+  here) was taken out again; `iq.rs` got its own Q4_0, Q4_1, Q5_0, Q5_1 and Q2_K instead, written from the layouts in `lb-gguf`.
+* `iq.rs`: IQ4_XS (kind 16) in the fused dot (`sub_dot`) and the decoder (`dec_sub`). With it every type of the GSQ file has a card
+  kernel, and with the five above the generic kernel reads all 19 GGUF quant formats plus F32, F16 and BF16.
 * `GgmlType::id()`, the inverse of `from_id` (round-trip test over ids 0-63); the `transcode_gguf` example uses it (its own table broke the
   build a third time when Q4_1 / Q5_1 arrived).
 * `qwen4-check info --tensors` (every tensor as `TYPE name ne0 rows`), `compare` prints the reference's lead of its top-1 over its top-2 at each

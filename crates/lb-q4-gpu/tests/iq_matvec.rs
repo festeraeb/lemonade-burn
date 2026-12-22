@@ -321,3 +321,68 @@ fn q3k_and_iq4nl_match_cpu_dequant() {
         assert!(worst_rel < 1e-5, "{}: {worst_rel}", ty.name());
     }
 }
+
+/// Parity of the plain block formats (Q4_0, Q4_1, Q5_0, Q5_1) and Q2_K, `qmv` and `qmvn`, against `lb_gguf` CPU dequant: seeded bytes,
+/// every bit pattern of the values, scales kept finite.
+#[test]
+fn plain_blocks_and_q2k_match_cpu_dequant() {
+    use lb_gguf::GgmlType;
+    use lb_q4_gpu::iq::qmvn;
+    let gpu = Gpu::open().expect("device");
+    let tab = tables(&gpu);
+    let (rows, cols) = (64usize, 512usize);
+    let mut seed = 0x2b99_1f4d_77a1_c0deu64;
+    let mut next_u64 = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut x = vec![0f32; cols * 4];
+    for v in &mut x {
+        *v = ((next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
+    }
+    let xh = gpu.upload_f32(&x);
+    // (type, byte offsets of the f16 fields in a block)
+    let types: [(GgmlType, &[usize]); 5] = [(GgmlType::Q4_0, &[0]), (GgmlType::Q4_1, &[0, 2]), (GgmlType::Q5_0, &[0]), (GgmlType::Q5_1, &[0, 2]), (GgmlType::Q2K, &[80, 82])];
+    for (ty, f16s) in types {
+        let (_, bsz) = ty.block().unwrap();
+        let rb = ty.row_bytes(cols).unwrap();
+        let mut bytes: Vec<u8> = (0..rows * rb).map(|_| next_u64() as u8).collect();
+        for b in bytes.chunks_exact_mut(bsz) {
+            for &o in f16s {
+                // 0.25 .. 0.5, either sign
+                let bits: u16 = 0x3400 | ((next_u64() & 0x03ff) as u16) | (((next_u64() & 1) as u16) << 15);
+                b[o..o + 2].copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+        let m = IqMat::upload(&gpu, ty, rows, cols, &bytes).unwrap();
+        let out1 = gpu.upload_f32(&vec![0f32; rows]);
+        qmv(&gpu, &tab, &m, &xh, x.len(), 0, &out1, rows, 0);
+        let got1 = gpu.read_all(vec![(out1, rows)]).unwrap().remove(0);
+        let out4 = gpu.upload_f32(&vec![0f32; rows * 4]);
+        qmvn(&gpu, &tab, &m, 4, &xh, x.len(), 0, cols, &out4, rows * 4, 0, rows);
+        let got4 = gpu.read_all(vec![(out4, rows * 4)]).unwrap().remove(0);
+        let cpu = QuantMat::new(ty, rows, cols, &bytes);
+        let mut buf = vec![0f32; cols];
+        let (mut worst1, mut worst4) = (0f64, 0f64);
+        for r in 0..rows {
+            cpu.dequant_row(r, &mut buf);
+            for t in 0..4 {
+                let (mut want, mut mag) = (0f64, 0f64);
+                for c in 0..cols {
+                    let p = buf[c] as f64 * x[t * cols + c] as f64;
+                    want += p;
+                    mag += p.abs();
+                }
+                if t == 0 {
+                    worst1 = worst1.max((got1[r] as f64 - want).abs() / mag.max(1e-30));
+                }
+                worst4 = worst4.max((got4[t * rows + r] as f64 - want).abs() / mag.max(1e-30));
+            }
+        }
+        println!("{}: qmv worst_rel={worst1:.3e}, qmvn(4) worst_rel={worst4:.3e}", ty.name());
+        assert!(worst1 < 1e-5, "{} qmv: {worst1}", ty.name());
+        assert!(worst4 < 1e-5, "{} qmvn: {worst4}", ty.name());
+    }
+}

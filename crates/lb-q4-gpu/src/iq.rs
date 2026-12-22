@@ -30,6 +30,11 @@ pub const K_IQ1M: u32 = 13;
 pub const K_Q3K: u32 = 14;
 pub const K_IQ4NL: u32 = 15;
 pub const K_IQ4XS: u32 = 16;
+pub const K_Q4_0: u32 = 17;
+pub const K_Q4_1: u32 = 18;
+pub const K_Q5_0: u32 = 19;
+pub const K_Q5_1: u32 = 20;
+pub const K_Q2K: u32 = 21;
 
 pub fn kind_of(t: GgmlType) -> Option<u32> {
     Some(match t {
@@ -50,6 +55,11 @@ pub fn kind_of(t: GgmlType) -> Option<u32> {
         GgmlType::Q3K => K_Q3K,
         GgmlType::IQ4NL => K_IQ4NL,
         GgmlType::IQ4XS => K_IQ4XS,
+        GgmlType::Q4_0 => K_Q4_0,
+        GgmlType::Q4_1 => K_Q4_1,
+        GgmlType::Q5_0 => K_Q5_0,
+        GgmlType::Q5_1 => K_Q5_1,
+        GgmlType::Q2K => K_Q2K,
         _ => return None,
     })
 }
@@ -477,7 +487,7 @@ fn sub_dot(w: &[u32], tab: &[u32], xl: &Shared<[f32]>, base: usize, sb: usize, #
             p += lo * xl[xs + j] + hi * xl[xs + j + 16usize];
         }
         acc = d * p;
-    } else {
+    } else if kind == 16u32 {
         // IQ4_XS: 136 bytes / 256 values: d f16 @0, scales_h u16 @2, scales_l[4] @4, qs[128] @8; sub-block ib has a 6-bit scale
         // (low 4 bits from scales_l, high 2 from scales_h) minus 32, and the IQ4_NL levels for its 16 bytes
         let blk = base + (sb / 8usize) * 136usize;
@@ -494,6 +504,70 @@ fn sub_dot(w: &[u32], tab: &[u32], xl: &Shared<[f32]>, base: usize, sb: usize, #
             p += lo4 * xl[xs + j] + hi4 * xl[xs + j + 16usize];
         }
         acc = d * (ls as f32 - 32.0f32) * p;
+    } else if kind == 17u32 || kind == 18u32 {
+        // Q4_0: 18 bytes / 32 values: d f16 @0, 16 nibble bytes @2, value = d * (nibble - 8)
+        // Q4_1: 20 bytes / 32 values: d f16 @0, m f16 @2, 16 nibble bytes @4, value = d * nibble + m
+        let blk = base + sb * (if kind == 17u32 { 18usize } else { 20usize });
+        let qs = blk + (if kind == 17u32 { 2usize } else { 4usize });
+        let d = f16_to_f32(b16(w, blk));
+        let mut p = 0.0f32;
+        let mut sx = 0.0f32;
+        for j in 0..16usize {
+            let byte = b8(w, qs + j);
+            let x0 = xl[xs + j];
+            let x1 = xl[xs + j + 16usize];
+            p += (byte & 15u32) as f32 * x0 + (byte >> 4u32) as f32 * x1;
+            sx += x0 + x1;
+        }
+        if kind == 17u32 {
+            acc = d * (p - 8.0f32 * sx);
+        } else {
+            acc = d * p + f16_to_f32(b16(w, blk + 2usize)) * sx;
+        }
+    } else if kind == 19u32 || kind == 20u32 {
+        // Q5_0: 22 bytes / 32 values: d f16 @0, qh u32 @2 (the fifth bits), 16 nibble bytes @6, value = d * (q - 16)
+        // Q5_1: 24 bytes / 32 values: d f16 @0, m f16 @2, qh u32 @4, 16 nibble bytes @8, value = d * q + m
+        let blk = base + sb * (if kind == 19u32 { 22usize } else { 24usize });
+        let hq = blk + (if kind == 19u32 { 2usize } else { 4usize });
+        let d = f16_to_f32(b16(w, blk));
+        let qh = ld32u(w, hq);
+        let mut p = 0.0f32;
+        let mut sx = 0.0f32;
+        for j in 0..16usize {
+            let byte = b8(w, hq + 4usize + j);
+            let q0 = (byte & 15u32) | (((qh >> (j as u32)) & 1u32) << 4u32);
+            let q1 = (byte >> 4u32) | (((qh >> ((j + 16usize) as u32)) & 1u32) << 4u32);
+            let x0 = xl[xs + j];
+            let x1 = xl[xs + j + 16usize];
+            p += q0 as f32 * x0 + q1 as f32 * x1;
+            sx += x0 + x1;
+        }
+        if kind == 19u32 {
+            acc = d * (p - 16.0f32 * sx);
+        } else {
+            acc = d * p + f16_to_f32(b16(w, blk + 2usize)) * sx;
+        }
+    } else {
+        // Q2_K: 84 bytes / 256 values: scales[16] @0 (low nibble scale, high nibble min, one a 16 values), 2-bit values @16
+        // (64 bytes: byte l of a 32-byte half holds the values l of its four 32-value groups), d f16 @80, dmin f16 @82;
+        // value = d * scale * q - dmin * min
+        let blk = base + (sb / 8usize) * 84usize;
+        let s = sb % 8usize;
+        let qs = blk + 16usize + 32usize * (s / 4usize);
+        let shift = (2usize * (s % 4usize)) as u32;
+        let d = f16_to_f32(b16(w, blk + 80usize));
+        let dmin = f16_to_f32(b16(w, blk + 82usize));
+        for h in 0..2usize {
+            let sc = b8(w, blk + 2usize * s + h);
+            let mut p = 0.0f32;
+            let mut sx = 0.0f32;
+            for l in 0..16usize {
+                let x = xl[xs + 16usize * h + l];
+                p += ((b8(w, qs + 16usize * h + l) >> shift) & 3u32) as f32 * x;
+                sx += x;
+            }
+            acc += d * (sc & 15u32) as f32 * p - dmin * (sc >> 4u32) as f32 * sx;
+        }
     }
     acc
 }
@@ -928,7 +1002,7 @@ pub(crate) fn dec_sub(w: &[u32], tab: &[u32], base: usize, sb: usize, wv: &mut A
             wv[j] = d * s8(tab[8576usize + (byte & 15u32) as usize]);
             wv[16usize + j] = d * s8(tab[8576usize + (byte >> 4u32) as usize]);
         }
-    } else {
+    } else if kind == 16u32 {
         // IQ4_XS (layout in `sub_dot`)
         let blk = base + (sb / 8usize) * 136usize;
         let ib = sb % 8usize;
@@ -942,6 +1016,50 @@ pub(crate) fn dec_sub(w: &[u32], tab: &[u32], base: usize, sb: usize, wv: &mut A
             let byte = b8(w, q_off + j);
             wv[j] = dl * s8(tab[8576usize + (byte & 15u32) as usize]);
             wv[16usize + j] = dl * s8(tab[8576usize + (byte >> 4u32) as usize]);
+        }
+    } else if kind == 17u32 || kind == 18u32 {
+        // Q4_0 / Q4_1 (layouts in `sub_dot`)
+        let blk = base + sb * (if kind == 17u32 { 18usize } else { 20usize });
+        let qs = blk + (if kind == 17u32 { 2usize } else { 4usize });
+        let d = f16_to_f32(b16(w, blk));
+        let m = if kind == 17u32 { -8.0f32 * d } else { f16_to_f32(b16(w, blk + 2usize)) };
+        #[unroll]
+        for j in 0..16usize {
+            let byte = b8(w, qs + j);
+            wv[j] = d * (byte & 15u32) as f32 + m;
+            wv[16usize + j] = d * (byte >> 4u32) as f32 + m;
+        }
+    } else if kind == 19u32 || kind == 20u32 {
+        // Q5_0 / Q5_1
+        let blk = base + sb * (if kind == 19u32 { 22usize } else { 24usize });
+        let hq = blk + (if kind == 19u32 { 2usize } else { 4usize });
+        let d = f16_to_f32(b16(w, blk));
+        let m = if kind == 19u32 { -16.0f32 * d } else { f16_to_f32(b16(w, blk + 2usize)) };
+        let qh = ld32u(w, hq);
+        #[unroll]
+        for j in 0..16usize {
+            let byte = b8(w, hq + 4usize + j);
+            let q0 = (byte & 15u32) | (((qh >> (j as u32)) & 1u32) << 4u32);
+            let q1 = (byte >> 4u32) | (((qh >> ((j + 16usize) as u32)) & 1u32) << 4u32);
+            wv[j] = d * q0 as f32 + m;
+            wv[16usize + j] = d * q1 as f32 + m;
+        }
+    } else {
+        // Q2_K
+        let blk = base + (sb / 8usize) * 84usize;
+        let s = sb % 8usize;
+        let qs = blk + 16usize + 32usize * (s / 4usize);
+        let shift = (2usize * (s % 4usize)) as u32;
+        let d = f16_to_f32(b16(w, blk + 80usize));
+        let dmin = f16_to_f32(b16(w, blk + 82usize));
+        for h in 0..2usize {
+            let sc = b8(w, blk + 2usize * s + h);
+            let dl = d * (sc & 15u32) as f32;
+            let ml = dmin * (sc >> 4u32) as f32;
+            #[unroll]
+            for l in 0..16usize {
+                wv[16usize * h + l] = dl * ((b8(w, qs + 16usize * h + l) >> shift) & 3u32) as f32 - ml;
+            }
         }
     }
 }
