@@ -97,3 +97,216 @@ fn iq_matvec_tall_grid() {
     println!("F32 tall {rows} x {cols}: max diff / sum|w x| {worst_rel:.3e}");
     assert!(worst_rel < 1e-5, "tall: {worst_rel}");
 }
+
+/// Bit-parity check of IQ2_XXS, IQ2_XS, IQ1_S, IQ1_M (`qmv` and `qmvn`) against `lb_gguf` CPU dequant.
+#[test]
+fn iq_deepseek41_types_match_cpu_dequant() {
+    use lb_gguf::GgmlType;
+    use lb_q4_gpu::iq::qmvn;
+    let gpu = Gpu::open().expect("device");
+    let tab = tables(&gpu);
+    let (rows, cols) = (64usize, 512usize);
+    let mut seed = 0x51a7_beef_cafe_1214u64;
+    let mut next_u64 = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut x = vec![0f32; cols * 4];
+    for v in &mut x {
+        *v = ((next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
+    }
+    let xh = gpu.upload_f32(&x);
+    for ty in [GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ1S, GgmlType::IQ1M] {
+        let rb = ty.row_bytes(cols).unwrap();
+        let bsz = ty.row_bytes(256).unwrap();
+        let mut bytes = vec![0u8; rows * rb];
+        for r in 0..rows {
+            for b in 0..(rb / bsz) {
+                let off = r * rb + b * bsz;
+                for j in 0..bsz {
+                    bytes[off + j] = (next_u64() & 0xff) as u8;
+                }
+                // Keep f16 block scale finite and well-conditioned (exponent in 10..18).
+                if ty == GgmlType::IQ1M {
+                    // Top nibbles of sc[0..4] at bytes 48..56 form the f16 scale bits:
+                    // sc0>>12 (bits 0..3), sc1>>12 (bits 4..7), sc2>>12 (bits 8..11), sc3>>12 (bits 12..15).
+                    // Set f16 bits to 0x3800 (0.5) | random mantissa low nibbles.
+                    bytes[off + 55] = (bytes[off + 55] & 0x0f) | 0x30; // bits 12..15 = 0x3
+                    bytes[off + 53] = (bytes[off + 53] & 0x0f) | 0x80; // bits 8..11 = 0x8
+                } else {
+                    let f16_bits: u16 = 0x3400 | ((next_u64() & 0x07ff) as u16);
+                    bytes[off..off + 2].copy_from_slice(&f16_bits.to_le_bytes());
+                }
+            }
+        }
+        let m = IqMat::upload(&gpu, ty, rows, cols, &bytes).unwrap();
+        // 1. qmv (single token)
+        let out1 = gpu.upload_f32(&vec![0f32; rows]);
+        qmv(&gpu, &tab, &m, &xh, x.len(), 0, &out1, rows, 0);
+        let got1 = gpu.read_all(vec![(out1, rows)]).unwrap().remove(0);
+        // 2. qmvn (4 tokens, exercises dec_sub)
+        let out4 = gpu.upload_f32(&vec![0f32; rows * 4]);
+        qmvn(&gpu, &tab, &m, 4, &xh, x.len(), 0, cols, &out4, rows * 4, 0, rows);
+        let got4 = gpu.read_all(vec![(out4, rows * 4)]).unwrap().remove(0);
+
+        let cpu = QuantMat::new(ty, rows, cols, &bytes);
+        let mut buf = vec![0f32; cols];
+        let (mut worst1, mut worst4) = (0f64, 0f64);
+        for r in 0..rows {
+            cpu.dequant_row(r, &mut buf);
+            for t in 0..4 {
+                let (mut want, mut mag) = (0f64, 0f64);
+                for c in 0..cols {
+                    let p = buf[c] as f64 * x[t * cols + c] as f64;
+                    want += p;
+                    mag += p.abs();
+                }
+                if t == 0 {
+                    worst1 = worst1.max((got1[r] as f64 - want).abs() / mag.max(1e-30));
+                }
+                worst4 = worst4.max((got4[t * rows + r] as f64 - want).abs() / mag.max(1e-30));
+            }
+        }
+        println!("{}: qmv worst_rel={worst1:.3e}, qmvn(4) worst_rel={worst4:.3e}", ty.name());
+        assert!(worst1 < 1e-5, "{} qmv: {worst1}", ty.name());
+        assert!(worst4 < 1e-5, "{} qmvn: {worst4}", ty.name());
+    }
+}
+
+/// Fused `qmv_gate_up_swiglu_clamp` (Wave32 on RDNA2/CUDA, Wave64 on MI25/WX5100) with mixed IQ1_S / IQ2_XXS routed experts.
+#[test]
+fn iq_fused_gate_up_swiglu_clamp_matches_cpu() {
+    use lb_gguf::GgmlType;
+    use lb_q4_gpu::iq::qmv_gate_up_swiglu_clamp;
+    let gpu = Gpu::open().expect("device");
+    let tab = tables(&gpu);
+    let (n_exp, rows, cols, nk) = (4usize, 64usize, 512usize, 2usize);
+    let mut seed = 0x7777_beef_1214_9999u64;
+    let mut next_u64 = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut mk_bytes = |ty: GgmlType| -> Vec<u8> {
+        let rb = ty.row_bytes(cols).unwrap();
+        let bsz = ty.row_bytes(256).unwrap();
+        let mut bytes = vec![0u8; n_exp * rows * rb];
+        for r in 0..(n_exp * rows) {
+            for b in 0..(rb / bsz) {
+                let off = r * rb + b * bsz;
+                for j in 0..bsz {
+                    bytes[off + j] = (next_u64() & 0xff) as u8;
+                }
+                let f16_bits: u16 = 0x3400 | ((next_u64() & 0x07ff) as u16);
+                bytes[off..off + 2].copy_from_slice(&f16_bits.to_le_bytes());
+            }
+        }
+        bytes
+    };
+    let g_bytes = mk_bytes(GgmlType::IQ1S);
+    let u_bytes = mk_bytes(GgmlType::IQ2XXS);
+    let gm = IqMat::upload(&gpu, GgmlType::IQ1S, n_exp * rows, cols, &g_bytes).unwrap();
+    let um = IqMat::upload(&gpu, GgmlType::IQ2XXS, n_exp * rows, cols, &u_bytes).unwrap();
+    let mut gm_view = gm.clone();
+    gm_view.rows = rows;
+    let mut um_view = um.clone();
+    um_view.rows = rows;
+    let g_stride = rows * GgmlType::IQ1S.row_bytes(cols).unwrap();
+    let u_stride = rows * GgmlType::IQ2XXS.row_bytes(cols).unwrap();
+
+    let x: Vec<f32> = (0..cols).map(|_| ((next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0).collect();
+    let xh = gpu.upload_f32(&x);
+    let ids = gpu.upload_u32(vec![2u32, 0u32, 0u32, 0u32]); // experts 2 and 0
+    let out = gpu.upload_f32(&vec![0f32; nk * rows]);
+    let limit = 10.0f32;
+    qmv_gate_up_swiglu_clamp(&gpu, &tab, &gm_view, &um_view, &xh, cols, 0, &out, nk * rows, 0, nk, g_stride, u_stride, &ids, 4, limit);
+    let got = gpu.read_all(vec![(out, nk * rows)]).unwrap().remove(0);
+
+    let g_cpu = QuantMat::new(GgmlType::IQ1S, n_exp * rows, cols, &g_bytes);
+    let u_cpu = QuantMat::new(GgmlType::IQ2XXS, n_exp * rows, cols, &u_bytes);
+    let mut bg = vec![0f32; cols];
+    let mut bu = vec![0f32; cols];
+    let mut worst_rel = 0f64;
+    for (k, &eid) in [2usize, 0usize].iter().enumerate() {
+        for r in 0..rows {
+            g_cpu.dequant_row(eid * rows + r, &mut bg);
+            u_cpu.dequant_row(eid * rows + r, &mut bu);
+            let (mut gv64, mut mg64) = (0f64, 0f64);
+            let (mut uv64, mut mu64) = (0f64, 0f64);
+            for c in 0..cols {
+                let pg = bg[c] as f64 * x[c] as f64;
+                let pu = bu[c] as f64 * x[c] as f64;
+                gv64 += pg;
+                mg64 += pg.abs();
+                uv64 += pu;
+                mu64 += pu.abs();
+            }
+            let gv = gv64 as f32;
+            let uv = uv64 as f32;
+            let gc = gv.min(limit);
+            let want = (gc / (1.0 + (-gc).exp())) * uv.clamp(-limit, limit);
+            let scale = (mg64 * mu64.min(limit as f64)).max(1.0);
+            let rel = (got[k * rows + r] as f64 - want as f64).abs() / scale;
+            worst_rel = worst_rel.max(rel);
+        }
+    }
+    println!("fused IQ1_S+IQ2_XXS gate_up_swiglu_clamp (plane={:?}): worst_rel={worst_rel:.3e}", gpu.plane_size);
+    assert!(worst_rel < 1e-5, "fused gate_up_swiglu_clamp: {worst_rel}");
+}
+
+#[test]
+fn q3k_and_iq4nl_match_cpu_dequant() {
+    use lb_gguf::GgmlType;
+    let gpu = Gpu::open().expect("device");
+    let tab = tables(&gpu);
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u32 = || -> u32 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 32) as u32
+    };
+    let (rows, cols) = (16usize, 512usize);
+    let x: Vec<f32> = (0..cols).map(|_| ((next_u32() & 0xffff) as f32 / 32768.0) - 1.0).collect();
+    let xh = gpu.upload_f32(&x);
+
+    for ty in [GgmlType::Q3K, GgmlType::IQ4NL] {
+        let rb = ty.row_bytes(cols).unwrap();
+        let mut bytes = vec![0u8; rows * rb];
+        for b in &mut bytes {
+            *b = (next_u32() & 0xff) as u8;
+        }
+        // Put sane non-NaN f16 scales in the d field of every block
+        let (bsz, bb) = ty.block().unwrap();
+        let d_off = if ty == GgmlType::Q3K { 108 } else { 0 };
+        for r in 0..rows {
+            for blk in 0..(cols / bsz) {
+                let off = r * rb + blk * bb + d_off;
+                bytes[off] = 0x00;
+                bytes[off + 1] = 0x38; // f16 0.5
+            }
+        }
+        let m = IqMat::upload(&gpu, ty, rows, cols, &bytes).unwrap();
+        let out = gpu.upload_f32(&vec![0f32; rows]);
+        qmv(&gpu, &tab, &m, &xh, cols, 0, &out, rows, 0);
+        let got = gpu.read_all(vec![(out, rows)]).unwrap().remove(0);
+        let cpu = QuantMat::new(ty, rows, cols, &bytes);
+        let mut buf = vec![0f32; cols];
+        let mut worst_rel = 0f64;
+        for r in 0..rows {
+            cpu.dequant_row(r, &mut buf);
+            let (mut want, mut mag) = (0f64, 0f64);
+            for (a, b) in buf.iter().zip(&x) {
+                want += *a as f64 * *b as f64;
+                mag += (*a as f64 * *b as f64).abs();
+            }
+            let rel = (got[r] as f64 - want).abs() / mag.max(1e-30);
+            worst_rel = worst_rel.max(rel);
+        }
+        println!("{} ({rows}x{cols}): worst_rel={worst_rel:.3e}", ty.name());
+        assert!(worst_rel < 1e-5, "{}: {worst_rel}", ty.name());
+    }
+}

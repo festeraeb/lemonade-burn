@@ -24,6 +24,10 @@
     "LB_PREFILL_MAX_ROWS": {
       "value": 128,
       "source": "crates/lb-ternary-gpu/src/card_facts.rs header + c1-gemini-lessons-for-engine-2026-11-18.md finding F and section 2 (commit 86abbc4): chunks above 128 rows hung the compute ring under llama.cpp Vulkan ('ring comp timeout', device lost, card wedged until reboot); -b 128 -ub 128 is stable. Operator + claude-t440-env1, 2026-11-16. Our own prefill on the MI25 was not run (reproducing the wedge costs a c1 reboot)."
+    },
+    "LB_IQ_CUBE": {
+      "value": 256,
+      "source": "autotune_iq (2026-12-18, c1 MI25 0000:23:00.0 ReBAR 16G, [2304x5120 -> 5120x2304], iters=30): IQ2_XXS 1032.7->591.3 us (1.75x), IQ1_S 1065.9->639.0 us (1.67x), IQ2_XS 1073.0->634.2 us (1.69x), IQ1_M 1081.1->641.0 us (1.69x), rel_err 2.3e-6..7.4e-6."
     }
   },
   "notes": [

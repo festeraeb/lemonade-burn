@@ -32,6 +32,7 @@ pub const KNOBS: &[KnobDef] = &[
     KnobDef { name: "LB_Q4_ROWS", default: "4", profile: true, about: "rows per plane in the Q4_0 rows kernels (1, 4 or 8)" },
     KnobDef { name: "LB_Q4_MATH", default: "f32", profile: true, about: "Q4_0 rows-kernel arithmetic: f32 | f32m | f16 | dp4a | auto" },
     KnobDef { name: "LB_Q4_CUBE", default: "2 planes", profile: true, about: "units per cube for the matvec kernels" },
+    KnobDef { name: "LB_IQ_CUBE", default: "256", profile: true, about: "units per cube (64, 128, 256) for fused IQ gate+up+SwiGLU-clamp MoE kernels" },
     KnobDef { name: "LB_H2", default: "off", profile: true, about: "fp16 (half2) prefill GEMM on sm_60 (P100); fails the accuracy gate" },
     KnobDef { name: "LB_NO_TC", default: "off", profile: true, about: "1 forces the f32 prefill GEMM on a tensor-core card" },
     KnobDef { name: "LB_QW_PREFILL_CHUNK", default: "0 (auto 64..1024)", profile: true, about: "rows per qwen35 prefill chunk; on a pipeline the smallest value any stage card's profile gives wins" },

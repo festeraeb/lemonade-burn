@@ -3973,6 +3973,7 @@ dependencies = [
  "half",
  "lb-capture",
  "lb-gguf",
+ "lb-q4-gpu",
  "rayon",
  "tokenizers",
 ]
@@ -4217,6 +4218,7 @@ dependencies = [
  "http-body-util",
  "lb-capture",
  "lb-card-profile",
+ "lb-deepseek4",
  "lb-gguf",
  "lb-inkling2",
  "lb-lfm2",

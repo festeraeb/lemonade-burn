@@ -17,8 +17,10 @@
 //! output per cube with a shared-memory tree.
 
 pub mod decode;
+pub mod deepseek4_ops;
 pub mod fp4;
 pub mod gemm;
+pub mod gguf_mmvq;
 pub mod iq;
 /// A device buffer, for crates that hold some without depending on cubecl themselves.
 pub use cubecl::server::Handle;

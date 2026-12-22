@@ -6,9 +6,15 @@ license.workspace = true
 publish.workspace = true
 description = "deepseek41 (DeepSeek V4.1 Flash: 4-stream hyper-connections, MQA with compressed KV rows, Engram, sqrt-softplus MoE) CPU reference forward and per-layer parity check against llama.cpp"
 
+[features]
+default = []
+gpu = ["dep:lb-q4-gpu"]
+cuda = ["gpu", "lb-q4-gpu/cuda"]
+
 [dependencies]
 lb-gguf.workspace = true
 lb-capture.workspace = true
+lb-q4-gpu = { workspace = true, optional = true }
 rayon.workspace = true
 half = "2"
 anyhow.workspace = true

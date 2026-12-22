@@ -242,7 +242,7 @@ fn launch(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: &Handle, x_len: usi
             CubeCount::Static(mat.rows.div_ceil(64) as u32, n_tiles as u32, 1),
             CubeDim::new_1d(4 * tt as u32),
             BufferArg::from_raw_parts(mat.w.clone(), mat.w_words),
-            BufferArg::from_raw_parts(tab.clone(), 2944),
+            BufferArg::from_raw_parts(tab.clone(), crate::iq::TAB_WORDS),
             BufferArg::from_raw_parts(x.clone(), x_len),
             BufferArg::from_raw_parts(p, pl),
             BufferArg::from_raw_parts(t, tl),

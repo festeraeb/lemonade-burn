@@ -9,7 +9,9 @@ pub enum GgmlType {
     /// bfloat16: the top 16 bits of an f32 (GGML type id 30).
     BF16,
     Q4_0,
+    Q4_1,
     Q5_0,
+    Q5_1,
     Q8_0,
     Q2K,
     Q3K,
@@ -47,7 +49,9 @@ impl GgmlType {
             0 => GgmlType::F32,
             1 => GgmlType::F16,
             2 => GgmlType::Q4_0,
+            3 => GgmlType::Q4_1,
             6 => GgmlType::Q5_0,
+            7 => GgmlType::Q5_1,
             8 => GgmlType::Q8_0,
             10 => GgmlType::Q2K,
             11 => GgmlType::Q3K,
@@ -76,7 +80,9 @@ impl GgmlType {
             GgmlType::F16 => "F16".into(),
             GgmlType::BF16 => "BF16".into(),
             GgmlType::Q4_0 => "Q4_0".into(),
+            GgmlType::Q4_1 => "Q4_1".into(),
             GgmlType::Q5_0 => "Q5_0".into(),
+            GgmlType::Q5_1 => "Q5_1".into(),
             GgmlType::Q8_0 => "Q8_0".into(),
             GgmlType::Q2K => "Q2_K".into(),
             GgmlType::Q3K => "Q3_K".into(),
@@ -105,7 +111,9 @@ impl GgmlType {
             GgmlType::F16 => (1, 2),
             GgmlType::BF16 => (1, 2),
             GgmlType::Q4_0 => (32, 18),
+            GgmlType::Q4_1 => (32, 20),
             GgmlType::Q5_0 => (32, 22),
+            GgmlType::Q5_1 => (32, 24),
             GgmlType::Q8_0 => (32, 34),
             // K-quants: 256 values a block. d/dmin are f16; the 12-byte `scales` of Q4_K/Q5_K
             // pack eight 6-bit scales and eight 6-bit mins (see `k4_scale_min`).
@@ -177,9 +185,19 @@ impl GgmlType {
                     dequant_q4_0_block(b, o);
                 }
             }
+            GgmlType::Q4_1 => {
+                for (o, b) in dst.chunks_exact_mut(32).zip(src.chunks_exact(20)) {
+                    dequant_q4_1_block(b, o);
+                }
+            }
             GgmlType::Q5_0 => {
                 for (o, b) in dst.chunks_exact_mut(32).zip(src.chunks_exact(22)) {
                     dequant_q5_0_block(b, o);
+                }
+            }
+            GgmlType::Q5_1 => {
+                for (o, b) in dst.chunks_exact_mut(32).zip(src.chunks_exact(24)) {
+                    dequant_q5_1_block(b, o);
                 }
             }
             GgmlType::Q2K => {
@@ -324,6 +342,31 @@ pub fn dequant_q4_k_block(b: &[u8], out: &mut [f32]) {
             o[l + 32] = d2 * (q[l] >> 4) as f32 - min2;
         }
         is += 2;
+    }
+}
+
+/// Q4_1: `d: f16, m: f16, qs[16]` = 20 bytes for 32 values.
+pub fn dequant_q4_1_block(b: &[u8], out: &mut [f32]) {
+    let d = f16_at(b, 0);
+    let m = f16_at(b, 2);
+    for j in 0..16 {
+        let byte = b[4 + j];
+        out[j] = d * (byte & 0x0f) as f32 + m;
+        out[j + 16] = d * (byte >> 4) as f32 + m;
+    }
+}
+
+/// Q5_1: `d: f16, m: f16, qh: u32, qs[16]` = 24 bytes for 32 values.
+pub fn dequant_q5_1_block(b: &[u8], out: &mut [f32]) {
+    let d = f16_at(b, 0);
+    let m = f16_at(b, 2);
+    let qh = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+    for j in 0..16 {
+        let byte = b[8 + j];
+        let xh0 = ((qh >> j) & 1) << 4;
+        let xh1 = ((qh >> (j + 12)) & 0x10);
+        out[j] = d * ((byte & 0x0f) as u32 | xh0) as f32 + m;
+        out[j + 16] = d * ((byte >> 4) as u32 | xh1) as f32 + m;
     }
 }
 

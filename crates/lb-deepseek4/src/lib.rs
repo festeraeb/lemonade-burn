@@ -27,7 +27,11 @@
 //! matmul's f32 activation the way ggml's CPU matmul converts it (Q8_0 / Q8_K / BF16 per weight type, see
 //! [`math::act_round`]); 0 keeps f32.
 
+#[cfg(feature = "gpu")]
+pub mod dev;
 pub mod math;
+pub mod csa2;
+pub mod tier;
 pub mod tokenizer;
 
 use anyhow::{anyhow, bail, Result};
