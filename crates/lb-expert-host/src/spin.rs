@@ -225,8 +225,8 @@ pub fn swiglu_batch_any(pool: &SpinPool, mats: &[(QuantMat<'_>, QuantMat<'_>, Qu
 
 /// Experts for several tokens at once: job `j` is an expert and the index in `xs` of the token it works on; `out[j]` its `n_embd` values.
 pub fn swiglu_jobs(pool: &SpinPool, jobs: &[((QuantMat<'_>, QuantMat<'_>, QuantMat<'_>), usize)], xs: &[&[f32]], out: &mut [Vec<f32>]) {
-    use lb_gguf::kernels_k::{dot_row, ActF32};
-    let level = simd_level();
+    use lb_gguf::kernels_k::{dot_row, k_level, ActF32};
+    let level = k_level();
     let n = jobs.len();
     if n == 0 {
         return;

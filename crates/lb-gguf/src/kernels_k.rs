@@ -3,9 +3,10 @@
 //! The arithmetic of `dequant_row` followed by a dot: no activation rounding. Only the summation order differs (lanes, fused
 //! multiply-add, and the block minimums of Q4_K / Q5_K taken out of the sum: `sum((d q - m) x) = d sum(q x) - m sum(x)`, with
 //! the sums of `x` over 32 values computed once an activation row, [`ActF32`]). Layouts: `types.rs`.
-//! AVX-512 only; every other CPU and every other type takes the reference path, which the caller can time and then avoid.
+//! Two sets: AVX-512 (16 floats a register, fused multiply-add) and AVX (8 floats a register, 128-bit integer unpacking, no FMA: the
+//! Sandy Bridge / Ivy Bridge Xeons, and every AVX2 CPU without AVX-512). Other CPUs and other types take the reference path, which the
+//! caller can time and then avoid.
 
-use crate::kernels_i8::{simd_level, SimdLevel};
 use crate::types::GgmlType;
 #[cfg(target_arch = "x86_64")]
 use half::f16;
@@ -24,16 +25,57 @@ impl<'a> ActF32<'a> {
     }
 }
 
-/// Has this type a fast kernel on this CPU?
-pub fn is_fast(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K) && simd_level() == SimdLevel::Avx512
+/// Which K-quant row kernel runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KLevel {
+    /// dequantise the row, then a scalar dot
+    Reference,
+    /// AVX + SSE4.1 (no AVX2, no FMA needed)
+    Avx,
+    /// AVX-512 F + BW
+    Avx512,
 }
 
-/// Dot of one row with the activations. `scratch` (`x.len()` values) is used by the reference path only.
-#[inline]
-pub fn dot_row(level: SimdLevel, ty: GgmlType, row: &[u8], a: &ActF32<'_>, scratch: &mut [f32]) -> f32 {
+/// The best K-quant kernel this CPU has.
+pub fn k_level() -> KLevel {
     #[cfg(target_arch = "x86_64")]
-    if level == SimdLevel::Avx512 {
+    {
+        if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") {
+            return KLevel::Avx512;
+        }
+        if is_x86_feature_detected!("avx") && is_x86_feature_detected!("sse4.1") {
+            return KLevel::Avx;
+        }
+    }
+    KLevel::Reference
+}
+
+/// Every kernel this CPU can run, the reference first (for tests and timings).
+pub fn k_levels() -> Vec<KLevel> {
+    let mut v = vec![KLevel::Reference];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx") && is_x86_feature_detected!("sse4.1") {
+            v.push(KLevel::Avx);
+        }
+        if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") {
+            v.push(KLevel::Avx512);
+        }
+    }
+    v
+}
+
+/// Has this type a fast kernel on this CPU?
+pub fn is_fast(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K) && k_level() != KLevel::Reference
+}
+
+/// Dot of one row with the activations on kernel `level` (panics if the CPU lacks it). `scratch` (`x.len()` values) is used by the
+/// reference path only.
+#[inline]
+pub fn dot_row(level: KLevel, ty: GgmlType, row: &[u8], a: &ActF32<'_>, scratch: &mut [f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if level != KLevel::Reference {
         let per = match ty {
             GgmlType::Q4K => 144,
             GgmlType::Q5K => 176,
@@ -42,13 +84,24 @@ pub fn dot_row(level: SimdLevel, ty: GgmlType, row: &[u8], a: &ActF32<'_>, scrat
         };
         if per != 0 {
             assert!(row.len() / per * 256 == a.x.len() && row.len() % per == 0);
-            assert!(is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw"));
+            if level == KLevel::Avx512 {
+                assert!(is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw"));
+                // SAFETY: the features and the row's length were checked on the lines above
+                return unsafe {
+                    match ty {
+                        GgmlType::Q4K => k45::<false>(row, a),
+                        GgmlType::Q5K => k45::<true>(row, a),
+                        _ => k6(row, a),
+                    }
+                };
+            }
+            assert!(is_x86_feature_detected!("avx") && is_x86_feature_detected!("sse4.1"));
             // SAFETY: the features and the row's length were checked on the lines above
             return unsafe {
                 match ty {
-                    GgmlType::Q4K => k45::<false>(row, a),
-                    GgmlType::Q5K => k45::<true>(row, a),
-                    _ => k6(row, a),
+                    GgmlType::Q4K => k45_avx::<false>(row, a),
+                    GgmlType::Q5K => k45_avx::<true>(row, a),
+                    _ => k6_avx(row, a),
                 }
             };
         }
@@ -151,6 +204,112 @@ unsafe fn k6(row: &[u8], a: &ActF32<'_>) -> f32 {
     _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(acc[0], acc[1]), _mm512_add_ps(acc[2], acc[3])))
 }
 
+/// The low 8 bytes of `p` as 8 floats.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx,sse4.1")]
+unsafe fn f8(p: __m128i) -> __m256 {
+    _mm256_cvtepi32_ps(_mm256_set_m128i(_mm_cvtepu8_epi32(_mm_srli_si128(p, 4)), _mm_cvtepu8_epi32(p)))
+}
+
+/// `sum(q[i] * x[i])` over the 16 bytes of `q`, in 8 lanes.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx,sse4.1")]
+unsafe fn dot16(q: __m128i, xp: *const f32) -> __m256 {
+    _mm256_add_ps(_mm256_mul_ps(f8(q), _mm256_loadu_ps(xp)), _mm256_mul_ps(f8(_mm_srli_si128(q, 8)), _mm256_loadu_ps(xp.add(8))))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx")]
+unsafe fn hsum(v: __m256) -> f32 {
+    let mut m = [0f32; 8];
+    _mm256_storeu_ps(m.as_mut_ptr(), v);
+    m.iter().sum()
+}
+
+/// Q4_K / Q5_K on AVX: the bytes are unpacked 16 at a time in SSE registers (AVX has no 256-bit integer operations), the products run
+/// in 8 float lanes. Same sums as [`k45`], other lane order.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,sse4.1")]
+unsafe fn k45_avx<const Q5: bool>(row: &[u8], a: &ActF32<'_>) -> f32 {
+    let per = if Q5 { 176 } else { 144 };
+    let m4 = _mm_set1_epi8(0x0f);
+    let one = _mm_set1_epi8(1);
+    let (mut acc0, mut acc1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+    let mut mins = _mm256_setzero_ps();
+    for (bi, b) in row.chunks_exact(per).enumerate() {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let dmin = f16::from_le_bytes([b[2], b[3]]).to_f32();
+        let (sc, mn) = scales_mins(&b[4..16]);
+        let mv = f8(_mm_loadl_epi64(mn.as_ptr() as *const __m128i));
+        mins = _mm256_add_ps(mins, _mm256_mul_ps(_mm256_mul_ps(mv, _mm256_set1_ps(dmin)), _mm256_loadu_ps(a.sums.as_ptr().add(bi * 8))));
+        let xp = a.x.as_ptr().add(bi * 256);
+        // the fifth bits of Q5_K: two bits a value pair and group, read from the bottom as the groups go by
+        let mut qh = if Q5 {
+            [_mm_loadu_si128(b.as_ptr().add(16) as *const __m128i), _mm_loadu_si128(b.as_ptr().add(32) as *const __m128i)]
+        } else {
+            [_mm_setzero_si128(); 2]
+        };
+        let qs = b.as_ptr().add(per - 128);
+        for j in 0..4 {
+            let (mut slo, mut shi) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            for t in 0..2 {
+                let q = _mm_loadu_si128(qs.add(32 * j + 16 * t) as *const __m128i);
+                let mut lo = _mm_and_si128(q, m4);
+                let mut hi = _mm_and_si128(_mm_srli_epi16(q, 4), m4);
+                if Q5 {
+                    lo = _mm_or_si128(lo, _mm_slli_epi16(_mm_and_si128(qh[t], one), 4));
+                    hi = _mm_or_si128(hi, _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qh[t], 1), one), 4));
+                    qh[t] = _mm_srli_epi16(qh[t], 2);
+                }
+                slo = _mm256_add_ps(slo, dot16(lo, xp.add(64 * j + 16 * t)));
+                shi = _mm256_add_ps(shi, dot16(hi, xp.add(64 * j + 32 + 16 * t)));
+            }
+            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_set1_ps(d * sc[2 * j] as f32), slo));
+            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_set1_ps(d * sc[2 * j + 1] as f32), shi));
+        }
+    }
+    hsum(_mm256_add_ps(acc0, acc1)) - hsum(mins)
+}
+
+/// Q6_K on AVX: as [`k6`], 16 values (one scale) at a time.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,sse4.1")]
+unsafe fn k6_avx(row: &[u8], a: &ActF32<'_>) -> f32 {
+    let m4 = _mm_set1_epi8(0x0f);
+    let m2 = _mm_set1_epi8(3);
+    let c32 = _mm256_set1_ps(32.0);
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for (bi, b) in row.chunks_exact(210).enumerate() {
+        let d = f16::from_le_bytes([b[208], b[209]]).to_f32();
+        for h in 0..2 {
+            for t in 0..2 {
+                let ql0 = _mm_loadu_si128(b.as_ptr().add(64 * h + 16 * t) as *const __m128i);
+                let ql1 = _mm_loadu_si128(b.as_ptr().add(64 * h + 32 + 16 * t) as *const __m128i);
+                let qh = _mm_loadu_si128(b.as_ptr().add(128 + 32 * h + 16 * t) as *const __m128i);
+                let top = |v: __m128i| _mm_slli_epi16(_mm_and_si128(v, m2), 4);
+                let q = [
+                    _mm_or_si128(_mm_and_si128(ql0, m4), top(qh)),
+                    _mm_or_si128(_mm_and_si128(ql1, m4), top(_mm_srli_epi16(qh, 2))),
+                    _mm_or_si128(_mm_and_si128(_mm_srli_epi16(ql0, 4), m4), top(_mm_srli_epi16(qh, 4))),
+                    _mm_or_si128(_mm_and_si128(_mm_srli_epi16(ql1, 4), m4), top(_mm_srli_epi16(qh, 6))),
+                ];
+                let xp = a.x.as_ptr().add(bi * 256 + 128 * h + 16 * t);
+                for (g, v) in q.into_iter().enumerate() {
+                    let s = d * b[192 + 8 * h + 2 * g + t] as i8 as f32;
+                    let lo = _mm256_sub_ps(f8(v), c32);
+                    let hi = _mm256_sub_ps(f8(_mm_srli_si128(v, 8)), c32);
+                    let p = _mm256_add_ps(_mm256_mul_ps(lo, _mm256_loadu_ps(xp.add(32 * g))), _mm256_mul_ps(hi, _mm256_loadu_ps(xp.add(32 * g + 8))));
+                    acc[g] = _mm256_add_ps(acc[g], _mm256_mul_ps(_mm256_set1_ps(s), p));
+                }
+            }
+        }
+    }
+    hsum(_mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3])))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,8 +338,10 @@ mod tests {
                     ty.dequant_row(&row, &mut w);
                     let want: f64 = w.iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum();
                     let size: f64 = w.iter().zip(&x).map(|(a, b)| (*a as f64 * *b as f64).abs()).sum();
-                    let got = dot_row(simd_level(), ty, &row, &ActF32::new(&x), &mut vec![0f32; x.len()]) as f64;
-                    assert!((got - want).abs() <= 2e-6 * size.max(1e-9), "{ty:?} {blocks} blocks: {got} against {want}, size {size}");
+                    for level in k_levels() {
+                        let got = dot_row(level, ty, &row, &ActF32::new(&x), &mut vec![0f32; x.len()]) as f64;
+                        assert!((got - want).abs() <= 2e-6 * size.max(1e-9), "{ty:?} {level:?} {blocks} blocks: {got} against {want}, size {size}");
+                    }
                 }
             }
         }
