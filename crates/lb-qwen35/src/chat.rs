@@ -1,6 +1,11 @@
 //! Chat template for text-only conversations (system / user / assistant), as the GGUF's Jinja template renders them
 //! (`tokenizer.chat_template`, checked against a jinja2 render in the tests). Not implemented: tool calls, tool responses,
 //! images, and the template's reasoning-content stripping of earlier assistant turns beyond the plain case.
+//!
+//! Tool calls are not ported by hand anywhere: for qwen4exp files the server renders the model file's own template with minijinja
+//! and reads the calls out of the reply (lb-server `chat_template.rs` and `tool_calls.rs`, docs/QWEN4.md round 14). The qwen35moe
+//! path of the server does not do that yet: its loader would have to hand over the file's template, and that template's call
+//! format would have to be checked against `tool_calls.rs`.
 
 pub struct Msg<'a> {
     pub role: &'a str,
