@@ -25,7 +25,8 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Cmd {
-    Info,
+    /// config and quant types; `--tensors`: also every tensor as `TYPE name ne0 rows` (the line format of tools/qwen4-ref/dequant_targets.txt, file column left out)
+    Info { #[arg(long)] tensors: bool },
     Tokenize { #[arg(long)] text: PathBuf, #[arg(long)] out: PathBuf },
     Gen { #[arg(long)] tokens: PathBuf, #[arg(long, default_value_t = 64)] n: usize, #[arg(long)] out: PathBuf, #[arg(long)] logits_out: Option<PathBuf> },
     Logits { #[arg(long)] tokens: PathBuf, #[arg(long)] out: PathBuf, #[arg(long)] limit: Option<usize> },
@@ -64,17 +65,31 @@ fn main() -> Result<()> {
     if let Cmd::Compare { a: fa, b: fb, n, vocab } = &a.cmd {
         let (mut fa, mut fb) = (std::fs::File::open(fa)?, std::fs::File::open(fb)?);
         let (mut agree, mut maxd, mut sumd, mut cnt) = (0usize, 0f32, 0f64, 0usize);
-        let mut worst_top1: Vec<usize> = Vec::new();
+        let mut worst_top1: Vec<(usize, f32)> = Vec::new();
+        // the lead of b's top-1 over its top-2 (b = the reference): a disagreement where b itself has no clear winner is a near tie
+        let (mut n1, mut a1, mut n2, mut a2) = (0usize, 0usize, 0usize, 0usize);
         for i in 0..*n {
             let (mut ba, mut bb) = (vec![0u8; vocab * 4], vec![0u8; vocab * 4]);
             fa.read_exact(&mut ba)?;
             fb.read_exact(&mut bb)?;
             let la: Vec<f32> = ba.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
             let lb: Vec<f32> = bb.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-            if argmax(&la) == argmax(&lb) {
+            let tb = argmax(&lb);
+            let second = lb.iter().enumerate().filter(|(j, _)| *j != tb).map(|(_, v)| *v).fold(f32::NEG_INFINITY, f32::max);
+            let lead = lb[tb] - second;
+            let same = argmax(&la) == tb;
+            if same {
                 agree += 1;
             } else {
-                worst_top1.push(i);
+                worst_top1.push((i, lead));
+            }
+            if lead > 1.0 {
+                n1 += 1;
+                a1 += same as usize;
+            }
+            if lead > 2.0 {
+                n2 += 1;
+                a2 += same as usize;
             }
             for (x, y) in la.iter().zip(&lb) {
                 let d = (x - y).abs();
@@ -84,8 +99,10 @@ fn main() -> Result<()> {
             }
         }
         println!("positions {n}: top-1 agree {agree}/{n} ({:.2}%), max |dlogit| {maxd:.4}, mean |dlogit| {:.5}", 100.0 * agree as f64 / *n as f64, sumd / cnt as f64);
+        println!("where b's top-1 leads its top-2 by > 1 logit: {a1}/{n1} agree; by > 2 logits: {a2}/{n2}");
         if !worst_top1.is_empty() {
-            println!("top-1 disagreements at positions {worst_top1:?}");
+            let v: Vec<String> = worst_top1.iter().map(|(i, l)| format!("{i} (b lead {l:.2})")).collect();
+            println!("top-1 disagreements at positions {}", v.join(", "));
         }
         return Ok(());
     }
@@ -185,11 +202,17 @@ fn main() -> Result<()> {
             }
             println!("MTP teacher-forced {} positions in {:.1}s; MTP top-1 equals the actual next token at {}/{} positions", seq.len(), t0.elapsed().as_secs_f64(), agree, seq.len() - 1);
         }
-        Cmd::Info => {
+        Cmd::Info { tensors } => {
             let cfg = lb_qwen4::Config::from_gguf(&g)?;
             println!("{cfg:#?}");
             for (t, n) in types_used(&g) {
                 println!("{:>8}  {:>14} elements", t.name(), n);
+            }
+            if tensors {
+                for (_, t) in g.tensors() {
+                    let ne0 = t.dims.first().copied().unwrap_or(1);
+                    println!("{} {} {} {}", t.ty.name(), t.name, ne0, t.n_elems() / ne0.max(1));
+                }
             }
         }
         Cmd::Tokenize { text, out } => {

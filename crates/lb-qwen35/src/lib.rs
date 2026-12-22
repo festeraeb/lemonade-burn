@@ -675,7 +675,7 @@ pub fn act_quant_roundtrip(ty: GgmlType, x: &[f32]) -> Vec<f32> {
     let mut y = x.to_vec();
     match ty {
         // every K- and i-quant weight is dotted with the activation as Q8_K (ggml `vec_dot_type`)
-        GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q4K | GgmlType::Q2K | GgmlType::Q3K | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ3XXS | GgmlType::IQ3S | GgmlType::IQ4XS => {
+        GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q4K | GgmlType::Q2K | GgmlType::Q3K | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ3XXS | GgmlType::IQ3S | GgmlType::IQ4XS | GgmlType::IQ1S | GgmlType::IQ1M => {
             for blk in y.chunks_exact_mut(256) {
                 let (mut amax, mut max) = (0f32, 0f32);
                 for &v in blk.iter() {
@@ -695,7 +695,8 @@ pub fn act_quant_roundtrip(ty: GgmlType, x: &[f32]) -> Vec<f32> {
                 }
             }
         }
-        GgmlType::Q8_0 | GgmlType::Q5_0 => {
+        // Q8_0 activations: ggml-cpu.c `vec_dot_type` of Q8_0, Q5_0 and IQ4_NL
+        GgmlType::Q8_0 | GgmlType::Q5_0 | GgmlType::IQ4NL => {
             for blk in y.chunks_exact_mut(32) {
                 let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
                 let d = amax / 127.0;

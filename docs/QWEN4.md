@@ -1040,3 +1040,42 @@ Missing: the server does not take `tools`, and it does not read pictures.
 Nauti-Strata, same file, same card (`--no-graphs --kv fp16`, 40K context, `strata_bench` short chat, medians of 6): 53.0 tok/s, and still 48.6 with its draft
 block off. Burn without drafts: 23-25. Burn with every layer on the card is 29.4, so what is left is the card's own work a layer (stream mixing, delta-net,
 router, head), not the experts. Strata with a flat profile instead of ours: 40.9 (agent turns 39.2 against 53.8). Strata at 8K / 128K context: 53.5 / 49.9.
+
+## Round 13 (2026-12-22): the GSQ-RCO IQ3_XXS file (the 12 / 8 GB pick), checked on the CPU against llama.cpp
+
+File: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` (ISTA-DASLab, 15.5 GB; part 2 = the n-gram table of the UD-Q4_K_XL file). Its types:
+experts IQ1_M (2 tensors), IQ2_XXS (11), IQ2_XS (9), IQ2_S (22), IQ3_XXS (10), IQ3_S (66); dense IQ4_XS (20: attn_qkv_gate, attn_q, ssm_out),
+Q4_K (31), Q5_K (37), Q6_K (10), Q8_0, BF16, F32.
+
+What changed:
+* Merged `cesarops/deepseek41-iq-gpu-2026-12-18` (its rescue copy, which adds the missing `pub mod gguf_mmvq`): the card kernels for IQ2_XXS,
+  IQ2_XS, IQ1_S, IQ1_M, Q3_K, IQ4_NL in `iq.rs`, the Q8_1 MMVQ set, the DeepSeek 4.1 runner. No conflicts.
+* `iq.rs`: IQ4_XS (kind 16) in the fused dot (`sub_dot`) and the decoder (`dec_sub`); `gguf_mmvq.rs` now calls that decoder instead of its own
+  copy. With it every type of the GSQ file has a card kernel.
+* `GgmlType::id()`, the inverse of `from_id` (round-trip test over ids 0-63); the `transcode_gguf` example uses it (its own table broke the
+  build a third time when Q4_1 / Q5_1 arrived).
+* `qwen4-check info --tensors` (every tensor as `TYPE name ne0 rows`), `compare` prints the reference's lead of its top-1 over its top-2 at each
+  disagreement and the agreement where that lead is > 1 and > 2 logits. `dequant_vs_ggml.sh` takes `DQ_TARGETS`, `DQ_OUT`, `QWEN4_CHECK`,
+  `GGML_DEQUANT`; `dequant_targets_gsq.txt` lists the GSQ tensors.
+* `LB_QWEN_ACTQ=1` rounds the activation to Q8_K for IQ1_S / IQ1_M and to Q8_0 for IQ4_NL weights too (ggml-cpu.c `vec_dot_type`).
+* `tests/iq_matvec.rs`: IQ4_XS in the seeded parity test; the real-tensor test adds the first tensor of every type of the given file it does not
+  already cover; it runs without a card on Mesa's CPU Vulkan device (header of the file).
+
+Measured (t440 CPU, nothing on a card):
+* Dequantisation against ggml's `to_float`, one or two tensors per type, 5 rows each: 0 differing bits in all 12 (IQ1_M x2, IQ2_XXS, IQ2_XS,
+  IQ4_XS x2, IQ2_S, IQ3_XXS, IQ3_S, Q4_K, Q5_K, Q6_K). `DQ_TARGETS=tools/qwen4-ref/dequant_targets_gsq.txt tools/qwen4-ref/dequant_vs_ggml.sh`
+* Tokens of p3: identical to llama.cpp's (48).
+* p3 continued greedily for 96 tokens by lb (CPU, 1.1 tok/s prefill), the 144 positions teacher-forced through llama.cpp b12973 (CPU):
+
+| a against b (144 positions) | top-1 agree | b leads by > 1 logit: agree | > 2 logits | mean / max abs logit diff |
+|---|---|---|---|---|
+| llama.cpp ubatch 1 against ubatch 32 | 129 | 99/103 | 84/84 | 0.283 / 7.02 |
+| lb (f32 activations) against llama.cpp ubatch 32 | 131 | 99/103 | 84/84 | 0.291 / 5.45 |
+| lb (f32) against llama.cpp ubatch 1 | 128 | 103/108 | 83/84 | 0.283 / 6.46 |
+| lb `LB_QWEN_ACTQ=1` (before the IQ1/IQ4_NL addition) against ubatch 32 | 125 | 99/103 | 84/84 | 0.286 / 8.73 |
+| the same against ubatch 1 | 129 | 104/108 | 83/84 | 0.279 / 7.11 |
+
+lb sits inside llama.cpp's own batch-size spread on this file. The one disagreement at a lead above 2 logits is position 11 (in the prompt)
+against ubatch 1 (lead 3.20 there, 1.39 at ubatch 32): an open question, not looked into.
+
+Not done yet: the card kernels for the new types on a real card (`iq_matvec` with `LB_CUDA_DEVICE`), and the server with the GSQ file on a card.
