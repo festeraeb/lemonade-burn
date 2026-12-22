@@ -2508,6 +2508,17 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 let ids: Vec<usize> = (0..n * kk).map(|s| rt[(s / kk) * 64 + 2 * (s % kk)] as usize).collect();
                 self.scrape_routes(il, pos0, &ids, kk);
             }
+            if li < self.res.len() && scraper().enabled() {
+                // resident layers keep the router's ids on the card; with the scrape on, read them (one wait a layer a batch)
+                let r = g.read_u32(&wb.routes, nb * 64).map_err(|e| anyhow::anyhow!(e))?;
+                let mut ids: Vec<usize> = Vec::with_capacity(n * kk);
+                for i in 0..n {
+                    for k in 0..kk {
+                        ids.push(r[i * 64 + 2 * k] as usize);
+                    }
+                }
+                self.scrape_routes(il, pos0, &ids, kk);
+            }
             if li < self.res.len() {
                 let r = &self.res[li];
                 let mkm = |ty: GgmlType, rows: usize, cols: usize, off: usize| IqMat { w: r.h.clone(), w_words: r.words, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols, row_bytes: ty.row_bytes(cols).unwrap(), w_off: off };
