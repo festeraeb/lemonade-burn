@@ -74,6 +74,37 @@ impl GgmlType {
         }
     }
 
+    /// The GGUF type id: the inverse of [`GgmlType::from_id`] (`from_id(t.id()) == t` for every type).
+    pub fn id(self) -> u32 {
+        match self {
+            GgmlType::F32 => 0,
+            GgmlType::F16 => 1,
+            GgmlType::Q4_0 => 2,
+            GgmlType::Q4_1 => 3,
+            GgmlType::Q5_0 => 6,
+            GgmlType::Q5_1 => 7,
+            GgmlType::Q8_0 => 8,
+            GgmlType::Q2K => 10,
+            GgmlType::Q3K => 11,
+            GgmlType::Q4K => 12,
+            GgmlType::Q5K => 13,
+            GgmlType::Q6K => 14,
+            GgmlType::IQ2XXS => 16,
+            GgmlType::IQ2XS => 17,
+            GgmlType::IQ3XXS => 18,
+            GgmlType::IQ1S => 19,
+            GgmlType::IQ4NL => 20,
+            GgmlType::IQ3S => 21,
+            GgmlType::IQ2S => 22,
+            GgmlType::IQ4XS => 23,
+            GgmlType::IQ1M => 29,
+            GgmlType::BF16 => 30,
+            GgmlType::MXFP4 => 39,
+            GgmlType::NVFP4 => 40,
+            GgmlType::Other(id) => id,
+        }
+    }
+
     pub fn name(self) -> String {
         match self {
             GgmlType::F32 => "F32".into(),
@@ -594,6 +625,13 @@ pub fn quantize_q6_k(x: &[f32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn id_round_trips_from_id() {
+        for id in 0..64u32 {
+            assert_eq!(GgmlType::from_id(id).id(), id, "id {id}");
+        }
+    }
 
     #[test]
     fn q6_k_quantizer_round_trip() {

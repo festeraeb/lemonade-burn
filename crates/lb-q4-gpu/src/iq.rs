@@ -29,6 +29,7 @@ pub const K_IQ1S: u32 = 12;
 pub const K_IQ1M: u32 = 13;
 pub const K_Q3K: u32 = 14;
 pub const K_IQ4NL: u32 = 15;
+pub const K_IQ4XS: u32 = 16;
 
 pub fn kind_of(t: GgmlType) -> Option<u32> {
     Some(match t {
@@ -48,6 +49,7 @@ pub fn kind_of(t: GgmlType) -> Option<u32> {
         GgmlType::IQ1M => K_IQ1M,
         GgmlType::Q3K => K_Q3K,
         GgmlType::IQ4NL => K_IQ4NL,
+        GgmlType::IQ4XS => K_IQ4XS,
         _ => return None,
     })
 }
@@ -463,7 +465,7 @@ fn sub_dot(w: &[u32], tab: &[u32], xl: &Shared<[f32]>, base: usize, sb: usize, #
             p1 += (((q1 >> shift) & 3u32) as f32 - hi1) * xl[xs + 16usize + l];
         }
         acc = dl0 * p0 + dl1 * p1;
-    } else {
+    } else if kind == 15u32 {
         // IQ4_NL: 18 bytes / 32 values
         let blk = base + sb * 18usize;
         let d = f16_to_f32(b16(w, blk));
@@ -475,6 +477,23 @@ fn sub_dot(w: &[u32], tab: &[u32], xl: &Shared<[f32]>, base: usize, sb: usize, #
             p += lo * xl[xs + j] + hi * xl[xs + j + 16usize];
         }
         acc = d * p;
+    } else {
+        // IQ4_XS: 136 bytes / 256 values: d f16 @0, scales_h u16 @2, scales_l[4] @4, qs[128] @8; sub-block ib has a 6-bit scale
+        // (low 4 bits from scales_l, high 2 from scales_h) minus 32, and the IQ4_NL levels for its 16 bytes
+        let blk = base + (sb / 8usize) * 136usize;
+        let ib = sb % 8usize;
+        let d = f16_to_f32(b16(w, blk));
+        let lo = (b8(w, blk + 4usize + ib / 2usize) >> ((4usize * (ib % 2usize)) as u32)) & 15u32;
+        let ls = lo | (((b16(w, blk + 2usize) >> ((2usize * ib) as u32)) & 3u32) << 4u32);
+        let q_off = blk + 8usize + 16usize * ib;
+        let mut p = 0.0f32;
+        for j in 0..16usize {
+            let byte = b8(w, q_off + j);
+            let lo4 = s8(tab[8576usize + (byte & 15u32) as usize]);
+            let hi4 = s8(tab[8576usize + (byte >> 4u32) as usize]);
+            p += lo4 * xl[xs + j] + hi4 * xl[xs + j + 16usize];
+        }
+        acc = d * (ls as f32 - 32.0f32) * p;
     }
     acc
 }
@@ -900,7 +919,7 @@ pub(crate) fn dec_sub(w: &[u32], tab: &[u32], base: usize, sb: usize, wv: &mut A
             let hi1 = if (hm1 & m) != 0u32 { 0.0f32 } else { 4.0f32 };
             wv[16usize + l] = dl1 * (((q1 >> shift) & 3u32) as f32 - hi1);
         }
-    } else {
+    } else if kind == 15u32 {
         let blk = base + sb * 18usize;
         let d = f16_to_f32(b16(w, blk));
         #[unroll]
@@ -908,6 +927,21 @@ pub(crate) fn dec_sub(w: &[u32], tab: &[u32], base: usize, sb: usize, wv: &mut A
             let byte = b8(w, blk + 2usize + j);
             wv[j] = d * s8(tab[8576usize + (byte & 15u32) as usize]);
             wv[16usize + j] = d * s8(tab[8576usize + (byte >> 4u32) as usize]);
+        }
+    } else {
+        // IQ4_XS (layout in `sub_dot`)
+        let blk = base + (sb / 8usize) * 136usize;
+        let ib = sb % 8usize;
+        let d = f16_to_f32(b16(w, blk));
+        let lo = (b8(w, blk + 4usize + ib / 2usize) >> ((4usize * (ib % 2usize)) as u32)) & 15u32;
+        let ls = lo | (((b16(w, blk + 2usize) >> ((2usize * ib) as u32)) & 3u32) << 4u32);
+        let dl = d * (ls as f32 - 32.0f32);
+        let q_off = blk + 8usize + 16usize * ib;
+        #[unroll]
+        for j in 0..16usize {
+            let byte = b8(w, q_off + j);
+            wv[j] = dl * s8(tab[8576usize + (byte & 15u32) as usize]);
+            wv[16usize + j] = dl * s8(tab[8576usize + (byte >> 4u32) as usize]);
         }
     }
 }

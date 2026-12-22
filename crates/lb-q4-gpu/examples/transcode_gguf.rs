@@ -14,31 +14,7 @@ use lb_gguf::{GgmlType, QuantMat};
 use std::io::{BufWriter, Write};
 
 fn type_id(ty: GgmlType) -> u32 {
-    match ty {
-        GgmlType::F32 => 0,
-        GgmlType::F16 => 1,
-        GgmlType::BF16 => 30,
-        GgmlType::Q4_0 => 2,
-        GgmlType::Q5_0 => 6,
-        GgmlType::MXFP4 => 39,
-        GgmlType::NVFP4 => 40,
-        GgmlType::Q8_0 => 8,
-        GgmlType::Q2K => 10,
-        GgmlType::Q3K => 11,
-        GgmlType::Q4K => 12,
-        GgmlType::Q5K => 13,
-        GgmlType::Q6K => 14,
-        GgmlType::IQ4NL => 20,
-        GgmlType::IQ4XS => 23,
-        GgmlType::IQ2XXS => 16,
-        GgmlType::IQ2XS => 17,
-        GgmlType::IQ3XXS => 18,
-        GgmlType::IQ1S => 19,
-        GgmlType::IQ3S => 21,
-        GgmlType::IQ2S => 22,
-        GgmlType::IQ1M => 29,
-        GgmlType::Other(id) => id,
-    }
+    ty.id()
 }
 
 fn meta_type(v: &MetaValue) -> u32 {

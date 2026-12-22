@@ -3,11 +3,11 @@
 //! Ported from vLLM's `llama.cpp`-derived CUDA GGUF plugin (`dequantize.cuh`, `gguf_kernel.cu`,
 //! `vecdotq.cuh`, `mmvq.cuh`, `moe_vec.cuh`) using `qwen4-c1` with frontier polish and `cargo check`
 //! verification. Reuses `crate::iq::dec_sub` for the 13 formats already verified in `iq.rs` and adds
-//! `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, and `IQ4_XS` for complete 19-quant coverage.
+//! `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1` and `Q2_K` for complete 19-quant coverage (`IQ4_XS` is `iq.rs`'s too).
 
 use crate::f16_to_f32;
 use crate::iq::{
-    dec_sub, K_IQ1M, K_IQ1S, K_IQ2S, K_IQ2XS, K_IQ2XXS, K_IQ3S, K_IQ3XXS, K_IQ4NL, K_Q3K, K_Q4K,
+    dec_sub, K_IQ1M, K_IQ1S, K_IQ2S, K_IQ2XS, K_IQ2XXS, K_IQ3S, K_IQ3XXS, K_IQ4NL, K_IQ4XS, K_Q3K, K_Q4K,
     K_Q5K, K_Q6K, K_Q8_0, TAB_WORDS,
 };
 use crate::store::Gpu;
@@ -17,8 +17,6 @@ use lb_gguf::GgmlType;
 
 /// Words per 32-element `Q8_1` activation block: 8 x `u32` (32 signed `i8`s), `d` (`f32` bits), `s` (`f32` bits).
 pub const Q8_1_WORDS_PER_BLK: usize = 10;
-
-const T_IQ4NL: usize = 8576;
 
 pub const M_Q4_0: u32 = 0;
 pub const M_Q4_1: u32 = 1;
@@ -210,27 +208,6 @@ fn unpack_q2_k(w: &[u32], base: usize, sb: usize, wv: &mut Array<f32>) {
 }
 
 #[cube]
-fn unpack_iq4_xs(w: &[u32], tab: &[u32], base: usize, sb: usize, wv: &mut Array<f32>) {
-    // IQ4_XS super-block = 136 bytes for 256 values (8 sub-blocks of 32):
-    // d: f16 (0..2), scales_h: u16 (2..4), scales_l[4] (4..8), qs[128] (8..136).
-    let blk = base + (sb >> 3usize) * 136usize;
-    let ib = sb & 7usize;
-    let d = f16_to_f32(b16(w, blk));
-    let sh = b16(w, blk + 2usize);
-    let lo = (b8(w, blk + 4usize + (ib >> 1usize)) >> ((4usize * (ib & 1usize)) as u32)) & 15u32;
-    let ls = lo | (((sh >> ((2usize * ib) as u32)) & 3u32) << 4u32);
-    let dl = d * (f32::cast_from(ls) - 32.0f32);
-    let q_off = blk + 8usize + 16usize * ib;
-    let mut j = 0usize;
-    while j < 16usize {
-        let q = b8(w, q_off + j);
-        wv[j] = dl * s8(tab[T_IQ4NL + (q & 15u32) as usize]);
-        wv[j + 16usize] = dl * s8(tab[T_IQ4NL + (q >> 4u32) as usize]);
-        j += 1usize;
-    }
-}
-
-#[cube]
 fn unpack_sub_block(
     w: &[u32],
     tab: &[u32],
@@ -262,7 +239,7 @@ fn unpack_sub_block(
     } else if kind == 10u32 {
         dec_sub(w, tab, base, sb, wv, K_IQ4NL);
     } else if kind == 11u32 {
-        unpack_iq4_xs(w, tab, base, sb, wv);
+        dec_sub(w, tab, base, sb, wv, K_IQ4XS);
     } else if kind == 12u32 {
         dec_sub(w, tab, base, sb, wv, K_IQ3XXS);
     } else if kind == 13u32 {

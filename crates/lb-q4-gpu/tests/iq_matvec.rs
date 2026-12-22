@@ -24,6 +24,16 @@ fn iq_matvec_matches_cpu_dequant_on_real_tensors() {
         ("blk.0.attn_qkv_gate.weight", 0, 777), // Q4_K
         ("blk.0.ssm_out.weight", 0, 2048), // Q6_K
     ];
+    // plus the first tensor of every other type of this file that has a device kernel (another file, e.g. the GSQ-RCO IQ3_XXS
+    // one, brings IQ1_M, IQ2_XXS, IQ2_XS, IQ4_XS), up to 512 rows of it
+    let mut cases: Vec<(String, usize, usize)> = cases.iter().map(|(n, a, b)| (n.to_string(), *a, *b)).collect();
+    let mut seen: Vec<lb_gguf::GgmlType> = cases.iter().filter_map(|(n, _, _)| g.find(n).map(|(_, t)| t.ty)).collect();
+    for (_, t) in g.tensors() {
+        if lb_q4_gpu::iq::kind_of(t.ty).is_some() && !seen.contains(&t.ty) {
+            seen.push(t.ty);
+            cases.push((t.name.clone(), 0, (t.n_elems() / t.dims[0]).min(512)));
+        }
+    }
     let mut seed = 0x1234_5678_9abc_def1u64;
     let mut rnd = move || {
         seed ^= seed << 13;
@@ -32,6 +42,7 @@ fn iq_matvec_matches_cpu_dequant_on_real_tensors() {
         ((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
     };
     for (name, r0, nr) in cases {
+        let name = name.as_str();
         let (f, t) = g.find(name).unwrap_or_else(|| panic!("{name}"));
         let cols = t.dims[0];
         let all = QuantMat::new(t.ty, t.n_elems() / cols, cols, f.tensor_bytes(t));
@@ -98,7 +109,7 @@ fn iq_matvec_tall_grid() {
     assert!(worst_rel < 1e-5, "tall: {worst_rel}");
 }
 
-/// Bit-parity check of IQ2_XXS, IQ2_XS, IQ1_S, IQ1_M (`qmv` and `qmvn`) against `lb_gguf` CPU dequant.
+/// Bit-parity check of IQ2_XXS, IQ2_XS, IQ1_S, IQ1_M, IQ4_XS (`qmv` and `qmvn`) against `lb_gguf` CPU dequant.
 #[test]
 fn iq_deepseek41_types_match_cpu_dequant() {
     use lb_gguf::GgmlType;
@@ -118,7 +129,7 @@ fn iq_deepseek41_types_match_cpu_dequant() {
         *v = ((next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
     }
     let xh = gpu.upload_f32(&x);
-    for ty in [GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ1S, GgmlType::IQ1M] {
+    for ty in [GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ1S, GgmlType::IQ1M, GgmlType::IQ4XS] {
         let rb = ty.row_bytes(cols).unwrap();
         let bsz = ty.row_bytes(256).unwrap();
         let mut bytes = vec![0u8; rows * rb];
