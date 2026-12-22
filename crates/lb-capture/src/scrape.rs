@@ -138,6 +138,21 @@ pub fn secret_header(name: &str) -> bool {
     ["auth", "key", "token", "secret", "cookie", "password", "credential", "session"].iter().any(|w| n.contains(w))
 }
 
+/// Where a serving process starts its file counter: 1000..=9999 times one million, from the process id and the clock.
+/// File names are `run-<second>-<n>.json`. With every counter starting at 0, two engines that write into one folder
+/// (one engine per card of a node, or several nodes pulled into one folder) could make the same name in the same
+/// second: the later file replaced the earlier one, or the consumer took it for a file it had already loaded.
+/// The name keeps its shape, and one process still counts upwards.
+pub fn process_seq_base() -> u64 {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    seq_base_of(std::process::id() as u64, nanos)
+}
+
+fn seq_base_of(pid: u64, nanos: u64) -> u64 {
+    let mix = (pid.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ nanos).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    ((mix >> 20) % 9000 + 1000) * 1_000_000
+}
+
 /// `text` cut at `max` bytes, on a character boundary.
 fn cut(text: &str, max: usize) -> &str {
     if text.len() <= max {
@@ -151,12 +166,21 @@ fn cut(text: &str, max: usize) -> &str {
 }
 
 impl Scraper {
+    /// The scraper of a serving process. Its file counter starts at a base of its own ([`process_seq_base`]); `new`
+    /// starts at 0 (tests pin file names with it).
     pub fn from_env(default_model_id: &str) -> Self {
-        Self::new(
+        let s = Self::new(
             std::env::var_os("NAUTIBURN_SCRAPE_DIR").map(PathBuf::from),
             std::env::var("NAUTIBURN_MODEL_ID").unwrap_or_else(|_| default_model_id.to_string()),
             std::env::var("NAUTIBURN_CLASS_ID").unwrap_or_else(|_| "lb-lfm2".to_string()),
-        )
+        );
+        s.seq.store(process_seq_base(), Ordering::Relaxed);
+        s
+    }
+
+    /// The number the next file gets.
+    pub fn next_seq(&self) -> u64 {
+        self.seq.load(Ordering::Relaxed)
     }
 
     pub fn new(dir: Option<PathBuf>, model_id: String, class_id: String) -> Self {
@@ -411,6 +435,25 @@ impl Scraper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_serving_process_counts_its_files_from_a_base_of_its_own() {
+        // every base keeps the name's shape: a number of 10 digits that leaves room for a million files below the next base
+        let mut bases = std::collections::HashSet::new();
+        for pid in 1..200u64 {
+            for t in [0u64, 1, 1_797_960_908_123_456_789] {
+                let b = seq_base_of(pid, t);
+                assert!((1_000_000_000..=9_999_000_000).contains(&b) && b % 1_000_000 == 0, "{b}");
+                bases.insert(b);
+            }
+        }
+        // two engines started together (neighbouring process ids, the same clock) do not share a base
+        assert_ne!(seq_base_of(4242, 1_797_960_908_000_000_000), seq_base_of(4243, 1_797_960_908_000_000_000));
+        assert!(bases.len() > 500, "597 inputs gave only {} different bases", bases.len());
+        // the serving constructor uses it, the plain one starts at 0
+        assert!(Scraper::from_env("m").next_seq() >= 1_000_000_000);
+        assert_eq!(Scraper::new(None, "m".into(), "c".into()).next_seq(), 0);
+    }
 
     #[test]
     fn a_request_record_names_its_scrape_files_and_never_holds_a_secret_header() {
