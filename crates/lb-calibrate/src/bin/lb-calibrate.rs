@@ -70,6 +70,67 @@ enum Cmd {
         #[arg(long)]
         card: Option<usize>,
     },
+    /// Replay a seat's scrapes under the engine's measured-miss rule (lb-qwen4 `LB_Q4_LANE`) and under other ways of bringing
+    /// experts onto the card with the same room: milliseconds a token that the misses make, by the costs the engine measured.
+    Lane {
+        /// Folder of the seat's scrape files.
+        #[arg(long)]
+        scrapes: PathBuf,
+        /// The routing profile the engine starts from (`LB_Q4_PROFILE`); without one the layers start as the engine does without.
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        #[arg(long, default_value_t = 40)]
+        n_layer: usize,
+        #[arg(long, default_value_t = 256)]
+        n_expert: usize,
+        #[arg(long, default_value_t = 8)]
+        k: usize,
+        /// Layers whose experts are all on the card (`LB_Q4_RES`).
+        #[arg(long, default_value_t = 6)]
+        resident: usize,
+        /// Experts on the card in the other layers, in all: the engine's log line "pinned N hot experts".
+        #[arg(long)]
+        pinned: usize,
+        /// CPU milliseconds for 1, 2, 4 and k experts: the engine's log line "measured: ... CPU 1/2/4/8 = ...".
+        #[arg(long, value_delimiter = ',', required = true)]
+        cpu_ms: Vec<f64>,
+        /// Milliseconds to copy 1, 2, 4 and k experts to the card, from the same line.
+        #[arg(long, value_delimiter = ',', required = true)]
+        copy_ms: Vec<f64>,
+        /// Tokens in which a use loses half its weight (`LB_Q4_HEAT_HALF`).
+        #[arg(long, default_value_t = 128)]
+        half: usize,
+        /// Swaps allowed a token (`LB_Q4_SWAPS`).
+        #[arg(long, default_value_t = 4)]
+        swaps: usize,
+        /// Tokens of a prompt batch (`LB_Q4_BATCH`).
+        #[arg(long, default_value_t = 256)]
+        batch: usize,
+        /// Milliseconds a token the seat answers at as built: turns the miss work of the other ways into tokens a second.
+        #[arg(long)]
+        token_ms: Option<f64>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        seat: Option<String>,
+        /// Also replay "as built" with these numbers of swaps a token.
+        #[arg(long, value_delimiter = ',')]
+        try_swaps: Vec<usize>,
+        /// Also replay "as built" with these half-lives of use.
+        #[arg(long, value_delimiter = ',')]
+        try_half: Vec<usize>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+/// A routing profile as the engine writes it (`lb_qwen4::dev::save_profile`): "LBQ4PRF1", layers, experts, then one count each.
+fn read_profile(path: &std::path::Path, n_layer: usize, n_expert: usize) -> Result<Vec<u32>> {
+    let b = std::fs::read(path).with_context(|| path.display().to_string())?;
+    anyhow::ensure!(b.len() >= 16 && &b[..8] == b"LBQ4PRF1", "{} is not a routing profile", path.display());
+    let (nl, ne) = (u32::from_le_bytes(b[8..12].try_into()?) as usize, u32::from_le_bytes(b[12..16].try_into()?) as usize);
+    anyhow::ensure!(nl == n_layer && ne == n_expert && b.len() == 16 + 4 * nl * ne, "the profile is {nl} layers x {ne} experts, asked for {n_layer} x {n_expert}");
+    Ok(b[16..].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
 fn load_all(benches: &[PathBuf], hyps: &[String]) -> Result<(Vec<CardTimings>, HostTimings)> {
@@ -123,6 +184,17 @@ fn main() -> Result<()> {
                 eprintln!("wrote {}", p.display());
             }
         }
+        Cmd::Lane { scrapes, profile, n_layer, n_expert, k, resident, pinned, cpu_ms, copy_ms, half, swaps, batch, token_ms, model, seat, try_swaps, try_half, out } => {
+            anyhow::ensure!(cpu_ms.len() == 4 && copy_ms.len() == 4, "--cpu-ms and --copy-ms take four numbers each: for 1, 2, 4 and k experts");
+            let four = |v: &[f64]| -> [f64; 4] { [v[0], v[1], v[2], v[3]] };
+            let costs = lb_calibrate::lane::costs_from_line(k, four(&cpu_ms), four(&copy_ms));
+            let profile = match &profile {
+                Some(p) => read_profile(p, n_layer, n_expert)?,
+                None => Vec::new(),
+            };
+            let routes = lb_calibrate::lane::Routes::load(&scrapes, n_layer, n_expert, k, model.as_deref(), seat.as_deref())?;
+            lane_report(&routes, lb_calibrate::lane::Setup { resident, pinned, profile, costs, half, swaps, batch }, token_ms, &try_swaps, &try_half, out)?;
+        }
         Cmd::Sweep { benches, scrapes, budgets, k, cards: n, n_layer, n_expert, holdout_every, hypothetical, dense, card } => {
             let (mut cards, host) = load_all(&benches, &hypothetical)?;
             let mut budgets_mb = lb_calibrate::timings::budgets_for(&cards, &budgets)?;
@@ -157,4 +229,49 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lane_report(routes: &lb_calibrate::lane::Routes, setup: lb_calibrate::lane::Setup, token_ms: Option<f64>, try_swaps: &[usize], try_half: &[usize], out: Option<PathBuf>) -> Result<()> {
+    use lb_calibrate::lane::{replay, Outcome, Setup, Way};
+    let (answers, prompts): (Vec<_>, Vec<_>) = routes.requests.iter().partition(|r| r.answer);
+    println!("{} answers ({} tokens) and {} prompts ({} tokens), oldest first", answers.len(), answers.iter().map(|r| r.tokens.len()).sum::<usize>(), prompts.len(), prompts.iter().map(|r| r.tokens.len()).sum::<usize>());
+    let c = &setup.costs;
+    println!("costs: one expert {:.2} ms on the CPU, {:.2} ms to copy; of 1..{} misses the CPU takes {:?}; a swap must gain {:.1} uses; a prompt copies an expert from {} uses in a batch", c.cpu_ms[1], c.copy_ms[1], routes.k, &c.to_cpu[1..], c.margin(), c.copy_from());
+    let mut rows: Vec<(String, Outcome)> = Way::ALL.iter().map(|&w| (w.name().to_string(), replay(routes, &setup, w))).collect();
+    for &swaps in try_swaps {
+        let s = Setup { swaps, costs: setup.costs.clone(), profile: setup.profile.clone(), ..setup_copy(&setup) };
+        rows.push((format!("as built, {swaps} swaps a token"), replay(routes, &s, Way::AsBuilt)));
+    }
+    for &half in try_half {
+        let s = Setup { half, costs: setup.costs.clone(), profile: setup.profile.clone(), ..setup_copy(&setup) };
+        rows.push((format!("as built, use fades in {half} tokens"), replay(routes, &s, Way::AsBuilt)));
+    }
+    let built = rows[0].1.answers.miss_ms();
+    println!("\nanswers, a token: {:<48} {:>8} {:>8} {:>8} {:>9} {:>8}", "", "on CPU", "copies", "miss ms", "of picks", "tok/s");
+    for (name, o) in &rows {
+        let a = &o.answers;
+        let copies = a.per_token((a.copied_now + a.swapped + a.ahead) as f64);
+        let speed = token_ms.map_or("-".to_string(), |t| format!("{:.1}", 1000.0 / (t - built + a.miss_ms())));
+        let ahead = if a.ahead > 0 { format!("  ({:.0} % of the copies ahead were used by their token)", 100.0 * a.ahead_used as f64 / a.ahead as f64) } else { String::new() };
+        println!("  {:<64} {:>8.2} {:>8.2} {:>8.2} {:>8.1}% {:>8}{ahead}", name, a.per_token(a.on_cpu as f64), copies, a.miss_ms(), 100.0 * a.on_cpu as f64 / a.picks.max(1) as f64, speed);
+    }
+    println!("\nprompts, a token: {:<48} {:>8} {:>8} {:>8}", "", "on CPU", "copies", "miss ms");
+    for (name, o) in &rows {
+        let p = &o.prompts;
+        println!("  {:<64} {:>8.2} {:>8.2} {:>8.2}", name, p.per_token(p.on_cpu as f64), p.per_token((p.copied_now + p.swapped + p.ahead) as f64), p.miss_ms());
+    }
+    if token_ms.is_some() {
+        println!("\ntok/s: the seat's measured time a token, with the miss work of each way in place of the miss work as built. In the engine the CPU's part overlaps the card's own experts, so a gain here is the most it can be.");
+    }
+    if let Some(out) = out {
+        let json: Vec<_> = rows.iter().map(|(name, o)| serde_json::json!({"way": name, "answers": o.answers, "prompts": o.prompts})).collect();
+        std::fs::write(&out, serde_json::to_string_pretty(&serde_json::json!({"token_ms_as_built": token_ms, "rows": json}))?)?;
+        println!("written: {}", out.display());
+    }
+    Ok(())
+}
+
+fn setup_copy(s: &lb_calibrate::lane::Setup) -> lb_calibrate::lane::Setup {
+    lb_calibrate::lane::Setup { resident: s.resident, pinned: s.pinned, profile: Vec::new(), costs: s.costs.clone(), half: s.half, swaps: s.swaps, batch: s.batch }
 }

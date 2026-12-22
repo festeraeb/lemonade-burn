@@ -19,7 +19,7 @@ pub mod ple;
 pub mod qsa;
 #[cfg(feature = "gpu")]
 pub mod dev;
-#[cfg(feature = "gpu")]
+// No card is needed for the costs and the slots: lb-calibrate replays the same rule over scrapes.
 pub mod lane;
 #[cfg(feature = "gpu")]
 pub mod pipe;

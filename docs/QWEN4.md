@@ -1193,3 +1193,42 @@ pass), against jinja2 and the file's tokenizer.
   would have to hand over its file's template, and that template's call format be checked against `tool_calls.rs`.
 * Text in a message that spells a control token (`<|im_end|>`, `<tool_call>`) becomes that token, as before; the template's own
   note says the encoder it was written for does not allow that.
+
+## Round 15 (2026-12-22): the measured-miss rule replayed over a seat's scrapes (`lb-calibrate lane`)
+
+A question from outside the engine: the scrapes show that the most recently used experts, and the experts a token id used before,
+foretell a token's experts far better than the most used ones (`nautiburn-histodb foresee`). What is that worth in tokens a second?
+No card is needed to answer it: `crates/lb-calibrate/src/lane.rs` runs this engine's own rule (`lb_qwen4::lane::{Costs, Bank}`, the
+single-token path of `measured_moe` for answers and the batch path for prompts) over a seat's scrape files in the order they were
+served, and counts the miss work by the cost lines the engine printed at load. Beside "as built" it runs the same room with nothing
+brought in, with every miss brought in (plain recent use), with the token id used to bring experts in before their token runs (at
+the measured copy cost, and with copies that cost nothing as a ceiling), and with every expert on the card.
+
+    lb-calibrate lane --scrapes DIR --seat live-lemonade-c1-burn --profile qwen4-35b-a3b.lbq4prf --resident 6 --pinned 3438 \
+        --cpu-ms 0.20,0.26,0.54,1.01 --copy-ms 1.08,1.97,4.45,9.10 --token-ms 66.7 [--try-swaps 1,16] [--try-half 32,512]
+
+`--pinned` and the two cost lists are the engine's own log lines ("pinned N hot experts", "measured: expert of ... CPU 1/2/4/8 = ...").
+
+### c1 (P100 16 GB, E5-2680 v2 with the AVX rows, budget 11,000, 6 whole layers), the seat's traffic of 12-22: 221 answers, 56,121 tokens
+| answers, a token | experts on the CPU | copies | miss work | tok/s if all of it adds to the token |
+|---|---|---|---|---|
+| as built (4 swaps a token, use fades in 128 tokens) | 26.3 (8.2 % of picks) | 1.3 | 5.5 ms | 15.0 (the seat's measured speed) |
+| nothing brought in (the profile's experts stay) | 124.9 (39 %) | 0 | 16.6 ms | 12.9 |
+| every miss brought in | 17.3 | 17.3 | 21.4 ms | 12.1 |
+| as built + token id ahead, copies at their cost | 26.1 | 1.4 | 5.6 ms | 15.0 |
+| as built + token id ahead, copies free | 19.5 | 28.0 | 4.3 ms | 15.3 |
+| every expert on the card | 0 | 0 | 0 | 16.3 |
+
+1 swap a token: 14.8; 16 swaps, or use fading in 32 or 512 tokens: 15.0. Prompts as built: 24.5 experts on the CPU and 4.2 ms a token.
+With the cost line of the build before the AVX rows (0.43 ms an expert): as built 12.5 ms, every expert on the card 18.5 tok/s.
+With room for half the experts (`--pinned 1700`): as built 64.8 on the CPU and 11.3 ms; token id ahead with free copies 10.7 ms.
+
+What it says: the rule as built already takes what recent use can give (15.0 against 12.9); copying every miss in loses, because a
+copy costs five uses; the token id is worth at most 0.3 tok/s here, and only with copies that cost nothing; no way of choosing
+experts can give more than 9 % on this seat, because a miss costs 0.2 ms. The time of a token is elsewhere.
+
+Limits: a cost model, not a run on the card. It was not compared with the engine's own count on the same texts (the server does not
+print `lane_report`; `qwen4-gpu-check` does). One point agrees: with nothing brought in it gives 125 misses a token, and round 12
+measured 124 on c4 with swaps off. The CPU's part overlaps the card's own experts in the engine, so the tok/s column is the most a
+way can gain. One expert size is assumed (the file has three, 1.90 to 2.30 MB), one cost line for the whole day (the seat ran three
+builds that day), and the prompt batch is taken as 256 tokens.
