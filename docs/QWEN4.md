@@ -1419,14 +1419,14 @@ copy the batch and draft paths would have to move to the native kernels too. Not
 * `tests/iq_matvec.rs` on the card: 8 of 8. The new case: both kernels on one buffer against the plain sum, head rows 0..4096 and
   100000..101003 and a 2048 x 512 matrix: generic 3.2e-8, 3.7e-8, 1.9e-7; native 2.9e-8, 2.0e-8, 1.5e-7.
 * The four reference texts against the CPU path: **871/871** top-1, mean |dlogit| 2.57e-6 (2.61e-6 with the generic head), max 4.65e-4.
-* Decode, 256 greedy tokens after p3: **36.40 tok/s without, 38.73 with** (27.5 -> 25.8 ms a token). One pair.
-
-That one pair is all there is at the level of a token. The second pair (32.78 / 29.59) and everything after it does not count:
-the card had reached its thermal limit (below). The server over HTTP was not run with this build.
+* Decode on that card, 256 greedy tokens after p3: 36.40 tok/s without, 38.73 with (27.5 -> 25.8 ms a token). One pair; the second
+  pair (32.78 / 29.59) and everything after it on that card does not count: it had reached its thermal limit (below). The repeats
+  and the server were then run on c1 (next section).
 
 ### The card's thermal limit (t440, 03:11 to 03:25 UTC)
-This P100 has no fan of its own and t440 runs open air with one chassis fan (5400 RPM, inlet 22 C). After about three hours of the
-runs of rounds 16 and 17 and a seat on the card, it reached 79 C. A P100 cuts its own clock there (fleet note c6a5ac29: 1328 ->
+t440 runs open air with one chassis fan (5400 RPM, inlet 22 C), and the fan that cools this P100 had broken (the operator found that
+the same hour; when it broke is not known). After about three hours of the runs of rounds 16 and 17 and a seat on the card, it
+reached 79 C. A P100 cuts its own clock there (fleet note c6a5ac29: 1328 ->
 405 MHz, 148 -> 53 W). Seen here: tokens of 30.5 and 33.8 ms from 03:11 with the host queueing the layers in 10 ms as before; the
 thermal guard's first "HOT ... 80 C > 79 C" at 03:16:11 (none in the four hours before); at 03:24 83 C, 405 MHz, 52 W at 99 % use
 and **4.34 tok/s**. Idle afterwards it cooled about 1 C a minute.
@@ -1437,9 +1437,51 @@ nothing then, but no run recorded the temperature, so "the card was cool" rests 
 Twice in this round a slow run was put down to something else first (other jobs on the machine, a memory limit) without a
 measurement; both were the card.
 
-What follows for serving: a seat on this card will meet the same limit under steady use. Buzz task-e113a054.
+What followed: the seat on that card was started again at 70 C and the card was back at 78 to 80 C within two minutes, loaded and
+idle. At 04:05 the operator had the seat stopped and the card put on hold (hold-20261223-t440-p100-fan). Buzz task-e113a054.
+His word for runs like these: use c1's P100 and T10, which sit in server air.
+
+### c1's cards: the P100 and the T10 (03:49 to 04:14 UTC)
+c1 (ML350p Gen8, 2 x E5-2680 v2), Muse stopped for the time. Same file, same settings, 256 greedy tokens after p3, one card at a
+time; the machine idle otherwise (load under 3). Every run with the card cool and at full clock, recorded by the run script: P100
+34 to 44 C at 1328 MHz, T10 22 to 54 C at 1590 MHz. Logs: `/mnt/fast/qwen4-launches-20261223/c1/`.
+
+| tok/s | P100 | T10 |
+|---|---|---|
+| as the engine was before round 16 (`LB_Q4_LANES=32 LB_Q4_PIPE=2 LB_Q4_W8COPY=1`) | 23.28, 23.37 | 26.48, 25.92 |
+| the old kernel shape, no waits (`LB_Q4_LANES=32`) | 31.35 | 50.99, 50.85 |
+| the new shape, with the waits (`LB_Q4_PIPE=2`) | 24.11 | 26.05, 25.38 |
+| round 16's defaults (new shape, no waits), generic head | 37.15, 37.42, 37.44 | 56.80, 56.81 |
+| **the head on the native kernel** | **40.16, 40.20, 40.16** | **59.28, 59.01** |
+
+* The head: +7 % on the P100 (1.9 ms a token, what the bench said) and +4 % on the T10. The T10 never ran any of this before.
+* On c1 the waits are the larger part of round 16, not the kernel shape: with them the host spends 36 to 37 ms a token in the
+  layers on the P100 and 34 on the T10, without them 9. That is about 0.65 ms for each read after a layer. On t440 the same reads
+  cost a few ms a token in all, and round 11 measured 47.8 tok/s on a T10 in c2 with the waits on. So it is this machine, not the
+  cards. Why a read is that slow on c1 was not looked for. It matters beyond this path: every layer whose experts are not all on
+  the card reads its routes back the same way, and the seat that ran there on 12-22 with 6 whole layers did 15 tok/s.
+* The kernel shape alone: +19 % on the P100 (31.35 -> 37.4), +11 % on the T10 (50.9 -> 56.8).
+
+The server on c1's P100, `20261223-qwen4-shortrows-865fcfd` against `20261223-qwen4-headnative-57b5ab1`, two pairs, the eight
+requests of round 11 at temperature 0 (`LB_Q4_RES=36 --gpu-budget-mb 12046 --ctx 8192`):
+
+| tok/s | 865fcfd | head native |
+|---|---|---|
+| code, 200 tokens written | 33.8, 34.1 | 36.4, 36.5 |
+| story, 120 tokens written | 33.8, 34.1 | 36.7, 36.6 |
+| the story's second turn | 34.3, 34.6 | 37.0, 37.1 |
+| a document of 5,924 tokens: read | 120.2, 121.2 | 120.9, 121.5 |
+| the same document: written | 30.0, 30.2 | 32.1, 32.1 |
+| text against the first run | 8 of 8 the same | 8 of 8 the same, both runs |
+
+`qwen4-gemm-check --native` on the T10 (two runs, us a launch, this path / native): the head 1536, 1533 / 994, 1004; ssm_out Q6_K
+38.5, 39.4 / 33.3, 32.4; hc down+inject 21.1, 21.0 / 18.9, 18.7; hc up 13.7, 13.1 / 15.0, 12.1. The Q8_0 native kernel is **slower**
+there: attn_q 59.7, 59.9 / 107.2, 107.9; attn_output 36.7, 36.2 / 59.9, 59.7. On the P100 it was level or faster. So which matrices
+go to a native kernel is a matter of the card, and the switch is in the card profiles: `LB_Q4_HEAD_NATIVE` is on for the P100 and
+for Turing (`nvidia-turing-sm75.json`, measured on the T10 only).
 
 ### Not done
-* Three more decode pairs and the server comparison for the head, on a cool card.
-* The three matrices that need a second layout; a profile entry for any card but the P100 (the T10 and the 2060s have 32-wide planes
-  too and were not measured); AMD cards.
+* The three matrices that need a second layout (on the P100 about 2 ms a token more; on the T10 less, and attn_output must not move).
+* The server on a T10; an RTX 2060 (it takes the Turing profile entry unmeasured); AMD cards; the Q4_K_XL file and `LB_Q4_LANE=1`.
+* Why a read from the card costs 0.65 ms on c1.
+* The engine staged with all of this: `/mnt/raid0/engines/lemonade-burn/20261223-qwen4-headnative-3104f75`. No seat runs it.
