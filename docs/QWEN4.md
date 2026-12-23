@@ -1364,3 +1364,82 @@ one format's unpacking and not the number of launches.
 * No seat runs this engine. It is staged in `/mnt/raid0/engines/lemonade-burn/20261223-qwen4-shortrows-865fcfd` (CUDA).
 * One run-to-run spread only: other jobs shared the processors. The before and after were alternated for that reason.
 * Strata on this card is at 53 tok/s with a larger file (round 12). This round closes part of that gap and does not explain the rest.
+
+## Round 17 (2026-12-23): what a weight costs, the native-layout kernels, the head; and the card's thermal limit
+
+The question after round 16: the time left is in the matvec launches themselves. The engine has a second family of matvec kernels,
+the native-layout ones of `kquant.rs` (Q8_0, Q5_K, Q6_K) that the Qwen 3.6 path runs on. docs/P100_KERNEL_TUNING.md gives them about
+half the time a weight of what this path's `iq::qmv` takes. Is that so for the Qwen4 matrices in a chain of launches, as a token
+runs them?
+
+### Measured first: `qwen4-gemm-check --native`
+New mode of the existing tool: every dense matrix of a file through `iq::qmv` and through the native kernel of its format, 200
+launches in a chain and one wait, microseconds a launch. t440 P100, CUDA, nothing else on the card, three runs a file
+(`/mnt/fast/qwen4-launches-20261223/native_r2.log`). The native launch takes its output buffer from the pool each time, as a token
+does. (A first version let every launch allocate a new one and made the small matrices look 10 us slower; that log is kept as
+`native_r1_flawed_loop.log`.)
+
+| matrix | file, format | this path | native | |
+|---|---|---|---|---|
+| the head, 248320 x 2048 | IQ2_M, Q5_K | 2885, 2885, 2878 | 1035, 1032, 1033 | 2.8x |
+| the head | Q4_K_XL, Q6_K | 2729, 2739, 2727 | 1119, 1131, 1109 | 2.4x |
+| ssm_out, 2048 x 4096 | IQ2_M, Q6_K | 63.7, 63.4, 62.9 | 31.7, 31.3, 32.0 | 2.0x |
+| ssm_out | Q4_K_XL, Q8_0 | 50.4, 50.7, 49.9 | 40.3, 40.1, 38.6 | 1.26x |
+| hc down+inject, 260 x 8192 | both, Q8_0 | 30.2, 29.6, 30.2 | 15.4, 15.1, 15.2 (IQ2_M: 22.3, 15.8, 19.4) | 2.0x |
+| attn_output, 2048 x 4096 | both, Q8_0 | 50.3, 49.3, 49.9 | 39.7, 39.1, 39.7 | 1.26x |
+| qkv gate, 12288 x 2048 | Q4_K_XL, Q8_0 | 106.6, 107.8, 106.1 | 104.9, 105.5, 105.2 | none |
+| qkv gate | IQ2_M, Q4_K | 116.4, 117.0, 117.1 | no native kernel for Q4_K | |
+| attn_q, 8192 x 2048 | both, Q8_0 | 74.0, 74.2, 74.2 | 72.6, 72.9, 72.6 | none |
+| hc up, 8192 x 256 | Q4_K_XL Q8_0 / IQ2_M Q6_K | 15.7, 15.3, 14.9 / 22.0, 17.7, 20.6 | 21.2, 21.5, 22.2 / 28.9, 16.2, 25.4 | slower |
+| the small ones (64 to 2048 rows, Q8_0 or Q5_K) | both | 9 to 25 | 9 to 24 | within the spread |
+
+Results agree to 6e-6 of the output's rms. What it says:
+* The native kernels win on long rows (4096 and 8192 weights) and on the head. On the large matrices with rows of 2048 both families
+  take the same time, about 240 billion Q8_0 weights a second, where the head reaches 450 to 490 billion: a launch of 70 to 110 us
+  does not get to the rate a launch of a millisecond gets to.
+  The 41.6 us for a Q8_0 8192 x 2048 in docs/P100_KERNEL_TUNING.md is from 300 launches that do not depend on each other, replayed as
+  one graph; in a chain, as a token runs, it is 73 us here.
+* So a native Q4_K kernel for the IQ2_M file's largest launch is not the next step: the Q8_0 native kernel gains nothing on that
+  shape.
+* For the IQ2_M file the four that gain are worth about 4 ms of a 27 ms token: the head 1.85, hc down+inject 1.0 to 1.2 (80 launches),
+  ssm_out 0.95 (30), attn_output 0.1 (10). For Q4_K_XL about 3.2 ms.
+
+### Built: the head (`LB_Q4_HEAD_NATIVE`)
+The Q5_K native kernel reads the file's own layout, which is what `IqMat::upload` puts on the card, so it can take that buffer:
+`GpuQ5KNative::on_buffer`, no second copy. The one-token path computes a Q5_K head with it when the card's profile says so
+(env > profile > off; on in `nvidia-p100.json`). The batch and draft paths keep the generic kernel. One small launch more a token
+(the activation in the order that kernel reads). Not the same bits: the same products added in another order.
+
+The other three need the Q6_K or Q8_0 native layouts, which are not the file's (split into aligned arrays). A second copy on the card
+is 206 MB (ssm_out), 168 MB (hc down+inject) and 89 MB (attn_output) for the IQ2_M file, on a card that is full; without a second
+copy the batch and draft paths would have to move to the native kernels too. Not built. For the Q4_K_XL file the head is Q6_K
+(417 MB as a second copy): not built either.
+
+### Checks of the head (t440 P100, commit 57b5ab1)
+* `tests/iq_matvec.rs` on the card: 8 of 8. The new case: both kernels on one buffer against the plain sum, head rows 0..4096 and
+  100000..101003 and a 2048 x 512 matrix: generic 3.2e-8, 3.7e-8, 1.9e-7; native 2.9e-8, 2.0e-8, 1.5e-7.
+* The four reference texts against the CPU path: **871/871** top-1, mean |dlogit| 2.57e-6 (2.61e-6 with the generic head), max 4.65e-4.
+* Decode, 256 greedy tokens after p3: **36.40 tok/s without, 38.73 with** (27.5 -> 25.8 ms a token). One pair.
+
+That one pair is all there is at the level of a token. The second pair (32.78 / 29.59) and everything after it does not count:
+the card had reached its thermal limit (below). The server over HTTP was not run with this build.
+
+### The card's thermal limit (t440, 03:11 to 03:25 UTC)
+This P100 has no fan of its own and t440 runs open air with one chassis fan (5400 RPM, inlet 22 C). After about three hours of the
+runs of rounds 16 and 17 and a seat on the card, it reached 79 C. A P100 cuts its own clock there (fleet note c6a5ac29: 1328 ->
+405 MHz, 148 -> 53 W). Seen here: tokens of 30.5 and 33.8 ms from 03:11 with the host queueing the layers in 10 ms as before; the
+thermal guard's first "HOT ... 80 C > 79 C" at 03:16:11 (none in the four hours before); at 03:24 83 C, 405 MHz, 52 W at 99 % use
+and **4.34 tok/s**. Idle afterwards it cooled about 1 C a minute.
+
+What follows for measuring on this card: every number of round 16 and the bench above were taken before 03:11 and the guard saw
+nothing then, but no run recorded the temperature, so "the card was cool" rests on the guard's log alone. The run script
+(`run_p100.sh`) now records temperature and clock, marks a run in which the card slowed itself, and does not start above 62 C.
+Twice in this round a slow run was put down to something else first (other jobs on the machine, a memory limit) without a
+measurement; both were the card.
+
+What follows for serving: a seat on this card will meet the same limit under steady use. Buzz task-e113a054.
+
+### Not done
+* Three more decode pairs and the server comparison for the head, on a cool card.
+* The three matrices that need a second layout; a profile entry for any card but the P100 (the T10 and the 2060s have 32-wide planes
+  too and were not measured); AMD cards.
