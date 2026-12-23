@@ -518,6 +518,17 @@ impl GpuQ5KNative {
         Ok(Self { rows: w.rows, cols: w.cols, n_words: words.len(), w: gpu.upload_u32(words), dims: gpu.const_u32(&crate::matvec_dims(w.rows, w.cols)) })
     }
 
+    /// The same matrix on a buffer that is already on the card and holds the file's bytes as words from its start, as
+    /// `iq::IqMat::upload` leaves them. This kernel reads the file's own layout, so the generic matvec and this one can share one copy.
+    pub fn on_buffer(gpu: &Gpu, w: Handle, rows: usize, cols: usize) -> Result<Self, String> {
+        if cols % 256 != 0 {
+            return Err("expected Q5_K with cols % 256 == 0".into());
+        }
+        // 176 bytes a block of 256 values = 44 words
+        let n_words = rows * (cols / 256) * 44;
+        Ok(Self { rows, cols, n_words, w, dims: gpu.const_u32(&crate::matvec_dims(rows, cols)) })
+    }
+
     pub fn bytes_on_device(&self) -> usize {
         self.n_words * 4
     }

@@ -122,6 +122,63 @@ fn iq_matvec_tall_grid() {
     assert!(worst_rel < 1e-5, "tall: {worst_rel}");
 }
 
+/// The native-layout Q5_K kernel on the buffer the generic matvec reads (`GpuQ5KNative::on_buffer`, the qwen4 head with
+/// `LB_Q4_HEAD_NATIVE`): one copy of the file's bytes on the card, both kernels against the plain sum. `QWEN4_MODEL` as above; a file
+/// without a Q5_K tensor of these names has nothing to check here.
+#[test]
+fn q5k_native_reads_the_generic_buffer() {
+    let Ok(p) = std::env::var("QWEN4_MODEL") else { eprintln!("QWEN4_MODEL not set, skipped"); return };
+    let g = GgufSet::open(Path::new(&p)).unwrap();
+    let gpu = Gpu::open().expect("device");
+    let tab = tables(&gpu);
+    let mut seed = 0x7e57_05a1_2c3d_4e5fu64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        ((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    };
+    let mut checked = 0;
+    // (tensor, first row, rows): the head's first rows, rows from its middle with a count 4 does not divide, a short-row matrix
+    for (name, r0, nr) in [("output.weight", 0usize, 4096usize), ("output.weight", 100_000, 1003), ("blk.0.ffn_down_shexp.weight", 0, 2048)] {
+        let Some((f, t)) = g.find(name) else { continue };
+        if t.ty != lb_gguf::GgmlType::Q5K {
+            println!("{name} is {} in this file: no case", t.ty.name());
+            continue;
+        }
+        let cols = t.dims[0];
+        let all = QuantMat::new(t.ty, t.n_elems() / cols, cols, f.tensor_bytes(t));
+        let rb = all.row_bytes();
+        let bytes = &all.bytes[r0 * rb..(r0 + nr) * rb];
+        let m = IqMat::upload(&gpu, t.ty, nr, cols, bytes).unwrap();
+        let nat = lb_q4_gpu::GpuQ5KNative::on_buffer(&gpu, m.w.clone(), nr, cols).unwrap();
+        let x: Vec<f32> = (0..cols).map(|_| rnd() * 3.0).collect();
+        let xh = gpu.upload_f32(&x);
+        let out = gpu.upload_f32(&vec![0f32; nr]);
+        qmv(&gpu, &tab, &m, &xh, cols, 0, &out, nr, 0);
+        let on = nat.launch(&gpu, &xh, 1);
+        let got = gpu.read_all(vec![(out, nr), (on, nr)]).unwrap();
+        let cpu = QuantMat::new(t.ty, nr, cols, bytes);
+        let mut buf = vec![0f32; cols];
+        let mut worst = [0f64; 2];
+        for r in 0..nr {
+            cpu.dequant_row(r, &mut buf);
+            let (mut want, mut mag) = (0f64, 0f64);
+            for (a, b) in buf.iter().zip(&x) {
+                want += *a as f64 * *b as f64;
+                mag += (*a as f64 * *b as f64).abs();
+            }
+            for k in 0..2 {
+                worst[k] = worst[k].max((got[k][r] as f64 - want).abs() / mag.max(1e-30));
+            }
+        }
+        println!("{name} rows {r0}..{} x {cols}: max diff / sum|w x|: generic {:.3e}, native on the same buffer {:.3e}", r0 + nr, worst[0], worst[1]);
+        assert!(worst[0] < 1e-5 && worst[1] < 1e-5, "{name}: {worst:?}");
+        checked += 1;
+    }
+    println!("{checked} Q5_K cases checked");
+}
+
 /// Several matrices in one launch (the routed experts of a layer: `qmv_multi` with the ids on the card) for short rows, where the
 /// cube carries 8 or 16 rows: every row of every picked matrix against the plain sum. Row counts that the cube divides and ones it
 /// does not (then `lanes_for` falls back to a shape that fits). Needs no model file.

@@ -42,6 +42,10 @@
     "LB_IQ_CUBE": {
       "value": 256,
       "source": "autotune_iq (2026-12-18, t440 Tesla P100 0000:af:00.0, [2304x5120 -> 5120x2304], iters=30): IQ2_XXS 722.6->425.2 us (1.70x), IQ1_S 769.3->469.9 us (1.64x), IQ2_XS 625.7->427.9 us (1.46x), IQ1_M 663.9->447.6 us (1.48x)."
+    },
+    "LB_Q4_HEAD_NATIVE": {
+      "value": 1,
+      "source": "docs/QWEN4.md round 17 (2026-12-23, t440 P100, qwen4-gemm-check --native, 200 launches in a chain, three runs): the Q5_K output head 248320 x 2048 of the UD-IQ2_M file 2885 / 2885 / 2878 us with the generic matvec, 1035 / 1032 / 1033 us with the native Q5_K kernel on the same buffer. Not bit-identical (another order of addition). Only a Q5_K head takes it; the batch and draft paths keep the generic kernel."
     }
   },
   "notes": [

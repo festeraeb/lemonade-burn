@@ -136,6 +136,10 @@ pub struct KqTune {
     /// `LB_QW_SH_FUSE`: the qwen35 shared expert's gate, up and SiLU product in one launch when both are Q8_0 (`GpuQ8Mat::gate_up_silu`);
     /// bit-identical.
     pub sh_fuse: bool,
+    /// `LB_Q4_HEAD_NATIVE`: the qwen4 one-token path computes a Q5_K output head with the native-layout Q5_K kernel instead of the generic
+    /// matvec of `iq.rs`. Both read the file's bytes, so it is one copy on the card. P100: 2880 -> 1033 us (docs/QWEN4.md round 17). Same
+    /// products added in another order, so not the same bits.
+    pub q4_head_native: bool,
 }
 
 impl KqTune {
@@ -148,6 +152,7 @@ impl KqTune {
             gu_r: p.parse::<usize>("LB_QW_GU_R").filter(|r| matches!(r, 1 | 2 | 4)).unwrap_or(2),
             dn_r: p.parse::<usize>("LB_QW_DN_R").filter(|r| matches!(r, 1 | 2 | 4 | 8)).unwrap_or(1),
             sh_fuse: on("LB_QW_SH_FUSE", false),
+            q4_head_native: on("LB_Q4_HEAD_NATIVE", false),
         }
     }
 }

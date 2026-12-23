@@ -720,6 +720,9 @@ pub struct DevModel<'m, 'a> {
     /// output mixer and head: only on the card that runs the last layer
     head: Option<DHc>,
     output: Option<IqMat>,
+    /// the output head for the native-layout Q5_K kernel, on `output`'s own buffer (`LB_Q4_HEAD_NATIVE`, set by the card's profile):
+    /// the one-token path's logits come from it
+    head_nat: Option<lb_q4_gpu::GpuQ5KNative>,
     ws: Ws,
     wb: WsB,
     mtp: Option<DevMtp>,
@@ -896,6 +899,13 @@ impl<'m, 'a> DevModel<'m, 'a> {
             layers.push(build_dlayer(&gpu, c, &m.layers[il], il, cap, &mut bytes)?);
         }
         let (head, output) = if last { (Some(up_hc(&gpu, &m.head, &mut bytes)?), Some(up(&gpu, &m.output, &mut bytes)?)) } else { (None, None) };
+        let head_nat = match &output {
+            Some(o) if gpu.kq.q4_head_native && m.output.ty == GgmlType::Q5K && o.w_off == 0 && o.cols % 256 == 0 => {
+                eprintln!("qwen4 device: the output head runs on the native Q5_K kernel for single tokens (LB_Q4_HEAD_NATIVE)");
+                Some(lb_q4_gpu::GpuQ5KNative::on_buffer(&gpu, o.w.clone(), o.rows, o.cols).map_err(|e| anyhow::anyhow!(e))?)
+            }
+            _ => None,
+        };
         let (ne, hcd) = (c.n_embd, c.hc_dim());
         // the MTP block reads the head's output matrix: one model on one card only
         let nb0: usize = batch_tokens(&gpu);
@@ -1188,7 +1198,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         let pin_routes = gpu.upload_u32(vec![0u32; 2 * c.n_used]);
         eprintln!("qwen4 device: layers {l0}..{l1}{}: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", if last { " + head" } else { "" }, bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, nl * c.n_expert);
-        Ok(DevModel { pins, lane, pin_routes, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var("LB_Q4_FLUSH").map_or(lane_on, |v| v != "0"), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, l0, l1, layers, head, output, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
+        Ok(DevModel { pins, lane, pin_routes, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var("LB_Q4_FLUSH").map_or(lane_on, |v| v != "0"), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, l0, l1, layers, head, output, head_nat, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
     }
 
     fn job_mark(&self, record: bool) {
@@ -2046,9 +2056,16 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
         self.hc_block(head, &w.res);
-        qmv(g, tab, output, &w.cur, ne, 0, &w.logits, c.vocab, 0);
+        let logits = match &self.head_nat {
+            // one small launch puts the activation in the order that kernel reads, then the head
+            Some(nat) => nat.launch(g, &w.cur, 1),
+            None => {
+                qmv(g, tab, output, &w.cur, ne, 0, &w.logits, c.vocab, 0);
+                w.logits.clone()
+            }
+        };
         self.prof.mark(g, "head");
-        let l = g.read_all(vec![(w.logits.clone(), c.vocab)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
+        let l = g.read_all(vec![(logits, c.vocab)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
         self.job_mark(true);
         Ok(l)
     }
