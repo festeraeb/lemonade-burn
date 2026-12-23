@@ -1232,3 +1232,120 @@ print `lane_report`; `qwen4-gpu-check` does). One point agrees: with nothing bro
 measured 124 on c4 with swaps off. The CPU's part overlaps the card's own experts in the engine, so the tok/s column is the most a
 way can gain. One expert size is assumed (the file has three, 1.90 to 2.30 MB), one cost line for the whole day (the seat ran three
 builds that day), and the prompt batch is taken as 256 tokens.
+
+## Round 16 (2026-12-23): where a decoded token's time goes on a P100, and short rows in the matvec kernel
+
+The question: is the number of kernel launches a token makes what holds decode back? The note of 12-06 said "roughly 1600 dispatches
+per token" at 44 W on the MI25, and that was repeated to the operator on 12-22 as the lever. It was measured here before anything was
+built. It is not the lever on this card. What the measuring found instead was a fault of shape in the one kernel that does most of a
+token's work.
+
+Card and setup for every number below: t440, Tesla P100 16 GB, CUDA, UD-IQ2_M, every layer on the card (`LB_Q4_RES=40`,
+`--budget-mb 12600`, `--cap 2048`), `qwen4-gpu-check` on p3 (144 tokens read one at a time), then greedy tokens. Other sessions' jobs
+ran on the machine's processors the whole time (load 7 to 30); the card ran nothing else. Scripts and logs:
+`/mnt/fast/qwen4-launches-20261223/`.
+
+### What was built
+* **The launch trace now covers the Qwen4 kernels** (`Gpu::tr` after every launch of `qwen4_ops.rs`, `qwen_ops.rs` and the matvecs of
+  `iq.rs`, which report their weight format and row count). `LB_Q4_LAUNCHES=N` with `--gen`: `qwen4-gpu-check` decodes N more tokens
+  counting the launches (kernel, rows, host time since the launch before), then N with every launch between two device events, and
+  prints one line a kernel. The device column is the time from the end of one launch to the end of the next; where the card waits
+  for the host it is the host's time, and the events themselves slow the token (42 to 82 ms a token with them, 27 to 34 without),
+  so it ranks the kernels and does not add up to a token.
+* **`LB_Q4_PAD=N`** (measuring only): N more small launches in every layer on a buffer nothing reads. The time they add, divided by
+  N x 40, is what one small launch costs in the chain.
+* **Short rows in `qmv_kernel`** (`lanes_for`). The kernel gave every row 32 units and a unit took whole blocks of 32 weights. A row
+  of 256 weights has 8 blocks: 24 of its 32 units did nothing, yet took part in every step of the cube. A row of 512 has 16. Now a
+  row gets as many units as it has blocks (8, 16 or 32) and the cube carries 16, 8 or 4 rows. In this file that is the stream
+  mixers' up matrix (8192 rows of 256, twice a layer), the routed experts' down matrices (8 x 2048 rows of 512) and the shared
+  expert's down. `LB_Q4_LANES=32` is the old shape. The blocks of a row are added in the same order as before (the idle units added
+  zeros), so the result is the same bits.
+* **No waits inside a token on CUDA.** The read after every resident layer (`LB_Q4_PIPE=2`) is there for RADV on Vega, where a long
+  chain without a wait hangs a gfx job (round 1). On CUDA, with neither `LB_Q4_PIPE` nor `LB_Q4_SYNC_EVERY` set, the one-token path
+  now queues all its layers and waits once, at the read that ends the token. The batch path is as it was.
+* The copy of the router's weights into `w8` is made only in layers that read it (the slot paths); a resident layer never did.
+  `LB_Q4_W8COPY=1` puts it back.
+
+### The launches of a token
+1,010 a token as the engine was (970 without the copy): 12 matvecs and 12 small kernels in a delta-net layer, 4 more in an attention
+layer, 10 for the head, the embedding and the n-gram layer. Not 1,600: rounds 3 and 4 fused launches after that count was written.
+
+### The card is the limit, not the launches
+| | tok/s | a token | host has queued the 40 layers after |
+|---|---|---|---|
+| as it was (waits of `LB_Q4_PIPE=2`) | 29.86, 29.71 | 33.5 ms | (waits in between) |
+| the same without any wait (`LB_Q4_PIPE=0 LB_Q4_SYNC_EVERY=0`) | 30.62, 30.78 | 32.7 ms | 16.0 ms |
+| `LB_Q4_PIPE=4` / `8` | 28.97 / 29.78 | | |
+
+Without waits the host is done queueing at 16 ms and then waits for the card until 32.7. The card read 86 to 93 % busy and 105 to
+121 W while decoding (1 s samples). So a recorded graph, or any other way to make launching cheaper for the host, has nothing to win
+here; round 2 found the same on the MI25 and the Qwen 3.6 engine on this card (ENGINE_SECOND_FAMILY.md).
+
+What a small launch costs the card, with `LB_Q4_PAD` on the final build without waits, two runs each:
+
+| small launches added a layer | a token | host has queued after |
+|---|---|---|
+| 0 | 27.2, 27.4 ms | 8.6, 9.4 ms |
+| 13 | 28.5, 28.4 ms | 13.1, 15.6 ms |
+| 26 | 29.9, 29.9 ms | 17.9, 18.3 ms |
+
+2.1 to 2.6 us of card time a small launch, about 9 us of host time. The 11 small launches left in a layer are therefore about 1 ms of
+a 27 ms token. Fusing every one of them away could give about 4 %.
+
+### The kernel's shape (bench of `LB_Q4_BENCH=1`, us a launch, one matrix repeated in a chain)
+| matrix | old shape | new shape (two runs) |
+|---|---|---|
+| stream mixer up, Q6_K, 8192 rows of 256 (layer 0 / layer 3) | 54.7 / 57.9 | 25.5, 19.0 / 24.8, 20.1 |
+| routed experts down, IQ3_XXS, 8 x 2048 rows of 512 | 88.4 | 47.5, 45.7 |
+| shared expert down, Q5_K, 2048 rows of 512 | 22.0 / 21.9 | 22.4, 15.9 / 24.7, 16.4 |
+| rows of 1024 weights and more (same code either way): mixer qkv 8192 x 2048 Q4_K | 82.3 | 83.5, 82.0 |
+
+The small matrices of this bench (under about 25 us) move by 10 us from run to run with the machine's load: the first new-shape run
+had every one of them slower, the kernel being the same. The two large ones do not.
+
+`LB_Q4_WIDE=1` (one row a cube for few long rows, an older switch never run on this card): stream mixer down 37.5 / 37.1 us against
+28.5 to 34.5 without. No gain here either; it stays off.
+
+### A token, before and after (256 greedy tokens, three rounds, alternating, final build)
+| | tok/s |
+|---|---|
+| as it was (`LB_Q4_LANES=32 LB_Q4_PIPE=2 LB_Q4_W8COPY=1`) | 29.40, 29.75, 30.16 |
+| the new shape, with the waits (`LB_Q4_PIPE=2`) | 35.94, 34.62, 35.16 |
+| **the defaults now** | **36.86, 37.04, 36.89** |
+
+About 24 % more, of which the shape is about 18 % and the waits 3 to 5 %. The copy alone was not measurable (old shape with and without
+it: 28.22, 30.00, 30.00 against 29.86, 29.76, 29.91; new shape: 35.43, 35.37, 35.56 against 35.19, 35.33, 35.36).
+
+The code as committed has one more edit than that build (the copy's switch is read once a token): 36.48 and 36.92 tok/s with the
+defaults. The old settings were run once beside it and gave 21.08; that run is not counted. Another session's model had taken the
+card in between, this run read the file from disk again (256 s to load instead of 35), and 20 ms of its 47 ms token were outside the
+layers, on the host. A run that the same event would have put on a busy card did not start (the run script refuses a card in use).
+
+### Checks
+* The four reference texts, every position against the CPU path: **871/871** top-1, mean |dlogit| 2.61e-6, max 4.67e-4, with both
+  shapes. The logits of the two shapes are the same bytes at all 871 positions (865 MB compared with `cmp`).
+* `tests/iq_matvec.rs` on the card, both shapes: the real short-row tensors (8192 and 333 rows of 256, 1001 rows of 512), several
+  matrices in one launch with short rows and with row counts the cube does not divide (new test), and the tall grid at a size that
+  needs the second grid dimension in either shape: all within 2.5e-7 of the plain sum.
+* One older case of that file failed in both shapes, so not from this change: it picked the 4-wide F16 `ple_conv1d` tensor, and this
+  kernel takes a row as whole blocks of 32 (it returns zeros; the engine never gives it that tensor). The test now passes such tensors
+  by and says so: 7 of 7 pass with the default shape. F16 then has no case from this file. Buzz task-54e18f50.
+
+### What a token is made of now (bench us of the second new-shape run, a delta-net layer)
+Mixer matvecs (qkv+z, ba, out) about 203; routed experts (gate+up, down) 129; stream mixing, both blocks (down, up) 99; router and
+shared expert 70; the 11 small launches about 26 by the pad measurement. The token runs qkv+z, the experts' gate+up and the shared
+gate+up as one launch each; the bench times their halves, which are added here. 40 layers and a 2.9 ms head come to about 24 ms of
+the 27.
+
+The three largest launches take the same time for the same number of weights, whatever the format: the mixer's qkv (Q4_K,
+8192 x 2048) 82 us, an attention q (Q8_0, 8192 x 2048) 75 us, the experts' gate plus up (IQ2_S, 8 x 1024 x 2048) 84 us. Each is
+16.8 million weights, so about 200 billion weights a second. What is left is therefore the work a weight costs in this kernel, not
+one format's unpacking and not the number of launches.
+
+### Not done, not measured
+* Any other card. The MI25 and the RX 6700 XT run the same kernel through Vulkan and should take the same shape; not run (c4 was held
+  for another session). The T10 and the 2060s: not run. The waits change is CUDA only and was measured on the P100 only.
+* The Q4_K_XL file with part of the experts on the card (`LB_Q4_LANE=1`), the server, and reading a prompt in batches: not run. Batches
+  go through `iqgemm` where it pays and through this kernel elsewhere, so they may gain; unknown.
+* One run-to-run spread only: other jobs shared the processors. The before and after were alternated for that reason.
+* Strata on this card is at 53 tok/s with a larger file (round 12). This round closes part of that gap and does not explain the rest.
