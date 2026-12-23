@@ -23,6 +23,10 @@
     "LB_QW_Q6_LG": {
       "value": 1,
       "source": "docs/P100_KERNEL_TUNING.md (2026-11-21, same setup): attn_q Q6_K 8192x2048 96.6 -> 94.2 us (inside run-to-run noise: not slower); bit-identical on the 2060. Measured on the RTX 2060 only."
+    },
+    "LB_Q4_HEAD_NATIVE": {
+      "value": 1,
+      "source": "docs/QWEN4.md round 17 (2026-12-23, c1 Tesla T10, UD-IQ2_M, every layer on the card): decode 56.80 / 56.81 tok/s with the generic head, 59.28 / 59.01 with the native Q5_K kernel on the same buffer; the head alone 1536 / 1533 -> 994 / 1004 us (qwen4-gemm-check --native). Measured on the T10 only, not on an RTX 2060. Not bit-identical. Only a Q5_K head takes it."
     }
   },
   "notes": [
