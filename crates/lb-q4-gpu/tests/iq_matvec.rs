@@ -2,7 +2,7 @@
 //! `QWEN4_MODEL=<first shard>` (the Q4_K_XL shard 1 adds nothing the IQ2_M one lacks except more of Q4_K/Q5_K/Q6_K rows); without it the
 //! test is skipped. Run on a card: `LB_CUDA_DEVICE=1 cargo test --release --features cuda -p lb-q4-gpu --test iq_matvec -- --nocapture`.
 use lb_gguf::{GgufSet, QuantMat};
-use lb_q4_gpu::iq::{qmv, tables, IqMat};
+use lb_q4_gpu::iq::{lanes_for, qmv, qmv_multi, tables, IqMat};
 use lb_q4_gpu::Gpu;
 use std::path::Path;
 
@@ -23,6 +23,11 @@ fn iq_matvec_matches_cpu_dequant_on_real_tensors() {
         ("blk.0.ffn_down_shexp.weight", 0, 2048), // Q5_K
         ("blk.0.attn_qkv_gate.weight", 0, 777), // Q4_K
         ("blk.0.ssm_out.weight", 0, 2048), // Q6_K
+        // short rows, where a row has fewer than 32 blocks and gets fewer units (`lanes_for`): 256 weights a row (Q6_K) and 512 (Q5_K),
+        // whole and with a row count the cube does not divide
+        ("blk.0.hc_attn_up.weight", 0, 8192),
+        ("blk.0.hc_attn_up.weight", 5, 333),
+        ("blk.0.ffn_down_shexp.weight", 3, 1001),
     ];
     // plus the first tensor of every other type of this file that has a device kernel (another file, e.g. the GSQ-RCO IQ3_XXS
     // one, brings IQ1_M, IQ2_XXS, IQ2_XS, IQ4_XS), up to 512 rows of it
@@ -30,6 +35,12 @@ fn iq_matvec_matches_cpu_dequant_on_real_tensors() {
     let mut seen: Vec<lb_gguf::GgmlType> = cases.iter().filter_map(|(n, _, _)| g.find(n).map(|(_, t)| t.ty)).collect();
     for (_, t) in g.tensors() {
         if lb_q4_gpu::iq::kind_of(t.ty).is_some() && !seen.contains(&t.ty) {
+            // the kernel takes a row as whole blocks of 32 weights; a tensor with other rows (the 4-wide F16 `ple_conv1d` of the
+            // IQ2_M file, which the engine never gives to this kernel) is no case for it: the next tensor of that type is taken
+            if t.dims[0] % 32 != 0 {
+                println!("{} ({}): rows of {} weights are not whole blocks of 32, not a case for this kernel", t.name, t.ty.name(), t.dims[0]);
+                continue;
+            }
             seen.push(t.ty);
             cases.push((t.name.clone(), 0, (t.n_elems() / t.dims[0]).min(512)));
         }
@@ -79,7 +90,9 @@ fn iq_matvec_matches_cpu_dequant_on_real_tensors() {
 fn iq_matvec_tall_grid() {
     let gpu = Gpu::open().expect("device");
     let tab = tables(&gpu);
-    let (rows, cols) = (65535 * 4 + 4093, 32usize);
+    // a row of 32 weights has 8 units when the shape follows the row (16 rows a cube), 32 with `LB_Q4_LANES=32` (4 rows a cube):
+    // enough rows for more than 32768 cubes either way
+    let (rows, cols) = (32768 * (128 / lanes_for(1, 32, 1)) + 4093, 32usize);
     let mut seed = 0x0bad_cafe_1234_5678u64;
     let mut rnd = move || {
         seed ^= seed << 13;
@@ -107,6 +120,54 @@ fn iq_matvec_tall_grid() {
     }
     println!("F32 tall {rows} x {cols}: max diff / sum|w x| {worst_rel:.3e}");
     assert!(worst_rel < 1e-5, "tall: {worst_rel}");
+}
+
+/// Several matrices in one launch (the routed experts of a layer: `qmv_multi` with the ids on the card) for short rows, where the
+/// cube carries 8 or 16 rows: every row of every picked matrix against the plain sum. Row counts that the cube divides and ones it
+/// does not (then `lanes_for` falls back to a shape that fits). Needs no model file.
+#[test]
+fn iq_qmv_multi_short_rows_match_cpu() {
+    let gpu = Gpu::open().expect("device");
+    let tab = tables(&gpu);
+    let mut seed = 0x51ed_270b_9f3a_c001u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        ((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    };
+    let n_exp = 6usize;
+    let picks = [4u32, 0, 5, 2];
+    for (rows, cols) in [(2048usize, 512usize), (256, 256), (24, 256), (20, 512), (48, 1024), (16, 64)] {
+        let nk = picks.len();
+        let w: Vec<f32> = (0..n_exp * rows * cols).map(|_| rnd()).collect();
+        let bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let all = IqMat::upload(&gpu, lb_gguf::GgmlType::F32, n_exp * rows, cols, &bytes).unwrap();
+        let m = IqMat { w: all.w.clone(), w_words: all.w_words, kind: all.kind, rows, cols, row_bytes: all.row_bytes, w_off: all.w_off };
+        // one x a pick, `cols` apart
+        let x: Vec<f32> = (0..nk * cols).map(|_| rnd() * 3.0).collect();
+        let xh = gpu.upload_f32(&x);
+        // ids as the router writes them: the expert of pick k at word 2k
+        let ids: Vec<u32> = picks.iter().flat_map(|&e| [e, 0]).collect();
+        let ih = gpu.upload_u32(ids);
+        let out = gpu.upload_f32(&vec![0f32; nk * rows]);
+        qmv_multi(&gpu, &tab, &m, &xh, nk * cols, 0, &out, nk * rows, 0, nk, rows * all.row_bytes, cols, &ih, 2 * nk);
+        let got = gpu.read_all(vec![(out, nk * rows)]).unwrap().remove(0);
+        let mut worst_rel = 0f64;
+        for (k, &e) in picks.iter().enumerate() {
+            for r in 0..rows {
+                let (mut want, mut mag) = (0f64, 0f64);
+                for c in 0..cols {
+                    let p = w[(e as usize * rows + r) * cols + c] as f64 * x[k * cols + c] as f64;
+                    want += p;
+                    mag += p.abs();
+                }
+                worst_rel = worst_rel.max((got[k * rows + r] as f64 - want).abs() / mag.max(1e-30));
+            }
+        }
+        println!("F32 {nk} of {n_exp} matrices, {rows} x {cols}, {} units a row: max diff / sum|w x| {worst_rel:.3e}", lanes_for(rows, cols, nk));
+        assert!(worst_rel < 1e-5, "{rows} x {cols}: {worst_rel}");
+    }
 }
 
 /// Bit-parity check of IQ2_XXS, IQ2_XS, IQ1_S, IQ1_M, IQ4_XS (`qmv` and `qmvn`) against `lb_gguf` CPU dequant.

@@ -1734,6 +1734,11 @@ impl<'m, 'a> DevModel<'m, 'a> {
         g.q4_hc_mix(&w.xn, &w.gate, &w.cur, ne, hc);
     }
 
+    /// The card this model runs on (for the launch trace of `qwen4-gpu-check`, `LB_Q4_LAUNCHES`).
+    pub fn gpu(&self) -> &Gpu {
+        &self.gpu
+    }
+
     /// The trunk layers this card runs.
     pub fn layer_range(&self) -> std::ops::Range<usize> {
         self.l0..self.l1
@@ -1791,13 +1796,22 @@ impl<'m, 'a> DevModel<'m, 'a> {
         self.prof.mark(&self.gpu, "embed+upload");
         let mut tl = std::time::Instant::now();
         // LB_Q4_PIPE=N (default 2, 0 = wait for every resident layer): enqueue a 1-float read after each resident layer and wait for the one N layers back
-        let pipe_depth: usize = std::env::var("LB_Q4_PIPE").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+        // On CUDA, with neither LB_Q4_PIPE nor LB_Q4_SYNC_EVERY set, a token's resident layers are one chain up to the read that ends
+        // the token: the waits in between are there for RADV on Vega (a long chain without a wait hangs a gfx job) and cost 3 to 4 %
+        // of a token on a P100 (docs/QWEN4.md round 16).
+        let no_waits = self.gpu.is_cuda() && std::env::var_os("LB_Q4_PIPE").is_none() && std::env::var_os("LB_Q4_SYNC_EVERY").is_none();
+        let pipe_depth: usize = if no_waits { 0 } else { std::env::var("LB_Q4_PIPE").ok().and_then(|v| v.parse().ok()).unwrap_or(2) };
         let pipe = pipe_depth > 0;
         let gref: &Gpu = &self.gpu;
         let mut pend: std::collections::VecDeque<lb_q4_gpu::PendingRead<'_>> = std::collections::VecDeque::new();
         // resident layers keep the router's ids on the card; with the scrape on, their ids come back without a wait, after the layers
         let scraping = scraper().enabled();
         let mut res_reads: Vec<(usize, lb_q4_gpu::PendingRead<'_>)> = Vec::new();
+        // LB_Q4_PAD=N (measuring only): N more small launches in every layer, on a buffer nothing reads. The token's result is the same;
+        // the time it adds, divided by N x layers, is what one small launch in the chain costs on this card.
+        let pad_n: usize = std::env::var("LB_Q4_PAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let pad_buf = (pad_n > 0).then(|| self.gpu.scratch(256 * 4));
+        let w8_everywhere = std::env::var_os("LB_Q4_W8COPY").is_some();
         for il in self.l0..self.l1 {
             // li: index into this card's layers (= il on a single card)
             let li = il - self.l0;
@@ -1847,11 +1861,20 @@ impl<'m, 'a> DevModel<'m, 'a> {
             self.prof.mark(g, if matches!(dl.mixer, DMixer::Attn { .. }) { "mixer_attn" } else { "mixer_delta" });
             g.q4_hc_combine(&w.res, &w.aout, &w.inj, ne, hc);
             self.hc_block(&dl.hc_ffn, &w.res);
+            if let Some(pb) = &pad_buf {
+                for _ in 0..pad_n {
+                    g.q4_silu_scale(pb, 256, 1.0);
+                }
+            }
             self.prof.mark(g, "hc_ffn");
             // router, shared expert (queued before the read-back so the card works while the host decides)
             qmv(g, tab, &dl.rt, &w.cur, ne, 0, &w.logits_r, c.n_expert + 1, 0);
             let (routes, weights) = g.qw_route(&w.logits_r, c.n_expert, c.n_used);
-            g.q4_copy(&weights, &w.w8, c.n_used, c.n_used, 0);
+            // the slot paths below combine from `w8`; a resident layer combines from `weights` itself, so it needs no copy
+            // (`LB_Q4_W8COPY=1`: the copy in every layer, as before 2026-12-23)
+            if li >= self.res.len() || w8_everywhere {
+                g.q4_copy(&weights, &w.w8, c.n_used, c.n_used, 0);
+            }
             qmv(g, tab, &dl.shgu, &w.cur, ne, 0, &w.sh_g, 2 * c.ff_shexp, 0);
             g.q4_silu_mul(&w.sh_g, &w.sh_u, &w.sh_h, c.ff_shexp);
             qmv(g, tab, &dl.sh_down, &w.sh_h, c.ff_shexp, 0, &w.sh_o, ne, 0);
@@ -1888,7 +1911,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                         self.job_mark(true);
                     }
                     pend.push_back(gref.read_begin(vec![(w.sg.clone(), 1)]));
-                } else if let Some(n) = self.sync_every {
+                } else if let Some(n) = self.sync_every.filter(|_| !no_waits) {
                     if il % n == 0 {
                         let tw = std::time::Instant::now();
                         let _ = g.sync();

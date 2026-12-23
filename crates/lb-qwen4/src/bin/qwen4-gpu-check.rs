@@ -100,6 +100,47 @@ fn kv_selftest() -> Result<()> {
     Ok(())
 }
 
+/// `LB_Q4_LAUNCHES=N` (with `--gen`): what one decoded token launches on the card. N more tokens are decoded with the launches counted
+/// (which kernel, how many rows, host time from the launch before it), then N with every launch between two device events (the time the
+/// card took from the end of the launch before it to the end of this one; the host does not wait in between). Both are the launch trace
+/// of `lb-q4-gpu` (`trace.rs`). `plain_ms` is the token time of the decode just measured, without any trace.
+fn launches_report(dev: &mut DevModel, toks: &mut Vec<u32>, logits: &mut Vec<f32>, n: usize, plain_ms: f64) -> Result<()> {
+    let mut sums: std::collections::BTreeMap<(&'static str, usize), (usize, f64, f64)> = Default::default();
+    let mut wall = [0f64; 2];
+    for (mode, device) in [false, true].into_iter().enumerate() {
+        for _ in 0..n {
+            let nx = argmax(logits) as u32;
+            toks.push(nx);
+            let t = Instant::now();
+            dev.gpu().trace_start(device);
+            *logits = dev.forward(nx, toks.len() - 1, toks)?;
+            let rows = dev.gpu().trace_take();
+            wall[mode] += t.elapsed().as_secs_f64();
+            for r in rows {
+                let e = sums.entry((r.name, r.tag)).or_default();
+                if device {
+                    e.2 += if r.dev_us.is_nan() { 0.0 } else { r.dev_us };
+                } else {
+                    e.0 += 1;
+                    e.1 += r.us;
+                }
+            }
+        }
+    }
+    let nf = n as f64;
+    let (count, host, devt) = sums.values().fold((0usize, 0f64, 0f64), |a, e| (a.0 + e.0, a.1 + e.1, a.2 + e.2));
+    println!("launches of one decoded token (over {n} tokens each way): {:.0} launches; host time between launches {:.1} ms a token; card time between launch ends {:.1} ms a token", count as f64 / nf, host / nf / 1e3, devt / nf / 1e3);
+    println!("token time: {plain_ms:.1} ms plain, {:.1} ms while counting, {:.1} ms with device events", wall[0] * 1e3 / nf, wall[1] * 1e3 / nf);
+    let mut rows: Vec<_> = sums.into_iter().collect();
+    rows.sort_by(|a, b| b.1 .2.total_cmp(&a.1 .2));
+    println!("  {:<26} {:>7} {:>9} {:>12} {:>12} {:>12}", "kernel", "rows", "a token", "host us each", "card us each", "card ms/token");
+    for ((name, tag), (c, h, d)) in rows {
+        let cf = c.max(1) as f64;
+        println!("  {:<26} {:>7} {:>9.1} {:>12.1} {:>12.1} {:>12.2}", name, tag, c as f64 / nf, h / cf, d / cf, d / nf / 1e3);
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     if std::env::var_os("LB_Q4_KV_SELFTEST").is_some() {
         return kv_selftest();
@@ -297,6 +338,9 @@ fn main() -> Result<()> {
         if dev.prof.on {
             print!("{}", dev.prof.report(a.gen + 1));
             print!("{}", dev.prof.gpu_report(a.gen + 1));
+        }
+        if let Ok(v) = std::env::var("LB_Q4_LAUNCHES") {
+            launches_report(&mut dev, &mut toks, &mut logits, v.parse().unwrap_or(8).max(1), dt * 1e3 / a.gen as f64)?;
         }
     }
     drop(f);

@@ -1272,6 +1272,7 @@ impl Gpu {
         let e = self.const_f32(&[eps]);
         unsafe {
             qw_rms_kernel::launch(&self.client, CubeCount::Static(rows as u32, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(x.clone(), rows * n), BufferArg::from_raw_parts(w.clone(), n), BufferArg::from_raw_parts(out.clone(), rows * n), BufferArg::from_raw_parts(outp.clone(), rows * n), BufferArg::from_raw_parts(e, 1), n);
+            self.tr("qw_rms", 0);
         }
         (out, outp)
     }
@@ -1281,6 +1282,7 @@ impl Gpu {
         let out = self.scratch(rows * 4);
         unsafe {
             qw_f32_matvec_kernel::launch(&self.client, cube_count(rows, self.per_cube()), CubeDim::new_1d(self.cube_dim as u32), BufferArg::from_raw_parts(w.clone(), rows * cols), BufferArg::from_raw_parts(x.clone(), cols), BufferArg::from_raw_parts(out.clone(), rows), cols, self.use_plane);
+            self.tr("qw_f32_matvec", 0);
         }
         out
     }
@@ -1293,6 +1295,7 @@ impl Gpu {
         let e = self.const_f32(&[eps]);
         unsafe {
             qw_add_rms_kernel::launch(&self.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(x.clone(), n), BufferArg::from_raw_parts(y.clone(), n), BufferArg::from_raw_parts(w.clone(), n), BufferArg::from_raw_parts(sum.clone(), n), BufferArg::from_raw_parts(h.clone(), n), BufferArg::from_raw_parts(hp.clone(), n), BufferArg::from_raw_parts(e, 1), n);
+            self.tr("qw_add_rms", 0);
         }
         (sum, h, hp)
     }
@@ -1301,6 +1304,7 @@ impl Gpu {
         let out = self.scratch(n * 4);
         unsafe {
             qw_add_kernel::launch(&self.client, self.qw_cubes(n), CubeDim::new_1d(self.cube_dim as u32), BufferArg::from_raw_parts(a.clone(), n), BufferArg::from_raw_parts(b.clone(), n), BufferArg::from_raw_parts(out.clone(), n));
+            self.tr("qw_add", 0);
         }
         out
     }
@@ -1309,6 +1313,7 @@ impl Gpu {
     pub fn qw_copy(&self, src: &Handle, dst: &Handle, n: usize) {
         unsafe {
             qw_copy_kernel::launch(&self.client, self.qw_cubes(n), CubeDim::new_1d(self.cube_dim as u32), BufferArg::from_raw_parts(src.clone(), n), BufferArg::from_raw_parts(dst.clone(), n));
+            self.tr("qw_copy", 0);
         }
     }
 
@@ -1316,6 +1321,7 @@ impl Gpu {
         let out = self.scratch(n * 4);
         unsafe {
             qw_silu_mul_kernel::launch(&self.client, self.qw_cubes(n), CubeDim::new_1d(self.cube_dim as u32), BufferArg::from_raw_parts(g.clone(), n), BufferArg::from_raw_parts(u.clone(), n), BufferArg::from_raw_parts(out.clone(), n));
+            self.tr("qw_silu_mul", 0);
         }
         out
     }
@@ -1344,6 +1350,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(out.clone(), nv * hv), BufferArg::from_raw_parts(outp.clone(), nv * hv), BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(e, 1),
                 nk, nv, hk, ch, sigmoid_gate,
             );
+            self.tr("qw_dn_fused", 0);
         }
         (out, outp)
     }
@@ -1367,6 +1374,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(kc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(vc.clone(), cap * nkv * hd),
                 BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, 2), nh, nkv, hd, half,
             );
+            self.tr("qw_attn_prep", 0);
             let wide = self.use_plane && self.plane_size.1 == 32 && hd == 256 && std::env::var("LB_QW_ATTN_OLD").is_err();
             if wide && self.kq.attn_split && nh % nkv == 0 && nh / nkv <= 8 {
                 let cubes = self.kq.attn_cubes.div_ceil(nkv).max(1) * nkv;
@@ -1375,15 +1383,18 @@ impl Gpu {
                     BufferArg::from_raw_parts(qo, nh * hd), BufferArg::from_raw_parts(kc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(scores.clone(), nh * cap),
                     BufferArg::from_raw_parts(pos_h.clone(), 1), nh, nkv, hd, cap,
                 );
+                self.tr("qw_attn_scores_split", 0);
                 qw_attn_softmax_split_kernel::launch(
                     &self.client, CubeCount::Static(nh as u32, 1, 1), CubeDim::new_1d(256),
                     BufferArg::from_raw_parts(scores.clone(), nh * cap), BufferArg::from_raw_parts(pos_h.clone(), 1), cap,
                 );
+                self.tr("qw_attn_softmax_split", 0);
                 qw_attn_out_split_kernel::launch(
                     &self.client, CubeCount::Static((nh * hd / 64) as u32, 1, 1), CubeDim::new_1d(256),
                     BufferArg::from_raw_parts(scores, nh * cap), BufferArg::from_raw_parts(vc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(gate, nh * hd),
                     BufferArg::from_raw_parts(out.clone(), nh * hd), BufferArg::from_raw_parts(pos_h.clone(), 1), nh, nkv, hd, cap,
                 );
+                self.tr("qw_attn_out_split", 0);
                 return out;
             }
             if wide {
@@ -1393,6 +1404,7 @@ impl Gpu {
                     BufferArg::from_raw_parts(gate, nh * hd), BufferArg::from_raw_parts(out.clone(), nh * hd), BufferArg::from_raw_parts(scores, nh * cap),
                     BufferArg::from_raw_parts(pos_h.clone(), 1), nh, nkv, hd, cap,
                 );
+                self.tr("qw_attn_decode_wide", 0);
                 return out;
             }
             qw_attn_decode_kernel::launch(
@@ -1401,6 +1413,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(gate, nh * hd), BufferArg::from_raw_parts(out.clone(), nh * hd), BufferArg::from_raw_parts(scores, nh * cap),
                 BufferArg::from_raw_parts(pos_h.clone(), 1), nh, nkv, hd, cap,
             );
+            self.tr("qw_attn_decode", 0);
         }
         out
     }
@@ -1426,6 +1439,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(kq.clone(), nw), BufferArg::from_raw_parts(ks.clone(), ns), BufferArg::from_raw_parts(vq.clone(), nw), BufferArg::from_raw_parts(vs.clone(), ns),
                 BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, 2), nh, nkv, hd, half,
             );
+            self.tr("qw_attn_prep_q8", 0);
             let wide = self.use_plane && self.plane_size.1 == 32 && nh % nkv == 0 && nh / nkv <= 8;
             if wide {
                 let cubes = self.kq.attn_cubes.div_ceil(nkv).max(1) * nkv;
@@ -1434,15 +1448,18 @@ impl Gpu {
                     BufferArg::from_raw_parts(qo, nh * hd), BufferArg::from_raw_parts(kq.clone(), nw), BufferArg::from_raw_parts(ks.clone(), ns), BufferArg::from_raw_parts(scores.clone(), nh * cap),
                     BufferArg::from_raw_parts(pos_h.clone(), 1), nh, nkv, hd, cap,
                 );
+                self.tr("qw_attn_scores_split_q8", 0);
                 qw_attn_softmax_split_kernel::launch(
                     &self.client, CubeCount::Static(nh as u32, 1, 1), CubeDim::new_1d(256),
                     BufferArg::from_raw_parts(scores.clone(), nh * cap), BufferArg::from_raw_parts(pos_h.clone(), 1), cap,
                 );
+                self.tr("qw_attn_softmax_split", 0);
                 qw_attn_out_split_q8_kernel::launch(
                     &self.client, CubeCount::Static((nh * hd / 64) as u32, 1, 1), CubeDim::new_1d(256),
                     BufferArg::from_raw_parts(scores, nh * cap), BufferArg::from_raw_parts(vq.clone(), nw), BufferArg::from_raw_parts(vs.clone(), ns), BufferArg::from_raw_parts(gate, nh * hd),
                     BufferArg::from_raw_parts(out.clone(), nh * hd), BufferArg::from_raw_parts(pos_h.clone(), 1), nh, nkv, hd, cap,
                 );
+                self.tr("qw_attn_out_split_q8", 0);
                 return out;
             }
             qw_attn_decode_q8_kernel::launch(
@@ -1451,6 +1468,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(gate, nh * hd), BufferArg::from_raw_parts(out.clone(), nh * hd), BufferArg::from_raw_parts(scores, nh * cap),
                 BufferArg::from_raw_parts(pos_h.clone(), 1), nh, nkv, hd, cap,
             );
+            self.tr("qw_attn_decode_q8", 0);
         }
         out
     }
@@ -1472,6 +1490,7 @@ impl Gpu {
         let weights = self.scratch(k * 4);
         unsafe {
             qw_route_kernel::launch(&self.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(logits.clone(), ne), BufferArg::from_raw_parts(routes.clone(), 2 * k), BufferArg::from_raw_parts(weights.clone(), k), 0, 0, 0, ne, k);
+            self.tr("qw_route", 0);
         }
         (routes, weights)
     }
@@ -1482,6 +1501,7 @@ impl Gpu {
     pub fn qw_route_into(&self, logits: &Handle, l_len: usize, routes: &Handle, r_len: usize, weights: &Handle, w_len: usize, n: usize, l_stride: usize, r_stride: usize, w_stride: usize, ne: usize, k: usize) {
         unsafe {
             qw_route_kernel::launch(&self.client, CubeCount::Static(n as u32, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(logits.clone(), l_len), BufferArg::from_raw_parts(routes.clone(), r_len), BufferArg::from_raw_parts(weights.clone(), w_len), l_stride as u32, r_stride as u32, w_stride as u32, ne, k);
+            self.tr("qw_route", 0);
         }
     }
 
@@ -1490,6 +1510,7 @@ impl Gpu {
         let out = self.scratch(n * 4);
         unsafe {
             qw_moe_combine_kernel::launch(&self.client, self.qw_cubes(n), CubeDim::new_1d(self.cube_dim as u32), BufferArg::from_raw_parts(x.clone(), n), BufferArg::from_raw_parts(down.clone(), k * n), BufferArg::from_raw_parts(weights.clone(), k), BufferArg::from_raw_parts(shared.clone(), n), BufferArg::from_raw_parts(sgate.clone(), sg_len), BufferArg::from_raw_parts(out.clone(), n), n, k, sg_off);
+            self.tr("qw_moe_combine", 0);
         }
         out
     }
@@ -1499,6 +1520,7 @@ impl Gpu {
         let out = self.scratch(4);
         unsafe {
             qw_argmax_kernel::launch(&self.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(x.clone(), n), BufferArg::from_raw_parts(out.clone(), 1), n);
+            self.tr("qw_argmax", 0);
         }
         out
     }
@@ -1508,6 +1530,7 @@ impl Gpu {
         let out = self.scratch(8);
         unsafe {
             qw_argmax_p_kernel::launch(&self.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(x.clone(), n), BufferArg::from_raw_parts(out.clone(), 2), n);
+            self.tr("qw_argmax_p", 0);
         }
         out
     }
@@ -1517,6 +1540,7 @@ impl Gpu {
         let out = self.scratch(m * 4);
         unsafe {
             qw_argmax_rows_kernel::launch(&self.client, CubeCount::Static(m as u32, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(x.clone(), m * n), BufferArg::from_raw_parts(out.clone(), m), n);
+            self.tr("qw_argmax_rows", 0);
         }
         out
     }
@@ -2188,6 +2212,7 @@ impl Gpu {
                 &self.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(256),
                 BufferArg::from_raw_parts(scores.clone(), blocks), BufferArg::from_raw_parts(sel.clone(), smax), BufferArg::from_raw_parts(cnt.clone(), 2), kp, n_top,
             );
+            self.tr("qsa_select", 0);
         }
     }
 
@@ -2209,6 +2234,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(kq.clone(), nw), BufferArg::from_raw_parts(ks.clone(), ns), BufferArg::from_raw_parts(vq.clone(), nw), BufferArg::from_raw_parts(vs.clone(), ns),
                 BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, 2), nh, nkv, hd, half,
             );
+            self.tr("qw_attn_prep_q8", 0);
         }
         (qo, gate)
     }
@@ -2227,6 +2253,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(gate.clone(), nh * hd), BufferArg::from_raw_parts(out.clone(), nh * hd), BufferArg::from_raw_parts(scores, nh * smax),
                 BufferArg::from_raw_parts(sel.clone(), smax), BufferArg::from_raw_parts(cnt.clone(), 2), nh, nkv, hd, smax,
             );
+            self.tr("qsa_attn_sel_q8", 0);
         }
         out
     }
@@ -2241,6 +2268,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(kraw.clone(), 128), BufferArg::from_raw_parts(kn.clone(), 128), BufferArg::from_raw_parts(ring.clone(), kp * 128),
                 BufferArg::from_raw_parts(pool.clone(), blocks * 128), BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, 2), kp, half,
             );
+            self.tr("qsa_key", 0);
         }
     }
 
@@ -2257,11 +2285,13 @@ impl Gpu {
                 BufferArg::from_raw_parts(iq.clone(), nq * 128), BufferArg::from_raw_parts(qn.clone(), 128), BufferArg::from_raw_parts(qo.clone(), nq * 128),
                 BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, 2), half,
             );
+            self.tr("qsa_query", 0);
             qsa_score_kernel::launch(
                 &self.client, CubeCount::Static(n_blocks.div_ceil(256).max(1) as u32, 1, 1), CubeDim::new_1d(256),
                 BufferArg::from_raw_parts(qo, nq * 128), BufferArg::from_raw_parts(pool.clone(), blocks * 128), BufferArg::from_raw_parts(scores.clone(), blocks),
                 BufferArg::from_raw_parts(cnt.clone(), 2), nq,
             );
+            self.tr("qsa_score", 0);
         }
         scores
     }
@@ -2282,6 +2312,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(kc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(vc.clone(), cap * nkv * hd),
                 BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, 2), nh, nkv, hd, half,
             );
+            self.tr("qw_attn_prep", 0);
         }
         (qo, gate)
     }
@@ -2303,15 +2334,18 @@ impl Gpu {
                     BufferArg::from_raw_parts(qo.clone(), nh * hd), BufferArg::from_raw_parts(kc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(scores.clone(), nh * smax),
                     BufferArg::from_raw_parts(sel.clone(), smax), BufferArg::from_raw_parts(cnt.clone(), 2), nh, nkv, hd, smax,
                 );
+                self.tr("qsa_scores_split", 0);
                 qsa_softmax_split_kernel::launch(
                     &self.client, CubeCount::Static(nh as u32, 1, 1), CubeDim::new_1d(256),
                     BufferArg::from_raw_parts(scores.clone(), nh * smax), BufferArg::from_raw_parts(cnt.clone(), 2), smax,
                 );
+                self.tr("qsa_softmax_split", 0);
                 qsa_out_split_kernel::launch(
                     &self.client, CubeCount::Static((nh * hd / 64) as u32, 1, 1), CubeDim::new_1d(256),
                     BufferArg::from_raw_parts(scores, nh * smax), BufferArg::from_raw_parts(vc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(gate.clone(), nh * hd),
                     BufferArg::from_raw_parts(out.clone(), nh * hd), BufferArg::from_raw_parts(sel.clone(), smax), BufferArg::from_raw_parts(cnt.clone(), 2), nh, nkv, hd, smax,
                 );
+                self.tr("qsa_out_split", 0);
                 return out;
             }
             if wide {
@@ -2321,6 +2355,7 @@ impl Gpu {
                     BufferArg::from_raw_parts(gate.clone(), nh * hd), BufferArg::from_raw_parts(out.clone(), nh * hd), BufferArg::from_raw_parts(scores, nh * smax),
                     BufferArg::from_raw_parts(sel.clone(), smax), BufferArg::from_raw_parts(cnt.clone(), 2), nh, nkv, hd, smax,
                 );
+                self.tr("qsa_attn_sel_wide", 0);
                 return out;
             }
             qsa_attn_sel_kernel::launch(
@@ -2329,6 +2364,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(gate.clone(), nh * hd), BufferArg::from_raw_parts(out.clone(), nh * hd), BufferArg::from_raw_parts(scores, nh * smax),
                 BufferArg::from_raw_parts(sel.clone(), smax), BufferArg::from_raw_parts(cnt.clone(), 2), nh, nkv, hd, smax,
             );
+            self.tr("qsa_attn_sel", 0);
         }
         out
     }

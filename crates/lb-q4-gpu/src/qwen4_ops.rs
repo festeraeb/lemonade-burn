@@ -379,7 +379,9 @@ impl Gpu {
     pub fn q4_delta_net_simple(&self, qkv: &Handle, z: &Handle, ba: &Handle, cw: &Handle, dt: &Handle, a: &Handle, nw: &Handle, st: &Handle, s: &Handle, conv: &Handle, out: &Handle, ch: usize, nk: usize, nv: usize, eps: f32) {
         unsafe {
             dn_conv_kernel::launch(&self.client, blocks(ch), CubeDim::new_1d(256), BufferArg::from_raw_parts(qkv.clone(), ch), BufferArg::from_raw_parts(cw.clone(), ch * 4), BufferArg::from_raw_parts(st.clone(), 3 * ch), BufferArg::from_raw_parts(conv.clone(), ch), ch as u32);
+            self.tr("dn_conv", 0);
             dn_head_kernel::launch(&self.client, CubeCount::Static(nv as u32, 1, 1), CubeDim::new_1d(128), BufferArg::from_raw_parts(conv.clone(), ch), BufferArg::from_raw_parts(z.clone(), nv * 128), BufferArg::from_raw_parts(ba.clone(), 2 * nv), BufferArg::from_raw_parts(a.clone(), nv), BufferArg::from_raw_parts(dt.clone(), nv), BufferArg::from_raw_parts(nw.clone(), 128), BufferArg::from_raw_parts(s.clone(), nv * 128 * 128), BufferArg::from_raw_parts(out.clone(), nv * 128), nk as u32, nv as u32, eps);
+            self.tr("dn_head", 0);
         }
     }
     pub fn q4_rms_rows(&self, x: &Handle, w: &Handle, out: &Handle, rows: usize, n: usize, w_len: usize, w_stride: usize, eps: f32) {
@@ -390,71 +392,84 @@ impl Gpu {
     pub fn q4_rms_rows_b(&self, x: &Handle, w: &Handle, out: &Handle, rows: usize, n: usize, w_len: usize, w_stride: usize, w_rows: usize, eps: f32) {
         unsafe {
             rms_rows_kernel::launch(&self.client, CubeCount::Static(rows as u32, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(x.clone(), rows * n), BufferArg::from_raw_parts(w.clone(), w_len), BufferArg::from_raw_parts(out.clone(), rows * n), n as u32, w_stride as u32, w_rows as u32, eps);
+            self.tr("rms_rows", 0);
         }
     }
 
     pub fn q4_b_hc_mix(&self, xn: &Handle, gate: &Handle, mixed: &Handle, ne: usize, hc: usize, n: usize) {
         unsafe {
             b_hc_mix_kernel::launch(&self.client, blocks(ne * n), CubeDim::new_1d(256), BufferArg::from_raw_parts(xn.clone(), ne * hc * n), BufferArg::from_raw_parts(gate.clone(), ne * hc * n), BufferArg::from_raw_parts(mixed.clone(), ne * n), ne as u32, hc as u32, 1.0 / hc as f32, n as u32);
+            self.tr("b_hc_mix", 0);
         }
     }
     #[allow(clippy::too_many_arguments)]
     pub fn q4_b_hc_combine(&self, res: &Handle, block: &Handle, blk_len: usize, inject: &Handle, inj_len: usize, ne: usize, hc: usize, n: usize, inj_off: usize, inj_stride: usize, blk_stride: usize) {
         unsafe {
             b_hc_combine_kernel::launch(&self.client, blocks(ne * hc * n), CubeDim::new_1d(256), BufferArg::from_raw_parts(res.clone(), ne * hc * n), BufferArg::from_raw_parts(block.clone(), blk_len), BufferArg::from_raw_parts(inject.clone(), inj_len), ne as u32, hc as u32, 1.0 / hc as f32, n as u32, inj_off as u32, inj_stride as u32, blk_stride as u32);
+            self.tr("b_hc_combine", 0);
         }
     }
     #[allow(clippy::too_many_arguments)]
     pub fn q4_b_silu_gu(&self, gu: &Handle, gu_len: usize, out: &Handle, out_len: usize, ff: usize, kk: usize, s_in: usize, s_out: usize, n: usize) {
         unsafe {
             b_silu_gu_kernel::launch(&self.client, blocks(ff * kk * n), CubeDim::new_1d(256), BufferArg::from_raw_parts(gu.clone(), gu_len), BufferArg::from_raw_parts(out.clone(), out_len), ff as u32, kk as u32, s_in as u32, s_out as u32, n as u32);
+            self.tr("b_silu_gu", 0);
         }
     }
     #[allow(clippy::too_many_arguments)]
     pub fn q4_b_moe_combine(&self, down: &Handle, d_len: usize, weights: &Handle, w_len: usize, shared: &Handle, sh_len: usize, sgate: &Handle, sg_len: usize, out: &Handle, ne: usize, k: usize, n: usize, w_stride: usize, d_stride: usize, sh_stride: usize, sg_stride: usize, sg_off: usize) {
         unsafe {
             b_moe_combine_kernel::launch(&self.client, blocks(ne * n), CubeDim::new_1d(256), BufferArg::from_raw_parts(down.clone(), d_len), BufferArg::from_raw_parts(weights.clone(), w_len), BufferArg::from_raw_parts(shared.clone(), sh_len), BufferArg::from_raw_parts(sgate.clone(), sg_len), BufferArg::from_raw_parts(out.clone(), ne * n), ne as u32, k as u32, n as u32, w_stride as u32, d_stride as u32, sh_stride as u32, sg_stride as u32, sg_off as u32);
+            self.tr("b_moe_combine", 0);
         }
     }
     pub fn q4_mtp_cat(&self, en: &Handle, hn: &Handle, out: &Handle, ne: usize, hc: usize, n: usize) {
         unsafe {
             b_mtp_cat_kernel::launch(&self.client, blocks(n * hc * 2 * ne), CubeDim::new_1d(256), BufferArg::from_raw_parts(en.clone(), n * ne), BufferArg::from_raw_parts(hn.clone(), n * hc * ne), BufferArg::from_raw_parts(out.clone(), n * hc * 2 * ne), ne as u32, hc as u32, n as u32);
+            self.tr("b_mtp_cat", 0);
         }
     }
     pub fn q4_silu_scale(&self, v: &Handle, n: usize, scale: f32) {
         unsafe {
             silu_scale_kernel::launch(&self.client, blocks(n), CubeDim::new_1d(256), BufferArg::from_raw_parts(v.clone(), n), n as u32, scale);
+            self.tr("silu_scale", 0);
         }
     }
     pub fn q4_silu_mul_gu(&self, gu: &Handle, out: &Handle, ff: usize, kk: usize) {
         let n = ff * kk;
         unsafe {
             silu_mul_gu_kernel::launch(&self.client, blocks(n), CubeDim::new_1d(256), BufferArg::from_raw_parts(gu.clone(), 2 * n), BufferArg::from_raw_parts(out.clone(), n), ff as u32, n as u32);
+            self.tr("silu_mul_gu", 0);
         }
     }
     pub fn q4_silu_mul(&self, g: &Handle, u: &Handle, out: &Handle, n: usize) {
         unsafe {
             silu_mul_kernel::launch(&self.client, blocks(n), CubeDim::new_1d(256), BufferArg::from_raw_parts(g.clone(), n), BufferArg::from_raw_parts(u.clone(), n), BufferArg::from_raw_parts(out.clone(), n), n as u32);
+            self.tr("silu_mul", 0);
         }
     }
     pub fn q4_hc_mix(&self, xn: &Handle, gate: &Handle, mixed: &Handle, ne: usize, hc: usize) {
         unsafe {
             hc_mix_kernel::launch(&self.client, blocks(ne), CubeDim::new_1d(256), BufferArg::from_raw_parts(xn.clone(), ne * hc), BufferArg::from_raw_parts(gate.clone(), ne * hc), BufferArg::from_raw_parts(mixed.clone(), ne), ne as u32, hc as u32, 1.0 / hc as f32);
+            self.tr("hc_mix", 0);
         }
     }
     pub fn q4_hc_combine(&self, res: &Handle, block: &Handle, inject: &Handle, ne: usize, hc: usize) {
         unsafe {
             hc_combine_kernel::launch(&self.client, blocks(ne * hc), CubeDim::new_1d(256), BufferArg::from_raw_parts(res.clone(), ne * hc), BufferArg::from_raw_parts(block.clone(), ne), BufferArg::from_raw_parts(inject.clone(), hc), ne as u32, hc as u32, 1.0 / hc as f32);
+            self.tr("hc_combine", 0);
         }
     }
     pub fn q4_copy(&self, src: &Handle, dst: &Handle, n: usize, dst_len: usize, o: usize) {
         unsafe {
             copy_kernel::launch(&self.client, blocks(n), CubeDim::new_1d(256), BufferArg::from_raw_parts(src.clone(), n), BufferArg::from_raw_parts(dst.clone(), dst_len), n as u32, o as u32);
+            self.tr("copy", 0);
         }
     }
     pub fn q4_hc_init(&self, emb: &Handle, res: &Handle, ne: usize, hc: usize) {
         unsafe {
             hc_init_kernel::launch(&self.client, blocks(ne * hc), CubeDim::new_1d(256), BufferArg::from_raw_parts(emb.clone(), ne), BufferArg::from_raw_parts(res.clone(), ne * hc), ne as u32, hc as u32);
+            self.tr("hc_init", 0);
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -462,6 +477,7 @@ impl Gpu {
         let hcd = ne * hc;
         unsafe {
             ple_a_kernel::launch(&self.client, CubeCount::Static(hc as u32, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(key.clone(), hcd), BufferArg::from_raw_parts(value.clone(), ne), BufferArg::from_raw_parts(res.clone(), hcd), BufferArg::from_raw_parts(nk.clone(), hcd), BufferArg::from_raw_parts(nq.clone(), hcd), BufferArg::from_raw_parts(nc.clone(), hcd), BufferArg::from_raw_parts(gated.clone(), hcd), BufferArg::from_raw_parts(normalized.clone(), hcd), ne as u32, eps);
+            self.tr("ple_a", 0);
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -469,6 +485,7 @@ impl Gpu {
         let nh = (kern - 1) * dil;
         unsafe {
             ple_b_kernel::launch(&self.client, blocks(hcd), CubeDim::new_1d(256), BufferArg::from_raw_parts(res.clone(), hcd), BufferArg::from_raw_parts(gated.clone(), hcd), BufferArg::from_raw_parts(normalized.clone(), hcd), BufferArg::from_raw_parts(cw.clone(), hcd * kern), BufferArg::from_raw_parts(hist.clone(), nh * hcd), hcd as u32, t as u32, kern as u32, dil as u32);
+            self.tr("ple_b", 0);
         }
     }
 }

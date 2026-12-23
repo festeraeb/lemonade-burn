@@ -574,20 +574,23 @@ fn sub_dot(w: &[u32], tab: &[u32], xl: &Shared<[f32]>, base: usize, sb: usize, #
 
 /// `out[o_off + r] = W[r, :] . x[x_off ..]` for `r < rows`. `w_off` = byte offset of row 0 inside `w`.
 #[cube(launch)]
-fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, nk: u32, e_stride: u32, x_stride: u32, xscale: f32, x_div: u32, id_div: u32, id_stride: u32, #[comptime] kind: u32, #[comptime] xlen: u32, #[comptime] act: u32) {
+fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], rows: u32, cols: u32, row_bytes: u32, w_off: u32, x_off: u32, o_off: u32, nk: u32, e_stride: u32, x_stride: u32, xscale: f32, x_div: u32, id_div: u32, id_stride: u32, #[comptime] kind: u32, #[comptime] xlen: u32, #[comptime] act: u32, #[comptime] lanes: u32) {
     let mut sm = Shared::<[f32]>::new_slice(128usize);
     let mut xl = Shared::<[f32]>::new_slice(xlen as usize);
-    let lane = (UNIT_POS % 32u32) as usize;
-    let rl = (UNIT_POS / 32u32) as usize;
+    // `lanes` units share a row, each takes every `lanes`-th block of 32 weights: 32 (4 rows a cube) for rows of 1024 weights and more,
+    // fewer for shorter rows (`lanes_for`), where 32 would leave units without a block
+    let rperc = (128u32 / lanes) as usize;
+    let lane = (UNIT_POS % lanes) as usize;
+    let rl = (UNIT_POS / lanes) as usize;
     // `gr` runs over nk batches of `rows` rows; batch k uses expert ids[2k] (e_stride bytes apart) and x at x_off + k * x_stride
     let cube = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
-    let gr = cube * 4usize + rl;
+    let gr = cube * rperc + rl;
     let total = nk as usize * rows as usize;
     let row = gr % rows as usize;
     let kb = gr / rows as usize;
     let nsb = cols as usize / 32usize;
-    // the cube's x vector into shared memory (all rows of a cube use the same batch: rows % 4 == 0 whenever nk > 1)
-    let kb0 = (cube * 4usize) / rows as usize;
+    // the cube's x vector into shared memory (all rows of a cube use the same batch: rows % rows-a-cube == 0 whenever nk > 1)
+    let kb0 = (cube * rperc) / rows as usize;
     let xb = x_off as usize + (kb0 / x_div as usize) * x_stride as usize;
     // four independent loads in flight per unit, then the stores (a load-store loop would pay the memory latency once per 128 floats)
     let nfull = (cols as usize / 512usize) * 512usize;
@@ -614,14 +617,28 @@ fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], r
     if gr < total {
         let base = w_off as usize + ids[(kb / id_div as usize) * id_stride as usize + 2usize * (kb % id_div as usize)] as usize * e_stride as usize + row * row_bytes as usize;
         let mut sb = lane;
+        let step = lanes as usize;
         while sb < nsb {
             acc += sub_dot(w, tab, &xl, base, sb, kind);
-            sb += 32usize;
+            sb += step;
         }
     }
     sm[UNIT_POS as usize] = acc;
     sync_cube();
-    let mut s = 16usize;
+    // the row's sum: fold the lanes in halves (the first one or two folds exist only where the row has 32 or 16 lanes)
+    if lanes >= 32u32 {
+        if lane < 16usize {
+            sm[UNIT_POS as usize] += sm[UNIT_POS as usize + 16usize];
+        }
+        sync_cube();
+    }
+    if lanes >= 16u32 {
+        if lane < 8usize {
+            sm[UNIT_POS as usize] += sm[UNIT_POS as usize + 8usize];
+        }
+        sync_cube();
+    }
+    let mut s = 4usize;
     while s > 0usize {
         if lane < s {
             sm[UNIT_POS as usize] += sm[UNIT_POS as usize + s];
@@ -632,6 +649,20 @@ fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], r
     if lane == 0usize && gr < total {
         out[o_off as usize + gr] = sm[UNIT_POS as usize];
     }
+}
+
+/// Units that share a row in `qmv_kernel`. A row of `cols` weights has `cols / 32` blocks and a unit takes whole blocks, so with 32
+/// units a row of 256 weights keeps 8 of them busy and 24 idle. Short rows get as many units as they have blocks (16 or 8), and the
+/// cube carries more rows (8 or 16 instead of 4). `LB_Q4_LANES=32` is the fixed shape of before 2026-12-23; 8 or 16 forces that number
+/// where the row count allows it.
+pub fn lanes_for(rows: usize, cols: usize, nk: usize) -> usize {
+    static FORCE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let force = *FORCE.get_or_init(|| std::env::var("LB_Q4_LANES").ok().and_then(|v| v.parse().ok()).filter(|n| matches!(n, 8 | 16 | 32)));
+    let nsb = cols / 32;
+    let want = force.unwrap_or(if nsb >= 32 { 32 } else if nsb >= 16 { 16 } else { 8 });
+    // several batches in one launch (the routed experts): a cube's rows must all belong to one batch
+    let fits = |lanes: usize| nk == 1 || rows % (128 / lanes) == 0;
+    [want, 16, 32].into_iter().filter(|&l| l >= want).find(|&l| fits(l)).unwrap_or(32)
 }
 
 /// Same product as `qmv_kernel` for few rows with long columns (HC down / inject, ...): one row per cube, all 128 units split the row
@@ -1195,6 +1226,7 @@ fn qmvn_act(gpu: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len: usi
                     act,
                     nt,
                 );
+                gpu.tr("qmvn", 0);
             }
         }
         t0 += nt;
@@ -1270,15 +1302,17 @@ pub fn qmv_pairs(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x
 fn qmv_multi_gen(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize, nk: usize, e_stride: usize, x_stride: usize, ids: &Handle, ids_len: usize, act: u32, xscale: f32, x_div: usize, id_div: usize, id_stride: usize) {
     // a 2-D grid because wgpu limits one dispatch dimension to 65535 groups
     let wide = m.rows * nk <= 512 && m.cols >= 2048 && std::env::var_os("LB_Q4_WIDE").is_some();
-    let groups = if wide { m.rows * nk } else { (m.rows * nk).div_ceil(4) };
+    let lanes = lanes_for(m.rows, m.cols, nk);
+    let rperc = 128 / lanes;
+    let groups = if wide { m.rows * nk } else { (m.rows * nk).div_ceil(rperc) };
     let gx = groups.clamp(1, 32768);
     let gy = groups.div_ceil(gx).max(1);
     let nsb = m.cols / 32;
-    assert!(nk == 1 || m.rows % 4 == 0 || wide, "qmv_multi: batches share a cube only when rows % 4 == 0");
+    assert!(nk == 1 || m.rows % rperc == 0 || wide, "qmv_multi: batches share a cube only when rows divide by the rows of a cube");
     assert!(nsb <= 256, "qmv: x does not fit shared memory");
     let xlen = nsb.next_power_of_two().max(64) * 33;
     macro_rules! go {
-        ($k:ident) => {
+        ($k:ident $(, $extra:expr)?) => {
             unsafe {
                 $k::launch(
                     &gpu.client,
@@ -1305,6 +1339,7 @@ fn qmv_multi_gen(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x
                     m.kind,
                     xlen as u32,
                     act,
+                    $($extra,)?
                 );
             }
         };
@@ -1312,7 +1347,26 @@ fn qmv_multi_gen(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x
     if wide {
         go!(qmv_wide_kernel);
     } else {
-        go!(qmv_kernel);
+        go!(qmv_kernel, lanes as u32);
+    }
+    // launch trace: the format of the rows and how many rows this launch computes
+    gpu.tr(kind_name(m.kind), m.rows * nk);
+}
+
+/// Name of a row format for the launch trace (`Gpu::tr`).
+pub fn kind_name(kind: u32) -> &'static str {
+    match kind {
+        K_F32 => "qmv f32",
+        K_Q8_0 => "qmv q8_0",
+        K_Q4K => "qmv q4_k",
+        K_Q5K => "qmv q5_k",
+        K_Q6K => "qmv q6_k",
+        K_IQ2S => "qmv iq2_s",
+        K_IQ3XXS => "qmv iq3_xxs",
+        K_IQ3S => "qmv iq3_s",
+        K_BF16 => "qmv bf16",
+        K_F16 => "qmv f16",
+        _ => "qmv other",
     }
 }
 
@@ -1483,5 +1537,6 @@ pub fn qmv_gate_up_swiglu_clamp(
             lanes,
             cube_dim,
         );
+        gpu.tr("qmv_gate_up_swiglu_clamp", 0);
     }
 }
