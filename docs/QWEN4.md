@@ -1321,6 +1321,21 @@ defaults. The old settings were run once beside it and gave 21.08; that run is n
 card in between, this run read the file from disk again (256 s to load instead of 35), and 20 ms of its 47 ms token were outside the
 layers, on the host. A run that the same event would have put on a busy card did not start (the run script refuses a card in use).
 
+### The server over HTTP
+P100, `LB_Q4_RES=36`, `--gpu-budget-mb 12046 --ctx 8192`, the eight requests of round 11 (`http_test.py`, temperature 0). The engine
+of the day before (`20261222-qwen4-request-bd1c7d5`) and this one (`20261223-qwen4-shortrows-865fcfd`), one after the other, twice.
+
+| tok/s | old | new |
+|---|---|---|
+| code, 200 tokens written | 27.4, 27.5 | 32.6, 33.4 |
+| story, 120 tokens written | 27.7, 27.8 | 33.4, 34.1 |
+| the story's second turn | 26.7, 28.0 | 33.6, 34.3 |
+| a document of 5,924 tokens: read | 124.9, 124.9 | 123.7, 127.7 |
+| the same document: written | 24.2, 24.8 | 29.5, 29.9 |
+| text against the first old run | 8 of 8 the same | 8 of 8 the same, both runs |
+
+Writing gains 19 to 22 %. Reading a long prompt does not change: the batches go through other kernels.
+
 ### Checks
 * The four reference texts, every position against the CPU path: **871/871** top-1, mean |dlogit| 2.61e-6, max 4.67e-4, with both
   shapes. The logits of the two shapes are the same bytes at all 871 positions (865 MB compared with `cmp`).
@@ -1345,7 +1360,7 @@ one format's unpacking and not the number of launches.
 ### Not done, not measured
 * Any other card. The MI25 and the RX 6700 XT run the same kernel through Vulkan and should take the same shape; not run (c4 was held
   for another session). The T10 and the 2060s: not run. The waits change is CUDA only and was measured on the P100 only.
-* The Q4_K_XL file with part of the experts on the card (`LB_Q4_LANE=1`), the server, and reading a prompt in batches: not run. Batches
-  go through `iqgemm` where it pays and through this kernel elsewhere, so they may gain; unknown.
+* The Q4_K_XL file with part of the experts on the card (`LB_Q4_LANE=1`, the layout of the seats): not run.
+* No seat runs this engine. It is staged in `/mnt/raid0/engines/lemonade-burn/20261223-qwen4-shortrows-865fcfd` (CUDA).
 * One run-to-run spread only: other jobs shared the processors. The before and after were alternated for that reason.
 * Strata on this card is at 53 tok/s with a larger file (round 12). This round closes part of that gap and does not explain the rest.
