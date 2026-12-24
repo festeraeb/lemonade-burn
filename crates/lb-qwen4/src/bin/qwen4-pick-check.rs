@@ -145,6 +145,55 @@ fn check_rows(g: &lb_q4_gpu::Gpu, rng: &mut Rng, (kp, top_k): (usize, usize), to
     Ok(lists_bad + usize::from(!sp) + usize::from(!sr) + usize::from(!sk) + usize::from(!sv) + usize::from(far) + usize::from(past == 0))
 }
 
+/// Time of the attention work of one layer for `m` tokens after `p0` others: token by token against the batch forms (indexer keys, scores, pick, attention; the
+/// matrix products are the same in both and left out).
+fn time_rows(g: &lb_q4_gpu::Gpu, rng: &mut Rng, p0: usize, m: usize) -> Result<()> {
+    let (nh, nkv, hd, half, nq, kp, n_top) = (16usize, 2usize, 256usize, 32usize, 4usize, 4usize, 512usize);
+    let cap = p0 + m;
+    let ge = lb_q4_gpu::qsa_rows::QsaGeom { kp, n_top, blocks: cap.div_ceil(kp), nq, half, eps: 1e-6, theta_scale: 0.75 };
+    let e = |e| anyhow::anyhow!("{e}");
+    let mut rnd = |n: usize| g.upload_f32(&(0..n).map(|_| (rng.unit() - 0.5) * 2.0).collect::<Vec<_>>());
+    let (ik, iq, qf, kr, vr) = (rnd(m * 128), rnd(m * nq * 128), rnd(m * nh * 2 * hd), rnd(m * nkv * hd), rnd(m * nkv * hd));
+    let (w, ring, pool, kc, vc) = (rnd(hd), rnd(kp * 128), rnd(ge.blocks * 128), rnd(cap * nkv * hd), rnd(cap * nkv * hd));
+    let (pp1, pp2) = (g.upload_u32(vec![p0 as u32]), g.upload_u32(vec![p0 as u32, m as u32]));
+    let (sel, cnt) = (g.upload_u32(vec![0; ge.smax()]), g.upload_u32(vec![0, 0]));
+    let pos: Vec<Handle> = (0..m).map(|i| g.upload_u32(vec![(p0 + i) as u32])).collect();
+    let vw = |h: &Handle, i: usize, st: usize| h.clone().offset_start((i * st * 4) as u64);
+    let single = || {
+        for i in 0..m {
+            let n = p0 + i + 1;
+            let nv = n / kp;
+            g.qsa_key(&vw(&ik, i, 128), &w, &ring, &pool, &pos[i], (kp, half, ge.blocks), ge.eps, ge.theta_scale);
+            g.qw_write_u32(&cnt, &[nv as u32, (n_top * kp + n - nv * kp) as u32]);
+            let sc = g.qsa_scores(&vw(&iq, i, nq * 128), &w, &pool, &pos[i], &cnt, nv, (nq, half, ge.blocks), ge.eps, ge.theta_scale);
+            let (qo, gate) = g.qsa_attn_prep(&vw(&qf, i, nh * 2 * hd), &vw(&kr, i, nkv * hd), &vw(&vr, i, nkv * hd), &w, &w, &kc, &vc, &pos[i], (nh, nkv, hd, half, cap), ge.eps, ge.theta_scale);
+            g.qsa_select(&sc, &sel, &cnt, (kp, n_top, ge.blocks, ge.smax()));
+            let _ = g.qsa_attention_sel(&qo, &gate, &kc, &vc, &sel, &cnt, (nh, nkv, hd, cap, ge.smax()));
+        }
+    };
+    let rows = || {
+        g.qsa_keys_rows(&ik, &w, &ring, &pool, &pp2, p0, m, ge);
+        let (qo, gate) = g.qp_attn_prep_rows(&qf, &kr, &vr, &w, &w, &kc, &vc, &pp1, m, (nh, nkv, hd, half, cap), ge.eps, ge.theta_scale);
+        let sel = g.qsa_select_rows(Some(&iq), &w, &pool, &pp2, p0, m, ge);
+        let _ = g.qsa_attention_rows(&qo, &gate, &kc, &vc, &sel, &pp2, m, (nh, nkv, hd, cap), ge);
+    };
+    let time = |f: &dyn Fn(), reps: usize| -> Result<f64> {
+        f();
+        g.sync().map_err(e)?;
+        g.recycle();
+        let t = Instant::now();
+        for _ in 0..reps {
+            f();
+            g.sync().map_err(e)?;
+            g.recycle();
+        }
+        Ok(t.elapsed().as_secs_f64() * 1e3 / (reps * m) as f64)
+    };
+    let (a, b) = (time(&single, 2)?, time(&rows, 6)?);
+    println!("one layer's attention work, {m} tokens after {p0}: token by token {a:.3} ms a token, batch forms {b:.3} ms a token ({:.1} times)", a / b);
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let a = Args::parse();
     let g = lb_q4_gpu::Gpu::open().map_err(|e| anyhow::anyhow!(e))?;
@@ -343,6 +392,9 @@ fn main() -> Result<()> {
         rows_bad += check_rows(&g, &mut rng, (3, 12), 200, &[7, 50, 1])?;
         rows_bad += check_rows(&g, &mut rng, (8, 64), 260, &[100, 3])?;
         rows_bad += check_rows(&g, &mut rng, (4, 2048), 2300, &[256])?;
+        for p0 in [2560usize, 14000] {
+            time_rows(&g, &mut rng, p0, 256)?;
+        }
     } else {
         println!("batch forms: not run, this card has no 32-wide planes");
     }
