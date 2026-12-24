@@ -8,7 +8,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use lb_calibrate::fleet::model;
-use lb_calibrate::pack::{fold, load, replay};
+use lb_calibrate::pack::{ahead, copied, duty, fold, load, replay, turns};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -26,6 +26,12 @@ enum Cmd {
     Replay(ReplayArgs),
     /// What of a model goes on the card, into RAM and stays on disk, with bytes per line
     Plan(PlanArgs),
+    /// Base layout against layouts per duty, over recorded requests in the order they were served (no speed measurement)
+    Duties(DutiesArgs),
+    /// Drafts copied from the context: tokens a pass over recorded answers (no speed measurement)
+    Copied(CopiedArgs),
+    /// RAM as a cache over a disk: how many of the experts RAM lacks can be named some layers early (no speed measurement)
+    Ahead(AheadArgs),
     /// Print a saved packing profile
     Show { file: PathBuf },
 }
@@ -142,6 +148,77 @@ struct ReplayArgs {
     json: Option<PathBuf>,
 }
 
+#[derive(Args)]
+struct Recordings {
+    /// Folders with scrape files
+    #[arg(required = true)]
+    dirs: Vec<PathBuf>,
+    #[arg(long)]
+    model: String,
+    /// Seat (class id) the recordings come from
+    #[arg(long)]
+    seat: Option<String>,
+    #[arg(long, default_value_t = 256)]
+    experts: usize,
+    #[arg(long)]
+    json: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct DutiesArgs {
+    #[command(flatten)]
+    rec: Recordings,
+    /// `text to look for<TAB>duty`, first match decides
+    #[arg(long)]
+    rules: PathBuf,
+    /// Shares of the experts the card has room for
+    #[arg(long, value_delimiter = ',', default_value = "0.125,0.25,0.5,0.75")]
+    room: Vec<f64>,
+    /// Answer tokens of a duty before its own layout is used
+    #[arg(long, default_value_t = 300)]
+    least: u64,
+    /// Answers that are learned from and not scored
+    #[arg(long, default_value_t = 30)]
+    warm: usize,
+    /// Swaps allowed after a token in the engine's way
+    #[arg(long, default_value_t = 4)]
+    swaps: usize,
+    /// Exchanges allowed when reading ends and writing starts
+    #[arg(long, default_value_t = 512)]
+    at_start: usize,
+    /// Save `request id<TAB>duty` here (the table `fold --topics` reads)
+    #[arg(long)]
+    write_topics: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct CopiedArgs {
+    #[command(flatten)]
+    rec: Recordings,
+    #[arg(long)]
+    rules: PathBuf,
+    /// Tokens that must match before a copy is proposed
+    #[arg(long, value_delimiter = ',', default_value = "2,3,4,6")]
+    least: Vec<usize>,
+    /// Tokens in a draft
+    #[arg(long, value_delimiter = ',', default_value = "2,4,8")]
+    most: Vec<usize>,
+}
+
+#[derive(Args)]
+struct AheadArgs {
+    #[command(flatten)]
+    rec: Recordings,
+    /// Layers of warning; 0 = before the token starts
+    #[arg(long, value_delimiter = ',', default_value = "0,1,2,4,8")]
+    ahead: Vec<usize>,
+    /// Shares of the experts RAM holds
+    #[arg(long, value_delimiter = ',', default_value = "0.25,0.5,0.75")]
+    ram: Vec<f64>,
+    #[arg(long, default_value_t = 20000)]
+    warm_tokens: u64,
+}
+
 fn topics(p: &Option<PathBuf>) -> Result<fold::TopicTable> {
     p.as_ref().map_or(Ok(Default::default()), |p| fold::TopicTable::read(p))
 }
@@ -255,11 +332,85 @@ fn run_plan(a: PlanArgs) -> Result<()> {
     Ok(())
 }
 
+fn recordings(r: &Recordings) -> Result<Vec<turns::Piece>> {
+    let v = turns::read(&r.dirs, &r.model, r.seat.as_deref())?;
+    if v.is_empty() {
+        bail!("no recordings of {} in the folders given", r.model);
+    }
+    let n = |a: bool| v.iter().filter(|p| p.answer == a).map(|p| p.tokens.len()).sum::<usize>();
+    println!("{}: {} recordings, {} prompt tokens, {} answer tokens, {} layers, {} experts a token", r.model, v.len(), n(false), n(true), v[0].n_layer, v[0].k);
+    Ok(v)
+}
+
+fn run_duties(a: DutiesArgs) -> Result<()> {
+    let v = recordings(&a.rec)?;
+    let t = turns::turns(&v, &turns::Rules::read(&a.rules)?);
+    if let Some(p) = &a.write_topics {
+        let s: String = t.iter().flat_map(|t| t.prompt.iter().chain([&t.answer]).map(|&i| format!("{}\t{}\n", v[i].id, t.duty))).collect();
+        std::fs::write(p, s).with_context(|| p.display().to_string())?;
+    }
+    let r = duty::table(&v, &t, a.rec.experts, &a.room, a.least, a.warm, a.swaps, a.at_start);
+    println!("share of the expert lookups of answers the card would have served (%), and experts brought in an answer; {} answers, the first {} and {} exact repeats only learned from", t.len(), a.warm, t.iter().filter(|x| x.repeat).count());
+    for (share, room, by) in &r {
+        println!("\nroom for {:.1} % ({room} experts)", share * 100.0);
+        println!("  {:<14} {:>7} {:>8} {:>7} | {}", "duty", "answers", "tokens", "guess%", duty::WAYS.map(|w| format!("{w:>18}")).join(""));
+        for (d, l) in by {
+            let c: String = (0..duty::N).map(|w| format!("{:>10.1}{:>8.0}", 100.0 * l.served[w] as f64 / l.lookups.max(1) as f64, l.loads[w] as f64 / l.answers.max(1) as f64)).collect();
+            println!("  {d:<14} {:>7} {:>8} {:>7.0} | {c}", l.answers, l.tokens, 100.0 * l.guessed_right as f64 / l.answers.max(1) as f64);
+        }
+    }
+    if let Some(p) = &a.rec.json {
+        std::fs::write(p, serde_json::to_string_pretty(&serde_json::json!({"note": replay::NOTE, "ways": duty::WAYS, "rooms": r}))?)?;
+    }
+    Ok(())
+}
+
+fn run_copied(a: CopiedArgs) -> Result<()> {
+    let v = recordings(&a.rec)?;
+    let t = turns::turns(&v, &turns::Rules::read(&a.rules)?);
+    let mut rows = Vec::new();
+    println!("{:>5} {:>5}  {:<14} {:>7} {:>8} {:>12} {:>14} {:>12}", "match", "draft", "duty", "answers", "tokens", "tokens/pass", "passes drafted", "right %");
+    for &l in &a.least {
+        for &m in &a.most {
+            let by = copied::run(&v, &t, l, m);
+            for (d, g) in &by {
+                println!("{l:>5} {m:>5}  {d:<14} {:>7} {:>8} {:>12.2} {:>13.0}% {:>12.0}", g.answers, g.tokens, g.tokens as f64 / g.passes.max(1) as f64, 100.0 * g.drafted_passes as f64 / g.passes.max(1) as f64, 100.0 * g.right as f64 / g.drafted.max(1) as f64);
+            }
+            rows.push(serde_json::json!({"least": l, "most": m, "duties": by}));
+        }
+    }
+    if let Some(p) = &a.rec.json {
+        std::fs::write(p, serde_json::to_string_pretty(&rows)?)?;
+    }
+    Ok(())
+}
+
+fn run_ahead(a: AheadArgs) -> Result<()> {
+    use rayon::prelude::*;
+    let v = recordings(&a.rec)?;
+    let all = v[0].n_layer * a.rec.experts;
+    let asks: Vec<(f64, ahead::Ask)> = a.ram.iter().flat_map(|&s| a.ahead.iter().map(move |&d| (s, ahead::Ask { ahead: d, ram: (all as f64 * s) as usize }))).collect();
+    let r: Vec<_> = asks.par_iter().map(|&(s, k)| (s, k, ahead::run(&v, a.rec.experts, k, a.warm_tokens))).collect();
+    println!("experts RAM lacks: share named in time (%) / reads a token, by reads allowed a layer {:?}, then by least sureness {:?}", ahead::READS, ahead::SURE);
+    for (s, k, g) in &r {
+        let t = g.tokens.max(1) as f64;
+        let f = |n: &[u64; 5], m: &[u64; 5]| (0..5).map(|i| format!("{:>5.1}/{:<6.1}", 100.0 * n[i] as f64 / g.misses.max(1) as f64, m[i] as f64 / t)).collect::<String>();
+        println!("RAM {:>4.0} %  ahead {:>2}  tokens {}  misses a token {:>6.2} ({:.1} % of picks) | {} | {}", s * 100.0, k.ahead, g.tokens, g.misses as f64 / t, 100.0 * g.misses as f64 / g.picks.max(1) as f64, f(&g.named, &g.reads), f(&g.sure_named, &g.sure_reads));
+    }
+    if let Some(p) = &a.rec.json {
+        std::fs::write(p, serde_json::to_string_pretty(&serde_json::json!({"note": "counts from recorded routing, not a speed", "reads": ahead::READS, "sure": ahead::SURE, "rows": r}))?)?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Fold(a) => run_fold(a),
         Cmd::Replay(a) => run_replay(a),
         Cmd::Plan(a) => run_plan(a),
+        Cmd::Duties(a) => run_duties(a),
+        Cmd::Copied(a) => run_copied(a),
+        Cmd::Ahead(a) => run_ahead(a),
         Cmd::Show { file } => {
             print!("{}", load::load(&file)?.text());
             Ok(())

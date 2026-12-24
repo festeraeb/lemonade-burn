@@ -1,0 +1,20 @@
+# Text to look for in a recorded prompt <TAB> duty. The first line that matches decides (lb-pack duties --rules).
+# The duty is worked out from the recording afterwards; nothing is written into the recording.
+ON THE BOARD (worked out by the game	chess
+STAGE: 	case-stage
+You are ori-	board-agent
+FLEET RULES (standing orders	board-agent
+Observation from 	board-agent
+turns in this run	board-agent
+Private note, never mention it	talk
+You are Bo	talk
+You are Mack	talk
+Answer exactly what is asked, as briefly	short-exam
+Answer with the number only	short-exam
+Reply with exactly	short-exam
+Reply with JSON only	short-exam
+Reply with only the number	short-exam
+This Rust f	code
+```rust	code
+numbered checklist of	bench-text
+The lake freighter left the harbor	bench-text
