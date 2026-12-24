@@ -1485,3 +1485,20 @@ for Turing (`nvidia-turing-sm75.json`, measured on the T10 only).
 * The server on a T10; an RTX 2060 (it takes the Turing profile entry unmeasured); AMD cards; the Q4_K_XL file and `LB_Q4_LANE=1`.
 * Why a read from the card costs 0.65 ms on c1.
 * The engine staged with all of this: `/mnt/raid0/engines/lemonade-burn/20261223-qwen4-headnative-3104f75`. No seat runs it.
+
+## Round 17 (2026-12-24): drafts copied from the context, and settings that move by themselves
+
+Off unless set. Not yet run on a card that serves: no speed below is measured.
+
+* **`LB_Q4_COPY=N`** (3 is the place to stop, docs/PACKING.md): where the context's last tokens stood before, what followed there is checked in
+  one longer pass (`lb_qwen4::draft`). How many are checked follows the measured price of passes and how often copies after a match of that
+  length were right; none when nothing pays. Greedy and sampled requests: a sampled reply is drawn from the logits after each draft for as
+  long as the drawn token is the draft. Not together with the MTP block, not on a model split over cards.
+* **More than one draft can be taken back past the selection budget.** The indexer's ring of raw keys is saved before a checking pass and
+  the columns that dropped tokens overwrote are put back. Before, a context above 2,048 cells allowed one draft.
+* **Card memory:** every draft beyond the first keeps one more copy of the recurrent state of each delta-net layer.
+* **`LB_LEARNED=FILE`, `LB_GEARS=1`** (`lb_card_profile::learned`): the engine compares one setting at a time while it answers, in blocks of
+  12 passes A B B A inside one answer, takes the new value when it is at least 3 % faster and surely faster, and keeps the verdict for this
+  model, card, build and layout. Order: environment, learned, card profile, default. It may try the wait depth of batched passes (CUDA),
+  the flush, and swaps a token. None of them changes what is computed.
+* `qwen4-gpu-check --drafts N`: right and wrong drafts in turn, taken back to every length, against one-token passes.
