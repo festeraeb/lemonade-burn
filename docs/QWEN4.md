@@ -1488,7 +1488,7 @@ for Turing (`nvidia-turing-sm75.json`, measured on the T10 only).
 
 ## Round 17 (2026-12-24): drafts copied from the context, and settings that move by themselves
 
-Off unless set. Not yet run on a card that serves: no speed below is measured.
+Off unless set. Measured on c1's Tesla T10 (table at the end of this round); not on a P100, not on AMD.
 
 * **`LB_Q4_COPY=N`** (3 is the place to stop, docs/PACKING.md): where the context's last tokens stood before, what followed there is checked in
   one longer pass (`lb_qwen4::draft`). How many are checked follows the measured price of passes and how often copies after a match of that
@@ -1502,3 +1502,22 @@ Off unless set. Not yet run on a card that serves: no speed below is measured.
   model, card, build and layout. Order: environment, learned, card profile, default. It may try the wait depth of batched passes (CUDA),
   the flush, and swaps a token. None of them changes what is computed.
 * `qwen4-gpu-check --drafts N`: right and wrong drafts in turn, taken back to every length, against one-token passes.
+
+**Measured, c1 T10, IQ2_M, 33 layers on the card, 16K context, 12-24.** Written tokens a second over HTTP, greedy, one request at a time, second
+ask of each server (the first in brackets); one prompt a kind, so these are three cases, not an average.
+
+| | plain | `LB_Q4_FLUSH=1` | `LB_Q4_COPY=3` | both |
+|---|---|---|---|---|
+| a file written again with changed comments | 25.3 (25.2, 21.2, 21.5) | 33.9 (33.4) | 35.0 (33.1, 34.0) | 39.9 (36.6) |
+| notes into a table | 30.1 (29.1, 29.3, 28.8) | 38.5 (38.6) | 29.2 (26.8, 26.9) | 38.9 (38.8) |
+| a story | 41.6 (42.1, 39.7, 41.0) | 44.7 (44.6) | 41.2 (38.9, 41.5) | 44.6 (44.9) |
+
+* The text was the same in every run, also at temperature 0.7 with the same seed (plain against copied drafts).
+* The flush was found by the gears themselves: +5.3 % over a mix of passes, after the wait depth had been tried twice and left alone
+  (40 against 2: -1.4 %, 6 against 2: +0.5 %). It was the largest gain of the day and had been there all along, off by default without the lane.
+  Why the control run shows more than the trial's 5.3 % is not known; the trial counts passes that take turns, not whole answers.
+* Taking back works: `qwen4-gpu-check --drafts 3` with one wrong draft in every pass gave the one-token passes' logits (largest difference
+  0.0000 with a selection budget of 64, 0.0006 with 512; 37 and 38 passes taken back across a block border). With the file's budget and a short
+  context one position of 150 had another most likely token (largest difference 1.93), with right and with wrong drafts alike: it comes from the
+  batched pass, not from taking back. Open question.
+* A pass of four tokens cost 3 to 4.5 passes of one here (7 layers are not on the card), the dear end of what the replay assumed.
