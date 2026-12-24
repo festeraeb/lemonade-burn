@@ -11,6 +11,8 @@
 //! Only knobs marked `profile: true` in [`KNOBS`] are read through a profile; a profile naming any other knob gets a warning and the
 //! value is ignored (the knob still works through its env var).
 
+pub mod learned;
+
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;

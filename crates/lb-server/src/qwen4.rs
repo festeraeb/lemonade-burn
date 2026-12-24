@@ -53,6 +53,99 @@ struct Ahead {
     floor: f32,
     st: lb_qwen4::dev::SpecStats,
     copy: Option<Copy>,
+    gears: Option<Gears>,
+}
+
+/// The settings that move by themselves (`lb_card_profile::learned`). `LB_LEARNED=FILE`: start with what was learned here;
+/// `LB_GEARS=1`: go on learning, one comparison at a time, while answering.
+#[cfg(feature = "qwen4-gpu")]
+struct Gears {
+    file: std::path::PathBuf,
+    learned: lb_card_profile::learned::Learned,
+    place: lb_card_profile::learned::Place,
+    learn: bool,
+    trial: Option<Try>,
+}
+
+#[cfg(feature = "qwen4-gpu")]
+struct Try {
+    knob: &'static str,
+    a: String,
+    b: &'static str,
+    t: lb_card_profile::learned::Trial,
+}
+
+#[cfg(feature = "qwen4-gpu")]
+impl Gears {
+    /// `None` without `LB_LEARNED`, or with a file that cannot be read (said on stderr; the file is left alone).
+    fn open(dm: &mut lb_qwen4::dev::DevModel<'static, 'static>, model: String, layout: String) -> Option<Gears> {
+        use lb_card_profile::learned::{Learned, Place};
+        let file = std::path::PathBuf::from(std::env::var_os("LB_LEARNED")?);
+        let learned = match Learned::read(&file) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("qwen4: learned settings not used: {e}");
+                return None;
+            }
+        };
+        // another build is another engine: its verdicts are its own
+        let engine = std::env::current_exe().and_then(std::fs::metadata).ok().and_then(|m| Some(format!("{}-{}", m.len(), m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs()))).unwrap_or_default();
+        let k = &dm.gpu().profile.key;
+        let place = Place { model, card: format!("{} {:?}", k.name, k.cuda_cc), engine, layout };
+        for (knob, v) in learned.at(&place) {
+            if std::env::var_os(knob).is_none() && dm.set_live(knob, v) {
+                eprintln!("qwen4: {knob}={v} (learned here)");
+            }
+        }
+        Some(Gears { file, learned, place, learn: std::env::var("LB_GEARS").is_ok_and(|v| v != "0"), trial: None })
+    }
+
+    /// Before a pass of the answer: the setting it runs with.
+    fn before(&mut self, dm: &mut lb_qwen4::dev::DevModel<'static, 'static>, copies: bool) {
+        if !self.learn {
+            return;
+        }
+        if self.trial.is_none() {
+            // how a batched pass waits only matters to an answer whose passes check drafts
+            let knobs: &[&str] = if copies { &["LB_Q4_BATCH_PIPE", "LB_Q4_FLUSH", "LB_Q4_SWAPS"] } else { &["LB_Q4_FLUSH", "LB_Q4_SWAPS"] };
+            let Some((knob, b)) = self.learned.next(&self.place, knobs, &|k| dm.live(k), &|k| std::env::var(k).ok()) else {
+                self.learn = false;
+                return;
+            };
+            self.trial = dm.live(knob).map(|a| Try { knob, a, b, t: Default::default() });
+        }
+        if let Some(t) = &self.trial {
+            dm.set_live(t.knob, if t.t.on_b() { t.b } else { &t.a });
+        }
+    }
+
+    /// After it: its time, and what a pass of its length usually takes.
+    fn after(&mut self, dm: &mut lb_qwen4::dev::DevModel<'static, 'static>, ms: f64, expected: f64) {
+        use lb_card_profile::learned::{Entry, Verdict};
+        let Some(t) = self.trial.as_mut() else { return };
+        let (take, gain) = match t.t.took(ms, expected) {
+            Verdict::Open => return,
+            Verdict::Take { gain, .. } => (true, gain),
+            Verdict::Keep { gain } => (false, gain),
+        };
+        let (value, against) = if take { (t.b.to_string(), t.a.clone()) } else { (t.a.clone(), t.b.to_string()) };
+        dm.set_live(t.knob, &value);
+        eprintln!("qwen4 gears: {} {} against {}: {:+.1} % while answering, {} stays", t.knob, t.b, t.a, gain * 100.0, value);
+        let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        self.learned.entries.push(Entry { place: self.place.clone(), knob: t.knob.into(), value, against, gain, unix });
+        if let Err(e) = self.learned.write(&self.file) {
+            eprintln!("qwen4 gears: {} not written: {e}", self.file.display());
+        }
+        self.trial = None;
+    }
+
+    /// The answer is over: back to the known value until the next one.
+    fn rest(&mut self, dm: &mut lb_qwen4::dev::DevModel<'static, 'static>) {
+        if let Some(t) = self.trial.as_mut() {
+            t.t.pause();
+            dm.set_live(t.knob, &t.a);
+        }
+    }
 }
 
 /// Drafts copied from the context (`LB_Q4_COPY=N`: at most N a pass; `lb_qwen4::draft`), for greedy and sampled requests. A pass over
@@ -188,7 +281,12 @@ pub fn load(path: &Path, ctx: usize, gpu: bool, budget_mb: usize) -> Result<(Qwe
             eprintln!("qwen4: drafts copied from the context: at most {most} a pass, as many as their measured price is worth");
             Copy { most, text: Default::default(), price: lb_qwen4::draft::Price::new(0.35, 0.03), next: Default::default(), open: None, counts: [0; 4] }
         });
-        RefCell::new(Ahead { next: Default::default(), k, floor, st: Default::default(), copy })
+        // one card only: the stages of a split model would each need their own
+        let gears = dev.as_ref().and_then(|d| {
+            let layout = format!("ctx {cap}, {budget_mb} MB of experts, at most {most} copied");
+            Gears::open(d.borrow_mut().0.single_card()?, ident.clone().unwrap_or_else(|| path.display().to_string()), layout)
+        });
+        RefCell::new(Ahead { next: Default::default(), k, floor, st: Default::default(), copy, gears })
     };
     Ok((Qwen4Dev { model, st: RefCell::new(model.new_state()), #[cfg(feature = "qwen4-gpu")] ahead, #[cfg(feature = "qwen4-gpu")] dev, cap, bos: pad, vocab, hub: Mutex::new(None), ident }, codec, cap, chat_template))
 }
@@ -251,6 +349,9 @@ impl Qwen4Dev {
             Some((f, m)) => (f[..c.price.drafts(f.len(), m, None)].to_vec(), m),
             None => (Vec::new(), 0),
         };
+        if let (Some(g), Some(m)) = (a.gears.as_mut(), dm.single_card()) {
+            g.before(m, true);
+        }
         let start = std::time::Instant::now();
         let first = if drafts.is_empty() {
             hist.push(t);
@@ -270,7 +371,11 @@ impl Qwen4Dev {
             first
         };
         c.counts[0] += 1;
-        c.price.took(drafts.len() + 1, start.elapsed().as_secs_f64() * 1e3);
+        let ms = start.elapsed().as_secs_f64() * 1e3;
+        if let (Some(g), Some(m)) = (a.gears.as_mut(), dm.single_card()) {
+            g.after(m, ms, c.price.ms(drafts.len() + 1));
+        }
+        c.price.took(drafts.len() + 1, ms);
         cache.len += 1;
         Some(first)
     }
@@ -339,7 +444,17 @@ impl Qwen4Dev {
                 hist.extend_from_slice(chunk);
                 let want = want_last && e == tokens.len();
                 if chunk.len() == 1 {
+                    let mut a = self.ahead.borrow_mut();
+                    // a token of an answer (not the odd last one of a prompt)
+                    let mut gears = a.gears.as_mut().filter(|_| tokens.len() == 1 && want);
+                    if let (Some(g), Some(m)) = (gears.as_mut(), dm.single_card()) {
+                        g.before(m, false);
+                    }
+                    let start = std::time::Instant::now();
                     let l = dm.forward_opt(chunk[0], cache.len, hist, want).expect("device forward");
+                    if let (Some(g), Some(m)) = (gears.as_mut(), dm.single_card()) {
+                        g.after(m, start.elapsed().as_secs_f64() * 1e3, 1.0);
+                    }
                     if want {
                         last = Some(l);
                     }
@@ -489,6 +604,11 @@ impl Decoder for Qwen4Dev {
                 s.keep_last_per_position();
                 if let Err(e) = s.flush_request(_prompt, _generated) {
                     eprintln!("qwen4 scrape flush failed: {e}");
+                }
+            }
+            if let (Some(g), Some(d)) = (self.ahead.borrow_mut().gears.as_mut(), self.dev.as_ref()) {
+                if let Some(m) = d.borrow_mut().0.single_card() {
+                    g.rest(m);
                 }
             }
             if let Some(c) = self.ahead.borrow_mut().copy.as_mut() {

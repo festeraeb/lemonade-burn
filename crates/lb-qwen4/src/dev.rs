@@ -705,6 +705,9 @@ pub struct DevModel<'m, 'a> {
     /// wait for the card after every n-th resident layer: a chain of all 18 unsynchronised resident layers hangs a gfx job on the MI25 (RADV, both
     /// cards), 9 or fewer is fine; `LB_Q4_SYNC_EVERY=0` turns it off
     sync_every: Option<usize>,
+    /// layers the host runs ahead in a batched pass before it waits for the card (`LB_Q4_BATCH_PIPE`, else `LB_Q4_PIPE`, else 2; 0: it
+    /// waits after every layer)
+    batch_pipe: usize,
     /// wall time between two waits on the card (the longest is what amdgpu's 10 s job timeout sees)
     job_last: std::cell::Cell<Option<std::time::Instant>>,
     pub job_max: std::cell::Cell<f64>,
@@ -1203,7 +1206,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         let pin_routes = gpu.upload_u32(vec![0u32; 2 * c.n_used]);
         eprintln!("qwen4 device: layers {l0}..{l1}{}: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", if last { " + head" } else { "" }, bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, nl * c.n_expert);
-        Ok(DevModel { pins, lane, pin_routes, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var("LB_Q4_FLUSH").map_or(lane_on, |v| v != "0"), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, l0, l1, layers, head, output, head_nat, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
+        let batch_pipe = ["LB_Q4_BATCH_PIPE", "LB_Q4_PIPE"].iter().find_map(|k| std::env::var(k).ok().and_then(|v| v.parse().ok())).unwrap_or(2);
+        Ok(DevModel { batch_pipe, pins, lane, pin_routes, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var("LB_Q4_FLUSH").map_or(lane_on, |v| v != "0"), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, l0, l1, layers, head, output, head_nat, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
     }
 
     fn job_mark(&self, record: bool) {
@@ -2249,7 +2253,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             }
         }
         let ts = c.rope_base.powf(-2.0 / c.n_rot as f32);
-        let pipe_depth: usize = std::env::var("LB_Q4_PIPE").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+        let pipe_depth = self.batch_pipe;
         let mut pend: std::collections::VecDeque<lb_q4_gpu::PendingRead<'_>> = std::collections::VecDeque::new();
         let (nh, nkv, hd) = (c.n_head, c.n_head_kv, c.head_dim);
         let ch = c.conv_channels();
@@ -2755,6 +2759,28 @@ impl<'m, 'a> DevModel<'m, 'a> {
 
     pub fn has_mtp(&self) -> bool {
         self.mtp.is_some()
+    }
+
+    /// The value in use of a setting that can change between passes; `None` where this load has no such setting.
+    pub fn live(&self, knob: &str) -> Option<String> {
+        match knob {
+            // off CUDA the wait inside a pass keeps the card's job short: not a matter of speed
+            "LB_Q4_BATCH_PIPE" if self.gpu.is_cuda() => Some(self.batch_pipe.to_string()),
+            "LB_Q4_FLUSH" => Some((self.prof.flush as usize).to_string()),
+            "LB_Q4_SWAPS" => self.lane.as_ref().map(|l| l.swaps.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Change a setting [`live`](Self::live) knows, from the next pass on. False: not here, or not a number.
+    pub fn set_live(&mut self, knob: &str, value: &str) -> bool {
+        let (true, Ok(v)) = (self.live(knob).is_some(), value.parse::<usize>()) else { return false };
+        match knob {
+            "LB_Q4_BATCH_PIPE" => self.batch_pipe = v,
+            "LB_Q4_FLUSH" => self.prof.flush = v != 0,
+            _ => self.lane.as_mut().unwrap().swaps = v,
+        }
+        true
     }
 
     pub fn config(&self) -> &crate::Config {
