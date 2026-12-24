@@ -1521,3 +1521,49 @@ ask of each server (the first in brackets); one prompt a kind, so these are thre
   context one position of 150 had another most likely token (largest difference 1.93), with right and with wrong drafts alike: it comes from the
   batched pass, not from taking back. Open question.
 * A pass of four tokens cost 3 to 4.5 passes of one here (7 layers are not on the card), the dear end of what the replay assumed.
+
+## Round 18 (2026-12-24): the AMD cards of c4 (RX 6700 XT and Instinct MI25), why they were slow, and HIP beside them
+
+UD-IQ2_M, c4 (RADV, Mesa 26.3.2), 6700 XT with 26 whole layers on the card and MI25 with 36, the rest through expert slots; the two cards were
+measured at the same time on their own processor. Every run of p3 gave the same 144 top-1 tokens as the reference run (max |dlogit| below
+5e-5); the server's answers were the same text before and after and on both cards. Kit, logs and captures: `/mnt/fast/c4-amd-20261224/`.
+
+**6700 XT: two causes.**
+* *Clocks.* Under the driver's default power profile the core sat at 500 MHz (of 2,655) between our small launches. With the `COMPUTE` profile
+  it stays up. Same 186 W cap; idle 4-5 W either way. The MI25 gained nothing from it. Now set at boot by `amd-ai-tune` on c4.
+* *Width.* RDNA2 reports subgroups of 32 to 64; the engine read the 64 and switched off every 32-lane kernel. `RADV_PERFTEST=cswave32` does
+  NOT change our pipelines (measured: still 64). `LB_VK_SUBGROUP=32` (vendored wgpu-hal) asks for 32 a pipeline, and `plane_probe` counts the
+  width that really runs before kernels are picked.
+
+| 6700 XT, tok/s | before | 32 lanes | COMPUTE | both |
+|---|---|---|---|---|
+| writing 128-256 tokens | 12.9, 14.0, 14.4, 14.4 | 14.2, 14.6, 15.0 | 20.5, 21.3 | 21.4, 21.5, 21.9, 24.5 |
+| reading 1,024 tokens | 18.2 (16 a pass) | 66.3 (128) | not run | 77.5 (128), **119.0** (256) |
+| server, first word, edit prompt | 102 s | | | 23 s |
+| server, first word, extract prompt | 42 s | | | 8.3 s |
+
+**MI25: kernels.** Its clocks were up. The fused delta-net and the plane-wide attention are now written for `pw` lanes (32 or 64):
+delta-net 107 -> 61 us a layer, attention 289 -> 64 us. Writing 256 tokens, alternated: new 31.7, 30.8, 29.9; old kernels 26.7, 26.2, 27.6.
+
+**HIP on the same cards** (llama.cpp b12973, TheRock, `llama-bench`, 144 read / 128 written; its layout differs from ours, so this is the
+size of the gap and not a kernel comparison):
+
+| card | reading | writing |
+|---|---|---|
+| MI25, all layers | 367 | 44.0 |
+| 6700 XT, experts of 14 layers on the CPU | 363 | 30.4 |
+
+llama.cpp's Vulkan build failed to load the file on both cards (not looked into).
+
+**No gain:** no waits between layers (`LB_Q4_PIPE=0 LB_Q4_SYNC_EVERY=0`), `LB_Q4_WIDE=1`, `CUBECL_WGPU_MAX_TASKS` 8 or 64.
+
+**Where the rest is** (`LB_Q4_LAUNCHES`): the MI25 is card bound. First: 80 Q8_0 products of 260 rows a token (49 us each, 3.9 ms), the Q4_K qkv
+(3.1 ms), the head (2.1 ms); reading has no 64-lane batch kernels yet (36 tok/s). The 6700 XT's launches add up to about 16 ms of a 45 ms token;
+the rest is the host: about 1,250 launches a token and the experts copied for 14 layers.
+
+**Tests on both cards:** iq, q5_k, q6_k, q8_0, rows and unit tests pass. `prefill_kernels_match_decode` stops at a difference of 6.5e-9 (its
+bound is too tight for these cards). `decode_kernels_match_host` crashes inside `libvulkan_radeon.so` while it builds the pipeline of
+`fused_norm_router`, on both cards and at both widths; Qwen 4 does not use that kernel. Both are open.
+
+**RGP:** `MESA_VK_TRACE=rgp MESA_VK_TRACE_PER_SUBMIT=1` writes one capture a submit on both cards, without a display. About 36 submits of each
+are kept in `out/rgp`; not opened in the viewer yet.
