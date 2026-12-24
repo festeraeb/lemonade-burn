@@ -1069,7 +1069,7 @@ impl WgpuStream {
     // NOT be copied to.
     fn write_to_buffer(&mut self, resource: &WgpuResource, data: &[u8]) {
         // Nothing to write for zero-sized resources.
-        if resource.size == 0 {
+        if resource.size == 0 || data.is_empty() {
             return;
         }
 
@@ -1078,25 +1078,37 @@ impl WgpuStream {
         // just has to be a multiple of 4: https://www.w3.org/TR/webgpu/#dom-gpuqueue-writebuffer
         let copy_align = wgpu::COPY_BUFFER_ALIGNMENT;
         let size = resource.size.next_multiple_of(copy_align);
+        let len = data.len() as u64;
+        assert!(
+            len <= size,
+            "wgpu: a write of {len} bytes into a handle of {size} bytes"
+        );
 
-        if size == data.len() as u64 {
+        // Vendored fix: the copy is as long as the DATA (rounded up to the copy alignment), not as
+        // long as the handle. A handle made with `offset_start` spans the rest of its buffer, and
+        // the staging buffer of `write_buffer_with` is not initialised: copying the handle's size
+        // overwrote everything behind the data with zeros or stale staging bytes (cubecl-cuda
+        // copies `data.len()`).
+        if len % copy_align == 0 {
             // write_buffer is the recommended way to write this data, as:
             // - On WebGPU, from WASM, this can save a copy to the JS memory.
             // - On devices with unified memory, this could skip the staging buffer entirely.
             self.queue
                 .write_buffer(&resource.buffer, resource.offset, data);
         } else {
-            // For sizes not aligned we need to only write a part of the staging buffer, do this
-            // with `write_buffer_with`.
+            // A length that is not aligned needs a staging view rounded up to the alignment; the
+            // 1 to 3 bytes of padding are written as zeros.
+            let padded = len.next_multiple_of(copy_align);
             let mut buffer = self
                 .queue
                 .write_buffer_with(
                     &resource.buffer,
                     resource.offset,
-                    NonZero::new(size).unwrap(),
+                    NonZero::new(padded).unwrap(),
                 )
                 .expect("Internal error: Failed to call `write_buffer_with`, this likely means no staging buffer could be allocated.");
             buffer.slice(0..data.len()).copy_from_slice(data);
+            buffer.slice(data.len()..padded as usize).fill(0);
         }
 
         self.pending_write_count += 1;

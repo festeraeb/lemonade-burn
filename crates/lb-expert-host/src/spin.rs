@@ -5,7 +5,7 @@
 //! pool sleeps between those calls and pays a futex wake-up on every parallel region (and an expert
 //! has several), which cost more than the matvec itself. Here the workers spin on one generation
 //! counter for a while after the last job (so consecutive layers of a token find them awake), then
-//! block on a condvar so an idle server burns nothing. One `run` is one barrier: tasks are handed
+//! block on a condvar so an idle server burns nothing (a wait that times out sleeps again). One `run` is one barrier: tasks are handed
 //! out through one atomic counter, the caller works too, and `run` returns when every worker is
 //! done with it.
 
@@ -35,6 +35,23 @@ pub struct SpinPool {
     n_workers: usize,
     // one caller at a time
     gate: Mutex<()>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+/// A pool that goes away takes its workers with it. Without this the workers of a dropped pool lived on, spinning
+/// `spin_for` out of every `spin_for + 50 ms`: the pools `lb_qwen4::lane` tries at load (2 to 20 threads) left 61 of
+/// them behind, an idle server used 6.6 cores, and the pool that answers was pushed off its cores (c4, 2026-12-23).
+impl Drop for SpinPool {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        {
+            let _l = self.shared.lock.lock().expect("lock");
+            self.shared.cv.notify_all();
+        }
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
 }
 
 impl SpinPool {
@@ -62,11 +79,13 @@ impl SpinPool {
             cv: Condvar::new(),
             spin_for,
         });
-        for i in 0..n_workers {
-            let s = shared.clone();
-            std::thread::Builder::new().name(format!("lb-spin-{i}")).spawn(move || worker(s)).expect("spawn spin worker");
-        }
-        Self { shared, n_workers, gate: Mutex::new(()) }
+        let workers = (0..n_workers)
+            .map(|i| {
+                let s = shared.clone();
+                std::thread::Builder::new().name(format!("lb-spin-{i}")).spawn(move || worker(s)).expect("spawn spin worker")
+            })
+            .collect();
+        Self { shared, n_workers, gate: Mutex::new(()), workers }
     }
 
     pub fn threads(&self) -> usize {
@@ -128,12 +147,15 @@ fn worker(s: Arc<Shared>) {
             if spins & 255 == 0 {
                 let t = *t0.get_or_insert_with(Instant::now);
                 if t.elapsed() > s.spin_for {
-                    let l = s.lock.lock().expect("lock");
+                    let mut l = s.lock.lock().expect("lock");
                     s.sleepers.fetch_add(1, Ordering::SeqCst);
-                    if s.gen.load(Ordering::SeqCst) == seen && !s.stop.load(Ordering::Relaxed) {
-                        let _ = s.cv.wait_timeout(l, Duration::from_millis(50)).expect("cv");
+                    // asleep until there is a job or the pool ends: a wait that times out goes back to sleep, it does
+                    // not start another round of spinning (that was `spin_for` of every `spin_for + 50 ms` on an idle pool)
+                    while s.gen.load(Ordering::SeqCst) == seen && !s.stop.load(Ordering::SeqCst) {
+                        l = s.cv.wait_timeout(l, Duration::from_millis(50)).expect("cv").0;
                     }
                     s.sleepers.fetch_sub(1, Ordering::SeqCst);
+                    drop(l);
                     t0 = None;
                 }
             } else {
@@ -309,6 +331,28 @@ mod tests {
                 assert_eq!(all[t * k + e].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), one[e].iter().map(|v| v.to_bits()).collect::<Vec<_>>());
             }
         }
+    }
+
+    #[test]
+    fn a_dropped_pool_ends_its_workers_and_an_idle_one_sleeps() {
+        let pool = SpinPool::new(5, Duration::from_millis(1));
+        let shared = pool.shared.clone();
+        pool.run(8, &|_| {});
+        assert_eq!(Arc::strong_count(&shared), 2 + 4, "the pool, this test and four workers hold the state");
+        // idle: every worker is asleep soon after the spin time and stays asleep over several 50 ms timeouts
+        std::thread::sleep(Duration::from_millis(30));
+        for _ in 0..40 {
+            assert_eq!(shared.sleepers.load(Ordering::SeqCst), 4, "an idle worker is awake");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // and still answers
+        let hits = AtomicUsize::new(0);
+        pool.run(64, &|_| {
+            hits.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(hits.load(Ordering::Relaxed), 64);
+        drop(pool);
+        assert_eq!(Arc::strong_count(&shared), 1, "workers outlived their pool");
     }
 
     #[test]
