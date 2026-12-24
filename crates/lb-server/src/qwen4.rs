@@ -52,6 +52,42 @@ struct Ahead {
     k: usize,
     floor: f32,
     st: lb_qwen4::dev::SpecStats,
+    copy: Option<Copy>,
+}
+
+/// Drafts copied from the context (`LB_Q4_COPY=N`: at most N a pass; `lb_qwen4::draft`), for greedy and sampled requests. A pass over
+/// the caller's token and the drafts gives the logits after each; the caller gets them one by one for as long as the tokens it picks
+/// ARE the drafts, so a sampled reply is drawn from the same logits as without drafts.
+#[cfg(feature = "qwen4-gpu")]
+struct Copy {
+    most: usize,
+    text: lb_qwen4::draft::Copied,
+    price: lb_qwen4::draft::Price,
+    /// the checked drafts the caller has not reached yet, in order, each with what follows it
+    next: std::collections::VecDeque<(u32, After)>,
+    /// match length, drafts and those reached, of the pass `next` is from
+    open: Option<(usize, usize, usize)>,
+    /// this request: passes, passes with drafts, drafts checked, drafts reached
+    counts: [usize; 4],
+}
+
+#[cfg(feature = "qwen4-gpu")]
+enum After {
+    Token(u32),
+    Logits(Vec<f32>),
+}
+
+#[cfg(feature = "qwen4-gpu")]
+impl Copy {
+    /// The pass `next` is from is over: `missed` when the caller went on with another token than the draft.
+    fn close(&mut self, missed: bool) {
+        self.next.clear();
+        if let Some((m, k, right)) = self.open.take() {
+            // a request that ended inside a draft says nothing about the rest of it
+            self.price.was(m, if missed { k } else { right }, right);
+            self.counts[3] += right;
+        }
+    }
 }
 
 // created on the main thread, then only ever used by the single model worker thread
@@ -145,7 +181,14 @@ pub fn load(path: &Path, ctx: usize, gpu: bool, budget_mb: usize) -> Result<(Qwe
         if dev.as_ref().is_some_and(|d| d.borrow().0.has_mtp()) {
             eprintln!("qwen4: MTP drafts on for greedy requests: at most {k} a step, checked while their chain is at least {floor} likely");
         }
-        RefCell::new(Ahead { next: Default::default(), k, floor, st: Default::default() })
+        let most = std::env::var("LB_Q4_COPY").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize);
+        let room = dev.as_ref().map_or(0, |d| if d.borrow().0.has_mtp() { 0 } else { d.borrow().0.check_most() });
+        let most = most.min(room.saturating_sub(1)).min(lb_qwen4::draft::MOST - 1);
+        let copy = (most > 0).then(|| {
+            eprintln!("qwen4: drafts copied from the context: at most {most} a pass, as many as their measured price is worth");
+            Copy { most, text: Default::default(), price: lb_qwen4::draft::Price::new(0.35, 0.03), next: Default::default(), open: None, counts: [0; 4] }
+        });
+        RefCell::new(Ahead { next: Default::default(), k, floor, st: Default::default(), copy })
     };
     Ok((Qwen4Dev { model, st: RefCell::new(model.new_state()), #[cfg(feature = "qwen4-gpu")] ahead, #[cfg(feature = "qwen4-gpu")] dev, cap, bos: pad, vocab, hub: Mutex::new(None), ident }, codec, cap, chat_template))
 }
@@ -155,7 +198,11 @@ impl Qwen4Dev {
     #[cfg(feature = "qwen4-gpu")]
     fn settle(&self, len: usize) {
         let mut a = self.ahead.borrow_mut();
-        if a.next.is_empty() {
+        let waiting = a.copy.as_ref().is_some_and(|c| !c.next.is_empty());
+        if let Some(c) = a.copy.as_mut() {
+            c.close(false);
+        }
+        if a.next.is_empty() && !waiting {
             return;
         }
         a.next.clear();
@@ -167,10 +214,76 @@ impl Qwen4Dev {
         }
     }
 
+    /// The caller's one token `t` with drafts copied from the context: answered from the last checking pass when `t` is its next draft,
+    /// else by a new pass. `None`: copying is off, the plain path answers.
+    #[cfg(feature = "qwen4-gpu")]
+    fn run_copied(&self, t: u32, cache: &mut QCache, argmax: bool) -> Option<After> {
+        let d = self.dev.as_ref()?;
+        {
+            let a = &mut *self.ahead.borrow_mut();
+            let c = a.copy.as_mut()?;
+            // a request keeps to one kind of answer; the other kind drops what waits
+            let same_kind = c.next.front().map(|(_, x)| matches!(x, After::Token(_)) == argmax);
+            if same_kind == Some(true) && c.next[0].0 == t {
+                let after = c.next.pop_front()?.1;
+                if let Some(o) = c.open.as_mut() {
+                    o.2 += 1;
+                }
+                cache.len += 1;
+                return Some(after);
+            }
+            if same_kind == Some(true) {
+                let waiting = std::mem::take(&mut c.next);
+                c.close(true);
+                c.next = waiting; // settle takes the card back
+            }
+        }
+        self.settle(cache.len);
+        let mut d = d.borrow_mut();
+        let (dm, hist) = &mut *d;
+        assert_eq!(hist.len(), cache.len, "device decoder and cache disagree");
+        assert!(cache.len < self.cap, "sequence exceeds the context {}", self.cap);
+        let a = &mut *self.ahead.borrow_mut();
+        let c = a.copy.as_mut()?;
+        c.text.sync(hist, Some(t));
+        let room = c.most.min(self.cap - cache.len - 1);
+        let (drafts, matched) = match c.text.find(room) {
+            Some((f, m)) => (f[..c.price.drafts(f.len(), m, None)].to_vec(), m),
+            None => (Vec::new(), 0),
+        };
+        let start = std::time::Instant::now();
+        let first = if drafts.is_empty() {
+            hist.push(t);
+            if argmax {
+                After::Token(lb_qwen4::argmax(&dm.forward_opt(t, cache.len, hist, true).expect("device forward")) as u32)
+            } else {
+                After::Logits(dm.forward_opt(t, cache.len, hist, true).expect("device forward"))
+            }
+        } else {
+            let l = dm.check(hist, t, &drafts, argmax).expect("device checking pass");
+            let mut after: std::collections::VecDeque<After> = if argmax { l.iter().map(|v| After::Token(v.to_bits())).collect() } else { l.chunks_exact(self.vocab).map(|r| After::Logits(r.to_vec())).collect() };
+            let first = after.pop_front()?;
+            c.next = drafts.iter().copied().zip(after).collect();
+            c.open = Some((matched, drafts.len(), 0));
+            c.counts[1] += 1;
+            c.counts[2] += drafts.len();
+            first
+        };
+        c.counts[0] += 1;
+        c.price.took(drafts.len() + 1, start.elapsed().as_secs_f64() * 1e3);
+        cache.len += 1;
+        Some(first)
+    }
+
     /// Greedy next token on the card: the logits stay there; with the MTP block, one token may be answered from the last checking pass.
     #[cfg(feature = "qwen4-gpu")]
     fn run_argmax(&self, tokens: &[u32], cache: &mut QCache) -> Option<u32> {
         let d = self.dev.as_ref()?;
+        if tokens.len() == 1 && cache.len > 0 {
+            if let Some(After::Token(t)) = self.run_copied(tokens[0], cache, true) {
+                return Some(t);
+            }
+        }
         if !d.borrow().0.has_mtp() || tokens.is_empty() {
             return None;
         }
@@ -201,6 +314,12 @@ impl Qwen4Dev {
 
     fn run(&self, tokens: &[u32], cache: &mut QCache, want_last: bool) -> Option<Vec<f32>> {
         assert!(cache.len + tokens.len() <= self.cap, "sequence exceeds the context {}", self.cap);
+        #[cfg(feature = "qwen4-gpu")]
+        if want_last && tokens.len() == 1 && cache.len > 0 {
+            if let Some(After::Logits(l)) = self.run_copied(tokens[0], cache, false) {
+                return Some(l);
+            }
+        }
         #[cfg(feature = "qwen4-gpu")]
         if let Some(d) = &self.dev {
             self.settle(cache.len);
@@ -274,7 +393,14 @@ impl Decoder for Qwen4Dev {
         #[cfg(feature = "qwen4-gpu")]
         if let Some(d) = &self.dev {
             let Some((dc, toks)) = &cp.dev else { return false };
-            self.ahead.borrow_mut().next.clear(); // the whole state is replaced
+            {
+                // the whole state is replaced
+                let mut a = self.ahead.borrow_mut();
+                a.next.clear();
+                if let Some(c) = a.copy.as_mut() {
+                    c.close(false);
+                }
+            }
             let mut d = d.borrow_mut();
             d.0.restore(dc);
             d.1 = toks.clone();
@@ -363,6 +489,18 @@ impl Decoder for Qwen4Dev {
                 s.keep_last_per_position();
                 if let Err(e) = s.flush_request(_prompt, _generated) {
                     eprintln!("qwen4 scrape flush failed: {e}");
+                }
+            }
+            if let Some(c) = self.ahead.borrow_mut().copy.as_mut() {
+                let [passes, drafted, checked, _] = c.counts;
+                let reached = c.counts[3] + c.open.map_or(0, |o| o.2);
+                c.counts = [0; 4];
+                c.price.next_request();
+                if let Some(o) = c.open.as_mut() {
+                    (o.1, o.2) = (o.1 - o.2, 0);
+                }
+                if passes > 0 {
+                    eprintln!("qwen4 copied drafts: {passes} passes, {drafted} with drafts, {checked} checked, {reached} used, {:.2} tokens a pass; a pass of 1 / {} tokens {:.1} / {:.1} ms", (passes + reached) as f64 / passes as f64, c.most + 1, c.price.ms(1), c.price.ms(c.most + 1));
                 }
             }
             let st = std::mem::take(&mut self.ahead.borrow_mut().st);

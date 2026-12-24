@@ -127,6 +127,22 @@ impl<'m, 'a> Pipe<'m, 'a> {
         }
     }
 
+    /// [`DevModel::check_most`]: 0 on a model split over cards (its passes hand the streams on without a way back).
+    pub fn check_most(&self) -> usize {
+        match self.stages.as_slice() {
+            [s] => s.check_most(),
+            _ => 0,
+        }
+    }
+
+    /// [`DevModel::check`] (one card only).
+    pub fn check(&mut self, seq: &mut Vec<u32>, x: u32, drafts: &[u32], argmax: bool) -> Result<Vec<f32>> {
+        match self.stages.as_mut_slice() {
+            [s] => s.check(seq, x, drafts, argmax),
+            _ => bail!("drafts are checked on a one-card model"),
+        }
+    }
+
     /// [`DevModel::take_back`] on every card.
     pub fn take_back(&mut self, len: usize) {
         for s in &mut self.stages {

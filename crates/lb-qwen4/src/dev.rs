@@ -523,9 +523,11 @@ pub struct SpecStats {
 }
 
 /// Kept on the card by a pass that checks drafts, so that going back to any of its tokens is a few copies: per delta-net layer the conv state before
-/// the pass, the conv input of its tokens and the recurrent matrix after each token; the PLE history before the pass.
+/// the pass, the conv input of its tokens and the recurrent matrix after each token; the PLE history and the indexer's raw keys before the pass.
 struct SpecKeep {
     n: usize,
+    /// one per layer: an attention layer's ring of raw indexer keys, in a context beyond the selection budget
+    ring: Vec<Option<Handle>>,
     /// one per layer; `None` for an attention layer
     lin: Vec<Option<(Handle, Handle, Handle)>>,
     ple: Option<(Handle, Handle, usize)>,
@@ -544,6 +546,8 @@ pub enum Want {
     Argmax,
     /// as `Argmax`, and the pass can be taken back with [`DevModel::keep_first`]
     Check,
+    /// as `All`, and the pass can be taken back
+    CheckAll,
 }
 
 /// Rows of the batch path's logits buffer: a batch longer than this can ask for the last position only.
@@ -2201,7 +2205,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             self.reset();
         }
         self.job_mark(false);
-        let check = want == Want::Check && n > 1;
+        let check = matches!(want, Want::Check | Want::CheckAll) && n > 1;
         if check {
             self.make_keep(n)?;
         }
@@ -2209,6 +2213,16 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let c = &m.cfg;
         let (ne, hc, hcd) = (c.n_embd, c.hc, c.hc_dim());
         let (g, wb, tab) = (&self.gpu, &self.wb, &self.tab);
+        if check {
+            if n > self.check_most() {
+                bail!("a pass of {n} tokens cannot be taken back in this context: at most {}", self.check_most());
+            }
+            for (l, saved) in self.layers.iter().zip(&self.keep.as_ref().unwrap().ring) {
+                if let (DMixer::Attn { idx: Some(ix), .. }, Some(saved)) = (&l.mixer, saved) {
+                    g.q4_copy(&ix.ring, saved, c.kpool * 128, c.kpool * 128, 0);
+                }
+            }
+        }
         let gref: &Gpu = &self.gpu;
         let nb = wb.cap;
         let vw = |h: &Handle, i: usize, st: usize| h.clone().offset_start((i * st * 4) as u64);
@@ -2696,7 +2710,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
             let len = pc.hist() * c.hc_dim();
             (p.hist.clone(), zeros(g, len), len)
         });
-        self.keep = Some(SpecKeep { n, lin, ple });
+        let ring = self.layers.iter().map(|l| matches!(l.mixer, DMixer::Attn { idx: Some(_), .. }).then(|| zeros(g, c.kpool * 128))).collect();
+        self.keep = Some(SpecKeep { n, ring, lin, ple });
         Ok(())
     }
 
@@ -2719,6 +2734,16 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 g.q4_copy(&h.clone().offset_start(((keep - 1) * st * 4) as u64), s, st, st, 0);
             }
         }
+        for (l, saved) in self.layers.iter().zip(&k.ring) {
+            if let (DMixer::Attn { idx: Some(ix), .. }, Some(saved)) = (&l.mixer, saved) {
+                // the raw keys the dropped tokens overwrote (a pass writes a slot once: `check_most`); a block only they completed is
+                // written again before it is counted
+                for t in pos0 + keep..pos0 + n {
+                    let o = (t % c.kpool) * 128;
+                    g.q4_copy(&saved.clone().offset_start((o * 4) as u64), &ix.ring, 128, c.kpool * 128, o);
+                }
+            }
+        }
         if let (Some((live, saved, len)), Some(pc)) = (&k.ple, &c.ple) {
             // the ring columns the dropped tokens overwrote
             for t in pos0 + keep..pos0 + n {
@@ -2730,6 +2755,34 @@ impl<'m, 'a> DevModel<'m, 'a> {
 
     pub fn has_mtp(&self) -> bool {
         self.mtp.is_some()
+    }
+
+    pub fn config(&self) -> &crate::Config {
+        &self.m.cfg
+    }
+
+    /// The most tokens a pass may have that can be taken back; 0 where the whole-batch kernels do not run.
+    pub fn check_most(&self) -> usize {
+        if self.simple_dn || !batch_rows() {
+            return 0;
+        }
+        let c = &self.m.cfg;
+        let most = self.wb.cap.min(LOGIT_ROWS);
+        // the PLE history and the ring of raw indexer keys take one token a column
+        let most = c.ple.as_ref().map_or(most, |p| most.min(p.hist()));
+        if self.cap > c.idx_top_k { most.min(c.kpool) } else { most }
+    }
+
+    /// One pass over `x` and `drafts` that can be taken back with [`take_back`](Self::take_back): the logits after each of them
+    /// (`[token][vocab]`), or with `argmax` the most likely token as u32 bit patterns. `seq` = the tokens before `x`; all are appended.
+    pub fn check(&mut self, seq: &mut Vec<u32>, x: u32, drafts: &[u32], argmax: bool) -> Result<Vec<f32>> {
+        let p1 = seq.len();
+        seq.push(x);
+        seq.extend_from_slice(drafts);
+        let batch = seq[p1..].to_vec();
+        let l = self.forward_batch(&batch, p1, seq, if argmax { Want::Check } else { Want::CheckAll })?;
+        self.last_pass = Some((p1, batch.len()));
+        Ok(l)
     }
 
     /// The MTP block over `toks.len()` tokens at positions `pos0..`; `mtp.hsrc` rows `0..n` hold the trunk stream state each token is paired with.
@@ -2844,8 +2897,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             st.per_pos.resize(k, (0, 0));
         }
         let p1 = seq.len();
-        // the indexer's ring of raw keys holds one block: taking back one token never needs a key that a dropped one overwrote, two can
-        let k = if self.cap > self.m.cfg.idx_top_k { k.min(1) } else { k };
+        let k = k.min(self.check_most().saturating_sub(1));
         let t = std::time::Instant::now();
         let mut batch = vec![x];
         let (mut tok, mut chain) = (x, 1.0f32);

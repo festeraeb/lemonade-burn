@@ -197,12 +197,12 @@ struct CopiedArgs {
     rec: Recordings,
     #[arg(long)]
     rules: PathBuf,
-    /// Tokens that must match before a copy is proposed
-    #[arg(long, value_delimiter = ',', default_value = "2,3,4,6")]
-    least: Vec<usize>,
     /// Tokens in a draft
-    #[arg(long, value_delimiter = ',', default_value = "2,4,8")]
+    #[arg(long, value_delimiter = ',', default_value = "1,3,5,7")]
     most: Vec<usize>,
+    /// ASSUMED price of one more token in a pass, in passes of one token
+    #[arg(long, value_delimiter = ',', default_value = "0.15,0.35,0.6")]
+    row: Vec<f64>,
 }
 
 #[derive(Args)]
@@ -369,14 +369,19 @@ fn run_copied(a: CopiedArgs) -> Result<()> {
     let v = recordings(&a.rec)?;
     let t = turns::turns(&v, &turns::Rules::read(&a.rules)?);
     let mut rows = Vec::new();
-    println!("{:>5} {:>5}  {:<14} {:>7} {:>8} {:>12} {:>14} {:>12}", "match", "draft", "duty", "answers", "tokens", "tokens/pass", "passes drafted", "right %");
-    for &l in &a.least {
-        for &m in &a.most {
-            let by = copied::run(&v, &t, l, m);
+    println!("time = passes of one token, a further token at the ASSUMED price `row`; not a speed");
+    println!("{:>5} {:>5}  {:<14} {:>7} {:>8} {:>12} {:>14} {:>9} {:>12}", "draft", "row", "duty", "answers", "tokens", "tokens/pass", "passes drafted", "right %", "tokens/time");
+    for &m in &a.most {
+        for &row in &a.row {
+            let by = copied::run(&v, &t, m, row);
             for (d, g) in &by {
-                println!("{l:>5} {m:>5}  {d:<14} {:>7} {:>8} {:>12.2} {:>13.0}% {:>12.0}", g.answers, g.tokens, g.tokens as f64 / g.passes.max(1) as f64, 100.0 * g.drafted_passes as f64 / g.passes.max(1) as f64, 100.0 * g.right as f64 / g.drafted.max(1) as f64);
+                println!("{m:>5} {row:>5}  {d:<14} {:>7} {:>8} {:>12.2} {:>13.0}% {:>9.0} {:>12.2}", g.answers, g.tokens, g.tokens as f64 / g.passes.max(1) as f64, 100.0 * g.drafted_passes as f64 / g.passes.max(1) as f64, 100.0 * g.right as f64 / g.drafted.max(1) as f64, g.tokens as f64 / g.time.max(1.0));
             }
-            rows.push(serde_json::json!({"least": l, "most": m, "duties": by}));
+            if let Some(g) = by.get("all") {
+                let c: Vec<String> = g.by_match.iter().map(|(c, n)| format!("class {c}: {:.0}% of {}", 100.0 * n[0] as f64 / n[1].max(1) as f64, n[1])).collect();
+                println!("{:>13}right by match length: {}", "", c.join(", "));
+            }
+            rows.push(serde_json::json!({"most": m, "row": row, "duties": by}));
         }
     }
     if let Some(p) = &a.rec.json {

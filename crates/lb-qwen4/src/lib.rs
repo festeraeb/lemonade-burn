@@ -15,6 +15,7 @@
 //! * MoE: softmax router, 8 of 256 experts with renormalised weights, SwiGLU, sigmoid-gated shared expert;
 //! * head: the final HC mixer is the output norm, then `output.weight`.
 
+pub mod draft;
 pub mod ple;
 pub mod qsa;
 #[cfg(feature = "gpu")]

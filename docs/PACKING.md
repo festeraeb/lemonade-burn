@@ -263,3 +263,48 @@ Not done: the plan does not know the measured-miss mode of docs/QWEN4.md round 1
 and ring split is the mode before it. Recordings are folded per model id, so two seats with different quants of one model share counts;
 on 12-22 the experts c3's llama.cpp seat used most served 62 % of the picks of c1's Burn seat (`nautiburn-histodb` tallies). Nano Chonk
 (three seats, llama.cpp) has no recordings: its adapter sets no scrape folder.
+
+## 2026-12-24: layouts by duty, drafts copied from the context, RAM as the cache over a disk
+
+Operator: "a better histogram, and layer layouts for the models we run in the way we run them with dynamic updating ... a general base
+layout that switches by suspected duty". Everything here is a REPLAY of recorded routing: Qwen 4 (UD-IQ2_M, llama.cpp) on c3, 12-22 to 12-24,
+one seat, three days. Counts of lookups and tokens a pass, not speeds.
+
+**Layouts by duty** (`lb-pack duties --rules packing/duties.tsv`; the duty is worked out from the text afterwards, never written into a
+record). 338 answers, 31,792 tokens; exact repeats of an answer are learned from but not scored. Share of an answer's expert lookups the
+card would have served, and experts copied in an answer:
+
+| room on the card | base | duty known | duty guessed from the prompt's picks | most recent use | our engine's few swaps | the same + duty layout when writing starts | best possible fixed set |
+|---|---|---|---|---|---|---|---|
+| 12.5 % of the experts | 43.0 (7) | 55.9 (66) | 51.4 (129) | 69.6 (143,265) | 60.1 (4,406) | 62.1 (4,646) | 71.8 |
+| 25 % | 64.9 (10) | 75.5 (102) | 70.7 (202) | 84.6 (77,539) | 78.4 (4,615) | 80.5 (4,934) | 89.3 |
+| 50 % | 89.0 (14) | 93.4 (134) | 89.4 (258) | 95.6 (21,237) | 94.4 (3,989) | 95.4 (4,320) | 98.9 |
+
+* A layout per duty gives most of what swapping while writing gives, for about a fortieth of the copies.
+* The prompt's own picks name the duty in 74 % of the answers (talk 96, chess 85, board work 84, cases 58, short exams 19).
+* On top of swapping, the duty layout only helps at one moment: when reading ends and writing starts (at most 512 exchanges; 2,048 give no
+  more). Chess gains most: 80.4 to 87.4 % at 25 % room.
+* That exchange is about 320 copies an answer for about 620 lookups at 25 % room. Where a miss runs on a fast processor (0.2 ms on t440
+  against 1.1 ms for a copy) it does not pay. It pays where a miss comes from a disk or a slow processor.
+
+**Drafts copied from the context** (`lb-pack copied`, the engine's own code: `lb_qwen4::draft`): find where the last tokens stood before,
+check what followed there in one longer pass. No room on the card for a second model; the number of drafts follows the measured price of a
+pass. Tokens a unit of time against plain passes, at an ASSUMED price of one more token in a pass:
+
+| at most 3 drafts | 15 % of a pass | 35 % | 60 % |
+|---|---|---|---|
+| all | 1.34 | 1.18 | 1.06 |
+| board work | 1.53 | 1.28 | 1.10 |
+| cases | 1.34 | 1.17 | 1.04 |
+| talk | 1.18 | 1.08 | 1.01 |
+| chess | 1.07 | 1.02 | 0.99 |
+
+One draft gives 1.23 / 1.13 / 1.05, seven give 1.36 / 1.17 / 1.05: three is the place to stop, since every further one keeps a copy of the
+recurrent state on the card. After a match of 3 tokens a copied token was right 58 to 63 % of the time, after 8 82 %, after 32 93 %.
+
+**RAM as the cache over a disk** (`lb-pack ahead`, 12-23, 16,586 tokens; guesses from tables, not from the hidden state). With half of the
+experts in RAM a token misses 12.3 of its picks (a quarter: 46.2, three quarters: 1.74). Named before the token starts: 17.4 % of them for
+8.2 reads a token; four layers ahead 18.6 % for 9.0; one layer ahead 23.0 % for 11.4. So a few layers of warning are worth no more than a
+whole token of warning, and three of four reads are for nothing. An older run on LFM2.5 24B that asked the later layers' own routers named 64 % four layers
+ahead: that is the way to go on. t440's SATA SSDs give 247 MiB/s for one read of an expert at a time (4.7 ms each), and two of them add up fully (302 + 285): files
+spread over both disks are worth more than better guesses.

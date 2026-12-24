@@ -43,6 +43,74 @@ struct Args {
     /// smallest probability of a chain of drafts that is still checked (several, comma separated: each k runs with each)
     #[arg(long, value_delimiter = ',', default_value = "0")]
     floor: Vec<f32>,
+    /// drafts test: `--tokens` is a PROMPT; greedy-decode `--gen` tokens one a pass, then the same text in passes that check this many
+    /// drafts, right and wrong in turn, the wrong ones taken back; every position's logits are compared with the one-token passes'
+    #[arg(long, default_value_t = 0)]
+    drafts: usize,
+}
+
+/// See `--drafts`. The wrong drafts start at every place of a pass in turn, so passes are taken back to every length, across the
+/// borders of the indexer's blocks too.
+fn drafts_check(dev: &mut DevModel, a: &Args) -> Result<()> {
+    let b = std::fs::read(&a.tokens).context("tokens")?;
+    let mut prompt: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    prompt.truncate(a.limit.unwrap_or(usize::MAX));
+    let vocab = dev.config().vocab;
+    anyhow::ensure!(a.drafts < dev.check_most(), "a pass of {} tokens cannot be taken back here: at most {}", a.drafts + 1, dev.check_most());
+    let prefill = |dev: &mut DevModel| -> Result<Vec<f32>> {
+        let (nb, mut s0, mut last) = (dev.batch_cap(), 0, Vec::new());
+        while s0 < prompt.len() {
+            let e = (s0 + nb).min(prompt.len());
+            last = dev.forward_batch(&prompt[s0..e], s0, &prompt[..e], if e == prompt.len() { Want::Last } else { Want::None })?;
+            s0 = e;
+        }
+        Ok(last)
+    };
+    let mut plain = vec![prefill(dev)?];
+    let mut text = prompt.clone();
+    let t = Instant::now();
+    for _ in 0..a.gen {
+        text.push(argmax(plain.last().unwrap()) as u32);
+        let l = dev.forward(*text.last().unwrap(), text.len() - 1, &text)?;
+        plain.push(l);
+    }
+    println!("prompt {} tokens, {} written one a pass, {:.1} ms each", prompt.len(), a.gen, t.elapsed().as_secs_f64() * 1e3 / a.gen.max(1) as f64);
+    // the same text again: `wrong` = false checks only right drafts, true breaks one draft of every pass
+    for wrong in [false, true] {
+        prefill(dev)?;
+        let mut seq = prompt.clone();
+        let (mut same, mut n, mut worst, mut sum, mut passes, mut borders) = (0usize, 0usize, 0f32, 0f64, 0usize, 0usize);
+        let mut first = None;
+        let t = Instant::now();
+        while seq.len() < text.len() {
+            let p = seq.len();
+            let mut d: Vec<u32> = text[p + 1..(p + 1 + a.drafts).min(text.len())].to_vec();
+            let keep = if wrong && !d.is_empty() { passes % d.len() } else { d.len() };
+            if keep < d.len() {
+                d[keep] = (d[keep] + 1 + passes as u32) % vocab as u32;
+            }
+            let rows = dev.check(&mut seq, text[p], &d, false)?;
+            for (i, r) in rows.chunks_exact(vocab).take(keep + 1).enumerate() {
+                let q = &plain[p + i + 1 - prompt.len()];
+                let m = r.iter().zip(q).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                n += 1;
+                if argmax(r) == argmax(q) { same += 1 } else if first.is_none() { first = Some(p + i - prompt.len()) }
+                worst = worst.max(m);
+                sum += m as f64;
+            }
+            let (all, kept) = (p + 1 + d.len(), p + 1 + keep);
+            if kept < all {
+                dev.take_back(kept);
+                seq.truncate(kept);
+                let kp = dev.config().kpool.max(1);
+                borders += (all / kp != kept / kp) as usize;
+            }
+            passes += 1;
+        }
+        println!("{} drafts, {}: {passes} passes, {:.1} ms each; {borders} taken back across a block border; most likely token as in one-token passes at {same} of {n} positions{}; largest logit difference {worst:.4}, mean of the largest {:.4}",
+            a.drafts, if wrong { "one wrong in every pass" } else { "all right" }, t.elapsed().as_secs_f64() * 1e3 / passes.max(1) as f64, first.map(|f| format!(" (first other at written token {f})")).unwrap_or_default(), sum / n.max(1) as f64);
+    }
+    Ok(())
 }
 
 fn vram(tag: &str) {
@@ -158,6 +226,9 @@ fn main() -> Result<()> {
     let t0 = Instant::now();
     let mut dev = DevModel::new(&m, gpu, a.cap, a.budget_mb)?;
     eprintln!("device model ready in {:.1}s", t0.elapsed().as_secs_f64());
+    if a.drafts > 0 {
+        return drafts_check(&mut dev, &a);
+    }
     if std::env::var_os("LB_Q4_BENCHB").is_some() {
         dev.bench_batch();
         return Ok(());
