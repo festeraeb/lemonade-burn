@@ -2,7 +2,7 @@
 //! the gather attention for `m` consecutive tokens at positions `p0 ..`, in one launch each instead of one per token. The formulas are those
 //! of the one-token kernels; keys, scores and the picked cells are computed with the same operations in the same order, the attention sums with
 //! those of `qp_attn_rows_kernel` (`qprefill.rs`). A token whose complete blocks still fit the budget gets the list `0 ..= pos`, so a batch
-//! that crosses the budget needs no other path. Needs 32-wide planes for the attention; `hd` = 256, indexer keys of 128.
+//! that crosses the budget needs no other path. Needs planes of 32 or 64 for the attention; `hd` = 256, indexer keys of 128.
 
 use crate::lane_sum;
 use crate::qwen_ops::{qsa_order_key, qsa_sum128, sigmoid_pub};
@@ -269,12 +269,12 @@ fn qsr_select_kernel(scores: &[f32], sel: &mut [u32], pp: &[u32], #[comptime] kp
     }
 }
 
-/// Gather attention for the batch: a cube (256 units, 8 planes) a (query head, token) over the token's list in `sel`, the scores in shared
+/// Gather attention for the batch: a cube (256 units, planes of `pw` lanes) a (query head, token) over the token's list in `sel`, the scores in shared
 /// memory; then `* sigmoid(gate)`. The dense twin is `qp_attn_rows_kernel`; one tile is enough here, a list has at most `smax` cells.
 #[cube(launch)]
 fn qsr_attn_kernel(
     q: &[f32], kc: &[f32], vc: &[f32], gate: &[f32], out: &mut [f32], sel: &[u32], pp: &[u32],
-    #[comptime] nh: usize, #[comptime] nkv: usize, #[comptime] hd: usize, #[comptime] kp: usize, #[comptime] n_top: usize, #[comptime] smax: usize,
+    #[comptime] nh: usize, #[comptime] nkv: usize, #[comptime] hd: usize, #[comptime] kp: usize, #[comptime] n_top: usize, #[comptime] smax: usize, #[comptime] pw: usize, #[comptime] pc: usize,
 ) {
     let h = CUBE_POS_X as usize;
     let tok = CUBE_POS_Y as usize;
@@ -294,18 +294,18 @@ fn qsr_attn_kernel(
     let qb = (tok * nh + h) * hd;
     let mut sm = Shared::<[f32]>::new_slice(256usize);
     let mut sc = Shared::<[f32]>::new_slice(smax);
-    let mut qr = Array::<f32>::new(8usize);
+    let mut qr = Array::<f32>::new(pc);
     #[unroll]
-    for mm in 0..8usize {
-        qr[mm] = q[qb + lane + 32usize * mm];
+    for mm in 0..pc {
+        qr[mm] = q[qb + lane + pw * mm];
     }
     let mut i = w;
     while i < n {
         let kb = (sel[sb + i] as usize * nkv + kvh) * hd;
         let mut part = 0.0f32;
         #[unroll]
-        for mm in 0..8usize {
-            part += qr[mm] * kc[kb + lane + 32usize * mm];
+        for mm in 0..pc {
+            part += qr[mm] * kc[kb + lane + pw * mm];
         }
         let s = plane_sum(part) * scale;
         if lane == 0usize {
@@ -385,9 +385,9 @@ impl QsaGeom {
 }
 
 impl Gpu {
-    /// Whether the batch forms run on this card: planes of 32, as the attention kernel needs.
+    /// Whether the batch forms run on this card: planes of 32 or of 64, as the attention kernel needs.
     pub fn qsa_rows_ok(&self) -> bool {
-        self.use_plane && self.plane_size.1 == 32
+        self.use_plane && matches!(self.plane_size, (32, 32) | (64, 64))
     }
 
     /// The indexer keys of `m` tokens at `p0 ..` (`kraw` `[m][128]`, `pp` = [p0, m] as a u32 buffer): completed blocks into `pool`, the last keys into `ring`.
@@ -463,7 +463,7 @@ impl Gpu {
                 &self.client, CubeCount::Static(nh as u32, m as u32, 1), CubeDim::new_1d(256),
                 BufferArg::from_raw_parts(qo.clone(), m * nh * hd), BufferArg::from_raw_parts(kc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(vc.clone(), cap * nkv * hd),
                 BufferArg::from_raw_parts(gate.clone(), m * nh * hd), BufferArg::from_raw_parts(out.clone(), m * nh * hd), BufferArg::from_raw_parts(sel.clone(), m * smax),
-                BufferArg::from_raw_parts(pp.clone(), 2), nh, nkv, hd, ge.kp, ge.n_top, smax,
+                BufferArg::from_raw_parts(pp.clone(), 2), nh, nkv, hd, ge.kp, ge.n_top, smax, self.plane_size.1 as usize, hd / self.plane_size.1 as usize,
             );
             self.tr("qsr_attn", 0);
         }

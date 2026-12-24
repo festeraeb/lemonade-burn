@@ -14,7 +14,7 @@ type Handle = cubecl::server::Handle;
 fn qp_f32_rows_kernel(w: &[f32], x: &[f32], out: &mut [f32], #[comptime] cols: usize, #[comptime] rows: usize) {
     let lane = UNIT_POS_PLANE as usize;
     let plane_id = (UNIT_POS / PLANE_DIM) as usize;
-    let ppc = CUBE_DIM_X as usize / 32usize;
+    let ppc = (CUBE_DIM_X / PLANE_DIM) as usize;
     let step = CUBE_COUNT as usize * ppc;
     let mut o = CUBE_POS as usize * ppc + plane_id;
     while o < out.len() {
@@ -24,7 +24,7 @@ fn qp_f32_rows_kernel(w: &[f32], x: &[f32], out: &mut [f32], #[comptime] cols: u
         let mut c = lane;
         while c < cols {
             part += w[r * cols + c] * x[t * cols + c];
-            c += 32usize;
+            c += PLANE_DIM as usize;
         }
         let tot = plane_sum(part);
         if lane == 0usize {
@@ -267,24 +267,24 @@ fn qp_dn_rows_kernel(
     }
 }
 
-/// The delta rule over the chunk with a plane a state row: the row lives in registers (4 values a lane) for the whole chunk, each token costs two
-/// plane sums; rows are independent (`d_i = (v_i - S_i . k) beta` needs only its own row), so a cube of 4 planes takes 4 rows of one head and the grid is
-/// `nv * hk / 4` cubes. `keep`: the whole state after every token but the last goes to `hist[token]`, so a rejected draft costs a copy, not a replay. Writes the raw (un-normed) head output `raw[t, h * hk + i]`. `hk` = 128, conv width of the buffer `ch`.
+/// The delta rule over the chunk with a plane a state row: the row lives in registers (`pc` = `hk / pw` values a lane, `pw` lanes a plane) for the whole chunk, each token costs two
+/// plane sums; rows are independent (`d_i = (v_i - S_i . k) beta` needs only its own row), so a cube of `rpc` = `128 / pw` planes takes that many rows of one head and the grid is
+/// `nv * hk / rpc` cubes. `keep`: the whole state after every token but the last goes to `hist[token]`, so a rejected draft costs a copy, not a replay. Writes the raw (un-normed) head output `raw[t, h * hk + i]`. `hk` = 128, conv width of the buffer `ch`.
 #[cube(launch)]
-fn qp_dn_rec_kernel(s: &mut [f32], conv: &[f32], beta: &[f32], g: &[f32], raw: &mut [f32], mtok: &[u32], hist: &mut [f32], #[comptime] nk: usize, #[comptime] nv: usize, #[comptime] hk: usize, #[comptime] ch: usize, #[comptime] keep: bool) {
+fn qp_dn_rec_kernel(s: &mut [f32], conv: &[f32], beta: &[f32], g: &[f32], raw: &mut [f32], mtok: &[u32], hist: &mut [f32], #[comptime] nk: usize, #[comptime] nv: usize, #[comptime] hk: usize, #[comptime] ch: usize, #[comptime] keep: bool, #[comptime] pw: usize, #[comptime] pc: usize, #[comptime] rpc: usize) {
     let cube = CUBE_POS as usize;
-    let per_head = hk / 4usize;
+    let per_head = hk / rpc;
     let hh = cube / per_head;
     let w = (UNIT_POS / PLANE_DIM) as usize;
     let lane = UNIT_POS_PLANE as usize;
-    let i = (cube % per_head) * 4usize + w;
+    let i = (cube % per_head) * rpc + w;
     let kh = hh % nk;
     let m = mtok[0] as usize;
     let base = hh * hk * hk + i * hk;
-    let mut sr = Array::<f32>::new(4usize);
+    let mut sr = Array::<f32>::new(pc);
     #[unroll]
-    for mm in 0..4usize {
-        sr[mm] = s[base + lane + 32usize * mm];
+    for mm in 0..pc {
+        sr[mm] = s[base + lane + pw * mm];
     }
     let qscale = 1.0f32 / Sqrt::sqrt(hk as f32);
     let mut tok = 0usize;
@@ -293,12 +293,12 @@ fn qp_dn_rec_kernel(s: &mut [f32], conv: &[f32], beta: &[f32], g: &[f32], raw: &
         let decay = Exp::exp(g[tok * nv + hh]);
         let bt = beta[tok * nv + hh];
         let mut ps = 0.0f32;
-        let mut kr = Array::<f32>::new(4usize);
-        let mut qr = Array::<f32>::new(4usize);
+        let mut kr = Array::<f32>::new(pc);
+        let mut qr = Array::<f32>::new(pc);
         #[unroll]
-        for mm in 0..4usize {
-            kr[mm] = conv[cb + nk * hk + kh * hk + lane + 32usize * mm];
-            qr[mm] = conv[cb + kh * hk + lane + 32usize * mm];
+        for mm in 0..pc {
+            kr[mm] = conv[cb + nk * hk + kh * hk + lane + pw * mm];
+            qr[mm] = conv[cb + kh * hk + lane + pw * mm];
             sr[mm] = sr[mm] * decay;
             ps += sr[mm] * kr[mm];
         }
@@ -306,7 +306,7 @@ fn qp_dn_rec_kernel(s: &mut [f32], conv: &[f32], beta: &[f32], g: &[f32], raw: &
         let d = (conv[cb + 2usize * nk * hk + hh * hk + i] - skv) * bt;
         let mut po = 0.0f32;
         #[unroll]
-        for mm in 0..4usize {
+        for mm in 0..pc {
             sr[mm] = sr[mm] + kr[mm] * d;
             po += sr[mm] * qr[mm];
         }
@@ -317,16 +317,16 @@ fn qp_dn_rec_kernel(s: &mut [f32], conv: &[f32], beta: &[f32], g: &[f32], raw: &
         if comptime!(keep) {
             if tok + 1usize < m {
                 #[unroll]
-                for mm in 0..4usize {
-                    hist[tok * nv * hk * hk + base + lane + 32usize * mm] = sr[mm];
+                for mm in 0..pc {
+                    hist[tok * nv * hk * hk + base + lane + pw * mm] = sr[mm];
                 }
             }
         }
         tok += 1usize;
     }
     #[unroll]
-    for mm in 0..4usize {
-        s[base + lane + 32usize * mm] = sr[mm];
+    for mm in 0..pc {
+        s[base + lane + pw * mm] = sr[mm];
     }
 }
 
@@ -406,13 +406,13 @@ fn qp_attn_prep_rows_kernel(
     }
 }
 
-/// Causal attention for a chunk: a cube (256 units, 8 planes) a (query head, token); keys `0 ..= p0 + t`, in tiles of 4096 keys whose scores live in shared
+/// Causal attention for a chunk: a cube (256 units, planes of `pw` lanes) a (query head, token); keys `0 ..= p0 + t`, in tiles of 4096 keys whose scores live in shared
 /// memory, joined by an online softmax (running max and sum, the accumulators rescaled when the max grows), so any context length works with the same shared
 /// memory; then `* sigmoid(gate)`. `out` `[m, nh * hd]`. `hd` = 256.
 #[cube(launch)]
 fn qp_attn_rows_kernel(
     q: &[f32], kc: &[f32], vc: &[f32], gate: &[f32], out: &mut [f32], pp: &[u32],
-    #[comptime] nh: usize, #[comptime] nkv: usize, #[comptime] hd: usize,
+    #[comptime] nh: usize, #[comptime] nkv: usize, #[comptime] hd: usize, #[comptime] pw: usize, #[comptime] pc: usize,
 ) {
     let h = CUBE_POS_X as usize;
     let tok = CUBE_POS_Y as usize;
@@ -426,10 +426,10 @@ fn qp_attn_rows_kernel(
     let mut sm = Shared::<[f32]>::new_slice(256usize);
     let mut sc = Shared::<[f32]>::new_slice(4096usize);
     let qb = tok * nh * hd + h * hd;
-    let mut qr = Array::<f32>::new(8usize);
+    let mut qr = Array::<f32>::new(pc);
     #[unroll]
-    for mm in 0..8usize {
-        qr[mm] = q[qb + lane + 32usize * mm];
+    for mm in 0..pc {
+        qr[mm] = q[qb + lane + pw * mm];
     }
     let mut m_run = q[0usize] * 0.0f32 - 3.0e38f32;
     let mut l_run = 0.0f32;
@@ -448,8 +448,8 @@ fn qp_attn_rows_kernel(
             let kb = ((t0 + t) * nkv + kvh) * hd;
             let mut part = 0.0f32;
             #[unroll]
-            for mm in 0..8usize {
-                part += qr[mm] * kc[kb + lane + 32usize * mm];
+            for mm in 0..pc {
+                part += qr[mm] * kc[kb + lane + pw * mm];
             }
             let sv = plane_sum(part) * scale;
             if lane == 0usize {
@@ -617,15 +617,19 @@ impl Gpu {
         let mh = self.const_u32(&[m as u32]);
         let keep = hist.is_some() && m > 1;
         let (hb, hn) = if keep { (hist.unwrap().clone(), (m - 1) * nv * hk * hk) } else { (self.scratch(4), 1) };
+        // a cube of 128 units is 4 planes of 32 or 2 of 64, a plane a state row
+        let pw = self.plane_size.1 as usize;
+        assert!(self.use_plane && matches!(pw, 32 | 64) && hk == 128, "delta rule over a chunk needs planes of 32 or 64");
+        let rpc = 128 / pw;
         unsafe {
             qp_conv_rows_kernel::launch(&self.client, crate::cube_count(m * ch, self.cube_dim), CubeDim::new_1d(self.cube_dim as u32), BufferArg::from_raw_parts(qkv.clone(), m * ch), BufferArg::from_raw_parts(conv_w.clone(), ch * 4), BufferArg::from_raw_parts(conv_state.clone(), 2 * 3 * ch), BufferArg::from_raw_parts(conv.clone(), m * ch), BufferArg::from_raw_parts(pp.clone(), 2), ch);
             qp_conv_state_kernel::launch(&self.client, crate::cube_count(ch, self.cube_dim), CubeDim::new_1d(self.cube_dim as u32), BufferArg::from_raw_parts(qkv.clone(), m * ch), BufferArg::from_raw_parts(conv_state.clone(), 2 * 3 * ch), BufferArg::from_raw_parts(pp.clone(), 2), ch);
             qp_l2_rows_kernel::launch(&self.client, CubeCount::Static((2 * nk) as u32, m as u32, 1), CubeDim::new_1d(128), BufferArg::from_raw_parts(conv.clone(), m * ch), BufferArg::from_raw_parts(e.clone(), 1), hk, ch);
             qp_scalars_rows_kernel::launch(&self.client, crate::cube_count(m * nv, self.cube_dim), CubeDim::new_1d(self.cube_dim as u32), BufferArg::from_raw_parts(ba.clone(), m * 2 * nv), BufferArg::from_raw_parts(dt.clone(), nv), BufferArg::from_raw_parts(a.clone(), nv), BufferArg::from_raw_parts(beta.clone(), m * nv), BufferArg::from_raw_parts(g.clone(), m * nv), nv);
             qp_dn_rec_kernel::launch(
-                &self.client, CubeCount::Static((nv * hk / 4) as u32, 1, 1), CubeDim::new_1d(128),
+                &self.client, CubeCount::Static((nv * hk / rpc) as u32, 1, 1), CubeDim::new_1d(128),
                 BufferArg::from_raw_parts(s.clone(), nv * hk * hk), BufferArg::from_raw_parts(conv.clone(), m * ch), BufferArg::from_raw_parts(beta.clone(), m * nv), BufferArg::from_raw_parts(g.clone(), m * nv),
-                BufferArg::from_raw_parts(raw.clone(), m * nv * hk), BufferArg::from_raw_parts(mh, 1), BufferArg::from_raw_parts(hb, hn), nk, nv, hk, ch, keep,
+                BufferArg::from_raw_parts(raw.clone(), m * nv * hk), BufferArg::from_raw_parts(mh, 1), BufferArg::from_raw_parts(hb, hn), nk, nv, hk, ch, keep, pw, hk / pw, rpc,
             );
             qp_gnorm_rows_kernel::launch(&self.client, CubeCount::Static(nv as u32, m as u32, 1), CubeDim::new_1d(128), BufferArg::from_raw_parts(raw, m * nv * hk), BufferArg::from_raw_parts(z.clone(), m * nv * hk), BufferArg::from_raw_parts(norm_w.clone(), hk), BufferArg::from_raw_parts(out.clone(), m * nv * hk), BufferArg::from_raw_parts(e, 1), nv, hk, sigmoid_gate);
         }
@@ -663,11 +667,13 @@ impl Gpu {
     pub fn qp_attention(&self, qf: &Handle, kraw: &Handle, vraw: &Handle, qn: &Handle, kn: &Handle, kc: &Handle, vc: &Handle, pp: &Handle, m: usize, (nh, nkv, hd, half, cap): (usize, usize, usize, usize, usize), eps: f32, theta_scale: f32) -> Handle {
         let (qo, gate) = self.qp_attn_prep_rows(qf, kraw, vraw, qn, kn, kc, vc, pp, m, (nh, nkv, hd, half, cap), eps, theta_scale);
         let out = self.scratch(m * nh * hd * 4);
+        let pw = self.plane_size.1 as usize;
+        assert!(self.use_plane && matches!(pw, 32 | 64) && hd == 256, "attention over a chunk needs planes of 32 or 64");
         unsafe {
             qp_attn_rows_kernel::launch(
                 &self.client, CubeCount::Static(nh as u32, m as u32, 1), CubeDim::new_1d(256),
                 BufferArg::from_raw_parts(qo, m * nh * hd), BufferArg::from_raw_parts(kc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(vc.clone(), cap * nkv * hd),
-                BufferArg::from_raw_parts(gate, m * nh * hd), BufferArg::from_raw_parts(out.clone(), m * nh * hd), BufferArg::from_raw_parts(pp.clone(), 1), nh, nkv, hd,
+                BufferArg::from_raw_parts(gate, m * nh * hd), BufferArg::from_raw_parts(out.clone(), m * nh * hd), BufferArg::from_raw_parts(pp.clone(), 1), nh, nkv, hd, pw, hd / pw,
             );
         }
         out

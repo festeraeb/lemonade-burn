@@ -566,9 +566,9 @@ fn simple_delta_net(gpu: &Gpu) -> bool {
     std::env::var("LB_Q4_DN_SIMPLE").is_ok_and(|v| v != "0") || !gpu.use_plane || !matches!(gpu.plane_size, (32, 32) | (64, 64))
 }
 
-/// The whole-batch recurrent and attention kernels: 32-wide subgroups only.
+/// The whole-batch recurrent and attention kernels: subgroups of 32 or 64 (`LB_Q4_BATCH64=0`: not on the 64-wide ones).
 fn batch_kernels(gpu: &Gpu) -> bool {
-    batch_rows() && !simple_delta_net(gpu) && gpu.plane_size.1 == 32
+    batch_rows() && !simple_delta_net(gpu) && (gpu.plane_size.1 == 32 || std::env::var("LB_Q4_BATCH64").map(|v| v != "0").unwrap_or(true))
 }
 
 /// Tokens a prompt batch: `LB_Q4_BATCH` (1 to 512), by default 256 where the whole-batch kernels run and 16 elsewhere.
