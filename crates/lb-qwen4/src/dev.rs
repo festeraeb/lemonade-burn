@@ -12,6 +12,7 @@ use anyhow::{bail, Result};
 use lb_gguf::{GgmlType, QuantMat};
 use lb_q4_gpu::iq::{qmv, qmv_multi, qmv_pairs, qmv_silu, qmvn, qmvn_silu, tables, IqMat};
 use lb_q4_gpu::iqgemm::{iq_gemm, iq_gemm_grouped, Groups};
+use lb_q4_gpu::qsa_rows::QsaGeom;
 use lb_q4_gpu::Gpu;
 use lb_q4_gpu::cubecl_server::Handle;
 use std::collections::HashMap;
@@ -2256,6 +2257,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let inj = |i: usize| wb.lo.clone().offset_start(((i * wb.s_lo + c.hc_lr) * 4) as u64);
         // whole-batch recurrent and attention kernels (32-wide subgroups only), and experts grouped over the batch from `GROUP_FROM` tokens
         let rows_kernels = n > 1 && !self.simple_dn && batch_rows();
+        // `LB_Q4_QSA_ROWS=0`: attention past the selection budget token by token, as before; a selection trace needs that path
+        let qsa_rows = g.qsa_rows_ok() && qsa_pick_on_card() && sel_trace_margin().is_none() && std::env::var("LB_Q4_QSA_ROWS").map(|v| v != "0").unwrap_or(true);
         let (rows_ok, has_lane, n_res) = (batch_rows(), self.lane.is_some(), self.res.len());
         let grouped_from = |li: usize| rows_ok && (n >= GROUP_FROM || (has_lane && li >= n_res));
         let (pp1, pp2) = (g.upload_u32(vec![pos0 as u32]), g.upload_u32(vec![pos0 as u32, n as u32]));
@@ -2287,6 +2290,22 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     if rows_kernels && idx.is_none() && ks.is_none() {
                         assert!(wb.s_qf == nh * hd * 2 && wb.s_kv == nkv * hd, "attention strides");
                         let a = g.qp_attention(&wb.qf, &wb.kraw, &wb.vraw, qn, kn, kc, vc, &pp1, n, (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts);
+                        mm(g, tab, o, n, &a, n * nh * hd, 0, nh * hd, &wb.aout, nb * ne, 0, ne);
+                    } else if let (true, true, Some(ix), None) = (rows_kernels, qsa_rows, idx, ks) {
+                        // a context past the selection budget: the indexer, the block pick and the gather attention for the whole batch
+                        assert!(wb.s_qf == nh * hd * 2 && wb.s_kv == nkv * hd, "attention strides");
+                        let ge = QsaGeom { kp: c.kpool, n_top: c.idx_top_k / c.kpool, blocks: (self.cap / c.kpool).max(1), nq: c.idx_heads, half: c.n_rot / 2, eps: c.eps, theta_scale: ts };
+                        let ik = g.scratch(n * 128 * 4);
+                        mm(g, tab, &ix.kk, n, &wb.cur, nb * ne, 0, ne, &ik, n * 128, 0, 128);
+                        g.qsa_keys_rows(&ik, &ix.kn, &ix.ring, &ix.pool, &pp2, pos0, n, ge);
+                        let (qo, gate) = g.qp_attn_prep_rows(&wb.qf, &wb.kraw, &wb.vraw, qn, kn, kc, vc, &pp1, n, (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts);
+                        let iq = ((pos0 + n) / c.kpool > ge.n_top).then(|| {
+                            let iq = g.scratch(n * c.idx_heads * 128 * 4);
+                            mm(g, tab, &ix.kq, n, &wb.cur, nb * ne, 0, ne, &iq, n * c.idx_heads * 128, 0, c.idx_heads * 128);
+                            iq
+                        });
+                        let sel = g.qsa_select_rows(iq.as_ref(), &ix.qn, &ix.pool, &pp2, pos0, n, ge);
+                        let a = g.qsa_attention_rows(&qo, &gate, kc, vc, &sel, &pp2, n, (nh, nkv, hd, self.cap), ge);
                         mm(g, tab, o, n, &a, n * nh * hd, 0, nh * hd, &wb.aout, nb * ne, 0, ne);
                     } else {
                     for i in 0..n {

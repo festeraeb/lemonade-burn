@@ -4,10 +4,12 @@
 //! heads fires scores 0.0), all scores equal, sorted both ways, one block more than the budget, every tail length, and block counts up
 //! to the model's full context (1,048,576 tokens = 262,144 blocks). Then the gather attention (`Gpu::qsa_attention_sel`): over the list
 //! `0..n` it must give the bits of the dense attention (it is the same arithmetic), and over a real selection it is compared with
-//! the portable gather kernel and with a host sum in f64. Exit status 1 when any list differs or an attention check fails.
+//! the portable gather kernel and with a host sum in f64. The whole-batch forms
+//! (`lb_q4_gpu::qsa_rows`) are run over the same tokens in batches and compared with the one-token kernels: same keys, same lists, close sums. Exit status 1 when any list differs or an attention check fails.
 use anyhow::Result;
 use clap::Parser;
 use lb_qwen4::qsa::pick_cells;
+use lb_q4_gpu::cubecl_server::Handle;
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -49,6 +51,98 @@ fn scores(kind: usize, nv: usize, rng: &mut Rng) -> Vec<f32> {
         7 => (0..nv).map(|_| f32::from_bits(0x0000_0001 + (rng.next() % 3) as u32)).collect(), // the smallest positive numbers
         _ => (0..nv).map(|_| rng.unit() * 1.0e30).collect(),                           // very large
     }
+}
+
+/// The whole-batch kernels against the one-token kernels on `total` random tokens, in batches of the given lengths (repeated). Returns the number of faults.
+fn check_rows(g: &lb_q4_gpu::Gpu, rng: &mut Rng, (kp, top_k): (usize, usize), total: usize, cuts: &[usize]) -> Result<usize> {
+    use lb_q4_gpu::qsa_rows::QsaGeom;
+    let (nh, nkv, hd, half, nq) = (16usize, 2usize, 256usize, 32usize, 4usize);
+    let cap = total.div_ceil(kp) * kp;
+    let ge = QsaGeom { kp, n_top: top_k / kp, blocks: cap / kp, nq, half, eps: 1e-6, theta_scale: 0.75 };
+    let smax = ge.smax();
+    let e = |e| anyhow::anyhow!("{e}");
+    let rnd = |rng: &mut Rng, n: usize| -> Vec<f32> { (0..n).map(|_| (rng.unit() - 0.5) * 2.0).collect() };
+    let (ik, iq) = (rnd(rng, total * 128), rnd(rng, total * nq * 128));
+    let (qf, kr, vr) = (rnd(rng, total * nh * 2 * hd), rnd(rng, total * nkv * hd), rnd(rng, total * nkv * hd));
+    let w = g.upload_f32(&(0..hd).map(|_| 1.0 + (rng.unit() - 0.5) * 0.2).collect::<Vec<_>>());
+    let new = |n: usize| g.upload_f32(&vec![0f32; n]);
+    let state = || (new(kp * 128), new(ge.blocks * 128), new(cap * nkv * hd), new(cap * nkv * hd));
+    let (r1, p1, k1, v1) = state();
+    let (r2, p2, k2, v2) = state();
+    let (sel1, cnt) = (g.upload_u32(vec![0; smax]), g.upload_u32(vec![0, 0]));
+    let (mut lists_bad, mut past, mut worst, mut largest) = (0usize, 0usize, 0f32, 0f32);
+    let mut p0 = 0usize;
+    let mut ci = 0usize;
+    while p0 < total {
+        let m = cuts[ci % cuts.len()].min(total - p0);
+        ci += 1;
+        // only the tokens around the budget and the last ones are compared one by one; the state is built by both paths for every token
+        let compare = (p0 + m) / kp >= ge.n_top || p0 == 0;
+        let (pp1, pp2) = (g.upload_u32(vec![p0 as u32]), g.upload_u32(vec![p0 as u32, m as u32]));
+        let part = |v: &[f32], w: usize| g.upload_f32(&v[p0 * w..(p0 + m) * w]);
+        g.qsa_keys_rows(&part(&ik, 128), &w, &r2, &p2, &pp2, p0, m, ge);
+        let (qo, gate) = g.qp_attn_prep_rows(&part(&qf, nh * 2 * hd), &part(&kr, nkv * hd), &part(&vr, nkv * hd), &w, &w, &k2, &v2, &pp1, m, (nh, nkv, hd, half, cap), ge.eps, ge.theta_scale);
+        let (mut lists, mut outs) = (Vec::new(), Vec::new());
+        if compare {
+            let q = part(&iq, nq * 128);
+            let sel = g.qsa_select_rows(((p0 + m) / kp > ge.n_top).then_some(&q), &w, &p2, &pp2, p0, m, ge);
+            let o = g.qsa_attention_rows(&qo, &gate, &k2, &v2, &sel, &pp2, m, (nh, nkv, hd, cap), ge);
+            lists = g.read_u32(&sel, m * smax).map_err(e)?;
+            outs = g.read_all(vec![(o, m * nh * hd)]).map_err(e)?.remove(0);
+        }
+        for i in 0..m {
+            let pos = p0 + i;
+            let ph = g.upload_u32(vec![pos as u32]);
+            let row = |v: &[f32], w: usize| g.upload_f32(&v[pos * w..(pos + 1) * w]);
+            g.qsa_key(&row(&ik, 128), &w, &r1, &p1, &ph, (kp, half, ge.blocks), ge.eps, ge.theta_scale);
+            let (qo, gate) = g.qsa_attn_prep(&row(&qf, nh * 2 * hd), &row(&kr, nkv * hd), &row(&vr, nkv * hd), &w, &w, &k1, &v1, &ph, (nh, nkv, hd, half, cap), ge.eps, ge.theta_scale);
+            if !compare {
+                continue;
+            }
+            let nv = (pos + 1) / kp;
+            let want: Vec<u32> = if nv <= ge.n_top {
+                (0..=pos as u32).collect()
+            } else {
+                past += 1;
+                let n_sel = top_k + (pos + 1 - nv * kp);
+                g.qw_write_u32(&cnt, &[nv as u32, n_sel as u32]);
+                let sc = g.qsa_scores(&row(&iq, nq * 128), &w, &p1, &ph, &cnt, nv, (nq, half, ge.blocks), ge.eps, ge.theta_scale);
+                g.qsa_select(&sc, &sel1, &cnt, (kp, ge.n_top, ge.blocks, smax));
+                g.read_u32(&sel1, n_sel).map_err(e)?
+            };
+            if lists[i * smax..i * smax + want.len()] != want[..] {
+                lists_bad += 1;
+                if lists_bad <= 5 {
+                    eprintln!("DIFFERENT: token {pos} (batch at {p0}, {m} long): the batch pick is another list");
+                }
+            }
+            let mut l = want.clone();
+            l.resize(smax, 0);
+            let (s, c) = (g.upload_u32(l), g.upload_u32(vec![nv as u32, want.len() as u32]));
+            let o = g.qsa_attention_sel(&qo, &gate, &k1, &v1, &s, &c, (nh, nkv, hd, cap, smax));
+            let o = g.read_all(vec![(o, nh * hd)]).map_err(e)?.remove(0);
+            for (a, b) in o.iter().zip(&outs[i * nh * hd..(i + 1) * nh * hd]) {
+                worst = if (a - b).is_finite() { worst.max((a - b).abs()) } else { f32::INFINITY };
+                largest = largest.max(a.abs());
+            }
+        }
+        g.sync().map_err(e)?;
+        g.recycle();
+        p0 += m;
+    }
+    let same = |a: &Handle, b: &Handle, n: usize| -> Result<bool> {
+        let v = g.read_all(vec![(a.clone(), n), (b.clone(), n)]).map_err(|e| anyhow::anyhow!(e))?;
+        Ok(v[0].iter().zip(&v[1]).all(|(x, y)| x.to_bits() == y.to_bits()))
+    };
+    let (sp, sr) = (same(&p1, &p2, (total / kp) * 128)?, same(&r1, &r2, kp * 128)?);
+    let (sk, sv) = (same(&k1, &k2, total * nkv * hd)?, same(&v1, &v2, total * nkv * hd)?);
+    let far = worst > 1e-5 * largest.max(1.0);
+    println!("batch forms, blocks of {kp}, budget {top_k}, {total} tokens in batches of {cuts:?}: pooled keys {}, ring {}, K cache {}, V cache {}; {past} tokens past the budget, {lists_bad} lists different; attention max abs difference {worst:.2e}, largest value {largest:.3}",
+        if sp { "same bits" } else { "DIFFERENT" }, if sr { "same bits" } else { "DIFFERENT" }, if sk { "same bits" } else { "DIFFERENT" }, if sv { "same bits" } else { "DIFFERENT" });
+    if past == 0 {
+        println!("NOTHING CHECKED past the budget: the case is too short");
+    }
+    Ok(lists_bad + usize::from(!sp) + usize::from(!sr) + usize::from(!sk) + usize::from(!sv) + usize::from(far) + usize::from(past == 0))
 }
 
 fn main() -> Result<()> {
@@ -242,7 +336,17 @@ fn main() -> Result<()> {
         })?;
         std::env::remove_var("LB_Q4_QSA_ATTN");
     }
-    if bad > 0 || attn_bad > 0 {
+    let mut rows_bad = 0usize;
+    if g.qsa_rows_ok() {
+        // small budgets put many tokens past the cut quickly; the last case is the model's own geometry, crossing 2,048 cells inside a batch
+        rows_bad += check_rows(&g, &mut rng, (4, 64), 300, &[1, 2, 3, 5, 37, 64])?;
+        rows_bad += check_rows(&g, &mut rng, (3, 12), 200, &[7, 50, 1])?;
+        rows_bad += check_rows(&g, &mut rng, (8, 64), 260, &[100, 3])?;
+        rows_bad += check_rows(&g, &mut rng, (4, 2048), 2300, &[256])?;
+    } else {
+        println!("batch forms: not run, this card has no 32-wide planes");
+    }
+    if bad > 0 || attn_bad > 0 || rows_bad > 0 {
         std::process::exit(1);
     }
     Ok(())

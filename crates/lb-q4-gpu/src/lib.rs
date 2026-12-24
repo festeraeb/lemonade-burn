@@ -33,6 +33,7 @@ pub mod kquant;
 pub mod littlebit;
 pub mod qgemm;
 pub mod qprefill;
+pub mod qsa_rows;
 pub mod qwen_ops;
 pub mod prefill;
 pub mod store;

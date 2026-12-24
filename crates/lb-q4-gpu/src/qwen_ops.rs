@@ -1561,7 +1561,7 @@ impl Gpu {
 
 /// Sum over the 128 units of a cube; every unit gets the total.
 #[cube]
-fn qsa_sum128(sm: &mut Shared<[f32]>, v: f32) -> f32 {
+pub(crate) fn qsa_sum128(sm: &mut Shared<[f32]>, v: f32) -> f32 {
     let t = UNIT_POS as usize;
     sm[t] = v;
     sync_cube();
@@ -2072,7 +2072,7 @@ fn qsa_out_split_kernel(p: &[f32], vc: &[f32], gate: &[f32], out: &mut [f32], se
 
 /// A score's place in the total order of f32 (`f32::total_cmp`) as an unsigned number: larger score, larger key.
 #[cube]
-fn qsa_order_key(v: f32) -> u32 {
+pub(crate) fn qsa_order_key(v: f32) -> u32 {
     let b = u32::reinterpret(v);
     let mut k = b | 0x8000_0000u32;
     if (b >> 31u32) == 1u32 {

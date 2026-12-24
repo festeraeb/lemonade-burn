@@ -639,12 +639,11 @@ impl Gpu {
         }
     }
 
-    /// Gated attention for a chunk; `pp` = `[p0]` (u32). `kc`/`vc` are the persistent `[cap][nkv][hd]` caches. Returns `[m, nh * hd]`.
+    /// The K/V append and query preparation of [`Gpu::qp_attention`] alone: returns (`q` normed and rotated, `gate`), both `[m][nh][hd]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn qp_attention(&self, qf: &Handle, kraw: &Handle, vraw: &Handle, qn: &Handle, kn: &Handle, kc: &Handle, vc: &Handle, pp: &Handle, m: usize, (nh, nkv, hd, half, cap): (usize, usize, usize, usize, usize), eps: f32, theta_scale: f32) -> Handle {
+    pub fn qp_attn_prep_rows(&self, qf: &Handle, kraw: &Handle, vraw: &Handle, qn: &Handle, kn: &Handle, kc: &Handle, vc: &Handle, pp: &Handle, m: usize, (nh, nkv, hd, half, cap): (usize, usize, usize, usize, usize), eps: f32, theta_scale: f32) -> (Handle, Handle) {
         let qo = self.scratch(m * nh * hd * 4);
         let gate = self.scratch(m * nh * hd * 4);
-        let out = self.scratch(m * nh * hd * 4);
         let pf = self.const_f32(&[eps, theta_scale]);
         unsafe {
             qp_attn_prep_rows_kernel::launch(
@@ -655,6 +654,16 @@ impl Gpu {
                 BufferArg::from_raw_parts(kc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(vc.clone(), cap * nkv * hd),
                 BufferArg::from_raw_parts(pp.clone(), 1), BufferArg::from_raw_parts(pf, 2), nh, nkv, hd, half,
             );
+        }
+        (qo, gate)
+    }
+
+    /// Gated attention for a chunk; `pp` = `[p0]` (u32). `kc`/`vc` are the persistent `[cap][nkv][hd]` caches. Returns `[m, nh * hd]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qp_attention(&self, qf: &Handle, kraw: &Handle, vraw: &Handle, qn: &Handle, kn: &Handle, kc: &Handle, vc: &Handle, pp: &Handle, m: usize, (nh, nkv, hd, half, cap): (usize, usize, usize, usize, usize), eps: f32, theta_scale: f32) -> Handle {
+        let (qo, gate) = self.qp_attn_prep_rows(qf, kraw, vraw, qn, kn, kc, vc, pp, m, (nh, nkv, hd, half, cap), eps, theta_scale);
+        let out = self.scratch(m * nh * hd * 4);
+        unsafe {
             qp_attn_rows_kernel::launch(
                 &self.client, CubeCount::Static(nh as u32, m as u32, 1), CubeDim::new_1d(256),
                 BufferArg::from_raw_parts(qo, m * nh * hd), BufferArg::from_raw_parts(kc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(vc.clone(), cap * nkv * hd),
