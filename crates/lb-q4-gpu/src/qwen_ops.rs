@@ -254,7 +254,7 @@ fn qw_dn_recur_kernel(s: &mut [f32], conv: &[f32], beta: &[f32], g: &[f32], out:
 fn qw_dn_fused_kernel(
     qkv: &[f32], z: &[f32], ba: &[f32], cw: &[f32], dt: &[f32], a: &[f32], nw: &[f32],
     st2: &mut [f32], s: &mut [f32], out: &mut [f32], outp: &mut [f32], pp: &[u32], eps: &[f32],
-    #[comptime] nk: usize, #[comptime] nv: usize, #[comptime] hk: usize, #[comptime] ch: usize, #[comptime] sigmoid_gate: bool,
+    #[comptime] nk: usize, #[comptime] nv: usize, #[comptime] hk: usize, #[comptime] ch: usize, #[comptime] sigmoid_gate: bool, #[comptime] pw: usize, #[comptime] pc: usize,
 ) {
     let hh = CUBE_POS as usize;
     let t = UNIT_POS as usize;
@@ -316,22 +316,22 @@ fn qw_dn_fused_kernel(
         sp = Log1p::log1p(Exp::exp(xg));
     }
     let decay = Exp::exp(sp * a[hh]);
-    let mut kr = Array::<f32>::new(4usize);
-    let mut qr = Array::<f32>::new(4usize);
+    let mut kr = Array::<f32>::new(pc);
+    let mut qr = Array::<f32>::new(pc);
     #[unroll]
-    for m in 0..4usize {
-        kr[m] = ks[lane + 32usize * m];
-        qr[m] = qs[lane + 32usize * m];
+    for m in 0..pc {
+        kr[m] = ks[lane + pw * m];
+        qr[m] = qs[lane + pw * m];
     }
     let qscale = 1.0f32 / Sqrt::sqrt(hk as f32);
     let mut i = w;
     while i < hk {
         let base = hh * hk * hk + i * hk;
-        let mut vr = Array::<f32>::new(4usize);
+        let mut vr = Array::<f32>::new(pc);
         let mut ps = 0.0f32;
         #[unroll]
-        for m in 0..4usize {
-            let v = s[base + lane + 32usize * m] * decay;
+        for m in 0..pc {
+            let v = s[base + lane + pw * m] * decay;
             vr[m] = v;
             ps += v * kr[m];
         }
@@ -339,9 +339,9 @@ fn qw_dn_fused_kernel(
         let d = (vs[i] - skv) * beta;
         let mut po = 0.0f32;
         #[unroll]
-        for m in 0..4usize {
+        for m in 0..pc {
             let v = vr[m] + kr[m] * d;
-            s[base + lane + 32usize * m] = v;
+            s[base + lane + pw * m] = v;
             po += v * qr[m];
         }
         let o = plane_sum(po);
@@ -514,11 +514,12 @@ fn qw_attn_decode_kernel(
 
 /// Plane-wide attention for one token (CUDA): the scores are computed a position per plane with the lanes along the head dimension
 /// (coalesced reads of K, one `plane_sum` a position), `p = e / sum` is stored once, and the output loop is a plain FMA over positions.
-/// One cube of 256 units (8 planes of 32) per query head; `hd` = 256. Then `* sigmoid(gate)`.
+/// One cube of 256 units (`256 / pw` planes of `pw` lanes, `pc = hd / pw` columns a lane) per query head; `hd` = 256. Then `* sigmoid(gate)`.
 #[cube(launch)]
 fn qw_attn_decode_wide_kernel(
     q: &[f32], kc: &[f32], vc: &[f32], gate: &[f32], out: &mut [f32], scores: &mut [f32], pp: &[u32],
     #[comptime] nh: usize, #[comptime] nkv: usize, #[comptime] hd: usize, #[comptime] cap: usize,
+    #[comptime] pw: usize, #[comptime] pc: usize,
 ) {
     let h = CUBE_POS as usize;
     let u = UNIT_POS as usize;
@@ -529,18 +530,18 @@ fn qw_attn_decode_wide_kernel(
     let kvh = h / (nh / nkv);
     let scale = 1.0f32 / Sqrt::sqrt(hd as f32);
     let mut sm = Shared::<[f32]>::new_slice(256usize);
-    let mut qr = Array::<f32>::new(8usize);
+    let mut qr = Array::<f32>::new(pc);
     #[unroll]
-    for m in 0..8usize {
-        qr[m] = q[h * hd + lane + 32usize * m];
+    for m in 0..pc {
+        qr[m] = q[h * hd + lane + pw * m];
     }
     let mut t = w;
     while t < n {
         let kb = (t * nkv + kvh) * hd;
         let mut part = 0.0f32;
         #[unroll]
-        for m in 0..8usize {
-            part += qr[m] * kc[kb + lane + 32usize * m];
+        for m in 0..pc {
+            part += qr[m] * kc[kb + lane + pw * m];
         }
         let s = plane_sum(part) * scale;
         if lane == 0usize {
@@ -1348,7 +1349,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(conv_w.clone(), ch * kd), BufferArg::from_raw_parts(dt.clone(), nv), BufferArg::from_raw_parts(a.clone(), nv),
                 BufferArg::from_raw_parts(norm_w.clone(), hv), BufferArg::from_raw_parts(conv_state.clone(), 2 * (kd - 1) * ch), BufferArg::from_raw_parts(s.clone(), nv * hv * hk),
                 BufferArg::from_raw_parts(out.clone(), nv * hv), BufferArg::from_raw_parts(outp.clone(), nv * hv), BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(e, 1),
-                nk, nv, hk, ch, sigmoid_gate,
+                nk, nv, hk, ch, sigmoid_gate, self.plane_size.1 as usize, hk / self.plane_size.1 as usize,
             );
             self.tr("qw_dn_fused", 0);
         }
@@ -1375,8 +1376,8 @@ impl Gpu {
                 BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, 2), nh, nkv, hd, half,
             );
             self.tr("qw_attn_prep", 0);
-            let wide = self.use_plane && self.plane_size.1 == 32 && hd == 256 && std::env::var("LB_QW_ATTN_OLD").is_err();
-            if wide && self.kq.attn_split && nh % nkv == 0 && nh / nkv <= 8 {
+            let wide = self.use_plane && matches!(self.plane_size, (32, 32) | (64, 64)) && hd == 256 && std::env::var("LB_QW_ATTN_OLD").is_err();
+            if wide && self.plane_size.1 == 32 && self.kq.attn_split && nh % nkv == 0 && nh / nkv <= 8 {
                 let cubes = self.kq.attn_cubes.div_ceil(nkv).max(1) * nkv;
                 qw_attn_scores_split_kernel::launch(
                     &self.client, CubeCount::Static(cubes as u32, 1, 1), CubeDim::new_1d(256),
@@ -1402,7 +1403,7 @@ impl Gpu {
                     &self.client, CubeCount::Static(nh as u32, 1, 1), CubeDim::new_1d(256),
                     BufferArg::from_raw_parts(qo, nh * hd), BufferArg::from_raw_parts(kc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(vc.clone(), cap * nkv * hd),
                     BufferArg::from_raw_parts(gate, nh * hd), BufferArg::from_raw_parts(out.clone(), nh * hd), BufferArg::from_raw_parts(scores, nh * cap),
-                    BufferArg::from_raw_parts(pos_h.clone(), 1), nh, nkv, hd, cap,
+                    BufferArg::from_raw_parts(pos_h.clone(), 1), nh, nkv, hd, cap, self.plane_size.1 as usize, hd / self.plane_size.1 as usize,
                 );
                 self.tr("qw_attn_decode_wide", 0);
                 return out;

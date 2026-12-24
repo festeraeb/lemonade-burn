@@ -561,14 +561,19 @@ pub const LOGIT_ROWS: usize = 64;
 /// From this many tokens a batch computes each expert once for all the slots that picked it (below, pair by pair on the card).
 const GROUP_FROM: usize = 64;
 
-/// The portable delta-net kernels: where subgroups are not 32 wide (Vega: 64), or with `LB_Q4_DN_SIMPLE=1`.
+/// The portable delta-net kernels: where subgroups are neither 32 nor 64 wide, or with `LB_Q4_DN_SIMPLE=1`.
 fn simple_delta_net(gpu: &Gpu) -> bool {
-    std::env::var("LB_Q4_DN_SIMPLE").is_ok_and(|v| v != "0") || !gpu.use_plane || gpu.plane_size.1 != 32
+    std::env::var("LB_Q4_DN_SIMPLE").is_ok_and(|v| v != "0") || !gpu.use_plane || !matches!(gpu.plane_size, (32, 32) | (64, 64))
+}
+
+/// The whole-batch recurrent and attention kernels: 32-wide subgroups only.
+fn batch_kernels(gpu: &Gpu) -> bool {
+    batch_rows() && !simple_delta_net(gpu) && gpu.plane_size.1 == 32
 }
 
 /// Tokens a prompt batch: `LB_Q4_BATCH` (1 to 512), by default 256 where the whole-batch kernels run and 16 elsewhere.
 fn batch_tokens(gpu: &Gpu) -> usize {
-    let d = if batch_rows() && !simple_delta_net(gpu) { 256 } else { 16 };
+    let d = if batch_kernels(gpu) { 256 } else { 16 };
     std::env::var("LB_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(d).clamp(1, 512)
 }
 
@@ -670,6 +675,8 @@ impl Prof {
     pub fn reset(&mut self) {
         self.t.clear();
         self.last = None;
+        // device times of the passes before the reset are not part of the next report either
+        self.gpend.clear();
     }
     pub fn gpu_report(&mut self, tokens: usize) -> String {
         let mut t: Vec<(&'static str, f64, u64)> = Vec::new();
@@ -1028,7 +1035,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 s_lo, s_qf, s_kv, s_att, s_qkv, s_ba, s_rt, s_shg, s_shh, s_eg, s_eh, s_ey, s_dn,
             }
         };
-        // the fused qwen35 delta-net kernel is written for 32-wide subgroups; other widths (Vega: 64) and LB_Q4_DN_SIMPLE=1 take the portable kernels
+        // the fused qwen35 delta-net kernel takes 32 or 64 lanes; other widths and LB_Q4_DN_SIMPLE=1 take the portable kernels
         let simple_dn = simple_delta_net(&gpu);
         eprintln!("qwen4 device: delta-net kernel = {} (subgroup width {})", if simple_dn { "portable" } else { "fused" }, gpu.plane_size.1);
         // expert slot size: the largest gate + up + down of any layer
@@ -2280,7 +2287,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let (ff, kk) = (c.ff_exp, c.n_used);
         let inj = |i: usize| wb.lo.clone().offset_start(((i * wb.s_lo + c.hc_lr) * 4) as u64);
         // whole-batch recurrent and attention kernels (32-wide subgroups only), and experts grouped over the batch from `GROUP_FROM` tokens
-        let rows_kernels = n > 1 && !self.simple_dn && batch_rows();
+        let rows_kernels = n > 1 && batch_kernels(&self.gpu);
         // `LB_Q4_QSA_ROWS=0`: attention past the selection budget token by token, as before; a selection trace needs that path
         let qsa_rows = g.qsa_rows_ok() && qsa_pick_on_card() && sel_trace_margin().is_none() && std::env::var("LB_Q4_QSA_ROWS").map(|v| v != "0").unwrap_or(true);
         let (rows_ok, has_lane, n_res) = (batch_rows(), self.lane.is_some(), self.res.len());
@@ -2706,7 +2713,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
 
     /// Buffers for passes that check up to `n` tokens.
     fn make_keep(&mut self, n: usize) -> Result<()> {
-        if self.simple_dn || !batch_rows() {
+        if !batch_kernels(&self.gpu) {
             bail!("Want::Check needs the whole-batch delta-net kernels");
         }
         if self.keep.as_ref().is_some_and(|k| k.n >= n) {
@@ -2795,7 +2802,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
 
     /// The most tokens a pass may have that can be taken back; 0 where the whole-batch kernels do not run.
     pub fn check_most(&self) -> usize {
-        if self.simple_dn || !batch_rows() {
+        if !batch_kernels(&self.gpu) {
             return 0;
         }
         let c = &self.m.cfg;

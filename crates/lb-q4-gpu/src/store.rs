@@ -375,8 +375,18 @@ impl Gpu {
         }
         let profile = lb_card_profile::resolve(&key);
         let max_batch_rows = profile.parse::<usize>("LB_PREFILL_MAX_ROWS").filter(|r| *r > 0);
-        let (pmin, pmax) = (props.hardware.plane_size_min, props.hardware.plane_size_max);
+        let (mut pmin, mut pmax) = (props.hardware.plane_size_min, props.hardware.plane_size_max);
         let has_ops = props.features.plane.contains(cubecl::ir::features::Plane::Ops);
+        // a range of widths (RDNA: 32 to 64): count what the kernels really get; `LB_PLANE_PROBE=0` keeps the reported range
+        if has_ops && pmin != pmax && std::env::var("LB_PLANE_PROBE").map(|v| v != "0").unwrap_or(true) {
+            match crate::plane_probe::measure(&client) {
+                Ok(w) => {
+                    eprintln!("lb-q4-gpu: planes of {pmin} to {pmax} reported, {w} measured");
+                    (pmin, pmax) = (w, w);
+                }
+                Err(e) => eprintln!("lb-q4-gpu: planes of {pmin} to {pmax} reported, not narrowed: {e}"),
+            }
+        }
         let use_plane = has_ops && pmax > 0 && std::env::var("LB_NO_PLANE").is_err();
         // Default: two planes per cube, from the plane size the driver reports (wave32 NVIDIA/RDNA:
         // 64 units, wave64 Polaris/GCN: 128). Measured flat from 32 to 256 on a P100 (see

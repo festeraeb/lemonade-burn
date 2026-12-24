@@ -27,6 +27,7 @@ pub mod inkling_ops;
 pub mod q8mv;
 pub mod iqgemm;
 pub mod lowq;
+pub mod plane_probe;
 pub mod qwen4_ops;
 pub mod kimi_ops;
 pub mod kquant;
