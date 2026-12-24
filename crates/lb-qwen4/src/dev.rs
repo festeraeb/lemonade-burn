@@ -533,6 +533,12 @@ struct SpecKeep {
     ple: Option<(Handle, Handle, usize)>,
 }
 
+/// `LB_Q4_MTP_KV_ONLY=0` runs the whole MTP block in the catch-up, as before (for comparison).
+fn mtp_kv_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LB_Q4_MTP_KV_ONLY").is_ok_and(|v| v == "0"))
+}
+
 /// What a batched forward returns.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Want {
@@ -2850,6 +2856,11 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 qmvn(g, tab, o, n, &wb.att, nb * wb.s_att, 0, wb.s_att, &wb.aout, nb * ne, 0, ne);
             }
             DMixer::Lin { .. } => unreachable!("the MTP block is an attention layer"),
+        }
+        if want == Want::None && mtp_kv_only() {
+            // catch-up: only the K/V cells written above are read later (a chain starts from `hprev`, not from `hout`)
+            let _ = g.sync_recycle();
+            return Ok(Vec::new());
         }
         g.q4_b_hc_combine(&wb.res, &wb.aout, nb * ne, &wb.lo, nb * wb.s_lo, ne, hc, n, c.hc_lr, wb.s_lo, ne);
         self.hc_block_b(&dl.hc_ffn, &wb.res, 0, n);

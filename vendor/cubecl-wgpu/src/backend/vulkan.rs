@@ -257,6 +257,28 @@ pub(crate) fn create_storage_buffer(
         })
         .flatten();
 
+    // Vendored addition (`CUBECL_WGPU_BAR=1`, off by default): a discrete GPU whose whole memory is
+    // CPU-visible (full/resizable BAR) gets the same mapped buffers, so `write_mapped` can put host data
+    // straight into card memory. A 256 MiB window does not count: its heap is far below the card's largest.
+    let unified_type = unified_type.or_else(|| {
+        if integrated || !bar_writes() {
+            return None;
+        }
+        let idx = find_type(
+            MemoryPropertyFlags::DEVICE_LOCAL
+                | MemoryPropertyFlags::HOST_VISIBLE
+                | MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        let heaps = &memory_props.memory_heaps[..memory_props.memory_heap_count as usize];
+        let largest = heaps
+            .iter()
+            .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|h| h.size)
+            .max()?;
+        let heap = heaps[memory_props.memory_types[idx].heap_index as usize].size;
+        (heap >= largest / 2).then_some(idx)
+    });
+
     let memory_type_idx = unified_type
         .or_else(|| find_type(MemoryPropertyFlags::DEVICE_LOCAL))
         .ok_or_else(|| IoError::Unknown {
@@ -311,6 +333,12 @@ pub(crate) fn create_storage_buffer(
         address: NonZeroU64::new(device_address),
         host_ptr,
     })
+}
+
+/// `CUBECL_WGPU_BAR=1`: map card memory on a discrete GPU with a full BAR (read once).
+fn bar_writes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CUBECL_WGPU_BAR").is_ok_and(|v| v == "1"))
 }
 
 fn as_io_error(result: vk::Result, size: u64) -> IoError {
