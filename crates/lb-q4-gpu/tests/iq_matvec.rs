@@ -2,7 +2,7 @@
 //! `QWEN4_MODEL=<first shard>` (the Q4_K_XL shard 1 adds nothing the IQ2_M one lacks except more of Q4_K/Q5_K/Q6_K rows); without it the
 //! test is skipped. Run on a card: `LB_CUDA_DEVICE=1 cargo test --release --features cuda -p lb-q4-gpu --test iq_matvec -- --nocapture`.
 use lb_gguf::{GgufSet, QuantMat};
-use lb_q4_gpu::iq::{lanes_for, qmv, qmv_multi, tables, IqMat};
+use lb_q4_gpu::iq::{lanes_for, qmv, qmv_multi, tables, IqMat, NO_EXPERT};
 use lb_q4_gpu::Gpu;
 use std::path::Path;
 
@@ -224,7 +224,43 @@ fn iq_qmv_multi_short_rows_match_cpu() {
         }
         println!("F32 {nk} of {n_exp} matrices, {rows} x {cols}, {} units a row: max diff / sum|w x| {worst_rel:.3e}", lanes_for(rows, cols, nk));
         assert!(worst_rel < 1e-5, "{rows} x {cols}: {worst_rel}");
+        // the same with experts the card does not have: their rows stay what they were, the others are the same to the bit
+        let ids: Vec<u32> = picks.iter().enumerate().flat_map(|(k, &e)| [if k % 2 == 1 { NO_EXPERT } else { e }, 0]).collect();
+        let ih = gpu.upload_u32(ids);
+        let out = gpu.upload_f32(&vec![7.5f32; nk * rows]);
+        qmv_multi(&gpu, &tab, &m, &xh, nk * cols, 0, &out, nk * rows, 0, nk, rows * all.row_bytes, cols, &ih, 2 * nk);
+        let some = gpu.read_all(vec![(out, nk * rows)]).unwrap().remove(0);
+        for (i, v) in some.iter().enumerate() {
+            let want = if i / rows % 2 == 1 { 7.5 } else { got[i] };
+            assert_eq!(v.to_bits(), want.to_bits(), "{rows} x {cols}: row {} of pick {}", i % rows, i / rows);
+        }
     }
+}
+
+/// The card looks up which of the routed experts it has (`qw_slots`), and the layer's sum takes the rows of the others from where the CPU put
+/// them (`qw_moe_combine_from`): the look-up exactly, the sum to the bit as `qw_moe_combine` gives it with all rows in one buffer.
+#[test]
+fn the_card_finds_its_experts_and_takes_the_other_rows_from_the_cpu() {
+    let gpu = Gpu::open().expect("device");
+    let (n_expert, n, k) = (256usize, 2048usize, 8usize);
+    let table: Vec<u32> = (0..n_expert as u32).map(|e| if e % 3 == 0 { NO_EXPERT } else { e / 2 }).collect();
+    let picks = [3u32, 200, 9, 255, 1, 0, 77, 128];
+    let routes = gpu.upload_u32(picks.iter().flat_map(|&e| [e, 9]).collect());
+    let pos = gpu.upload_u32(vec![5u32; 2 * k]);
+    gpu.qw_slots(&routes, &gpu.upload_u32(table.clone()), n_expert, &pos, k);
+    let got = gpu.read_u32(&pos, 2 * k).unwrap();
+    let want: Vec<u32> = picks.iter().flat_map(|&e| [table[e as usize], 0]).collect();
+    assert_eq!(got, want);
+    let val = |i: usize, s: usize| ((i * 7919 + s * 104729) % 2003) as f32 / 2003.0 - 0.5;
+    let rows: Vec<f32> = (0..k * n).map(|i| val(i, 1)).collect();
+    let on_cpu = |i: usize| want[2 * (i / n)] == NO_EXPERT;
+    let (card, cpu): (Vec<f32>, Vec<f32>) = rows.iter().enumerate().map(|(i, &v)| if on_cpu(i) { (f32::NAN, v) } else { (v, f32::NAN) }).unzip();
+    let up = |v: &[f32]| gpu.upload_f32(v);
+    let (x, w, shared, gate) = (up(&vec![0.0; n]), up(&(0..k).map(|i| val(i, 2) + 0.6).collect::<Vec<_>>()), up(&(0..n).map(|i| val(i, 3)).collect::<Vec<_>>()), up(&[0.3]));
+    let all = gpu.qw_moe_combine(&x, &up(&rows), &w, &shared, &gate, 1, 0, n, k);
+    let from = gpu.qw_moe_combine_from(&x, &up(&card), &up(&cpu), &pos, &w, &shared, &gate, 1, 0, n, k);
+    let v = gpu.read_all(vec![(all, n), (from, n)]).unwrap();
+    assert!(v[0].iter().any(|v| *v != 0.0) && v[0].iter().zip(&v[1]).all(|(a, b)| a.to_bits() == b.to_bits()));
 }
 
 /// Bit-parity check of IQ2_XXS, IQ2_XS, IQ1_S, IQ1_M, IQ4_XS (`qmv` and `qmvn`) against `lb_gguf` CPU dequant.

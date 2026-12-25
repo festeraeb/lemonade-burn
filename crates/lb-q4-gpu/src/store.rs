@@ -1455,7 +1455,17 @@ impl Gpu {
     /// (`Client::profile_abandon`: "does not wait for the server ... but does flush"); the server
     /// removes an unknown token from an empty map. No CubeCL patch.
     pub fn flush_queue(&self) {
-        let window = cubecl::client::ProfileWindow { stream_id: cubecl_environment::stream::StreamId::current(), token: cubecl::server::ProfilingToken { id: u64::MAX } };
+        self.pass_on(u64::MAX);
+    }
+
+    /// Everything queued so far goes to the card now, not when the library has a group of launches together. Does not wait. (CUDA has no groups:
+    /// there it is [`flush_queue`](Self::flush_queue).)
+    pub fn submit_now(&self) {
+        self.pass_on(cubecl::wgpu::SUBMIT_NOW);
+    }
+
+    fn pass_on(&self, id: u64) {
+        let window = cubecl::client::ProfileWindow { stream_id: cubecl_environment::stream::StreamId::current(), token: cubecl::server::ProfilingToken { id } };
         self.client.profile_abandon(window);
     }
 

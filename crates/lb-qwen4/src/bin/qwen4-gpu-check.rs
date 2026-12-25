@@ -222,7 +222,7 @@ fn main() -> Result<()> {
         eprintln!("pipe ready in {:.1}s ({} cards)", t0.elapsed().as_secs_f64(), p.stages.len());
         return run_pipe(&mut p, &a);
     }
-    let gpu = lb_q4_gpu::Gpu::open().map_err(|e| anyhow::anyhow!(e))?;
+    let gpu = lb_qwen4::dev::open_gpu()?;
     let t0 = Instant::now();
     let mut dev = DevModel::new(&m, gpu, a.cap, a.budget_mb)?;
     eprintln!("device model ready in {:.1}s", t0.elapsed().as_secs_f64());
@@ -395,8 +395,7 @@ fn main() -> Result<()> {
         let mut logits = dev.forward(*toks.last().unwrap(), toks.len() - 1, &toks)?;
         dev.prof.reset();
         dev.wait_s.set(0.0);
-        dev.layer_s[0].set(0.0);
-        dev.layer_s[1].set(0.0);
+        dev.layer_s.iter().for_each(|s| s.set(0.0));
         let t2 = Instant::now();
         for _ in 0..a.gen {
             let nx = argmax(&logits) as u32;
@@ -405,7 +404,7 @@ fn main() -> Result<()> {
         }
         let dt = t2.elapsed().as_secs_f64();
         println!("greedy decode {} tokens in {:.1}s = {:.2} tok/s", a.gen, dt, a.gen as f64 / dt);
-        println!("longest wait-to-wait span: {:.0} ms; time inside the resident-layer waits {:.1} ms/token of {:.1}; resident layers {:.1} ms/token, slot layers {:.1} ms/token", dev.job_max.get() * 1e3, dev.wait_s.get() * 1e3 / a.gen as f64, dt * 1e3 / a.gen as f64, dev.layer_s[0].get() * 1e3 / a.gen as f64, dev.layer_s[1].get() * 1e3 / a.gen as f64);
+        println!("longest wait-to-wait span: {:.0} ms; time inside the resident-layer waits {:.1} ms/token of {:.1}; before the layers {:.2}, resident layers {:.1}, slot layers {:.1}, after them {:.2} ms/token", dev.job_max.get() * 1e3, dev.wait_s.get() * 1e3 / a.gen as f64, dt * 1e3 / a.gen as f64, dev.layer_s[2].get() * 1e3 / a.gen as f64, dev.layer_s[0].get() * 1e3 / a.gen as f64, dev.layer_s[1].get() * 1e3 / a.gen as f64, dev.layer_s[3].get() * 1e3 / a.gen as f64);
         if dev.prof.on {
             print!("{}", dev.prof.report(a.gen + 1));
             print!("{}", dev.prof.gpu_report(a.gen + 1));

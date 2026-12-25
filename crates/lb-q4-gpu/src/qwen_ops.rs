@@ -1260,6 +1260,33 @@ fn qw_moe_combine_kernel(x: &[f32], down: &[f32], weights: &[f32], shared: &[f32
     }
 }
 
+/// Where the routed experts of a layer are: `pos[2r] = table[routes[2r]]`, the list `iq::qmv_multi` takes.
+#[cube(launch)]
+fn qw_slots_kernel(routes: &[u32], table: &[u32], pos: &mut [u32], #[comptime] k: usize) {
+    let r = ABSOLUTE_POS as usize;
+    if r < k {
+        pos[2usize * r] = table[routes[2usize * r] as usize];
+        pos[2usize * r + 1usize] = 0u32;
+    }
+}
+
+/// As `qw_moe_combine_kernel`; the row of an expert the card does not have (`ids[2r] == NO_EXPERT`) comes from `cpu`.
+#[cube(launch)]
+fn qw_moe_combine_from_kernel(x: &[f32], down: &[f32], cpu: &[f32], ids: &[u32], weights: &[f32], shared: &[f32], sgate: &[f32], out: &mut [f32], #[comptime] n: usize, #[comptime] k: usize, #[comptime] sg_off: usize) {
+    let i = ABSOLUTE_POS as usize;
+    if i < n {
+        let mut acc = 0.0f32;
+        let mut r = 0usize;
+        while r < k {
+            let v = if ids[2usize * r] == crate::iq::NO_EXPERT { cpu[r * n + i] } else { down[r * n + i] };
+            acc += weights[r] * v;
+            r += 1usize;
+        }
+        acc += sigmoid_f(sgate[sg_off]) * shared[i];
+        out[i] = x[i] + acc;
+    }
+}
+
 /// Launchers. Buffer arguments count f32 elements (u32 for `routes`/`pos`).
 impl Gpu {
     fn qw_cubes(&self, n: usize) -> CubeCount {
@@ -1504,6 +1531,27 @@ impl Gpu {
             qw_route_kernel::launch(&self.client, CubeCount::Static(n as u32, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(logits.clone(), l_len), BufferArg::from_raw_parts(routes.clone(), r_len), BufferArg::from_raw_parts(weights.clone(), w_len), l_stride as u32, r_stride as u32, w_stride as u32, ne, k);
             self.tr("qw_route", 0);
         }
+    }
+
+    /// The card looks up itself where the `k` experts its router named are: `table` (`[n_expert]`) has the slot of each expert, or
+    /// `NO_EXPERT`; `pos` (`[2k]`) gets what `iq::qmv_multi` takes as `ids`.
+    pub fn qw_slots(&self, routes: &Handle, table: &Handle, n_expert: usize, pos: &Handle, k: usize) {
+        unsafe {
+            qw_slots_kernel::launch(&self.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(k.next_power_of_two().max(32) as u32), BufferArg::from_raw_parts(routes.clone(), 2 * k), BufferArg::from_raw_parts(table.clone(), n_expert), BufferArg::from_raw_parts(pos.clone(), 2 * k), k);
+            self.tr("qw_slots", 0);
+        }
+    }
+
+    /// [`qw_moe_combine`](Self::qw_moe_combine) where the experts marked `NO_EXPERT` in `ids` (`[2k]`, as for `iq::qmv_multi`) were computed by
+    /// the CPU: their rows come from `cpu` (`[k][n]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qw_moe_combine_from(&self, x: &Handle, down: &Handle, cpu: &Handle, ids: &Handle, weights: &Handle, shared: &Handle, sgate: &Handle, sg_len: usize, sg_off: usize, n: usize, k: usize) -> Handle {
+        let out = self.scratch(n * 4);
+        unsafe {
+            qw_moe_combine_from_kernel::launch(&self.client, self.qw_cubes(n), CubeDim::new_1d(self.cube_dim as u32), BufferArg::from_raw_parts(x.clone(), n), BufferArg::from_raw_parts(down.clone(), k * n), BufferArg::from_raw_parts(cpu.clone(), k * n), BufferArg::from_raw_parts(ids.clone(), 2 * k), BufferArg::from_raw_parts(weights.clone(), k), BufferArg::from_raw_parts(shared.clone(), n), BufferArg::from_raw_parts(sgate.clone(), sg_len), BufferArg::from_raw_parts(out.clone(), n), n, k, sg_off);
+            self.tr("qw_moe_combine_from", 0);
+        }
+        out
     }
 
     /// `sgate` is a buffer whose element `sg_off` is the shared-expert gate logit (the router matvec's extra row).

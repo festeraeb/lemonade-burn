@@ -470,7 +470,7 @@ pub fn speeds(measured: &Path, outside: &Path, model_id: &str, file: &str, card_
     };
     let mut out: Vec<Speed> = read(measured, "runs")?
         .iter()
-        .filter(|v| same(v) && st(v, "kind") == card_kind && num(v, "answer_tps").is_some())
+        .filter(|v| same(v) && st(v, "kind") == card_kind && num(v, "answer_tps").is_some() && v.get("exclude").is_none())
         .map(|v| {
             let layers = num(v, "resident_layers").map_or(String::new(), |n| format!(", {n} whole layers"));
             Speed { basis: "measured".into(), answer_tps: num(v, "answer_tps"), setting: format!("{}{layers}, {}", st(v, "engine"), st(v, "date")), source: st(v, "source") }

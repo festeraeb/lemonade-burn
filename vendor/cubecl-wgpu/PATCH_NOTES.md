@@ -1,6 +1,7 @@
-# Vendored cubecl-wgpu 0.11.2 (small patch: three additions behind env switches, off by default, and one fix that is always on)
+# Vendored cubecl-wgpu 0.11.2 (additions that are off until a switch or the program asks for them, and one fix that is always on)
 
-`src/compute/stream.rs` and `src/backend/vulkan.rs` (item 4) differ from the crates.io 0.11.2 source. What to upstream:
+`src/asked.rs` is new; `src/lib.rs`, `src/runtime.rs`, `src/compute/{stream,server,storage}.rs` and `src/backend/vulkan.rs` differ from the
+crates.io 0.11.2 source. What to upstream:
 
 1. **Upload ring** (`CUBECL_WGPU_RING_MB=N`, slot size `CUBECL_WGPU_RING_SLOT_KB`, default 2048, minimum write
    `CUBECL_WGPU_RING_MIN_KB`, default 64). `queue.write_buffer` makes a fresh staging buffer per call inside
@@ -21,10 +22,13 @@
    of 4, else a staging view rounded up to 4 bytes with the padding zeroed; longer data than the handle panics.
    Test: `crates/lb-q4-gpu/tests/partial_write.rs` (3 of 3 failed on an MI25 under RADV before the fix).
    Found as NaN logits of qwen4 `LB_Q4_LANE=1` on Vulkan (docs/QWEN4.md, round 16).
-4. **Direct writes into card memory** (`CUBECL_WGPU_BAR=1`, `backend/vulkan.rs`). 0.11.2 maps card memory only on integrated
-   GPUs. With the switch a discrete GPU whose CPU-visible heap is at least half of its largest heap is mapped too, and
-   `write_mapped` copies straight in when the queue is idle. RX 6700 XT on c4 (RADV, 2026-12-24, card otherwise empty, the
-   other cards and the CPUs busy), write + copy + sync, medians, two runs each, off / on: 8 MB 8.5, 8.5 / 4.8, 5.1 ms;
-   1 MB 0.64, 0.62 / 0.56, 0.58 ms; 2 MB 2.2, 2.2 / 2.3, 1.7 ms; 64 KB and below no clear difference. A 5.3 MB write
-   1.77 / 3.96 GB/s. Expert fill (one run each) 1.98 / 2.82 ms for one, 2.01 / 1.82 ms for eight: mixed, so it stays off. All values correct.
-   Not measured: tokens a second, the MI25s.
+4. **Card memory the CPU can reach** (`CUBECL_WGPU_BAR=1`, or `prefer_mapped_card_memory(true)`; `backend/vulkan.rs`). 0.11.2 maps card memory
+   only on integrated GPUs. Now a discrete GPU whose CPU-visible heap is at least half of its largest heap is mapped too, `write_mapped` copies
+   straight in when the queue is idle, and `WgpuResource::host_address` says where the process finds a buffer. For writes through the queue the
+   gain was mixed (RX 6700 XT, 2026-12-24: 8 MB 8.5 / 4.8-5.1 ms, 2 MB and below no clear difference). What pays is a program that knows by
+   itself when a buffer is free and writes there without the queue (`crates/lb-q4-gpu/src/bar.rs`, docs/QWEN4.md round 23).
+5. **Looking for the end of a read before sleeping on it** (`CUBECL_WGPU_POLL_SPIN_US=N`, or `prefer_poll_spin(us)`; `compute/stream.rs`, `wait_here`).
+   The caller polls for up to N microseconds, then sleeps on the device's interrupt as before. More than 0 implies item 2.
+6. **How many launches go to the card at a time, chosen by the program** (`prefer_tasks_max(n)`; `CUBECL_WGPU_MAX_TASKS` wins; default 32 as in 0.11.2).
+7. **Submit now, without waiting** (`SUBMIT_NOW`, a `ProfilingToken` id that `abandon_profile` reads as "execute what this stream has queued and submit").
+   The client's `flush` waits for the device thread. Upstream this should be a call of its own (`ComputeClient::submit`).

@@ -588,12 +588,23 @@ fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], r
     let total = nk as usize * rows as usize;
     let row = gr % rows as usize;
     let kb = gr / rows as usize;
-    let nsb = cols as usize / 32usize;
     // the cube's x vector into shared memory (all rows of a cube use the same batch: rows % rows-a-cube == 0 whenever nk > 1)
     let kb0 = (cube * rperc) / rows as usize;
     let xb = x_off as usize + (kb0 / x_div as usize) * x_stride as usize;
+    // which expert, the same for the whole cube; `NO_EXPERT`: somebody else computes this batch, its cubes have nothing to do and leave its
+    // rows as they are. (Never decide this by the unit's own row: units of a row past the end still bring in x for the other rows of the cube.)
+    let mut id = 0u32;
+    if e_stride > 0u32 && kb0 < nk as usize {
+        id = ids[(kb0 / id_div as usize) * id_stride as usize + 2usize * (kb0 % id_div as usize)];
+    }
+    let here = id != NO_EXPERT;
+    let mut todo = cols as usize;
+    if !here {
+        todo = 0usize;
+    }
+    let nsb = todo / 32usize;
     // four independent loads in flight per unit, then the stores (a load-store loop would pay the memory latency once per 128 floats)
-    let nfull = (cols as usize / 512usize) * 512usize;
+    let nfull = (todo / 512usize) * 512usize;
     let mut c = UNIT_POS as usize - UNIT_POS as usize;
     while c < nfull {
         let i0 = c + UNIT_POS as usize;
@@ -608,14 +619,14 @@ fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], r
         c += 512usize;
     }
     let mut i = nfull + UNIT_POS as usize;
-    while i < cols as usize {
+    while i < todo {
         xl[(i / 32usize) * 33usize + i % 32usize] = x_act(x[xb + i], xscale, act);
         i += 128usize;
     }
     sync_cube();
     let mut acc = 0.0f32;
-    if gr < total {
-        let base = w_off as usize + ids[(kb / id_div as usize) * id_stride as usize + 2usize * (kb % id_div as usize)] as usize * e_stride as usize + row * row_bytes as usize;
+    if here && gr < total {
+        let base = w_off as usize + id as usize * e_stride as usize + row * row_bytes as usize;
         let mut sb = lane;
         let step = lanes as usize;
         while sb < nsb {
@@ -646,7 +657,7 @@ fn qmv_kernel(w: &[u32], tab: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], r
         sync_cube();
         s = s / 2usize;
     }
-    if lane == 0usize && gr < total {
+    if lane == 0usize && here && gr < total {
         out[o_off as usize + gr] = sm[UNIT_POS as usize];
     }
 }
@@ -1273,6 +1284,9 @@ pub fn qmv(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: 
     qmv_multi(gpu, tab, m, x, x_len, x_off, out, out_len, o_off, 1, 0, 0, tab, TAB_WORDS);
 }
 
+/// In the list of experts of [`qmv_multi`] and [`qmv_pairs`]: none. That block of the output is not computed and keeps what it holds.
+pub const NO_EXPERT: u32 = u32::MAX;
+
 /// `nk` matrices at once: output block `k` (`out[o_off + k*rows ..]`) is the product of matrix `k` with `x[x_off + k*x_stride ..]`.
 /// With `e_stride > 0` matrix `k` is the one `ids[2k] * e_stride` bytes after `m` (the 8 routed experts of a layer, ids straight from
 /// the router kernel); with 0 all blocks use `m`.
@@ -1301,7 +1315,8 @@ pub fn qmv_pairs(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x
 #[allow(clippy::too_many_arguments)]
 fn qmv_multi_gen(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize, nk: usize, e_stride: usize, x_stride: usize, ids: &Handle, ids_len: usize, act: u32, xscale: f32, x_div: usize, id_div: usize, id_stride: usize) {
     // a 2-D grid because wgpu limits one dispatch dimension to 65535 groups
-    let wide = m.rows * nk <= 512 && m.cols >= 2048 && std::env::var_os("LB_Q4_WIDE").is_some();
+    // (the wide kernel does not know `NO_EXPERT`)
+    let wide = e_stride == 0 && m.rows * nk <= 512 && m.cols >= 2048 && std::env::var_os("LB_Q4_WIDE").is_some();
     let lanes = lanes_for(m.rows, m.cols, nk);
     let rperc = 128 / lanes;
     let groups = if wide { m.rows * nk } else { (m.rows * nk).div_ceil(rperc) };

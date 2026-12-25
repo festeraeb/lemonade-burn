@@ -1630,8 +1630,6 @@ dependencies = [
 [[package]]
 name = "cubecl-common"
 version = "0.11.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03ac43ffb8e2ab694c40228b7daad970b8b9ae52454820df8be044d88eaf191e"
 dependencies = [
  "bytemuck",
  "cfg_aliases",
@@ -4000,6 +3998,7 @@ dependencies = [
  "clap",
  "lb-gguf",
  "lb-q4-gpu",
+ "libc",
  "rayon",
  "serde",
  "serde_json",
@@ -4204,6 +4203,7 @@ dependencies = [
  "lb-q4-gpu",
  "lb-qwen35",
  "lb-table-host",
+ "libc",
  "rayon",
  "tokenizers",
 ]

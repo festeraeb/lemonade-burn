@@ -11,6 +11,10 @@
 //!   expert_ffn_batch_ms same, 4 experts launched then ONE readback (per-expert cost)
 //!   dense_ms            in_proj 6144x2048, out_proj 2048x2048, k/v 512x2048, q6k head on CPU
 //!   cpu_expert_ms       one expert on this host's CPU (lb-gguf reference path), all threads / 1 thread
+//!   trip_*_us           one tiny launch and the read-back of 64 bytes; the same while the host makes it wait
+//!   queue_write_ms      2 MB into a buffer through the queue, launch and read behind it
+//!   bar_write_gb_s      2 MB pieces into card memory by 1, 2 and 4 threads of their own (`CUBECL_WGPU_BAR=1`), values checked
+//! `LB_BENCH_ONLY=trip` measures only the last three.
 use lb_gguf::types::quantize_q4_0;
 use lb_gguf::{matvec_f32, GgmlType, QuantMat};
 use lb_q4_gpu::{Gpu, GpuExpert, GpuQ4Mat};
@@ -39,12 +43,100 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
+/// What a wait for the card and a write into it cost, by the queue and past it.
+fn trips(gpu: &Gpu, reps: usize, rows: &mut Vec<(String, f64, String)>) -> Result<(), String> {
+    let small = gpu.upload_f32(&vec![1.0f32; 256]);
+    let trip = |launches: usize| -> Result<f64, String> {
+        for _ in 0..launches {
+            gpu.q4_silu_scale(&small, 256, 1.0);
+        }
+        let t = Instant::now();
+        gpu.read_raw_keep(vec![(small.clone(), 64)])?;
+        Ok(t.elapsed().as_secs_f64() * 1e6)
+    };
+    for n in [1usize, 20] {
+        (0..20).try_for_each(|_| trip(n).map(|_| ()))?;
+        let v = (0..reps * 10).map(|_| trip(n)).collect::<Result<Vec<f64>, String>>()?;
+        let (lo, hi) = (v.iter().copied().fold(f64::INFINITY, f64::min), v.iter().copied().fold(0.0, f64::max));
+        rows.push((format!("trip_{n}_launches_us"), median(v), format!("least {lo:.0}, most {hi:.0}")));
+    }
+    // flushes between the launches: what a submission of its own costs
+    for flush in [false, true] {
+        let mut v = Vec::new();
+        for i in 0..reps * 10 + 20 {
+            let t = Instant::now();
+            for _ in 0..20 {
+                gpu.q4_silu_scale(&small, 256, 1.0);
+                if flush {
+                    gpu.flush_queue();
+                }
+            }
+            gpu.read_raw_keep(vec![(small.clone(), 64)])?;
+            if i >= 20 {
+                v.push(t.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+        rows.push((format!("chain_of_20_{}_us", if flush { "a_flush_each" } else { "one_flush" }), median(v), "20 small launches and the read".into()));
+    }
+    const PIECE: usize = 2_000_000;
+    let n = 64usize;
+    let src: Vec<u8> = (0..n * PIECE).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let big = gpu.client.empty(n * PIECE);
+    let t = Instant::now();
+    for k in 0..n {
+        let b = &src[k * PIECE..(k + 1) * PIECE];
+        gpu.write_u32_with(&big.clone().offset_start((k * PIECE) as u64), PIECE / 4, |w| {
+            // SAFETY: a u32 slice viewed as bytes
+            unsafe { std::slice::from_raw_parts_mut(w.as_mut_ptr() as *mut u8, PIECE) }.copy_from_slice(b)
+        });
+    }
+    let host = t.elapsed().as_secs_f64() * 1e3 / n as f64;
+    gpu.sync()?;
+    rows.push(("queue_write_ms".into(), t.elapsed().as_secs_f64() * 1e3 / n as f64, format!("{PIECE} bytes, of which the caller is held {host:.3} ms")));
+    let Some(place) = gpu.place(&big) else {
+        eprintln!("the CPU does not reach this card's memory (CUBECL_WGPU_BAR=1 not set, a small BAR, or CUDA): no bar_write rows");
+        return Ok(());
+    };
+    for threads in [1usize, 2, 4] {
+        let w = lb_q4_gpu::bar::BarWriter::new(threads);
+        for round in 0..2 {
+            // other bytes each time, so that a write that did not arrive shows
+            let at = |k: usize| ((k + threads + round) % n) * PIECE;
+            let t = Instant::now();
+            // SAFETY: `src` and `place` outlive the writer, and nothing on the card uses `big` until the read below
+            let puts: Vec<_> = (0..n).map(|k| unsafe { w.put(&place, k * PIECE, [&src[at(k)..at(k) + PIECE], &[], &[]]) }).collect();
+            let held = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+            while !puts.iter().all(|p| p.done()) {
+                std::hint::spin_loop();
+            }
+            let s = t.elapsed().as_secs_f64();
+            let got = gpu.read_raw_keep(vec![(big.clone(), n * PIECE)])?;
+            if let Some(k) = (0..n).find(|&k| got[0][k * PIECE..(k + 1) * PIECE] != src[at(k)..at(k) + PIECE]) {
+                return Err(format!("piece {k} written by {threads} threads past the queue is not what the card reads"));
+            }
+            if round == 1 {
+                rows.push((format!("bar_write_{threads}_threads_gb_s"), (n * PIECE) as f64 / 1e9 / s, format!("the caller is held {held:.1} us a piece; read back and equal")));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     let (n_embd, n_ff) = (2048usize, 1536usize);
     let reps: usize = std::env::var("LB_BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
     let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
     let device = std::env::var("LB_WGPU_DEVICE").unwrap_or_default();
     let mut rows_out: Vec<(String, f64, String)> = Vec::new();
+    if std::env::var("LB_BENCH_ONLY").as_deref() == Ok("trip") {
+        let gpu = Gpu::open()?;
+        trips(&gpu, reps, &mut rows_out)?;
+        println!("{{\"host\":\"{host}\",\"device\":\"{device}\",\"gpu\":\"{}\"}}", gpu.name);
+        for (k, v, note) in &rows_out {
+            println!("{{\"metric\":\"{k}\",\"value\":{v:.4},\"note\":\"{note}\"}}");
+        }
+        return Ok(());
+    }
     let mut rng = Rng(3);
     let gate_b = q4_bytes(&mut rng, n_ff, n_embd);
     let up_b = q4_bytes(&mut rng, n_ff, n_embd);

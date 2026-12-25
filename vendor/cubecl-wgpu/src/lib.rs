@@ -3,6 +3,7 @@ extern crate derive_new;
 
 extern crate alloc;
 
+mod asked;
 mod backend;
 mod compiler;
 mod compute;
@@ -10,6 +11,7 @@ mod device;
 mod graphics;
 mod runtime;
 
+pub use asked::{SUBMIT_NOW, prefer_mapped_card_memory, prefer_poll_spin, prefer_tasks_max};
 pub use compiler::base::*;
 pub use compute::*;
 pub use device::*;

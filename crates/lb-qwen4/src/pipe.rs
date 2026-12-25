@@ -25,6 +25,7 @@ impl<'m, 'a> Pipe<'m, 'a> {
         let mut stages = Vec::new();
         let mut first = 0;
         for (spec, &cnt) in cards.iter().zip(split) {
+            lb_q4_gpu::bar::prefer_direct();
             let gpu = Gpu::open_wgpu(spec).map_err(|e| anyhow!("{spec}: {e}"))?;
             eprintln!("qwen4 pipe: stage {}: {spec}, layers {first}..{}", stages.len(), first + cnt);
             stages.push(DevModel::new_range(m, gpu, cap, budget_mb, first..first + cnt)?);

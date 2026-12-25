@@ -131,6 +131,9 @@ pub struct Lane {
     pub half: usize,
     /// swaps allowed a token
     pub swaps: usize,
+    /// uses a swap must gain, when it is not a matter of what a copy costs: `LB_Q4_MARGIN`, or a thread of its own writes into the card
+    /// ([`direct`](Self::direct))
+    pub margin: Option<f32>,
     pub tokens: u64,
     pub swapped_now: usize,
     /// how often the uses are halved before the pass that began last
@@ -147,11 +150,20 @@ pub struct Lane {
     pub guess: Vec<(u64, u64)>,
     pub n_early: u64,
     pub early_s: f64,
+    /// of the experts loaded early, those that were there when their layer looked and used by it
+    pub in_time: u64,
+    /// how long the CPU waits for the card at a layer's routing, lately (microseconds): so long it may wait for early copies without holding it up
+    behind_us: f64,
+    waited_us: f64,
     pub n_cpu: u64,
     pub n_copy: u64,
     pub n_swap: u64,
     pub cpu_s: f64,
     pub swap_s: f64,
+    /// layers whose experts were all on the card, and the others: how many, and the seconds from their start to the next one's
+    pub layers: [(u64, f64); 2],
+    /// misses of the layer at work
+    pub missed: usize,
 }
 
 type Expert<'a> = (QuantMat<'a>, QuantMat<'a>, QuantMat<'a>);
@@ -234,7 +246,7 @@ impl Lane {
         // 16.0 tok/s on one text; 16 tokens against the old 128 and 4 swaps 17.5 / 16.7 on another (docs/QWEN4.md round 22)
         let margin = costs.iter().map(|c| c.margin()).fold(1.0f32, f32::max);
         let half = env("LB_Q4_HEAT_HALF").unwrap_or(((16.0 * margin) as usize).min(128)).max(1);
-        Lane { pool, timed: costs.clone(), costs, gears, wait_ms: 0.0, waits_seen: 0, out: vec![Vec::new(); k], half, swaps: env("LB_Q4_SWAPS").unwrap_or(NO_LIMIT), tokens: 0, swapped_now: 0, fades: 0, ahead: env("LB_Q4_AHEAD").unwrap_or(0), ahead_mixer: env("LB_Q4_AHEAD_MIXER") == Some(1), ahead_side: env("LB_Q4_AHEAD_SIDE") == Some(1), ahead_p: std::env::var("LB_Q4_AHEAD_P").ok().and_then(|v| v.parse().ok()), guess: vec![(0, 0); k], n_early: 0, early_s: 0.0, n_cpu: 0, n_copy: 0, n_swap: 0, cpu_s: 0.0, swap_s: 0.0 }
+        Lane { pool, timed: costs.clone(), costs, gears, wait_ms: 0.0, waits_seen: 0, out: vec![Vec::new(); k], half, swaps: env("LB_Q4_SWAPS").unwrap_or(NO_LIMIT), margin: std::env::var("LB_Q4_MARGIN").ok().and_then(|v| v.parse().ok()), tokens: 0, swapped_now: 0, fades: 0, ahead: env("LB_Q4_AHEAD").unwrap_or(0), ahead_mixer: env("LB_Q4_AHEAD_MIXER") == Some(1), ahead_side: env("LB_Q4_AHEAD_SIDE") == Some(1), ahead_p: std::env::var("LB_Q4_AHEAD_P").ok().and_then(|v| v.parse().ok()), guess: vec![(0, 0); k], n_early: 0, early_s: 0.0, in_time: 0, behind_us: 0.0, waited_us: 0.0, n_cpu: 0, n_copy: 0, n_swap: 0, cpu_s: 0.0, swap_s: 0.0, layers: [(0, 0.0); 2], missed: 0 }
     }
 
     /// Does the CPU compute one missed expert sooner than the bus brings it, for some size of this file? One miss is the common case.
@@ -246,6 +258,40 @@ impl Lane {
     pub fn guess_right(&self, rank: usize) -> f64 {
         let (n, hit) = self.guess[rank];
         (hit + 1) as f64 / (n + 1) as f64
+    }
+
+    /// Experts on their way to the card for the layer that is about to look for them: wait until `there`, but no longer than the card needs
+    /// to get to that point anyway.
+    pub fn wait_early(&mut self, there: impl Fn() -> bool) {
+        self.waited_us = 0.0;
+        if self.ahead == 0 {
+            return;
+        }
+        let t = Instant::now();
+        while !there() && t.elapsed().as_secs_f64() * 1e6 < 0.7 * self.behind_us {
+            std::hint::spin_loop();
+        }
+        self.waited_us = t.elapsed().as_secs_f64() * 1e6;
+    }
+
+    /// The CPU just waited this long for the card to get to a layer's routing.
+    pub fn card_behind(&mut self, d: Duration) {
+        self.behind_us += (d.as_secs_f64() * 1e6 + self.waited_us - self.behind_us) / 64.0;
+    }
+
+    /// From here on swaps are written into the card's memory by a thread of their own while everything else goes on: they cost nobody's time,
+    /// so one more use lately is enough for one, and what counts as lately is short.
+    pub fn direct(&mut self) {
+        self.margin = self.margin.or(Some(1.0));
+        self.ahead_p = self.ahead_p.or(Some(0.5));
+        if std::env::var_os("LB_Q4_HEAT_HALF").is_none() {
+            self.half = 16;
+        }
+    }
+
+    /// Uses an expert of class `ci` must be ahead of the one it replaces.
+    pub fn margin(&self, ci: usize) -> f32 {
+        self.margin.unwrap_or_else(|| self.costs[ci].margin())
     }
 
     pub fn class(&self, stride: usize) -> usize {
@@ -312,10 +358,12 @@ impl Lane {
     /// What was done with the misses so far.
     pub fn report(&self) -> String {
         let t = self.tokens.max(1) as f64;
-        let ahead = if self.ahead == 0 { String::new() } else { format!("; {} layers ahead {:.2} loaded early ({:.2} ms), guesses not on the card that were right, by rank: {}", self.ahead, self.n_early as f64 / t, self.early_s * 1e3 / t, self.guess.iter().map(|g| format!("{:.0}% of {:.1}", 100.0 * g.1 as f64 / g.0.max(1) as f64, g.0 as f64 / t)).collect::<Vec<_>>().join(", ")) };
+        let ahead = if self.ahead == 0 { String::new() } else { format!("; {} layers ahead {:.2} loaded early ({:.2} ms), {:.2} there in time, the CPU is {:.0} us ahead of the card; guesses not on the card that were right, by rank: {}", self.ahead, self.n_early as f64 / t, self.early_s * 1e3 / t, self.in_time as f64 / t, self.behind_us, self.guess.iter().map(|g| format!("{:.0}% of {:.1}", 100.0 * g.1 as f64 / g.0.max(1) as f64, g.0 as f64 / t)).collect::<Vec<_>>().join(", ")) };
         let disk = if self.wait_ms < 0.001 { String::new() } else { format!(", a miss waits {:.2} ms for the disk", self.wait_ms) };
+        let of = |i: usize| format!("{:.1} of {:.2} ms", self.layers[i].0 as f64 / t, self.layers[i].1 * 1e3 / self.layers[i].0.max(1) as f64);
+        let layers = if self.layers[0].0 + self.layers[1].0 == 0 { String::new() } else { format!("; layers without a miss {}, with {}", of(0), of(1)) };
         let shifts = if self.gears.shifts == 0 { String::new() } else { format!(" (changed {} times)", self.gears.shifts) };
-        format!("measured misses: {} threads{shifts}, the CPU takes {:.2} x the time measured at load{disk}; a token {:.2} experts on the CPU ({:.2} ms), {:.2} copied and used at once, {:.2} swapped in for later ({:.2} ms){ahead}", self.gears.threads(), self.gears.factor(), self.n_cpu as f64 / t, self.cpu_s * 1e3 / t, self.n_copy as f64 / t, self.n_swap as f64 / t, self.swap_s * 1e3 / t)
+        format!("measured misses: {} threads{shifts}, the CPU takes {:.2} x the time measured at load{disk}; a token {:.2} experts on the CPU ({:.2} ms), {:.2} copied and used at once, {:.2} swapped in for later ({:.2} ms){layers}{ahead}", self.gears.threads(), self.gears.factor(), self.n_cpu as f64 / t, self.cpu_s * 1e3 / t, self.n_copy as f64 / t, self.n_swap as f64 / t, self.swap_s * 1e3 / t)
     }
 }
 
@@ -323,10 +371,12 @@ impl Lane {
 pub struct Bank {
     /// expert -> slot, `u32::MAX` = not on the card
     pub idx: Vec<u32>,
-    /// slot -> expert, `u32::MAX` = empty
+    /// slot -> expert, `u32::MAX` = empty, `BUSY` = being written
     pub owner: Vec<u32>,
     pub heat: Vec<f32>,
 }
+
+const BUSY: u32 = u32::MAX - 1;
 
 impl Bank {
     pub fn new(idx: Vec<u32>, slots: usize, heat: Vec<f32>) -> Self {
@@ -347,16 +397,28 @@ impl Bank {
     /// An empty slot, else the slot of the expert used least lately, never one of `keep`.
     pub fn victim(&self, keep: &[usize]) -> Option<(usize, f32)> {
         (0..self.owner.len())
-            .filter(|&s| self.owner[s] == u32::MAX || !keep.contains(&(self.owner[s] as usize)))
+            .filter(|&s| self.owner[s] == u32::MAX || self.owner[s] != BUSY && !keep.contains(&(self.owner[s] as usize)))
             .map(|s| (s, if self.owner[s] == u32::MAX { f32::NEG_INFINITY } else { self.heat[self.owner[s] as usize] }))
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
     pub fn put(&mut self, e: usize, slot: usize) {
-        if self.owner[slot] != u32::MAX {
-            self.idx[self.owner[slot] as usize] = u32::MAX;
-        }
+        self.leave(slot);
         self.owner[slot] = e as u32;
         self.idx[e] = slot as u32;
+    }
+    /// The slot is being written: no expert is in it until [`put`](Self::put), and it is nobody's victim.
+    pub fn begin(&mut self, slot: usize) {
+        self.leave(slot);
+        self.owner[slot] = BUSY;
+    }
+    /// What was being written into `slot` is there. (Empty instead when a copy brought the expert to another slot meanwhile.)
+    pub fn arrived(&mut self, e: usize, slot: usize) {
+        if self.idx[e] == u32::MAX { self.put(e, slot) } else { self.owner[slot] = u32::MAX }
+    }
+    fn leave(&mut self, slot: usize) {
+        if self.owner[slot] < BUSY {
+            self.idx[self.owner[slot] as usize] = u32::MAX;
+        }
     }
 }
 
@@ -422,6 +484,21 @@ mod tests {
         let flat = |ms: f64| (0..=4).map(|j| j as f64 * ms).collect::<Vec<_>>();
         assert_eq!(Costs::new(1, flat(0.1), flat(1.0)).copy_from(), 10);
         assert_eq!(Costs::new(1, flat(5.0), flat(1.0)).copy_from(), 1);
+    }
+
+    #[test]
+    fn a_slot_that_is_being_written_belongs_to_nobody() {
+        let mut b = Bank::new(vec![0, 1, u32::MAX, u32::MAX], 2, vec![5.0, 1.0, 9.0, 3.0]);
+        let (s, _) = b.victim(&[]).unwrap();
+        assert_eq!(s, 1);
+        b.begin(s);
+        assert_eq!((b.idx[1], b.victim(&[]).map(|v| v.0), b.victim(&[0])), (u32::MAX, Some(0), None), "expert 1 is gone, its slot is not given away again");
+        b.arrived(2, s);
+        assert_eq!((b.idx[2], b.idx[1], b.idx[0], b.owner[1]), (1, u32::MAX, 0, 2));
+        b.begin(0);
+        b.put(3, 1);
+        b.arrived(3, 0);
+        assert_eq!((b.idx[3], b.owner[0], b.victim(&[]).map(|v| v.0)), (1, u32::MAX, Some(0)), "it came by another way first: this slot is empty");
     }
 
     #[test]

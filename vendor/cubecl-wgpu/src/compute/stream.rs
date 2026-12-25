@@ -272,6 +272,35 @@ pub struct WgpuStream {
     /// Vendored patch: wait for read-backs and syncs on the calling thread instead of the poll
     /// thread (`CUBECL_WGPU_POLL_CALLER=1`).
     poll_caller: bool,
+    /// Vendored patch: look for the end of a read-back this long before sleeping on it
+    /// (`CUBECL_WGPU_POLL_SPIN_US`, microseconds; more than 0 implies `poll_caller`).
+    poll_spin: std::time::Duration,
+}
+
+/// Wait on this thread until `there` of the read's maps completed: look for it for `spin`, then sleep on the device's interrupt.
+/// Looking costs a core and saves the way from the interrupt to a running thread, every time a program waits for the card.
+#[cfg(not(target_family = "wasm"))]
+fn wait_here(device: &wgpu::Device, done: &std::sync::atomic::AtomicUsize, there: usize, spin: std::time::Duration) {
+    let t = std::time::Instant::now();
+    while !spin.is_zero() && t.elapsed() < spin {
+        if done.load(std::sync::atomic::Ordering::Acquire) >= there {
+            return;
+        }
+        if let Err(e) = device.poll(wgpu::PollType::Poll) {
+            log::warn!("wgpu: a look for the end of a read failed ({e})");
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if done.load(std::sync::atomic::Ordering::Acquire) >= there {
+        return;
+    }
+    if let Err(e) = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    }) {
+        log::warn!("wgpu: caller-side wait for a read failed ({e})");
+    }
 }
 
 impl StreamMemory for WgpuStream {
@@ -397,7 +426,8 @@ impl WgpuStream {
             capturing: StreamCapture::new(captures),
             recording: GraphRecording::default(),
             ring: UploadRing::from_env(&device_for_ring),
-            poll_caller: std::env::var("CUBECL_WGPU_POLL_CALLER").map(|v| v == "1").unwrap_or(false),
+            poll_caller: std::env::var("CUBECL_WGPU_POLL_CALLER").map(|v| v == "1").unwrap_or(false) || !crate::asked::poll_spin().is_zero(),
+            poll_spin: crate::asked::poll_spin(),
         }
     }
 
@@ -585,9 +615,11 @@ impl WgpuStream {
             return Box::pin(async move { Err(err) });
         }
 
+        let mapped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         for entry in staging_info.iter() {
             if let Some((staging, _binding, _size)) = entry {
                 let (sender, receiver) = cubecl_environment::future::channel::bounded(1);
+                let mapped = mapped.clone();
                 staging
                     .buffer
                     .slice(..)
@@ -595,6 +627,7 @@ impl WgpuStream {
                         // This might fail if the channel is closed (eg. the future is dropped).
                         // This is fine, just means results aren't needed anymore.
                         let _ = sender.try_send(v);
+                        mapped.fetch_add(1, std::sync::atomic::Ordering::Release);
                     });
 
                 callbacks.push(Some(receiver));
@@ -605,17 +638,14 @@ impl WgpuStream {
 
         let poll = if self.poll_caller { None } else { Some(self.poll.start_polling()) };
         let caller_device = if self.poll_caller { Some(self.device.clone()) } else { None };
+        let poll_spin = self.poll_spin;
         let poison = self.poison.clone();
 
         Box::pin(async move {
             // vendored patch: wait on this (the calling) thread, one wake-up instead of two
+            #[cfg(not(target_family = "wasm"))]
             if let Some(device) = &caller_device {
-                if let Err(e) = device.poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: None,
-                }) {
-                    log::warn!("wgpu: caller-side wait for a read failed ({e})");
-                }
+                wait_here(device, &mapped, callbacks.iter().flatten().count(), poll_spin);
             }
             for receiver in callbacks.iter().flatten() {
                 let mapped = receiver.recv().await;

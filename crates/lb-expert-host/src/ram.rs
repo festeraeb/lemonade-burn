@@ -189,6 +189,8 @@ pub struct RamTier {
     cold: Vec<Vec<(f32, u32)>>,
     /// by layer: guesses for its coming turn that were not here: (kind of guess, expert, is it read)
     open: Vec<Vec<(usize, usize, bool)>>,
+    /// keys of the experts whose bytes another thread reads ([`hold`](Self::hold)): their places are given to nobody
+    held: Vec<usize>,
     /// by kind of guess, whatever the caller tells apart: how many were not here, and how many of those the layer used
     pub right: Vec<(u64, u64)>,
     /// a guess is read when its kind was right at least this often; `None`: as often as the disk is busy makes it worth ([`price`](Self::price))
@@ -298,7 +300,7 @@ impl RamTier {
         let sh = Arc::new(Shared { mem: mem as usize, mem_len: end, off, class: of, area, src, n_expert, key: (0..n).map(|_| AtomicU32::new(NO)).collect(), todo: atoms(0), left: atoms(0), files, direct: AtomicBool::new(true), bytes: AtomicU64::new(0), jobs: Mutex::default(), more: Condvar::new(), guessers: AtomicUsize::new(helpers.max(1)), busy: Mutex::default() });
         let all = helpers.max(1);
         let helpers = (0..all).map(|_| { let s = sh.clone(); std::thread::spawn(move || s.help()) }).collect();
-        let mut r = RamTier { sh, helpers, at: vec![NO; layers.len() * n_expert], cold: vec![Vec::new(); classes.len()], main, ring: ringv, pos, class, open: vec![Vec::new(); layers.len()], right: vec![(0, 0); kinds], least: None, load: 0.0, seen: (t, 0.0), tokens: 0, needed: 0, late: 0, coming: 0, no_place: 0, n_guess: 0, n_right: 0, waited: AtomicU64::new(0) };
+        let mut r = RamTier { sh, helpers, at: vec![NO; layers.len() * n_expert], cold: vec![Vec::new(); classes.len()], main, ring: ringv, pos, class, open: vec![Vec::new(); layers.len()], held: Vec::new(), right: vec![(0, 0); kinds], least: None, load: 0.0, seen: (t, 0.0), tokens: 0, needed: 0, late: 0, coming: 0, no_place: 0, n_guess: 0, n_right: 0, waited: AtomicU64::new(0) };
         let mut jobs = Vec::new();
         for (s, &&(il, e)) in start.iter().enumerate() {
             r.put(s as u32, (il * n_expert + e) as u32, &mut jobs);
@@ -363,7 +365,7 @@ impl RamTier {
         for again in [false, true] {
             while let Some((was, s)) = self.cold[c].pop() {
                 let key = self.sh.key[s as usize].load(Relaxed) as usize;
-                if self.pos[s as usize] == NO || keep(key) {
+                if self.pos[s as usize] == NO || keep(key) || self.held.contains(&key) {
                     continue;
                 }
                 let now = heat(key / n, key % n);
@@ -390,7 +392,7 @@ impl RamTier {
             let s = self.ring[c].pop_front()?;
             self.ring[c].push_back(s);
             let key = self.sh.key[s as usize].load(Relaxed);
-            if (key == NO || self.at[key as usize] != s || !keep(key as usize)) && self.stop(s) {
+            if (key == NO || self.at[key as usize] != s || !keep(key as usize) && !self.held.contains(&(key as usize))) && self.stop(s) {
                 return Some(s);
             }
         }
@@ -514,6 +516,18 @@ impl RamTier {
         let s = self.at[il * self.sh.n_expert + e];
         if s != NO && self.pos[s as usize] != NO {
             self.cold[self.class[il]].push((-1.0, s));
+        }
+    }
+
+    /// The bytes [`ready`](Self::ready) gave for this expert are read by another thread until [`release`](Self::release): they stay.
+    pub fn hold(&mut self, il: usize, e: usize) {
+        self.held.push(il * self.sh.n_expert + e);
+    }
+
+    pub fn release(&mut self, il: usize, e: usize) {
+        let key = il * self.sh.n_expert + e;
+        if let Some(i) = self.held.iter().position(|&k| k == key) {
+            self.held.swap_remove(i);
         }
     }
 

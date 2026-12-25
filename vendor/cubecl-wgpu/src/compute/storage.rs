@@ -69,6 +69,12 @@ pub struct WgpuMemory {
 }
 
 impl WgpuResource {
+    /// Where this process reaches the resource's first byte, when the buffer is mapped (vendored addition: an integrated GPU, or
+    /// `CUBECL_WGPU_BAR=1` on a discrete one whose whole memory the CPU can see). Nothing orders accesses through it with the queue.
+    pub fn host_address(&self) -> Option<usize> {
+        self.host_ptr.map(|p| p.0.as_ptr() as usize + self.offset as usize)
+    }
+
     /// Return the binding view of the buffer.
     pub fn as_wgpu_bind_resource(&self) -> wgpu::BindingResource<'_> {
         // wgpu enforces 4-byte alignment for buffer binding sizes per the WebGPU spec.

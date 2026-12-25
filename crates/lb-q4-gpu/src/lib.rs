@@ -50,6 +50,7 @@ pub mod pinned;
 pub mod registered;
 #[cfg(not(feature = "cuda"))]
 pub mod borrowed;
+pub mod bar;
 pub use cubecl::server as cubecl_server;
 /// A captured CUDA graph (`Gpu::client.stop_capture()`), replayed by `device_decode.rs`.
 pub use cubecl::client::Graph as CubeGraph;

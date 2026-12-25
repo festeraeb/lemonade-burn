@@ -335,10 +335,10 @@ pub(crate) fn create_storage_buffer(
     })
 }
 
-/// `CUBECL_WGPU_BAR=1`: map card memory on a discrete GPU with a full BAR (read once).
+/// Map card memory on a discrete GPU with a full BAR: `CUBECL_WGPU_BAR=1`, or the program prefers it (read once).
 fn bar_writes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CUBECL_WGPU_BAR").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(crate::asked::mapped_card_memory)
 }
 
 fn as_io_error(result: vk::Result, size: u64) -> IoError {

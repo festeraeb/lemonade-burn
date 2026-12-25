@@ -688,6 +688,12 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
     }
 
     fn abandon_profile(&mut self, stream_id: StreamId, token: ProfilingToken) {
+        // Vendored addition: see `SUBMIT_NOW`.
+        if token.id == crate::asked::SUBMIT_NOW {
+            self.scheduler.execute_streams(vec![stream_id]);
+            self.scheduler.stream(&stream_id).submit();
+            return;
+        }
         // No `execute_streams`: the default reaches this through `end_profile`,
         // which has to flush what it is about to measure. An abandon measures
         // nothing, so it leaves the stream's queued work where it found it.
