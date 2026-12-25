@@ -10,7 +10,7 @@
 use anyhow::Result;
 use clap::Parser;
 use lb_gguf::{GgufSet, QuantMat};
-use lb_q4_gpu::iq::{qmv, qmv_pairs, qmvn, qmvn_silu, tables, IqMat};
+use lb_q4_gpu::iq::{qmv, qmv_pairs, qmvn, qmvn_silu, qmvn_spans, tables, IqMat};
 use lb_q4_gpu::kquant::{GpuQ5KNative, GpuQ6KNative, GpuQ8Native};
 use lb_q4_gpu::iqgemm::{iq_gemm, iq_gemm_grouped, Groups};
 use std::time::Instant;
@@ -214,7 +214,7 @@ fn shapes_check(a: &Args, set: &GgufSet, gpu: &lb_q4_gpu::Gpu) -> Result<i32> {
                     for rr in [1, 2, 4] {
                         let s = Shape { lanes, rows: rr, direct };
                         let experts = exps.then_some(Experts { bytes: rows * m.row_bytes, ids: &ids, ids_len: 2 * nk, per: nk, stride: 0 });
-                        let j = Job { x: &x, x_len: xl, x_off: 0, x_stride: xs, x_div: 1, out: &o2, out_len: ol, o_off: 0, nk, act, xscale, experts };
+                        let j = Job { x: &x, x_len: xl, x_off: 0, x_stride: xs, x_div: 1, out: &o2, out_len: ol, o_off: 0, o_stride: rows, nk, act, xscale, experts };
                         if !can(&m, &j, s) || !(1..=8).contains(&(lb_q4_gpu::spans::spans(&m) / lanes)) {
                             continue;
                         }
@@ -285,6 +285,7 @@ fn main() -> Result<()> {
         Ok(t.elapsed().as_secs_f64() * 1e3 / reps as f64)
     };
     println!("{:<26} {:>8} {:>12} {:>5} {:>10} {:>10} {:>7} {:>9}", "matrix", "format", "rows x cols", "n", "old ms", "new ms", "ratio", "max diff");
+    println!("(dense: + ms of one launch of the kernels of `spans` for all tokens, and its largest difference)");
     for il in 0..40 {
         for role in ["attn_qkv_gate", "ssm_out", "ssm_beta_alpha", "attn_q", "attn_output", "hc_attn_down_inject", "hc_attn_up", "ffn_gate_inp", "ffn_gate_shexp", "ffn_down_shexp", "indexer.q_proj", "ffn_gate_exps", "ffn_down_exps"] {
             let Ok(q) = lb_qwen4::matrix(&set, &format!("blk.{il}.{role}.weight")) else { continue };
@@ -304,6 +305,7 @@ fn main() -> Result<()> {
                 let (o1, o2) = (gpu.upload_f32(&vec![0f32; nout * rows]), gpu.upload_f32(&vec![0f32; nout * rows]));
                 let silu = role == "hc_attn_up";
                 let (t_old, t_new);
+                let mut spans = None;
                 if exps {
                     let m1 = IqMat { rows, ..m.clone() };
                     let stride = rows * m.row_bytes;
@@ -325,12 +327,22 @@ fn main() -> Result<()> {
                     let s = if silu { 0.25 } else { 1.0 };
                     t_old = time(&mut || if silu { qmvn_silu(&gpu, &tab, &m, n, &x, n * cols, 0, cols, &o1, n * rows, 0, rows, s) } else { qmvn(&gpu, &tab, &m, n, &x, n * cols, 0, cols, &o1, n * rows, 0, rows) })?;
                     t_new = time(&mut || iq_gemm(&gpu, &tab, &m, n, &x, n * cols, 0, cols, &o2, n * rows, 0, rows, silu as u32, s))?;
+                    // (rows a multiple of 64 apart, as the engine lays them out)
+                    let so = rows.next_multiple_of(64);
+                    let o3 = gpu.upload_f32(&vec![0f32; n * so]);
+                    let mut took = false;
+                    let t = time(&mut || took = qmvn_spans(&gpu, &m, n, &x, n * cols, 0, cols, &o3, n * so, 0, so, silu as u32, s))?;
+                    if took {
+                        let v = gpu.read_all(vec![(o3, n * so)]).map_err(e)?.remove(0);
+                        spans = Some((t, v.chunks_exact(so).flat_map(|r| r[..rows].to_vec()).collect::<Vec<f32>>()));
+                    }
                 }
                 let v = gpu.read_all(vec![(o1, nout * rows), (o2, nout * rows)]).map_err(e)?;
                 let d = diff(&v[0], &v[1]);
                 let ok = d <= a.bound;
                 bad += !ok as i32;
-                println!("{:<26} {:>8} {:>12} {:>5} {:>10.3} {:>10.3} {:>6.1}x {:>9.1e}{}", role, format!("{:?}", q.ty), format!("{rows} x {cols}"), n, t_old, t_new, t_old / t_new, d, if ok { "" } else { "  <-- FAIL" });
+                let more = spans.map_or(String::new(), |(t, v3)| { let d = diff(&v[0], &v3); bad += (d > a.bound) as i32; format!("{t:>10.3} {d:>9.1e}{}", if d <= a.bound { "" } else { "  <-- FAIL" }) });
+                println!("{:<26} {:>8} {:>12} {:>5} {:>10.3} {:>10.3} {:>6.1}x {:>9.1e}{}{more}", role, format!("{:?}", q.ty), format!("{rows} x {cols}"), n, t_old, t_new, t_old / t_new, d, if ok { "" } else { "  <-- FAIL" });
             }
         }
     }

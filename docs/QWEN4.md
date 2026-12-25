@@ -1709,3 +1709,115 @@ computes after: the CPU could get experts without their input (`spin.rs` index p
 | acdc69f, 28, batch 512 | 35.8 | 237 |
 
 Through Lemonade (28, 512): writes 35.3, reads 225, a 13,967-token prompt at 259. GTX 1070 through Lemonade (`LB_Q4_BATCH=512`): writes 20.8-22.1, reads 170-190.
+
+## Round 23 (2026-12-25): experts between card, RAM and disk; the CPU writes into the card's memory; the next layer's launches are ready before they are due
+
+Machine c4: two Xeon Gold 6148 (one processor each for a card), MI25 (16 GB, 190 W, PCIe 3 x16) and RX 6700 XT (12 GB, PCIe 3 x16), Mesa 26.3.3, model
+UD-Q4_K_XL on an Optane array (4.5 GB/s), UD-IQ2_M on a SATA SSD (0.5 GB/s). Half of a processor's cores for the engine unless it says otherwise. One text (p4:
+144 positions given, 120 written), one run a line unless it says otherwise. "Forced" = the given positions one at a time, first token with its kernel builds included;
+"written" = the greedy tokens after them, with the kernels built. Speeds of different texts do not compare.
+
+The question was whether the room left on the card can hold the experts of the next one or two layers before they are due, with those of the two layers after that on
+their way from the disk into RAM. Short answer: a store in RAM between card and disk pays a lot; having the next layer's **work** ready ahead of time pays a lot; bringing
+in **experts** on a guess pays neither from an Optane nor from a SATA SSD, because the misses that are left cost less on the CPU than the guesses cost.
+
+**A store in RAM (`lb-expert-host/src/ram.rs`, `stage.rs`).** When the experts that are not on the card do not fit in RAM (or `LB_Q4_RAM_MB` says so), those used
+most stay there, the others are read straight from the disk by threads of their own when a layer names them. Before this the page cache did it, badly. MI25, 6 whole
+layers, a memory limit on the process, written tok/s:
+
+| memory | before | store, guesses two layers ahead | store, no guesses |
+|---|---|---|---|
+| 8 GB | 17.81 | 26.70 | 29.38 |
+| 6 GB | 16.82 | 26.31 | 29.04 |
+| 5 GB | – | 26.06 | 29.32 |
+
+`LB_Q4_STAGE=2` or `4,3` guesses that many layers ahead with those layers' own routers. Not set, the engine tries two layers ahead for a while and keeps it only if tokens get
+faster ([`Tries`]). It said no in every case here (6700 XT, IQ2_M from the SATA SSD, 6 GB: 23.87 without, 21.60 with, verdict -10.6 %). How often the routers name an expert
+that is used: one layer ahead 46.9 / 65.1 / 80.9 / 92.1 % with 8 / 16 / 32 / 64 guesses, two ahead 45.4 / 63.5 / 79.5 / 91.3 %.
+
+**Threads (`spin.rs`, `lane.rs`).** With as many computing threads as CPUs the CPU was fastest at load and nine times slower while answering: the driver, the disk and the
+writer had no core left. Some stay free now, the engine starts with the fewest threads within 5 % of the fastest, and changes the number when answering shows
+another to be clearly better. The threads look for work for 5 ms before they sleep.
+
+**Clocks.** An MI25 left alone runs at a third of its clock between two short launches. Written tok/s with the build of a00cabf: as booted 15.07, `auto` 17.8-20.0, `COMPUTE`
+profile 15.06, `high` 17.9-21.6 (105 W, at most 41 C). It stands on `high` while it works, set by the thermal guard, not by the engine. The 6700 XT is best on `COMPUTE`.
+
+**Direct writes (`bar.rs`).** The CPU can reach all of these cards' memory. Experts, the list of what is on the card and the rows of experts the CPU computed are written there by
+the CPU itself (8.8-9.7 GB/s with one thread), not through the queue. The card looks up by itself which of the routed experts it has, so its launch does not wait for
+the CPU. Launches go over 8 at a time. MI25, 6 whole layers, written tok/s, one step after the other: c42b952 20.79; a00cabf (the store) 18.24; the device
+thread looks before it sleeps 22.87; direct writes 25.24; launches in groups of 32 / 14 / 8 / 4: 25.01 / 26.12 / 26.77 / 27.61; the card's own look-up 30.94.
+
+**Kernels on whole words (`spans.rs`).** The matvec of `iq.rs` takes 32 weights at a time at byte addresses, so every load is one word with shifts. 64 weights begin
+at a whole word in Q8_0, Q4_K, Q5_K and F32 (128 in Q6_K); with the index known to be small, Mesa joins the loads. Long rows read the activations from
+their buffer: in shared memory a row of 8,192 leaves room for one thread of ten. Microseconds a launch, before and after (`qwen4-gemm-check --shapes`):
+
+| matrix | MI25 | RX 6700 XT |
+|---|---|---|
+| Q8_0 260 x 8192 | 49.8 → 18-19 | 23.9 → 12 |
+| Q8_0 8192 x 256 | 18.6-20.4 → 13-14 | 13-15 → 11-12 |
+| Q8_0 12288 x 2048 | 115 → 79 | 50 → 26 |
+| Q8_0 2048 x 4096 | 55 → 33 | 27-30 → 13-14 |
+| F32 256 x 2048 | 25.5 → 13.6 | 15.5 → 14.6 |
+| 8 experts in, Q4_K / Q5_K | 43.0 → 21.5 / 44.9 → 24.5 | 27.7 → 12 / 24.6 → 13.4 |
+| 8 experts out, Q5_K / Q6_K | 43.1 → 27.4 / 39.1 → 33.6 | 30.5 → 14.2 / 23.8 → 16.6 |
+| the head, Q6_K 248320 x 2048 | 1899 → 1155 | 1298 → 1172 |
+
+On by default on Vulkan. `LB_Q4_SPANS=0` the old ones, `1` these on CUDA too (not measured there).
+
+**Hold and go.** With those kernels the experts' launches were twice as fast and a token was not: the card waited for the CPU in each of the 40 layers, which needs the
+layer's routing, computes one or two experts and only then queues what follows. Now a layer writes its routing and the experts' input into RAM that the card does not cache
+(`Mail`: `VK_AMD_device_coherent_memory`, a last word says that the rest is there), and while the CPU waits for it and computes, the next layer's launches are recorded and
+written into a command buffer that is kept back (`HOLD`, `READY`, `GO` in the vendored cubecl-wgpu) until the missing rows are in place. Every miss of such a layer goes
+to the CPU, also where a copy would be a little sooner; the engine takes this path when that costs less than the 0.12 ms a layer it saves (`Lane::flows`). `LB_Q4_FLOW=0`: off.
+The other way, an event the card waits for, was not built: a process that dies in between leaves the card waiting until it is reset.
+
+Written tok/s:
+
+| card, file, whole layers, budget | kernels of `iq.rs` | `spans` | and hold and go |
+|---|---|---|---|
+| MI25, Q4_K_XL, 0, 12,000 MB | 31.46 | 37.30 | 45.7-46.7 |
+| MI25, Q4_K_XL, 0, 13,500 MB | – | 39.28 | 47.53 |
+| MI25, Q4_K_XL, 0, 12,000 MB, 6 GB of RAM | 29.04 | – | 36.41 |
+| MI25, Q4_K_XL, 0, 12,000 MB, 5 GB of RAM | 29.32 | – | 35.64 |
+| MI25, IQ2_M, 36 | 35.51 | 45.67 | 45.72 |
+| MI25, IQ2_M, 0, 12,000 MB | 34.52 | – | 50.21-50.26 |
+| RX 6700 XT, IQ2_M, 4, 6,000 MB | 39.76 | 41.33 | 58.07 |
+| RX 6700 XT, IQ2_M, 0, 9,500 MB | – | 44.18 | 67.13-68.53 |
+| RX 6700 XT, Q4_K_XL, 0, 9,500 MB | 36.50 | 39.93 | 54.0-56.3 |
+
+(c42b952 on the same day: MI25 19.59, RX 6700 XT with IQ2_M and 4 whole layers 24.24.) **No whole layers** on these cards any more: the same card memory holds the
+experts used most of all layers, and what they miss is computed while the card has other work.
+
+**Reading.** `qwen4-gpu-check --batch` reads back the 248,320 scores of every position, which no server does; `LB_Q4_PREFILL_ONLY=1` does not, and is what counts. Two changes:
+
+- *Three at once* (`forward_batch`). The card starts at once on the experts it has. Of the others the ones with most uses are written into the card's memory, for good where an
+  expert used less makes room, else into the stage, until that would take as long as the CPU needs for the uses of the rest. Before, the card stood still while the CPU
+  computed, and copies went through the queue. `LB_Q4_BATCH_DIRECT=0`: as before.
+- *All tokens in one launch* of `spans` for the matrices with few rows, which the 4-token kernel or the GEMM did. 64 tokens, ms, MI25 | RX 6700 XT: 260 x 8192 2.52 → 0.34 |
+  1.07 → 0.27; 64 x 2048 0.37 → 0.07 | 0.23 → 0.07; 512 x 2048 0.35 → 0.14 | 0.21 → 0.09. The GEMM takes over at 80,000 tokens x rows.
+
+Five texts one after the other, 1,742 tokens, tok/s after the first batch:
+
+| tokens a batch | 16 | 32 | 64 | 128 | 256 | 512 |
+|---|---|---|---|---|---|---|
+| MI25, Q4_K_XL, 961c2ef | 55.7 | 52.4 | 68.1 | 101.6 | 116.7 | |
+| three at once | | | 92.5 | | 188.6 | |
+| and all tokens in one launch | 108.4 | 144.7 | 136.5 | | **200.8** | 200.2 |
+| RX 6700 XT, IQ2_M, 961c2ef | | | 122.5 | 177.0 | 195.2 | |
+| three at once | | | 162.3 | | 283.9 | |
+| and all tokens in one launch | 145.8 | 173.7 | 205.0 | | **305.3** | 304.7 |
+| RX 6700 XT, Q4_K_XL, the same build | | | 134.4 | | 182.0 | |
+
+Experts grouped over the batch (from 64 tokens on) against one product a pair: RX 6700 XT 283.9 against 198.7 at 256, MI25 200.8 against 181.7 at 256, 136.5 against 137.0 at 64. (With the random
+routing of `qwen4-gemm-check` the pairs look faster up to 128 tokens: a real text asks for the same experts more often.)
+
+**Checks.** One token at a time, 144 positions against the run with everything in RAM: every combination above 144 of 144 and a largest difference of 0.0000, both cards, both files.
+Batches of 64, 40 and 23, both cards, with and without a memory limit, 871 positions against this repository's CPU path (`qwen4-check logits`): 871 of 871 and at most 0.0002,
+or 870 of 871 and 3.78 with every difference from position 462 on. There the eighth and the ninth expert of layer 16 are 4.8e-7 apart, one step of an f32
+(`LB_Q4_TRACE_ROUTE`), and which side of it a run falls on changes with who computes what. The same at position 854 (layer 20, 6.7e-6). Tests: `tests/kept_back.rs` (300 rounds on both
+cards), `tests/iq_matvec.rs`, `partial_write.rs`, the unit tests of `lb-expert-host`, `lb-qwen4`, `lb-q4-gpu`.
+
+**Settings on c4:** `LB_Q4_RES=0`, a budget of 12,000 MB (MI25) or 9,500 MB (RX 6700 XT, with `LB_VK_SUBGROUP=32`) at 4K context, less by what a longer context takes.
+
+Not done: `spans` measured on CUDA; hold and go for layers that are whole on the card; the 64-lane form of the attention over a selection; the choice of `LB_Q4_RES` by the engine;
+the indexer's BF16 matrices in `spans`; two batches under way at a time, so that the CPU works while the card is in the mixers.

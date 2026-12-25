@@ -1200,6 +1200,13 @@ pub fn qmvn_silu(gpu: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len
     qmvn_act(gpu, tab, m, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, 1, scale);
 }
 
+/// As [`qmvn`] (`act` 1: as [`qmvn_silu`]) with one launch of [`crate::spans`] for all tokens. `false`: not a job for it, nothing is done.
+#[allow(clippy::too_many_arguments)]
+pub fn qmvn_spans(gpu: &Gpu, m: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize, act: u32, xscale: f32) -> bool {
+    let job = crate::spans::Job { x, x_len, x_off, x_stride, x_div: 1, out, out_len, o_off, o_stride, nk: n, act, xscale, experts: None };
+    crate::spans::pick(gpu, m, &job).map(|s| crate::spans::launch(gpu, m, &job, s)).is_some()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn qmvn_act(gpu: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize, act: u32, xscale: f32) {
     assert!(m.cols % 32 == 0);
@@ -1315,7 +1322,7 @@ pub fn qmv_pairs(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x
 #[allow(clippy::too_many_arguments)]
 fn qmv_multi_gen(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize, nk: usize, e_stride: usize, x_stride: usize, ids: &Handle, ids_len: usize, act: u32, xscale: f32, x_div: usize, id_div: usize, id_stride: usize) {
     let experts = (e_stride > 0).then_some(crate::spans::Experts { bytes: e_stride, ids, ids_len, per: id_div, stride: id_stride });
-    let job = crate::spans::Job { x, x_len, x_off, x_stride, x_div, out, out_len, o_off, nk, act, xscale, experts };
+    let job = crate::spans::Job { x, x_len, x_off, x_stride, x_div, out, out_len, o_off, o_stride: m.rows, nk, act, xscale, experts };
     if let Some(s) = crate::spans::pick(gpu, m, &job) {
         return crate::spans::launch(gpu, m, &job, s);
     }

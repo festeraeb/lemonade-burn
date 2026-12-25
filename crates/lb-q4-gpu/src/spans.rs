@@ -29,7 +29,7 @@ pub struct Shape {
     pub direct: bool,
 }
 
-/// The products of one launch: `k < nk`, `out[o_off + k*rows + r] = W_k[r, :] . act(x[x_off + k / x_div * x_stride ..])`.
+/// The products of one launch: `k < nk`, `out[o_off + k * o_stride + r] = W_k[r, :] . act(x[x_off + k / x_div * x_stride ..])`.
 #[derive(Clone, Copy)]
 pub struct Job<'a> {
     pub x: &'a Handle,
@@ -40,6 +40,7 @@ pub struct Job<'a> {
     pub out: &'a Handle,
     pub out_len: usize,
     pub o_off: usize,
+    pub o_stride: usize,
     pub nk: usize,
     /// `iq::x_act`
     pub act: u32,
@@ -277,7 +278,7 @@ fn fold4(sm: &mut Shared<[f32]>, u: usize, lane: usize, #[comptime] s: usize, #[
 /// No index is clamped (`launch` checks that all of them are inside; the experts of a list are as good as the list).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn spans_kernel(w: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], rows: u32, cols: u32, w_off: u32, x_off: u32, o_off: u32, nk: u32, e_stride: u32, x_stride: u32, x_div: u32, id_div: u32, id_stride: u32, xscale: f32, #[comptime] kind: u32, #[comptime] act: u32, #[comptime] routed: bool, #[comptime] lanes: usize, #[comptime] rr: usize, #[comptime] xlen: usize, #[comptime] plane: usize) {
+fn spans_kernel(w: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], rows: u32, cols: u32, w_off: u32, x_off: u32, o_off: u32, o_stride: u32, nk: u32, e_stride: u32, x_stride: u32, x_div: u32, id_div: u32, id_stride: u32, xscale: f32, #[comptime] kind: u32, #[comptime] act: u32, #[comptime] routed: bool, #[comptime] lanes: usize, #[comptime] rr: usize, #[comptime] xlen: usize, #[comptime] plane: usize) {
     let mut sm = Shared::<[f32]>::new_slice(comptime!(128usize * rr));
     let mut xl = Shared::<[f32]>::new_slice(comptime!(if xlen == 0 { 1 } else { xlen }));
     let u = UNIT_POS as usize;
@@ -414,7 +415,7 @@ fn spans_kernel(w: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], rows: u32, c
             p += lanes;
         }
     }
-    let o0 = o_off as usize + r0;
+    let o0 = o_off as usize + k * o_stride as usize + (r0 - k * rows as usize);
     if plane > 0usize {
         #[unroll]
         for i in 0..rr {
@@ -538,7 +539,7 @@ pub fn pick(gpu: &Gpu, m: &IqMat, j: &Job<'_>) -> Option<Shape> {
 pub fn launch(gpu: &Gpu, m: &IqMat, j: &Job<'_>, s: Shape) {
     assert!(can(m, j, s), "spans: {s:?} for {} x {} times {}", m.rows, m.cols, j.nk);
     // the kernel clamps no index: everything it touches is inside
-    assert!((m.w_off + m.rows * m.row_bytes) / 4 <= m.w_words && j.x_off + (j.nk - 1) / j.x_div * j.x_stride + m.cols <= j.x_len && j.o_off + j.nk * m.rows <= j.out_len, "spans: outside a buffer");
+    assert!((m.w_off + m.rows * m.row_bytes) / 4 <= m.w_words && j.x_off + (j.nk - 1) / j.x_div * j.x_stride + m.cols <= j.x_len && j.o_off + (j.nk - 1) * j.o_stride + m.rows <= j.out_len && (j.nk == 1 || j.o_stride >= m.rows), "spans: outside a buffer");
     let e = j.experts.unwrap_or(Experts { bytes: 0, ids: &m.w, ids_len: 1, per: 1, stride: 0 });
     assert!(j.experts.is_none() || (j.nk - 1) / e.per * e.stride + 2 * (e.per.min(j.nk) - 1) < e.ids_len, "spans: outside the list of experts");
     let cubes = (m.rows * j.nk).div_ceil(128 / s.lanes * s.rows);
@@ -561,6 +562,7 @@ pub fn launch(gpu: &Gpu, m: &IqMat, j: &Job<'_>, s: Shape) {
             (m.w_off / 4) as u32,
             j.x_off as u32,
             j.o_off as u32,
+            j.o_stride as u32,
             j.nk as u32,
             (e.bytes / 4) as u32,
             j.x_stride as u32,

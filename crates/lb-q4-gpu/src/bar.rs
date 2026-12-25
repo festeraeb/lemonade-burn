@@ -37,9 +37,8 @@ impl HostBuf {
     /// No launch that reads these bytes is queued or running: the ones that read them before have ended, the ones that shall see them are
     /// submitted later.
     pub unsafe fn write<T: Copy>(&self, at: usize, v: &[T]) {
-        let (o, n) = (at * 4, std::mem::size_of_val(v));
-        assert!(o + n <= self.place.len, "a write of {n} bytes at {o} into a buffer of {} bytes", self.place.len);
-        unsafe { copy_out(v.as_ptr() as *const u8, (self.place.base + o) as *mut u8, n) };
+        // SAFETY: as here
+        unsafe { self.place.write(at, v) };
     }
 }
 
@@ -53,6 +52,15 @@ pub struct Place {
 impl Place {
     pub fn len(&self) -> usize {
         self.len
+    }
+    /// Put `v` at element `at` (4 bytes each).
+    ///
+    /// # Safety
+    /// Nothing on the card reads or writes these bytes meanwhile, and the launches that shall see them are submitted later.
+    pub unsafe fn write<T: Copy>(&self, at: usize, v: &[T]) {
+        let (o, n) = (at * 4, std::mem::size_of_val(v));
+        assert!(o + n <= self.len, "a write of {n} bytes at {o} into a buffer of {} bytes", self.len);
+        unsafe { copy_out(v.as_ptr() as *const u8, (self.base + o) as *mut u8, n) };
     }
     pub fn is_empty(&self) -> bool {
         self.len == 0
@@ -210,6 +218,13 @@ impl BarWriter {
     /// Writes that were handed over and are not done.
     pub fn open(&self) -> usize {
         self.s.open.load(Ordering::Acquire)
+    }
+
+    /// Milliseconds one of many writes of `bytes` takes, by the writes so far (before the first 64 MB: at 8 GB/s).
+    pub fn ms(&self, bytes: usize) -> f64 {
+        let (b, s) = self.totals();
+        let rate = if b < 64 << 20 { 8e9 } else { b as f64 / s.max(1e-9) } * self.threads.len() as f64;
+        bytes as f64 / rate * 1e3
     }
 
     /// Bytes written so far, and the seconds the threads worked on them.

@@ -32,3 +32,10 @@ crates.io 0.11.2 source. What to upstream:
 6. **How many launches go to the card at a time, chosen by the program** (`prefer_tasks_max(n)`; `CUBECL_WGPU_MAX_TASKS` wins; default 32 as in 0.11.2).
 7. **Submit now, without waiting** (`SUBMIT_NOW`, a `ProfilingToken` id that `abandon_profile` reads as "execute what this stream has queued and submit").
    The client's `flush` waits for the device thread. Upstream this should be a call of its own (`ComputeClient::submit`).
+8. **Keep launches back** (`HOLD`, `READY`, `GO`, ids as in item 7; `compute/stream.rs`: `hold`, `ready`, `go`, `holding`, `held`). From `HOLD` on the stream records
+   and does not submit; `READY` ends the command buffer, so that its commands are written before they are due; `GO` submits it. For a CPU that computes a part of what
+   the launches read. A write meanwhile is recorded as a copy in the same order (`write_in_order`), nothing is relocated, a read panics, a sync lets go with a
+   warning. Test: `crates/lb-q4-gpu/tests/kept_back.rs`.
+9. **A buffer the CPU looks at while the card works on** (`next_is_watched(bytes)`, `is_watched(address)`; `backend/vulkan.rs`, `backend/vulkan/features.rs`). The next
+   allocation of exactly that size gets a memory type that is host visible and cached for the CPU and not cached by the card
+   (`VK_AMD_device_coherent_memory`, enabled where the driver has it). Where there is none, the buffer is an ordinary one and `is_watched` says no.

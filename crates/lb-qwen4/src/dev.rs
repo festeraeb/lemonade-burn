@@ -11,7 +11,7 @@ use crate::{Config, Hc, Layer, Mixer, Model, PleW};
 use anyhow::{bail, Result};
 use lb_gguf::{GgmlType, QuantMat};
 use lb_q4_gpu::bar::{BarWriter, HostBuf, Mail, Place, Put};
-use lb_q4_gpu::iq::{qmv, qmv_multi, qmv_pairs, qmv_silu, qmvn, qmvn_silu, tables, IqMat, NO_EXPERT};
+use lb_q4_gpu::iq::{qmv, qmv_multi, qmv_pairs, qmv_silu, qmvn, qmvn_silu, qmvn_spans, tables, IqMat, NO_EXPERT};
 use lb_q4_gpu::iqgemm::{iq_gemm, iq_gemm_grouped, Groups};
 use lb_q4_gpu::qsa_rows::QsaGeom;
 use lb_q4_gpu::Gpu;
@@ -134,20 +134,26 @@ impl PinLayer {
     }
 
     /// What has arrived in the card's memory since the last look belongs to the card from here on.
-    fn settle(&mut self, il: usize, mut disk: Option<&mut crate::stage::Stage>) {
-        let Some((bank, _)) = self.bank.as_mut() else { return };
-        self.coming.retain(|(e, s, put)| {
-            let there = put.done();
-            if there {
-                bank.arrived(*e, *s);
-                if let Some(d) = disk.as_deref_mut() {
-                    d.ram.release(il, *e);
-                    d.ram.on_card(il, *e);
-                }
-            }
-            !there
-        });
+    fn settle(&mut self, il: usize, disk: Option<&mut crate::stage::Stage>) {
+        if let Some((bank, _)) = self.bank.as_mut() {
+            settle(bank, &mut self.coming, il, disk);
+        }
     }
+}
+
+/// See [`PinLayer::settle`].
+fn settle(bank: &mut Bank, coming: &mut Vec<(usize, usize, Put)>, il: usize, mut disk: Option<&mut crate::stage::Stage>) {
+    coming.retain(|(e, s, put)| {
+        let there = put.done();
+        if there {
+            bank.arrived(*e, *s);
+            if let Some(d) = disk.as_deref_mut() {
+                d.ram.release(il, *e);
+                d.ram.on_card(il, *e);
+            }
+        }
+        !there
+    });
 }
 
 /// Expert `e` of layer `il` takes slot `s` of the layer's buffer `h`, for tokens to come. With a writer its bytes go straight into the card's
@@ -699,6 +705,12 @@ pub const LOGIT_ROWS: usize = 64;
 /// From this many tokens a batch computes each expert once for all the slots that picked it (below, pair by pair on the card).
 const GROUP_FROM: usize = 64;
 
+/// [`GROUP_FROM`], or `LB_Q4_GROUP_FROM`.
+fn group_from() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LB_Q4_GROUP_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(GROUP_FROM))
+}
+
 /// The portable delta-net kernels: where subgroups are neither 32 nor 64 wide, or with `LB_Q4_DN_SIMPLE=1`.
 fn simple_delta_net(gpu: &Gpu) -> bool {
     std::env::var("LB_Q4_DN_SIMPLE").is_ok_and(|v| v != "0") || !gpu.use_plane || !matches!(gpu.plane_size, (32, 32) | (64, 64))
@@ -721,25 +733,36 @@ fn batch_rows() -> bool {
     *V.get_or_init(|| std::env::var_os("LB_Q4_BATCH_OLD").is_none())
 }
 
-/// Whether the tiled GEMM beats the 4-token matvec for a matrix of `cols` columns at `n` tokens (T10, `qwen4-gemm-check`, 2026-12-12).
-fn gemm_pays(cols: usize, n: usize) -> bool {
-    batch_rows() && n >= if cols <= 256 { 8 } else if cols <= 512 { 16 } else if cols <= 4096 { 64 } else { 128 }
+/// Whether the tiled GEMM is the fastest for `n` tokens. Its time hardly grows until the tiles are full, that of the other kernels grows with every
+/// token: so it takes over at a number of tokens times rows. CUDA: against the 4-token matvec (T10, 2026-12-12). Vulkan: against one launch of `spans`
+/// for all tokens where that takes the format, else against the 4-token matvec (MI25 and RX 6700 XT, 2026-12-25; both `qwen4-gemm-check`).
+fn gemm_pays(g: &Gpu, m: &IqMat, n: usize) -> bool {
+    batch_rows()
+        && if g.is_cuda() {
+            n >= if m.cols <= 256 { 8 } else if m.cols <= 512 { 16 } else if m.cols <= 4096 { 64 } else { 128 }
+        } else if !lb_q4_gpu::spans::fits(m) {
+            n >= 32
+        } else {
+            n >= 8 && n * m.rows >= if m.kind == lb_q4_gpu::iq::K_F32 { 24_000 } else if m.cols <= 256 { 230_000 } else { 80_000 }
+        }
 }
 
+/// `n` token rows through a matrix by the fastest kernel for them.
 #[allow(clippy::too_many_arguments)]
 fn mm(g: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize) {
-    if gemm_pays(m.cols, n) {
+    if gemm_pays(g, m, n) {
         iq_gemm(g, tab, m, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, 0, 1.0);
-    } else {
+    } else if n == 1 || !batch_rows() || !qmvn_spans(g, m, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, 0, 1.0) {
         qmvn(g, tab, m, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride);
     }
 }
 
+/// As [`mm`] with `silu(x * scale)` on the activations.
 #[allow(clippy::too_many_arguments)]
 fn mm_silu(g: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize, scale: f32) {
-    if gemm_pays(m.cols, n) {
+    if gemm_pays(g, m, n) {
         iq_gemm(g, tab, m, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, 1, scale);
-    } else {
+    } else if n == 1 || !batch_rows() || !qmvn_spans(g, m, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, 1, scale) {
         qmvn_silu(g, tab, m, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, scale);
     }
 }
@@ -903,6 +926,9 @@ pub struct DevModel<'m, 'a> {
     lane: Option<Lane>,
     /// writes swapped-in experts into the card's memory; ends before the buffers, the RAM store and the mapped file do
     writer: Option<BarWriter>,
+    /// the experts' rows of a batch (`wb.ey`) and the further experts of a batch (`stage`) as the CPU sees them, when it writes there itself
+    rows_at: Option<Place>,
+    stage_at: Option<Place>,
     pin_routes: Handle,
     /// where the CPU writes straight into the card's memory what a layer waits for: which slot each routed expert is in (`[2k]`, as `pin_routes`)
     /// and the rows of the experts it computed (`[k][n_embd]`)
@@ -1383,7 +1409,13 @@ impl<'m, 'a> DevModel<'m, 'a> {
         } else if let Some(n) = std::env::var("LB_Q4_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) { n.max(c.n_used) } else if r_layers == nl { c.n_used } else { (slot_budget / slot_bytes).clamp(c.n_used, nl * c.n_expert) };
         // with a bank in every layer that can miss, a batch's further experts go through one buffer (their launches are then one a layer, not
         // one an expert); the single slots are left for nothing but the smallest use
-        let stage = lane_on.then(|| gpu.client.empty(n_slots * slot_bytes));
+        let stage = lane_on.then(|| match &writer {
+            Some(_) => gpu.client.memory_persistent_allocation(n_slots * slot_bytes / 4, |n| gpu.upload_u32(vec![0u32; n])),
+            None => gpu.client.empty(n_slots * slot_bytes),
+        });
+        let stage_at = writer.as_ref().and(stage.as_ref()).and_then(|h| gpu.place(h));
+        // (`LB_Q4_BATCH_DIRECT=0`: a batch's misses through the queue, one after the other, as without a writer)
+        let rows_at = writer.as_ref().filter(|_| std::env::var_os("LB_Q4_BATCH_DIRECT").is_none_or(|v| v != "0")).and_then(|_| gpu.place(&wb.ey));
         let slots = Slots::new(&gpu, if lane_on { c.n_used } else { n_slots }, slot_bytes);
         let mut disk: Option<crate::stage::Stage> = None;
         if let Some(mb) = expert_mb {
@@ -1480,7 +1512,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let _ = gpu.sync();
         eprintln!("qwen4 device: layers {l0}..{l1}{}: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", if last { " + head" } else { "" }, bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, nl * c.n_expert);
         let batch_pipe = ["LB_Q4_BATCH_PIPE", "LB_Q4_PIPE"].iter().find_map(|k| std::env::var(k).ok().and_then(|v| v.parse().ok())).unwrap_or(2);
-        Ok(DevModel { early, disk, stage: stage.map(|h| (h, n_slots)), side, batch_pipe, pins, lane, writer, pin_routes, near, lookup, card_pos, mail, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var("LB_Q4_FLUSH").map_or(lane_on, |v| v != "0"), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, table, tab, l0, l1, layers, head, output, head_nat, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
+        Ok(DevModel { rows_at, stage_at, early, disk, stage: stage.map(|h| (h, n_slots)), side, batch_pipe, pins, lane, writer, pin_routes, near, lookup, card_pos, mail, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var("LB_Q4_FLUSH").map_or(lane_on, |v| v != "0"), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, table, tab, l0, l1, layers, head, output, head_nat, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
     }
 
     fn job_mark(&self, record: bool) {
@@ -2827,7 +2859,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         // `LB_Q4_QSA_ROWS=0`: attention past the selection budget token by token, as before; a selection trace needs that path
         let qsa_rows = g.qsa_rows_ok() && qsa_pick_on_card() && sel_trace_margin().is_none() && std::env::var("LB_Q4_QSA_ROWS").map(|v| v != "0").unwrap_or(true);
         let (rows_ok, has_lane, n_res) = (batch_rows(), self.lane.is_some(), self.res.len());
-        let grouped_from = |li: usize| rows_ok && (n >= GROUP_FROM || (has_lane && li >= n_res));
+        let grouped_from = |li: usize| rows_ok && (n >= group_from() || (has_lane && li >= n_res));
         let (pp1, pp2) = (g.upload_u32(vec![pos0 as u32]), g.upload_u32(vec![pos0 as u32, n as u32]));
         for il in self.l0..self.l1 {
             let li = il - self.l0;
@@ -2952,7 +2984,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     // only this batch's rows: a read fetches all a handle covers, and these buffers hold the longest batch
                     let mut want = vec![(wb.routes.clone().offset_end(((nb - n) * 64 * 4) as u64), n * 64 * 4)];
                     // the experts' input comes back in the same wait, for those the CPU will compute, if it may get any
-                    if self.lane.as_ref().is_some_and(|l| l.costs.iter().any(|c| c.copy_from() > 1)) {
+                    if self.rows_at.is_some() || self.lane.as_ref().is_some_and(|l| l.costs.iter().any(|c| c.copy_from() > 1)) {
                         want.push((wb.cur.clone().offset_end(((nb - n) * ne * 4) as u64), n * ne * 4));
                     }
                     let v = g.read_finish(g.read_begin(want)).map_err(|e| anyhow::anyhow!(e))?;
@@ -2987,6 +3019,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     };
                     let mut pin = if banked { self.pins[il].take() } else { None };
                     if let Some(p) = &mut pin {
+                        // what is still on its way here was sent a pass ago
+                        while p.coming.iter().any(|c| !c.2.done()) {
+                            std::hint::spin_loop();
+                        }
                         p.settle(il, self.disk.as_mut());
                     }
                     let bank = pin.as_mut().and_then(|p| { let PinLayer { h, words, stride, bank, place, coming, .. } = p; bank.as_mut().map(|b| (h.clone(), *words, *stride, b, place.as_ref(), coming)) });
@@ -3021,6 +3057,115 @@ impl<'m, 'a> DevModel<'m, 'a> {
                             let pins = &self.pins;
                             d.ram.need(il, &gone, 0.0, &|t, e| if t == il { if bk.idx[e] == u32::MAX { bk.heat[e] } else { -1.0 } } else { heat_of(&pins[t], e) });
                         }
+                        if let (Some(w), Some(_), Some(rows_at), Some(stage_at), Some((stage, ring))) = (&self.writer, place, &self.rows_at, &self.stage_at, &self.stage) {
+                            // three at once: the card computes the experts it has, the CPU the uses of others, and the writer brings the rest in
+                            let run = |h: &Handle, words: usize, places: usize, at: &dyn Fn(usize) -> u32| {
+                                let at: Vec<u32> = ids.iter().map(|&e| at(e as usize)).collect();
+                                let (gu, dn) = (mke(h, words, hl.gate_exps.ty, 2 * ff, ne, 0), mke(h, words, hl.down_exps.ty, ne, ff, odb));
+                                if at.iter().all(|&p| p == NO_EXPERT) {
+                                } else if n < group_from() {
+                                    let mut pos = vec![NO_EXPERT; n * 64];
+                                    for (s, &p) in at.iter().enumerate() {
+                                        pos[(s / kk) * 64 + 2 * (s % kk)] = p;
+                                    }
+                                    let pos = g.upload_u32(pos);
+                                    qmv_pairs(g, tab, &gu, &wb.cur, nb * ne, 0, &wb.eg, leg, 0, n * kk, pstride, ne, kk, &pos, n * 64, kk, 64);
+                                    g.q4_b_silu_gu(&wb.eg, leg, &wb.eh, leh, ff, kk, wb.s_eg, wb.s_eh, n);
+                                    qmv_pairs(g, tab, &dn, &wb.eh, leh, 0, &wb.ey, ley, 0, n * kk, pstride, ff, 1, &pos, n * 64, kk, 64);
+                                } else {
+                                    let grp = Groups::new(g, &at.iter().map(|&p| p.min(places as u32)).collect::<Vec<_>>(), places + 1);
+                                    let tiles: usize = grp.experts.iter().filter(|x| (x.0 as usize) < places).map(|x| x.2).sum();
+                                    iq_gemm_grouped(g, tab, &gu, &grp, (0, tiles), pstride, kk, &wb.cur, nb * ne, 0, ne, &wb.eg, leg, 0, 2 * ff);
+                                    g.q4_b_silu_gu(&wb.eg, leg, &wb.eh, leh, ff, kk, wb.s_eg, wb.s_eh, n);
+                                    iq_gemm_grouped(g, tab, &dn, &grp, (0, tiles), pstride, 1, &wb.eh, leh, 0, ff, &wb.ey, ley, 0, ne);
+                                }
+                            };
+                            let n_bank = bk.owner.len();
+                            run(&ph, pwords, n_bank, &|e| bk.idx[e]);
+                            g.submit_now();
+                            // brought in while the CPU computes, most uses first, until that takes as long as what is left for the CPU: to a place of the
+                            // layer's own when that holds an expert used less, else to one of the stage for this batch
+                            let mut gone: Vec<usize> = gone.iter().map(|&e| e as usize).collect();
+                            gone.sort_by_key(|&e| std::cmp::Reverse(uses[e]));
+                            let (write_ms, use_ms) = (w.ms(pstride), lane.use_ms(*ci));
+                            let (mut spent, mut left) = (0.0, use_ms * gone.iter().map(|&e| uses[e]).sum::<usize>() as f64);
+                            let mut staged: Vec<(usize, Put)> = Vec::new();
+                            let mut k = 0;
+                            while k < gone.len() && spent + write_ms < left {
+                                let e = gone[k];
+                                match bk.victim(&uniq) {
+                                    Some((s, cold)) if bk.heat[e] > cold => swap_in(m, g, Some(w), (&ph, pstride, place, coming), bk, self.disk.as_mut(), il, e, s),
+                                    _ if staged.len() < *ring => {
+                                        let from = expert_bytes(m, self.disk.as_ref(), il, e);
+                                        // SAFETY: the launches that read the stage were those of the layers before, and they have ended; `from` stays as in `swap_in`
+                                        let put = unsafe { w.put(stage_at, staged.len() * pstride, from) };
+                                        if let Some(d) = &mut self.disk {
+                                            d.ram.hold(il, e);
+                                        }
+                                        staged.push((e, put));
+                                    }
+                                    _ => break,
+                                }
+                                spent += write_ms;
+                                left -= use_ms * uses[e] as f64;
+                                k += 1;
+                            }
+                            lane.n_copy += k as u64;
+                            self.slots.misses += k as u64;
+                            self.slots.bytes_in += (k * pstride) as u64;
+                            let mut todo: Vec<usize> = gone.split_off(k);
+                            let mut hot = todo.clone();
+                            let xs: Vec<&[f32]> = act.chunks_exact(ne).collect();
+                            let mat = |q: &QuantMat<'a>| (q.ty, q.rows / c.n_expert, q.cols);
+                            let kinds = [mat(&hl.gate_exps), mat(&hl.up_exps), mat(&hl.down_exps)];
+                            while !todo.is_empty() {
+                                // what is in RAM first; the rest is on its way from the disk meanwhile
+                                let (now, _, ms) = crate::stage::Stage::next(self.disk.as_ref(), il, &mut todo, |e| e);
+                                if self.disk.is_some() {
+                                    lane.waited(now.len(), ms);
+                                }
+                                let rows: Vec<usize> = (0..n * kk).filter(|&s| now.contains(&(ids[s] as usize))).collect();
+                                let jobs: Vec<_> = rows.iter().map(|&s| {
+                                    let b = expert_bytes(m, self.disk.as_ref(), il, ids[s] as usize);
+                                    let [x, y, z] = [0, 1, 2].map(|i| { let (ty, rows, cols) = kinds[i]; QuantMat { ty, rows, cols, bytes: b[i] } });
+                                    ((x, y, z), s / kk)
+                                }).collect();
+                                lane.compute_jobs(&jobs, &xs);
+                                for (j, &s) in rows.iter().enumerate() {
+                                    // SAFETY: the launches queued above leave the rows of experts the card does not have alone, those of the layers before
+                                    // have ended, and what reads the rows is submitted after this
+                                    unsafe { rows_at.write(s * ne, &lane.out[j][..ne]) };
+                                }
+                            }
+                            if k > 0 {
+                                while coming.iter().any(|c| !c.2.done()) || staged.iter().any(|s| !s.1.done()) {
+                                    std::hint::spin_loop();
+                                }
+                                settle(bk, coming, il, self.disk.as_mut());
+                                run(&ph, pwords, n_bank, &|e| if gone.contains(&e) { bk.idx[e] } else { NO_EXPERT });
+                                run(stage, ring * self.slots.slot_bytes / 4, *ring, &|e| staged.iter().position(|s| s.0 == e).map_or(NO_EXPERT, |p| p as u32));
+                                if let Some(d) = &mut self.disk {
+                                    staged.iter().for_each(|s| d.ram.release(il, s.0));
+                                }
+                            }
+                            // for the coming tokens, as after a single token
+                            let margin = lane.margin(*ci);
+                            hot.sort_by(|&a, &b| bk.heat[b].total_cmp(&bk.heat[a]));
+                            for e in hot {
+                                if lane.swapped_now >= lane.swaps * n { break }
+                                let Some((s, cold)) = bk.victim(&uniq) else { break };
+                                if bk.heat[e] < cold + margin { break }
+                                swap_in(m, g, Some(w), (&ph, pstride, place, coming), bk, self.disk.as_mut(), il, e, s);
+                                self.slots.bytes_in += pstride as u64;
+                                lane.swapped_now += 1;
+                                lane.n_swap += 1;
+                            }
+                            self.pins[il] = pin;
+                            g.q4_b_moe_combine(&wb.ey, ley, &wb.weights, nb * 64, &wb.sh_o, nb * ne, &wb.logits_r, nb * wb.s_rt, &wb.fo, ne, kk, n, 64, wb.s_ey, ne, wb.s_rt, c.n_expert);
+                            g.q4_b_hc_combine(&wb.res, &wb.fo, nb * ne, &wb.lo, nb * wb.s_lo, ne, hc, n, c.hc_lr, wb.s_lo, ne);
+                            lap(5);
+                            continue;
+                        }
                         // few uses: the CPU computes them; many: the expert is copied, for good when it is used more than one that is here
                         let from = if act.is_empty() { 1 } else { lane.costs[*ci].copy_from() };
                         let (mut gone, by_cpu): (Vec<_>, Vec<_>) = gone.into_iter().partition(|&e| uses[e as usize] >= from);
@@ -3046,7 +3191,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                         let cpu: Vec<usize> = (0..n * kk).filter(|&s| on_cpu(ids[s])).collect();
                         // a few tokens: the kernel for (token, expert) pairs, as for the whole layers; it needs every expert in this one buffer (a pair
                         // the CPU computes reads slot 0, its row is replaced below)
-                        let pairs = n < GROUP_FROM && away.is_empty();
+                        let pairs = n < group_from() && away.is_empty();
                         if pairs && !here.is_empty() {
                             let mut pos = vec![0u32; n * 64];
                             for (s, &e) in ids.iter().enumerate() {

@@ -143,6 +143,8 @@ pub struct Lane {
     /// uses a swap must gain, when it is not a matter of what a copy costs: `LB_Q4_MARGIN`, or a thread of its own writes into the card
     /// ([`direct`](Self::direct))
     pub margin: Option<f32>,
+    /// ms a use in a batch, running mean ([`use_ms`](Self::use_ms))
+    job_ms: Option<f64>,
     pub tokens: u64,
     pub swapped_now: usize,
     /// how often the uses are halved before the pass that began last
@@ -255,7 +257,7 @@ impl Lane {
         // 16.0 tok/s on one text; 16 tokens against the old 128 and 4 swaps 17.5 / 16.7 on another (docs/QWEN4.md round 22)
         let margin = costs.iter().map(|c| c.margin()).fold(1.0f32, f32::max);
         let half = env("LB_Q4_HEAT_HALF").unwrap_or(((16.0 * margin) as usize).min(128)).max(1);
-        Lane { pool, timed: costs.clone(), costs, gears, wait_ms: 0.0, waits_seen: 0, out: vec![Vec::new(); k], half, swaps: env("LB_Q4_SWAPS").unwrap_or(NO_LIMIT), margin: std::env::var("LB_Q4_MARGIN").ok().and_then(|v| v.parse().ok()), tokens: 0, swapped_now: 0, fades: 0, ahead: env("LB_Q4_AHEAD").unwrap_or(0), ahead_mixer: env("LB_Q4_AHEAD_MIXER") == Some(1), ahead_side: env("LB_Q4_AHEAD_SIDE") == Some(1), ahead_p: std::env::var("LB_Q4_AHEAD_P").ok().and_then(|v| v.parse().ok()), guess: vec![(0, 0); k], n_early: 0, early_s: 0.0, in_time: 0, behind_us: 0.0, waited_us: 0.0, n_cpu: 0, n_copy: 0, n_swap: 0, cpu_s: 0.0, swap_s: 0.0, layers: [(0, 0.0); 2], missed: 0 }
+        Lane { pool, timed: costs.clone(), costs, gears, wait_ms: 0.0, waits_seen: 0, job_ms: None, out: vec![Vec::new(); k], half, swaps: env("LB_Q4_SWAPS").unwrap_or(NO_LIMIT), margin: std::env::var("LB_Q4_MARGIN").ok().and_then(|v| v.parse().ok()), tokens: 0, swapped_now: 0, fades: 0, ahead: env("LB_Q4_AHEAD").unwrap_or(0), ahead_mixer: env("LB_Q4_AHEAD_MIXER") == Some(1), ahead_side: env("LB_Q4_AHEAD_SIDE") == Some(1), ahead_p: std::env::var("LB_Q4_AHEAD_P").ok().and_then(|v| v.parse().ok()), guess: vec![(0, 0); k], n_early: 0, early_s: 0.0, in_time: 0, behind_us: 0.0, waited_us: 0.0, n_cpu: 0, n_copy: 0, n_swap: 0, cpu_s: 0.0, swap_s: 0.0, layers: [(0, 0.0); 2], missed: 0 }
     }
 
     /// Does the CPU compute one missed expert sooner than the bus brings it, for some size of this file? One miss is the common case.
@@ -359,7 +361,17 @@ impl Lane {
         }
         swiglu_jobs(&self.pool, jobs, xs, &mut self.out);
         self.n_cpu += jobs.len() as u64;
-        self.cpu_s += t.elapsed().as_secs_f64();
+        let d = t.elapsed().as_secs_f64();
+        self.cpu_s += d;
+        if jobs.len() >= 8 {
+            let ms = d * 1e3 / jobs.len() as f64;
+            self.job_ms = Some(self.job_ms.map_or(ms, |v| v + (ms - v) / 32.0));
+        }
+    }
+
+    /// Milliseconds one of many uses in a batch takes the CPU: as measured in the batches so far, before that as timed at load.
+    pub fn use_ms(&self, ci: usize) -> f64 {
+        self.job_ms.unwrap_or_else(|| { let v = &self.costs[ci].cpu_ms; v[v.len() - 1] / (v.len() - 1).max(1) as f64 })
     }
 
     /// Experts for one token; `disk`: their bytes may still have to come from the disk, so this says nothing about the CPU.
