@@ -5363,8 +5363,6 @@ dependencies = [
 [[package]]
 name = "pliron-spirv"
 version = "0.16.1+sdk-1.4.357.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae0a48754284b6cd23479c3736f328e7443aa1ca06db82d07ee6afeeb3c3ea47"
 dependencies = [
  "derive-new",
  "derive_more",

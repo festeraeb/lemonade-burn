@@ -48,8 +48,9 @@ debug = 1
 [profile.bench]
 inherits = "release"
 
-# Small vendored patches (what to upstream: vendor/cubecl-wgpu/PATCH_NOTES.md, vendor/cubecl-common/PATCH_NOTES.md).
+# Small vendored patches (what to upstream: PATCH_NOTES.md in vendor/cubecl-wgpu, vendor/cubecl-common and vendor/pliron-spirv).
 [patch.crates-io]
 cubecl-wgpu = { path = "vendor/cubecl-wgpu" }
 cubecl-common = { path = "vendor/cubecl-common" }
 wgpu-hal = { path = "vendor/wgpu-hal" }
+pliron-spirv = { path = "vendor/pliron-spirv" }

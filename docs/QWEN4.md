@@ -1563,7 +1563,9 @@ the rest is the host: about 1,250 launches a token and the experts copied for 14
 
 **Tests on both cards:** iq, q5_k, q6_k, q8_0, rows and unit tests pass. `prefill_kernels_match_decode` stops at a difference of 6.5e-9 (its
 bound is too tight for these cards). `decode_kernels_match_host` crashes inside `libvulkan_radeon.so` while it builds the pipeline of
-`fused_norm_router`, on both cards and at both widths; Qwen 4 does not use that kernel. Both are open.
+`fused_norm_router`, on both cards and at both widths; Qwen 4 does not use that kernel. The crash is repaired (2026-12-25): the
+SPIR-V writer left an ID undefined for a constant set at the end of a loop (`weighted_sum_kernel`; `vendor/pliron-spirv/PATCH_NOTES.md`). The 6.5e-9
+(MI25 1.8e-8) is open: the test asks for the same bits from two attention kernels that add in a different order.
 
 **RGP:** `MESA_VK_TRACE=rgp MESA_VK_TRACE_PER_SUBMIT=1` writes one capture a submit on both cards, without a display. About 36 submits of each
 are kept in `out/rgp`; not opened in the viewer yet.
