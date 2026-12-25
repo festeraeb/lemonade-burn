@@ -618,9 +618,9 @@ fn qw_attn_decode_wide_kernel(
 // ((o0 + o1) + o2) + o3), so the output is bit-identical; only the work is spread over many more cubes.
 
 /// Scores of one token for all query heads: a plane takes one position of one KV head and serves the `nh / nkv` query heads that share it
-/// (K read once). `hd` = 256 (8 values a lane). Grid: any number of 256-unit cubes, a multiple of `nkv` planes.
+/// (K read once). `hd` = 256; planes of `pw` lanes (32 or 64), `pc` = `hd / pw` values a lane. Grid: any number of 256-unit cubes, a multiple of `nkv` planes.
 #[cube(launch)]
-fn qw_attn_scores_split_kernel(q: &[f32], kc: &[f32], scores: &mut [f32], pp: &[u32], #[comptime] nh: usize, #[comptime] nkv: usize, #[comptime] hd: usize, #[comptime] cap: usize) {
+fn qw_attn_scores_split_kernel(q: &[f32], kc: &[f32], scores: &mut [f32], pp: &[u32], #[comptime] nh: usize, #[comptime] nkv: usize, #[comptime] hd: usize, #[comptime] cap: usize, #[comptime] pw: usize, #[comptime] pc: usize) {
     let g = nh / nkv;
     let lane = UNIT_POS_PLANE as usize;
     let ppc = (CUBE_DIM_X / PLANE_DIM) as usize;
@@ -635,8 +635,8 @@ fn qw_attn_scores_split_kernel(q: &[f32], kc: &[f32], scores: &mut [f32], pp: &[
         #[unroll]
         for j in 0..g {
             #[unroll]
-            for m in 0..8usize {
-                qr[j * 8usize + m] = q[(kvh * g + j) * hd + lane + 32usize * m];
+            for m in 0..pc {
+                qr[j * pc + m] = q[(kvh * g + j) * hd + lane + pw * m];
             }
         }
         let mut t = p % per_kv;
@@ -644,15 +644,15 @@ fn qw_attn_scores_split_kernel(q: &[f32], kc: &[f32], scores: &mut [f32], pp: &[
             let kb = (t * nkv + kvh) * hd;
             let mut kr = Array::<f32>::new(8usize);
             #[unroll]
-            for m in 0..8usize {
-                kr[m] = kc[kb + lane + 32usize * m];
+            for m in 0..pc {
+                kr[m] = kc[kb + lane + pw * m];
             }
             #[unroll]
             for j in 0..g {
                 let mut part = 0.0f32;
                 #[unroll]
-                for m in 0..8usize {
-                    part += qr[j * 8usize + m] * kr[m];
+                for m in 0..pc {
+                    part += qr[j * pc + m] * kr[m];
                 }
                 let s = plane_sum(part) * scale;
                 if lane == 0usize {
@@ -1426,12 +1426,13 @@ impl Gpu {
             );
             self.tr("qw_attn_prep", 0);
             let wide = self.use_plane && matches!(self.plane_size, (32, 32) | (64, 64)) && hd == 256 && std::env::var("LB_QW_ATTN_OLD").is_err();
-            if wide && self.plane_size.1 == 32 && self.kq.attn_split && nh % nkv == 0 && nh / nkv <= 8 {
+            let (pw, pc) = (self.plane_size.1 as usize, hd / (self.plane_size.1 as usize).max(1));
+            if wide && self.kq.attn_split && nh % nkv == 0 && nh / nkv <= 8 {
                 let cubes = self.kq.attn_cubes.div_ceil(nkv).max(1) * nkv;
                 qw_attn_scores_split_kernel::launch(
                     &self.client, CubeCount::Static(cubes as u32, 1, 1), CubeDim::new_1d(256),
                     BufferArg::from_raw_parts(qo, nh * hd), BufferArg::from_raw_parts(kc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(scores.clone(), nh * cap),
-                    BufferArg::from_raw_parts(pos_h.clone(), 1), nh, nkv, hd, cap,
+                    BufferArg::from_raw_parts(pos_h.clone(), 1), nh, nkv, hd, cap, pw, pc,
                 );
                 self.tr("qw_attn_scores_split", 0);
                 qw_attn_softmax_split_kernel::launch(
@@ -1452,7 +1453,7 @@ impl Gpu {
                     &self.client, CubeCount::Static(nh as u32, 1, 1), CubeDim::new_1d(256),
                     BufferArg::from_raw_parts(qo, nh * hd), BufferArg::from_raw_parts(kc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(vc.clone(), cap * nkv * hd),
                     BufferArg::from_raw_parts(gate, nh * hd), BufferArg::from_raw_parts(out.clone(), nh * hd), BufferArg::from_raw_parts(scores, nh * cap),
-                    BufferArg::from_raw_parts(pos_h.clone(), 1), nh, nkv, hd, cap, self.plane_size.1 as usize, hd / self.plane_size.1 as usize,
+                    BufferArg::from_raw_parts(pos_h.clone(), 1), nh, nkv, hd, cap, pw, pc,
                 );
                 self.tr("qw_attn_decode_wide", 0);
                 return out;
@@ -1918,11 +1919,12 @@ fn qsa_attn_sel_q8_kernel(
 // `i` for the scores, and `n = cnt[1]`: with `sel = 0..n` every value is computed with the same operations in the same order, so the
 // output is bit-identical to the dense kernel's (checked on the card by `qwen4-pick-check`).
 
-/// Gather twin of [`qw_attn_decode_wide_kernel`]: one cube of 256 units (8 planes of 32) per query head; `hd` = 256.
+/// Gather twin of [`qw_attn_decode_wide_kernel`]: one cube of 256 units (planes of `pw` lanes, `pc` = `hd / pw` values a lane) per query
+/// head; `hd` = 256.
 #[cube(launch)]
 fn qsa_attn_sel_wide_kernel(
     q: &[f32], kc: &[f32], vc: &[f32], gate: &[f32], out: &mut [f32], scores: &mut [f32], sel: &[u32], cnt: &[u32],
-    #[comptime] nh: usize, #[comptime] nkv: usize, #[comptime] hd: usize, #[comptime] smax: usize,
+    #[comptime] nh: usize, #[comptime] nkv: usize, #[comptime] hd: usize, #[comptime] smax: usize, #[comptime] pw: usize, #[comptime] pc: usize,
 ) {
     let h = CUBE_POS as usize;
     let u = UNIT_POS as usize;
@@ -1933,18 +1935,18 @@ fn qsa_attn_sel_wide_kernel(
     let kvh = h / (nh / nkv);
     let scale = 1.0f32 / Sqrt::sqrt(hd as f32);
     let mut sm = Shared::<[f32]>::new_slice(256usize);
-    let mut qr = Array::<f32>::new(8usize);
+    let mut qr = Array::<f32>::new(pc);
     #[unroll]
-    for m in 0..8usize {
-        qr[m] = q[h * hd + lane + 32usize * m];
+    for m in 0..pc {
+        qr[m] = q[h * hd + lane + pw * m];
     }
     let mut i = w;
     while i < n {
         let kb = (sel[i] as usize * nkv + kvh) * hd;
         let mut part = 0.0f32;
         #[unroll]
-        for m in 0..8usize {
-            part += qr[m] * kc[kb + lane + 32usize * m];
+        for m in 0..pc {
+            part += qr[m] * kc[kb + lane + pw * m];
         }
         let s = plane_sum(part) * scale;
         if lane == 0usize {
@@ -2013,7 +2015,7 @@ fn qsa_attn_sel_wide_kernel(
 
 /// Gather twin of [`qw_attn_scores_split_kernel`]: scores of the `cnt[1]` listed cells for all query heads.
 #[cube(launch)]
-fn qsa_scores_split_kernel(q: &[f32], kc: &[f32], scores: &mut [f32], sel: &[u32], cnt: &[u32], #[comptime] nh: usize, #[comptime] nkv: usize, #[comptime] hd: usize, #[comptime] smax: usize) {
+fn qsa_scores_split_kernel(q: &[f32], kc: &[f32], scores: &mut [f32], sel: &[u32], cnt: &[u32], #[comptime] nh: usize, #[comptime] nkv: usize, #[comptime] hd: usize, #[comptime] smax: usize, #[comptime] pw: usize, #[comptime] pc: usize) {
     let g = nh / nkv;
     let lane = UNIT_POS_PLANE as usize;
     let ppc = (CUBE_DIM_X / PLANE_DIM) as usize;
@@ -2028,8 +2030,8 @@ fn qsa_scores_split_kernel(q: &[f32], kc: &[f32], scores: &mut [f32], sel: &[u32
         #[unroll]
         for j in 0..g {
             #[unroll]
-            for m in 0..8usize {
-                qr[j * 8usize + m] = q[(kvh * g + j) * hd + lane + 32usize * m];
+            for m in 0..pc {
+                qr[j * pc + m] = q[(kvh * g + j) * hd + lane + pw * m];
             }
         }
         let mut i = p % per_kv;
@@ -2037,15 +2039,15 @@ fn qsa_scores_split_kernel(q: &[f32], kc: &[f32], scores: &mut [f32], sel: &[u32
             let kb = (sel[i] as usize * nkv + kvh) * hd;
             let mut kr = Array::<f32>::new(8usize);
             #[unroll]
-            for m in 0..8usize {
-                kr[m] = kc[kb + lane + 32usize * m];
+            for m in 0..pc {
+                kr[m] = kc[kb + lane + pw * m];
             }
             #[unroll]
             for j in 0..g {
                 let mut part = 0.0f32;
                 #[unroll]
-                for m in 0..8usize {
-                    part += qr[j * 8usize + m] * kr[m];
+                for m in 0..pc {
+                    part += qr[j * pc + m] * kr[m];
                 }
                 let s = plane_sum(part) * scale;
                 if lane == 0usize {
@@ -2285,11 +2287,176 @@ fn qsa_select_kernel(scores: &[f32], sel: &mut [u32], cnt: &[u32], #[comptime] k
     }
 }
 
+/// [`qsa_select_kernel`] for planes of `256 / nw` lanes: the same list. The key of the `n_top`-th best score comes four bits a round: every
+/// unit counts its keys that agree with the digits found so far by their next digit (sixteen counters of 16 bits), the planes add up, and all
+/// units walk the sixteen totals from the top. Eight rounds with two barriers each, where the form above takes 32 with nine. The places of
+/// the kept blocks come from plane-wide running sums. For fewer than 65,536 blocks (the counters).
+#[cube(launch)]
+fn qsa_select_wide_kernel(scores: &[f32], sel: &mut [u32], cnt: &[u32], #[comptime] kp: usize, #[comptime] n_top: usize, #[comptime] nw: usize) {
+    let u = UNIT_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let w = (UNIT_POS / PLANE_DIM) as usize;
+    let nv = cnt[0] as usize;
+    let mut sm = Shared::<[u32]>::new_slice(64usize);
+    let mut thr = 0u32;
+    let mut left = comptime!(n_top as u32).runtime();
+    let mut round = 0u32;
+    while round < 8u32 {
+        let shift = 28u32 - 4u32 * round;
+        let mut c = Array::<u32>::new(8usize);
+        #[unroll]
+        for i in 0..8usize {
+            c[i] = 0u32;
+        }
+        let mut j = u;
+        while j < nv {
+            let k = qsa_order_key(scores[j]);
+            // the digits above this one, compared in two steps (a shift by 32 is not defined)
+            if ((k ^ thr) >> shift) >> 4u32 == 0u32 {
+                let d = (k >> shift) & 15u32;
+                let one = 1u32 << (16u32 * (d & 1u32));
+                let at = d >> 1u32;
+                #[unroll]
+                for i in 0..8usize {
+                    if at == i as u32 {
+                        c[i] += one;
+                    }
+                }
+            }
+            j += 256usize;
+        }
+        #[unroll]
+        for i in 0..8usize {
+            let s = plane_sum(c[i]);
+            if lane == 0usize {
+                sm[w * 8usize + i] = s;
+            }
+        }
+        sync_cube();
+        let mut digit = 0u32;
+        let mut open = true;
+        #[unroll]
+        for r in 0..8usize {
+            let i = 7usize - r;
+            let mut t = 0u32;
+            #[unroll]
+            for p in 0..nw {
+                t += sm[p * 8usize + i];
+            }
+            let (odd, even) = (t >> 16u32, t & 0xFFFFu32);
+            if open {
+                if odd >= left {
+                    digit = 2u32 * i as u32 + 1u32;
+                    open = false;
+                } else {
+                    left -= odd;
+                    if even >= left {
+                        digit = 2u32 * i as u32;
+                        open = false;
+                    } else {
+                        left -= even;
+                    }
+                }
+            }
+        }
+        thr = thr | (digit << shift);
+        sync_cube();
+        round += 1u32;
+    }
+    // runs of consecutive blocks: unit u has [lo, hi)
+    let run = (nv + 255usize) / 256usize;
+    let mut lo = u * run;
+    if lo > nv {
+        lo = nv;
+    }
+    let mut hi = lo + run;
+    if hi > nv {
+        hi = nv;
+    }
+    let mut above = 0u32;
+    let mut equal = 0u32;
+    let mut j = lo;
+    while j < hi {
+        let k = qsa_order_key(scores[j]);
+        if k > thr {
+            above += 1u32;
+        } else if k == thr {
+            equal += 1u32;
+        }
+        j += 1usize;
+    }
+    let mut above_before = plane_exclusive_sum(above);
+    let mut equal_before = plane_exclusive_sum(equal);
+    let (above_plane, equal_plane) = (plane_sum(above), plane_sum(equal));
+    if lane == 0usize {
+        sm[2usize * w] = above_plane;
+        sm[2usize * w + 1usize] = equal_plane;
+    }
+    sync_cube();
+    let mut above_all = 0u32;
+    #[unroll]
+    for p in 0..nw {
+        if p < w {
+            above_before += sm[2usize * p];
+            equal_before += sm[2usize * p + 1usize];
+        }
+        above_all += sm[2usize * p];
+    }
+    // blocks equal to the key that are kept: the first `need` of them in position order
+    let need = n_top as u32 - above_all;
+    let mut seen_above = above_before;
+    let mut seen_equal = equal_before;
+    let mut j = lo;
+    while j < hi {
+        let k = qsa_order_key(scores[j]);
+        let mut take = false;
+        if k > thr {
+            take = true;
+        } else if k == thr {
+            if seen_equal < need {
+                take = true;
+            }
+        }
+        if take {
+            let mut kept_equal = seen_equal;
+            if kept_equal > need {
+                kept_equal = need;
+            }
+            let at = (seen_above + kept_equal) as usize;
+            #[unroll]
+            for r in 0..kp {
+                sel[at * kp + r] = (j * kp + r) as u32;
+            }
+        }
+        if k > thr {
+            seen_above += 1u32;
+        } else if k == thr {
+            seen_equal += 1u32;
+        }
+        j += 1usize;
+    }
+    let n_tail = cnt[1] as usize - n_top * kp;
+    if u < n_tail {
+        sel[n_top * kp + u] = (nv * kp + u) as u32;
+    }
+}
+
 impl Gpu {
     /// The QSA block pick on the card (see [`qsa_select_kernel`]): fills `sel` `[smax]` from `scores` (as [`Gpu::qsa_scores`] returns
     /// them) for the token whose counts are in `cnt` = [complete blocks, selected cells]. Nothing is read back.
     pub fn qsa_select(&self, scores: &Handle, sel: &Handle, cnt: &Handle, (kp, n_top, blocks, smax): (usize, usize, usize, usize)) {
         assert!(kp <= 256, "the tail of a block is written by one unit a cell");
+        let wide = self.use_plane && matches!(self.plane_size, (32, 32) | (64, 64)) && blocks < 65_536 && std::env::var("LB_Q4_QSA_PICK").map(|v| v != "portable").unwrap_or(true);
+        if wide {
+            unsafe {
+                qsa_select_wide_kernel::launch(
+                    &self.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(256),
+                    BufferArg::from_raw_parts(scores.clone(), blocks), BufferArg::from_raw_parts(sel.clone(), smax), BufferArg::from_raw_parts(cnt.clone(), 2), kp, n_top, 256 / self.plane_size.1 as usize,
+                );
+            }
+            self.tr("qsa_select_wide", 0);
+            return;
+        }
         unsafe {
             qsa_select_kernel::launch(
                 &self.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(256),
@@ -2406,16 +2573,17 @@ impl Gpu {
     pub fn qsa_attention_sel(&self, qo: &Handle, gate: &Handle, kc: &Handle, vc: &Handle, sel: &Handle, cnt: &Handle, (nh, nkv, hd, cap, smax): (usize, usize, usize, usize, usize)) -> Handle {
         let scores = self.scratch(nh * smax * 4);
         let out = self.scratch(nh * hd * 4);
-        // the same choice of kernel as the dense attention (`qw_attention`): the plane-wide forms on a card with 32-wide planes,
+        // the same choice of kernel as the dense attention (`qw_attention`): the plane-wide forms on a card with planes of 32 or of 64,
         // split over the card when the card's profile says so; `LB_Q4_QSA_ATTN=portable` (or LB_QW_ATTN_OLD) keeps the portable form
-        let wide = self.use_plane && self.plane_size.1 == 32 && hd == 256 && std::env::var("LB_QW_ATTN_OLD").is_err() && std::env::var("LB_Q4_QSA_ATTN").map(|v| v != "portable").unwrap_or(true);
+        let wide = self.use_plane && matches!(self.plane_size, (32, 32) | (64, 64)) && hd == 256 && std::env::var("LB_QW_ATTN_OLD").is_err() && std::env::var("LB_Q4_QSA_ATTN").map(|v| v != "portable").unwrap_or(true);
+        let (pw, pc) = (self.plane_size.1 as usize, hd / (self.plane_size.1 as usize).max(1));
         unsafe {
             if wide && self.kq.attn_split && nh % nkv == 0 && nh / nkv <= 8 {
                 let cubes = self.kq.attn_cubes.div_ceil(nkv).max(1) * nkv;
                 qsa_scores_split_kernel::launch(
                     &self.client, CubeCount::Static(cubes as u32, 1, 1), CubeDim::new_1d(256),
                     BufferArg::from_raw_parts(qo.clone(), nh * hd), BufferArg::from_raw_parts(kc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(scores.clone(), nh * smax),
-                    BufferArg::from_raw_parts(sel.clone(), smax), BufferArg::from_raw_parts(cnt.clone(), 2), nh, nkv, hd, smax,
+                    BufferArg::from_raw_parts(sel.clone(), smax), BufferArg::from_raw_parts(cnt.clone(), 2), nh, nkv, hd, smax, pw, pc,
                 );
                 self.tr("qsa_scores_split", 0);
                 qsa_softmax_split_kernel::launch(
@@ -2436,7 +2604,7 @@ impl Gpu {
                     &self.client, CubeCount::Static(nh as u32, 1, 1), CubeDim::new_1d(256),
                     BufferArg::from_raw_parts(qo.clone(), nh * hd), BufferArg::from_raw_parts(kc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(vc.clone(), cap * nkv * hd),
                     BufferArg::from_raw_parts(gate.clone(), nh * hd), BufferArg::from_raw_parts(out.clone(), nh * hd), BufferArg::from_raw_parts(scores, nh * smax),
-                    BufferArg::from_raw_parts(sel.clone(), smax), BufferArg::from_raw_parts(cnt.clone(), 2), nh, nkv, hd, smax,
+                    BufferArg::from_raw_parts(sel.clone(), smax), BufferArg::from_raw_parts(cnt.clone(), 2), nh, nkv, hd, smax, pw, pc,
                 );
                 self.tr("qsa_attn_sel_wide", 0);
                 return out;

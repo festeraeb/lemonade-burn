@@ -25,6 +25,10 @@
       "value": 128,
       "source": "crates/lb-ternary-gpu/src/card_facts.rs header + c1-gemini-lessons-for-engine-2026-11-18.md finding F and section 2 (commit 86abbc4): chunks above 128 rows hung the compute ring under llama.cpp Vulkan ('ring comp timeout', device lost, card wedged until reboot); -b 128 -ub 128 is stable. Operator + claude-t440-env1, 2026-11-16. Our own prefill on the MI25 was not run (reproducing the wedge costs a c1 reboot)."
     },
+    "LB_QW_ATTN_SPLIT": {
+      "value": 1,
+      "source": "docs/QWEN4.md round 24 (2026-12-25, c4 MI25 b1:00.0 at 190 W, Vulkan, qwen4-pick-check): attention of one token over 2,052 cells 0.581 -> 0.152 ms (dense) and 0.753 -> 0.166 ms (over the selected cells; 2.59 ms with the portable kernel this card used before); written tok/s of Qwen4-35B-A3B Q4_K_XL after 1,700 / 2,400 prompt tokens 39.0 / 20.7 -> 46.4 / 41.2 (the second together with the 64-lane gather kernels). Bit-identical to the one-launch form (13 lengths). LB_QW_ATTN_CUBES 32 / 64 / 112 / 224: 0.204 / 0.175 / 0.167 / 0.161 ms, left at 112."
+    },
     "LB_IQ_CUBE": {
       "value": 256,
       "source": "autotune_iq (2026-12-18, c1 MI25 0000:23:00.0 ReBAR 16G, [2304x5120 -> 5120x2304], iters=30): IQ2_XXS 1032.7->591.3 us (1.75x), IQ1_S 1065.9->639.0 us (1.67x), IQ2_XS 1073.0->634.2 us (1.69x), IQ1_M 1081.1->641.0 us (1.69x), rel_err 2.3e-6..7.4e-6."

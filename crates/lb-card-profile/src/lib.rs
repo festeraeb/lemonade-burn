@@ -42,7 +42,7 @@ pub const KNOBS: &[KnobDef] = &[
     KnobDef { name: "LB_QW_FLUSH", default: "1", profile: true, about: "qwen35 stage flush interval" },
     KnobDef { name: "LB_MTP_DEPTH", default: "1", profile: true, about: "tokens the qwen35 nextn head drafts per verify (1..7); needs LB_MTP=1" },
     KnobDef { name: "LB_QW_Q6_LG", default: "0", profile: true, about: "Q6_K rows under 32 half blocks (2048 columns: head, attn_q) run lane groups, no idle lanes; bit-identical (1 on)" },
-    KnobDef { name: "LB_QW_ATTN_SPLIT", default: "0", profile: true, about: "qwen35 one-token attention as three launches over many cubes instead of one cube a head; bit-identical (1 on)" },
+    KnobDef { name: "LB_QW_ATTN_SPLIT", default: "0", profile: true, about: "one-token attention (qwen35, qwen4exp) as three launches over many cubes instead of one cube a head; planes of 32 or 64 lanes; bit-identical (1 on)" },
     KnobDef { name: "LB_QW_ATTN_CUBES", default: "112", profile: true, about: "cubes of the split attention scores kernel (with LB_QW_ATTN_SPLIT=1)" },
     KnobDef { name: "LB_QW_GU_R", default: "2", profile: true, about: "rows a plane takes in the qwen35 routed gate+up kernel (1, 2, 4)" },
     KnobDef { name: "LB_QW_DN_R", default: "1", profile: true, about: "rows a lane group takes in the qwen35 routed down kernel (1, 2, 4, 8); bit-identical for any value" },
@@ -58,7 +58,7 @@ pub const KNOBS: &[KnobDef] = &[
     KnobDef { name: "LB_Q4_XSHARED", default: "0", profile: false, about: "stage x in shared memory in the rows kernels" },
     KnobDef { name: "LB_TC_STAGE2", default: "off", profile: false, about: "two Q4_0 blocks per tensor-core stage (slower on the T10)" },
     KnobDef { name: "LB_GEMM_V4", default: "off", profile: false, about: "4-wide staged f32 GEMM (measured, not adopted)" },
-    KnobDef { name: "LB_Q4_QSA_PICK", default: "card", profile: false, about: "qwen4exp long context: where the block pick runs; host = scores read back and picked on the host (the reference)" },
+    KnobDef { name: "LB_Q4_QSA_PICK", default: "card", profile: false, about: "qwen4exp long context: where the block pick runs; host = scores read back and picked on the host (the reference); portable = on the card without plane operations" },
     KnobDef { name: "LB_Q4_QSA_ATTN", default: "as the dense attention", profile: false, about: "qwen4exp long context: portable = the one-cube-a-head gather kernel on a card that has the plane-wide ones" },
 ];
 

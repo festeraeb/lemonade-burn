@@ -18,6 +18,10 @@
       "value": 1,
       "source": "docs/ENGINE_VULKAN.md section 10.2 (commit 126f07b): E2 router split over the plane range 32..64, 6700 XT 2 cards 14.18 -> 16.25 tok/s, parity 1590/1590 bit-identical. Same as the code default."
     },
+    "LB_QW_ATTN_SPLIT": {
+      "value": 1,
+      "source": "docs/QWEN4.md round 24 (2026-12-25, c4 RX 6700 XT 3d:00.0, Vulkan with LB_VK_SUBGROUP=32, qwen4-pick-check): attention of one token over 2,052 cells 0.207 -> 0.141 ms (dense) and 0.298 -> 0.103 ms (over the selected cells); written tok/s of Qwen4-35B-A3B IQ2_M after 1,700 / 2,400 prompt tokens 60.1 / 51.9 -> 61.9 / 55.8. Bit-identical to the one-launch form (13 lengths)."
+    },
     "LB_IQ_CUBE": {
       "value": 256,
       "source": "autotune_iq (2026-12-18, c1 RX 6700 XT 0000:0c:00.0, [2304x5120 -> 5120x2304], iters=30): IQ2_XXS 652.3->537.8 us (1.21x), IQ1_S 670.5->564.2 us (1.19x), IQ2_XS 661.2->556.7 us (1.19x), IQ1_M 665.4->583.2 us (1.14x), rel_err 2.3e-6..7.3e-6."
