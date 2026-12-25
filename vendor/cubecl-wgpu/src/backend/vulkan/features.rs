@@ -36,6 +36,9 @@ pub struct ExtendedFeatures<'a> {
     pub maintenance_9: Option<PhysicalDeviceMaintenance9FeaturesKHR<'a>>,
     pub long_vector: Option<PhysicalDeviceShaderLongVectorFeaturesEXT<'a>>,
 
+    // AMD (vendored addition: see `asked::next_is_watched`)
+    pub coherent_memory: Option<PhysicalDeviceCoherentMemoryFeaturesAMD<'a>>,
+
     // Nvidia
     pub nv_atomic_float_vector: Option<PhysicalDeviceShaderAtomicFloat16VectorFeaturesNV<'a>>,
     pub nv_cooperative_matrix2: Option<PhysicalDeviceCooperativeMatrix2FeaturesNV<'a>>,
@@ -138,6 +141,7 @@ impl<'a> ExtendedFeatures<'a> {
             KHR_MAINTENANCE8_NAME => maintenance_8,
             KHR_MAINTENANCE9_NAME => maintenance_9,
             EXT_SHADER_LONG_VECTOR_NAME => long_vector,
+            AMD_DEVICE_COHERENT_MEMORY_NAME => coherent_memory,
             NV_SHADER_ATOMIC_FLOAT16_VECTOR_NAME => nv_atomic_float_vector,
             NV_COOPERATIVE_MATRIX2_NAME => nv_cooperative_matrix2,
 
@@ -186,6 +190,7 @@ impl<'a> ExtendedFeatures<'a> {
         info = push_opt(info, &mut self.maintenance_8);
         info = push_opt(info, &mut self.maintenance_9);
         info = push_opt(info, &mut self.long_vector);
+        info = push_opt(info, &mut self.coherent_memory);
         info = push_opt(info, &mut self.nv_cooperative_matrix2);
 
         // Nvidia
@@ -233,6 +238,7 @@ impl<'a> ExtendedFeatures<'a> {
         features = push_opt(features, &mut self.maintenance_8);
         features = push_opt(features, &mut self.maintenance_9);
         features = push_opt(features, &mut self.long_vector);
+        features = push_opt(features, &mut self.coherent_memory);
         features = push_opt(features, &mut self.nv_cooperative_matrix2);
 
         // Nvidia
@@ -305,6 +311,7 @@ impl<'a> ExtendedFeatures<'a> {
             maintenance_8,
             maintenance_9,
             long_vector,
+            coherent_memory,
             nv_atomic_float_vector,
             nv_cooperative_matrix2,
             // Properties

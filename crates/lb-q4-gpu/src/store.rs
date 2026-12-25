@@ -1464,6 +1464,22 @@ impl Gpu {
         self.pass_on(cubecl::wgpu::SUBMIT_NOW);
     }
 
+    /// What is queued goes to the card; the launches from here on are kept back until [`go`](Self::go), so their commands can be written while the
+    /// CPU still computes what they read. No read and no sync in between. (Not on CUDA: a launch there is on its way at once.)
+    pub fn hold(&self) {
+        self.pass_on(cubecl::wgpu::HOLD);
+    }
+
+    /// Write the commands of what is kept back now, so that [`go`](Self::go) only has to submit them.
+    pub fn ready(&self) {
+        self.pass_on(cubecl::wgpu::READY);
+    }
+
+    /// What was kept back goes to the card.
+    pub fn go(&self) {
+        self.pass_on(cubecl::wgpu::GO);
+    }
+
     fn pass_on(&self, id: u64) {
         let window = cubecl::client::ProfileWindow { stream_id: cubecl_environment::stream::StreamId::current(), token: cubecl::server::ProfilingToken { id } };
         self.client.profile_abandon(window);

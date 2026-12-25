@@ -688,10 +688,17 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
     }
 
     fn abandon_profile(&mut self, stream_id: StreamId, token: ProfilingToken) {
-        // Vendored addition: see `SUBMIT_NOW`.
-        if token.id == crate::asked::SUBMIT_NOW {
+        // Vendored addition: see `SUBMIT_NOW` and those after it.
+        use crate::asked::{GO, HOLD, READY, SUBMIT_NOW};
+        if (GO..=SUBMIT_NOW).contains(&token.id) {
             self.scheduler.execute_streams(vec![stream_id]);
-            self.scheduler.stream(&stream_id).submit();
+            let stream = self.scheduler.stream(&stream_id);
+            match token.id {
+                HOLD => stream.hold(),
+                READY => stream.ready(),
+                GO => stream.go(),
+                _ => stream.submit(),
+            }
             return;
         }
         // No `execute_streams`: the default reaches this through `end_profile`,

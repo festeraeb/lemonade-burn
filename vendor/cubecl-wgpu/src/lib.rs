@@ -11,7 +11,7 @@ mod device;
 mod graphics;
 mod runtime;
 
-pub use asked::{SUBMIT_NOW, prefer_mapped_card_memory, prefer_poll_spin, prefer_tasks_max};
+pub use asked::{GO, HOLD, READY, SUBMIT_NOW, is_watched, next_is_watched, prefer_mapped_card_memory, prefer_poll_spin, prefer_tasks_max};
 pub use compiler::base::*;
 pub use compute::*;
 pub use device::*;

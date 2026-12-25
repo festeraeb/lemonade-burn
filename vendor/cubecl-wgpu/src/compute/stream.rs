@@ -275,6 +275,11 @@ pub struct WgpuStream {
     /// Vendored patch: look for the end of a read-back this long before sleeping on it
     /// (`CUBECL_WGPU_POLL_SPIN_US`, microseconds; more than 0 implies `poll_caller`).
     poll_spin: std::time::Duration,
+    /// Vendored patch: launches are kept back until [`go`](WgpuStream::go) (see [`HOLD`](crate::HOLD)), and those whose commands are written.
+    holding: bool,
+    held: Option<wgpu::CommandBuffer>,
+    /// How many of `tasks_count` are in `held`.
+    tasks_ready: usize,
 }
 
 /// Wait on this thread until `there` of the read's maps completed: look for it for `spin`, then sleep on the device's interrupt.
@@ -321,7 +326,8 @@ impl StreamMemory for WgpuStream {
 
 impl RelocatableStream for WgpuStream {
     fn recording(&self) -> bool {
-        self.capturing.device().any_recording()
+        // (kept back launches name the buffers as they lie now)
+        self.holding || self.capturing.device().any_recording()
     }
 
     fn has_outdated(&self) -> bool {
@@ -428,7 +434,70 @@ impl WgpuStream {
             ring: UploadRing::from_env(&device_for_ring),
             poll_caller: std::env::var("CUBECL_WGPU_POLL_CALLER").map(|v| v == "1").unwrap_or(false) || !crate::asked::poll_spin().is_zero(),
             poll_spin: crate::asked::poll_spin(),
+            holding: false,
+            held: None,
+            tasks_ready: 0,
         }
+    }
+
+    /// Vendored patch: what is queued goes to the card, what comes from here on is kept back until [`go`](Self::go).
+    pub fn hold(&mut self) {
+        self.submit();
+        self.holding = true;
+    }
+
+    /// Vendored patch: write the commands of what is kept back, so that [`go`](Self::go) has only to submit them.
+    pub fn ready(&mut self) {
+        if self.holding && self.held.is_none() && self.tasks_count > 0 {
+            self.held = Some(self.take_commands());
+            self.tasks_ready = self.tasks_count;
+        }
+    }
+
+    /// Vendored patch: what was kept back goes to the card.
+    pub fn go(&mut self) {
+        self.holding = false;
+        self.submit();
+    }
+
+    /// Vendored patch: a write that stays between the launches before and after it. (`queue.write_buffer` runs at the next submit, ahead of
+    /// everything that is kept back.) For the odd one: it makes a buffer for the bytes.
+    fn write_in_order(&mut self, resource: &WgpuResource, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let size = (data.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+        let from = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("CubeCL Write In Order"),
+            size,
+            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        {
+            let mut to = from
+                .slice(..)
+                .get_mapped_range_mut()
+                .expect("a buffer mapped at its creation");
+            to.slice(0..data.len()).copy_from_slice(data);
+            to.slice(data.len()..size as usize).fill(0);
+        }
+        from.unmap();
+        self.compute_pass = None;
+        self.encoder
+            .copy_buffer_to_buffer(&from, 0, &resource.buffer, resource.offset, size);
+        self.tasks_count += 1;
+    }
+
+    /// The launches recorded so far as a command buffer, and a fresh encoder for the next ones.
+    fn take_commands(&mut self) -> wgpu::CommandBuffer {
+        // End the current compute pass.
+        self.compute_pass = None;
+        let fresh = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("CubeCL Tasks Encoder"),
+            });
+        core::mem::replace(&mut self.encoder, fresh).finish()
     }
 
     /// Refuse `operation` while a capture is recording on this stream.
@@ -509,6 +578,10 @@ impl WgpuStream {
                     self.capture_error(err);
                     return;
                 }
+                if self.holding {
+                    self.write_in_order(&buffer, &data);
+                    return;
+                }
                 if self.ring_write(&buffer, &data) {
                     return;
                 }
@@ -571,6 +644,7 @@ impl WgpuStream {
         descriptors: Vec<(WgpuResource, Shape, usize)>,
         stream_id: StreamId,
     ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
+        assert!(!self.holding, "wgpu: a read while launches are kept back (HOLD)");
         self.compute_pass = None;
         let mut staging_info = Vec::with_capacity(descriptors.len());
         let mut callbacks = Vec::with_capacity(descriptors.len());
@@ -858,6 +932,10 @@ impl WgpuStream {
     ) -> Pin<Box<dyn Future<Output = Result<(), ServerError>> + Send + 'static>> {
         let error_scope = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
 
+        if self.holding {
+            log::warn!("wgpu: a sync while launches are kept back (HOLD): they go to the card now");
+            self.go();
+        }
         let flush_error = self.flush(stream_id).err();
 
         let queue = self.queue.clone();
@@ -1206,27 +1284,22 @@ impl WgpuStream {
     }
 
     fn submit_tasks(&mut self) {
+        if self.holding {
+            return;
+        }
         if self.tasks_count == 0 {
             self.shared_bindings.clear();
             return;
         }
 
-        // End the current compute pass.
-        self.compute_pass = None;
-
         // Submit the pending actions to the queue. This will _first_ submit the
-        // pending uniforms copy operations, then the main tasks.
-        let tasks_encoder = {
-            std::mem::replace(&mut self.encoder, {
-                self.device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("CubeCL Tasks Encoder"),
-                    })
-            })
-        };
+        // pending uniforms copy operations, then the main tasks. (Vendored patch: `held`, the commands that were kept back, go first.)
+        let held = self.held.take();
+        let rest = (held.is_none() || self.tasks_count > self.tasks_ready).then(|| self.take_commands());
+        self.tasks_ready = 0;
 
         // This will _first_ fire off all pending write_buffer work.
-        let index = self.queue.submit([tasks_encoder.finish()]);
+        let index = self.queue.submit(held.into_iter().chain(rest));
         self.ring_arm();
 
         // Release cross-stream input pins.

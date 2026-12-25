@@ -114,6 +114,15 @@ impl Gears {
     }
 }
 
+/// What a layer gains when its launches are ready before the CPU has done its part of the layer before (milliseconds; c4, 2026-12-25, tokens with and
+/// without: 0.12 on an Instinct MI25, 0.2 on an RX 6700 XT).
+const FLOW_MS: f64 = 0.12;
+
+/// `missing`: the share of layers that miss an expert.
+fn flow_pays(costs: &[Costs], missing: f64) -> bool {
+    costs.iter().all(|c| c.cpu_ms.iter().zip(&c.copy_ms).skip(1).take(2).all(|(cpu, copy)| missing * (cpu - copy) < FLOW_MS))
+}
+
 pub struct Lane {
     pub pool: SpinPool,
     /// the costs in use: as timed at load, the CPU side corrected by what it takes while answering
@@ -252,6 +261,14 @@ impl Lane {
     /// Does the CPU compute one missed expert sooner than the bus brings it, for some size of this file? One miss is the common case.
     pub fn pays(&self) -> bool {
         self.costs.iter().any(|c| c.to_cpu[1] == 1)
+    }
+
+    /// Is it better to compute every miss than to copy those a copy brings sooner? Then nothing has to be launched for a layer after the CPU has seen
+    /// its routing, and the next layer's launches can be put together ahead of it (`flow` in `dev`). That saves [`FLOW_MS`] in every layer; it costs
+    /// what the CPU takes longer than a copy in the layers that miss one or two (more are rare).
+    pub fn flows(&self) -> bool {
+        let [(none, _), (some, _)] = self.layers;
+        flow_pays(&self.costs, if none + some < 200 { 1.0 } else { some as f64 / (none + some) as f64 })
     }
 
     /// The share of guesses of this rank that were right so far (one right guess of one before any was seen: they are tried first).
@@ -474,6 +491,10 @@ mod tests {
     fn the_cheaper_side_takes_the_misses() {
         // a slow bus: all to the CPU; a slow CPU: all copied; a CPU that is good at one but not at four: split
         let flat = |ms: f64| (0..=4).map(|j| j as f64 * ms).collect::<Vec<_>>();
+        // a copy that is a little sooner is not worth the wait it brings into every layer; one that is much sooner is, unless misses are rare
+        assert!(flow_pays(&[Costs::new(1, flat(0.30), flat(0.28))], 1.0));
+        assert!(!flow_pays(&[Costs::new(1, flat(0.45), flat(0.1))], 1.0));
+        assert!(flow_pays(&[Costs::new(1, flat(0.45), flat(0.1))], 0.15));
         assert_eq!(Costs::new(1, flat(0.2), flat(1.0)).to_cpu, vec![0, 1, 2, 3, 4]);
         assert_eq!(Costs::new(1, flat(5.0), flat(1.0)).to_cpu, vec![0, 0, 0, 0, 0]);
         assert_eq!(Costs::new(1, vec![0.0, 0.2, 0.4, 2.0, 5.0], flat(1.0)).to_cpu, vec![0, 1, 2, 2, 2]);

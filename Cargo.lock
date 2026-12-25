@@ -4198,6 +4198,7 @@ dependencies = [
  "clap",
  "half",
  "lb-capture",
+ "lb-card-profile",
  "lb-expert-host",
  "lb-gguf",
  "lb-q4-gpu",

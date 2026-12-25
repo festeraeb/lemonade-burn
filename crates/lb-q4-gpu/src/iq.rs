@@ -1314,6 +1314,11 @@ pub fn qmv_pairs(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x
 
 #[allow(clippy::too_many_arguments)]
 fn qmv_multi_gen(gpu: &Gpu, tab: &Handle, m: &IqMat, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize, nk: usize, e_stride: usize, x_stride: usize, ids: &Handle, ids_len: usize, act: u32, xscale: f32, x_div: usize, id_div: usize, id_stride: usize) {
+    let experts = (e_stride > 0).then_some(crate::spans::Experts { bytes: e_stride, ids, ids_len, per: id_div, stride: id_stride });
+    let job = crate::spans::Job { x, x_len, x_off, x_stride, x_div, out, out_len, o_off, nk, act, xscale, experts };
+    if let Some(s) = crate::spans::pick(gpu, m, &job) {
+        return crate::spans::launch(gpu, m, &job, s);
+    }
     // a 2-D grid because wgpu limits one dispatch dimension to 65535 groups
     // (the wide kernel does not know `NO_EXPERT`)
     let wide = e_stride == 0 && m.rows * nk <= 512 && m.cols >= 2048 && std::env::var_os("LB_Q4_WIDE").is_some();

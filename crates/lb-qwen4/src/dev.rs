@@ -10,7 +10,7 @@ use crate::lane::{Bank, Lane};
 use crate::{Config, Hc, Layer, Mixer, Model, PleW};
 use anyhow::{bail, Result};
 use lb_gguf::{GgmlType, QuantMat};
-use lb_q4_gpu::bar::{BarWriter, HostBuf, Place, Put};
+use lb_q4_gpu::bar::{BarWriter, HostBuf, Mail, Place, Put};
 use lb_q4_gpu::iq::{qmv, qmv_multi, qmv_pairs, qmv_silu, qmvn, qmvn_silu, tables, IqMat, NO_EXPERT};
 use lb_q4_gpu::iqgemm::{iq_gemm, iq_gemm_grouped, Groups};
 use lb_q4_gpu::qsa_rows::QsaGeom;
@@ -912,6 +912,9 @@ pub struct DevModel<'m, 'a> {
     lookup: bool,
     /// what it found: `[2k]`, slots or `NO_EXPERT`
     card_pos: Handle,
+    /// where a layer tells the CPU its routing while the card works on. The launches of the layer after it are put together meanwhile and go out
+    /// when the CPU has done its part (`LB_Q4_FLOW=0`: they are begun when the routing has been read back)
+    mail: Option<Mail>,
     /// routing counts of the slot-path layers `[layer][expert]` (always on; saved to `LB_Q4_PROFILE_OUT` at drop)
     counts: std::cell::RefCell<Vec<u32>>,
     n_expert: usize,
@@ -1473,10 +1476,11 @@ impl<'m, 'a> DevModel<'m, 'a> {
         };
         let lookup = lane_on && std::env::var_os("LB_Q4_LOOKUP").is_none_or(|v| v != "0");
         let card_pos = gpu.upload_u32(vec![0u32; 2 * c.n_used]);
+        let mail = (lookup && near.is_some() && std::env::var_os("LB_Q4_FLOW").is_none_or(|v| v != "0")).then(|| gpu.mail(c.n_embd + 4 * c.n_used)).flatten();
         let _ = gpu.sync();
         eprintln!("qwen4 device: layers {l0}..{l1}{}: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", if last { " + head" } else { "" }, bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, nl * c.n_expert);
         let batch_pipe = ["LB_Q4_BATCH_PIPE", "LB_Q4_PIPE"].iter().find_map(|k| std::env::var(k).ok().and_then(|v| v.parse().ok())).unwrap_or(2);
-        Ok(DevModel { early, disk, stage: stage.map(|h| (h, n_slots)), side, batch_pipe, pins, lane, writer, pin_routes, near, lookup, card_pos, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var("LB_Q4_FLUSH").map_or(lane_on, |v| v != "0"), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, table, tab, l0, l1, layers, head, output, head_nat, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
+        Ok(DevModel { early, disk, stage: stage.map(|h| (h, n_slots)), side, batch_pipe, pins, lane, writer, pin_routes, near, lookup, card_pos, mail, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var("LB_Q4_FLUSH").map_or(lane_on, |v| v != "0"), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, table, tab, l0, l1, layers, head, output, head_nat, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
     }
 
     fn job_mark(&self, record: bool) {
@@ -1736,6 +1740,23 @@ impl<'m, 'a> DevModel<'m, 'a> {
         self.counts.borrow_mut()[il * self.n_expert + e] += 1;
     }
 
+    /// The routing of one token in layer `il`: into the profile, and into the scrape when that is on.
+    fn count_routes(&self, il: usize, pos: usize, ids: &[usize]) {
+        for &e in ids {
+            self.count_route(il, e);
+        }
+        self.scrape_routes(il, pos, ids, self.m.cfg.n_used);
+    }
+
+    /// Those of a layer's routed experts the card does not have are wanted from the disk now.
+    fn need(disk: Option<&mut crate::stage::Stage>, pins: &[Option<PinLayer>], il: usize, ids: &[usize]) {
+        if let Some(d) = disk {
+            let bank = &pins[il].as_ref().expect("a banked layer").bank.as_ref().expect("a bank").0;
+            let gone: Vec<usize> = ids.iter().copied().filter(|&e| bank.idx[e] == u32::MAX).collect();
+            d.ram.need(il, &gone, 1.0, &|t, e| heat_of(&pins[t], e));
+        }
+    }
+
     /// The router's picks of layer `il` for consecutive positions `pos0..`, `kk` experts a token, into the NautiBurn scrape (when on).
     fn scrape_routes(&self, il: usize, pos0: usize, ids: &[usize], kk: usize) {
         let s = scraper();
@@ -1756,6 +1777,13 @@ impl<'m, 'a> DevModel<'m, 'a> {
     }
 
 
+    /// What the attention of token `pos` selects from: the complete blocks, and the entries it takes. `None` while it takes them all.
+    fn picks(&self, pos: usize) -> Option<[u32; 2]> {
+        let c = &self.m.cfg;
+        let blocks = (pos + 1).checked_div(c.kpool)?;
+        (blocks > c.idx_top_k / c.kpool).then(|| [blocks as u32, (c.idx_top_k + (pos + 1 - blocks * c.kpool)) as u32])
+    }
+
     /// One token's attention in a layer with QSA on the card. `cur` = the layer input `[n_embd]`; the caller has run the q / k / v
     /// projections (`proj`). The token's indexer key is stored (and its block's pooled key, when it completes one). While the complete
     /// blocks fit the budget the attention is the dense one. Beyond that: block scores on the card, the block pick on the card
@@ -1773,21 +1801,18 @@ impl<'m, 'a> DevModel<'m, 'a> {
         qmv(g, tab, &ix.kk, cur, ne, 0, &w.ikraw, 128, 0);
         g.qsa_key(&w.ikraw, &ix.kn, &ix.ring, &ix.pool, pos_h, (kp, half, blocks), c.eps, ts);
         let n = pos + 1;
-        let nv = n / kp;
         // q8_0 cache (`LB_Q4_KV=q8`): `kc` / `vc` hold the words, `q8` the scales
         let q8kv = match q8 {
             (Some(ks), Some(vs)) => Some((kc, ks, vc, vs)),
             _ => None,
         };
-        if nv <= c.idx_top_k / kp {
+        let Some([nv, n_sel]) = self.picks(pos).map(|v| v.map(|v| v as usize)) else {
             return Ok(match q8kv {
                 Some(kv8) => g.qw_attention_q8(qf, kraw, vraw, qn, kn, kv8, pos_h, (nh, nkv, hd, half, self.cap), c.eps, ts),
                 None => g.qw_attention(qf, kraw, vraw, qn, kn, kc, vc, pos_h, (nh, nkv, hd, half, self.cap), c.eps, ts),
             });
-        }
+        };
         let smax = c.idx_top_k + kp;
-        let n_sel = c.idx_top_k + (n - nv * kp);
-        g.qw_write_u32(cnt, &[nv as u32, n_sel as u32]);
         qmv(g, tab, &ix.kq, cur, ne, 0, &w.iq, c.idx_heads * 128, 0);
         let sc = g.qsa_scores(&w.iq, &ix.qn, &ix.pool, pos_h, cnt, nv, (c.idx_heads, half, blocks), c.eps, ts);
         let (qo, gate) = match q8kv {
@@ -2101,6 +2126,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let began = std::time::Instant::now();
         let mut tl = began;
         self.gpu.qw_write_u32(&self.ws.pos, &[pos as u32]);
+        if let Some(v) = self.picks(pos) {
+            self.gpu.qw_write_u32(&self.ws.cnt, &v);
+        }
         if let (Some(p), Some(t), true) = (&c.ple, &m.ple_table, self.has_ple()) {
             let t0 = std::time::Instant::now();
             let want = crate::ple::rows(p, tokens);
@@ -2142,6 +2170,34 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let pad_n: usize = std::env::var("LB_Q4_PAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let pad_buf = (pad_n > 0).then(|| self.gpu.scratch(256 * 4));
         let w8_everywhere = std::env::var_os("LB_Q4_W8COPY").is_some();
+        // Without a break: while the card works on a layer, the launches of the next one are put together and their commands written; they are kept
+        // back until the CPU has done its part of the layer (it sees the routing in `mail`), and then only have to be handed over. Not when
+        // something else is read back on the way, and not where misses are better copied to the card (a launch for the layer before).
+        let flow = self.mail.as_ref().zip(self.near.as_ref()).filter(|_| {
+            !self.prof.on && pad_n == 0 && qsa_pick_on_card() && sel_trace_margin().is_none() && self.lane.as_ref().is_some_and(|l| l.ahead == 0 && l.flows()) && self.disk.as_ref().is_none_or(|d| d.ahead.is_empty())
+        });
+        // the layer whose routing the CPU has not looked at
+        let mut open: Option<usize> = None;
+        // the CPU's part of layer `$b`; then what was kept back goes to the card, and only then experts are swapped in for later tokens
+        macro_rules! cpu_part {
+            ($b:expr, $mail:expr) => {{
+                let (b, mail) = ($b, $mail);
+                let tw = std::time::Instant::now();
+                if let Err(e) = mail.wait() {
+                    self.gpu.go();
+                    bail!("layer {b}: {e}");
+                }
+                self.lane.as_mut().expect("measured costs").card_behind(tw.elapsed());
+                let act: Vec<f32> = mail.read(0, ne).into_iter().map(f32::from_bits).collect();
+                let routed = mail.read(ne, 4 * c.n_used);
+                let (ids, found) = routed.split_at(2 * c.n_used);
+                let ids: Vec<usize> = ids.iter().step_by(2).map(|&e| e as usize).collect();
+                self.job_mark(true);
+                self.count_routes(b, pos, &ids);
+                Self::need(self.disk.as_mut(), &self.pins, b, &ids);
+                Self::measured_moe(self.m, (&self.gpu, &self.ws, &self.tab, &self.pin_routes, self.near.as_ref()), self.writer.as_ref(), self.pins[b].as_mut().expect("a banked layer"), self.lane.as_mut().expect("measured costs"), &mut self.slots, self.disk.as_mut(), (b, b - self.l0 == self.res.len()), &ids, &act, Some(found), true);
+            }};
+        }
         for il in self.l0..self.l1 {
             // li: index into this card's layers (= il on a single card)
             let li = il - self.l0;
@@ -2238,8 +2294,12 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 // the routing goes out first; while it travels and the CPU makes up its mind the card works on the experts it has and the shared one
                 let pl = self.pins[il].as_ref().expect("a banked layer");
                 g.qw_slots(&routes, &pl.table.0, c.n_expert, &self.card_pos, c.n_used);
-                asked = Some(gref.read_begin(vec![(routes.clone(), 8 * c.n_used), (w.cur.clone(), 4 * ne), (self.card_pos.clone(), 8 * c.n_used)]));
-                ask_ahead!();
+                if let Some((mail, _)) = flow {
+                    g.qw_tell(&w.cur, &routes, &self.card_pos, mail, ne, c.n_used);
+                } else {
+                    asked = Some(gref.read_begin(vec![(routes.clone(), 8 * c.n_used), (w.cur.clone(), 4 * ne), (self.card_pos.clone(), 8 * c.n_used)]));
+                    ask_ahead!();
+                }
                 experts_on_card(m, (g, w, tab), (&pl.h, pl.words, pl.stride), il, &self.card_pos);
             }
             // the slot paths below combine from `w8`; a resident layer combines from `weights` itself, so it needs no copy
@@ -2296,6 +2356,20 @@ impl<'m, 'a> DevModel<'m, 'a> {
             while let Some(p) = pend.pop_front() {
                 let _ = gref.read_finish(p);
             }
+            if let (true, Some((mail, (from, rows)))) = (lookup, flow) {
+                match open.replace(il) {
+                    Some(b) => {
+                        g.ready();
+                        cpu_part!(b, mail);
+                    }
+                    None => g.submit_now(),
+                }
+                let (g, w) = (&self.gpu, &self.ws);
+                g.hold();
+                let f = g.qw_moe_combine_from(&w.zeros, &w.ey, &rows.h, &from.h, &w.w8, &w.sh_o, &w.sg, 1, 0, ne, c.n_used);
+                g.q4_hc_combine(&w.res, &f, &w.inj, ne, hc);
+                continue;
+            }
             if lookup {
                 g.submit_now();
             }
@@ -2346,17 +2420,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 (&q.bytes[e * per..(e + 1) * per], per)
             }
             self.prof.mark(g, "readback");
-            for &e in &ids {
-                self.count_route(il, e);
-            }
-            self.scrape_routes(il, pos, &ids, c.n_used);
+            self.count_routes(il, pos, &ids);
             if banked {
-                if let Some(d) = &mut self.disk {
-                    let bank = &self.pins[il].as_ref().expect("a banked layer").bank.as_ref().expect("a bank").0;
-                    let gone: Vec<usize> = ids.iter().copied().filter(|&e| bank.idx[e] == u32::MAX).collect();
-                    d.ram.need(il, &gone, 1.0, &|t, e| heat_of(&self.pins[t], e));
-                }
-                Self::measured_moe(self.m, (&self.gpu, &self.ws, &self.tab, &self.pin_routes, self.near.as_ref()), self.writer.as_ref(), self.pins[il].as_mut().expect("a banked layer"), self.lane.as_mut().expect("measured costs"), &mut self.slots, self.disk.as_mut(), (il, li == self.res.len()), &ids, &act, found.as_deref());
+                Self::need(self.disk.as_mut(), &self.pins, il, &ids);
+                Self::measured_moe(self.m, (&self.gpu, &self.ws, &self.tab, &self.pin_routes, self.near.as_ref()), self.writer.as_ref(), self.pins[il].as_mut().expect("a banked layer"), self.lane.as_mut().expect("measured costs"), &mut self.slots, self.disk.as_mut(), (il, li == self.res.len()), &ids, &act, found.as_deref(), false);
                 self.prof.mark(&self.gpu, "moe_measured");
                 continue;
             }
@@ -2436,6 +2503,12 @@ impl<'m, 'a> DevModel<'m, 'a> {
         while let Some(p) = pend.pop_front() {
             let _ = gref.read_finish(p);
         }
+        let mut logits = None;
+        if let (Some(b), Some((mail, _))) = (open.take(), flow) {
+            logits = want_logits.then(|| self.head_launches()).flatten();
+            self.gpu.ready();
+            cpu_part!(b, mail);
+        }
         // (without the head: the same launches in every token)
         if let Some(d) = &mut self.disk {
             d.took(began.elapsed().as_secs_f64() * 1e3);
@@ -2448,38 +2521,45 @@ impl<'m, 'a> DevModel<'m, 'a> {
             }
         }
         // a stage that does not end the model hands its streams to the next card (whether or not anyone wants logits)
-        let (Some(head), Some(output)) = (&self.head, &self.output) else {
+        if self.head.is_none() || self.output.is_none() {
             let r = self.gpu.read_all(vec![(self.ws.res.clone(), hcd)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
             self.job_mark(true);
             return Ok(r);
-        };
+        }
         if !want_logits {
             let _ = self.gpu.sync_recycle();
             self.job_mark(true);
             return Ok(Vec::new());
         }
-        let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
-        self.hc_block(head, &w.res);
-        let logits = match &self.head_nat {
-            // one small launch puts the activation in the order that kernel reads, then the head
-            Some(nat) => nat.launch(g, &w.cur, 1),
-            None => {
-                qmv(g, tab, output, &w.cur, ne, 0, &w.logits, c.vocab, 0);
-                w.logits.clone()
-            }
-        };
-        self.prof.mark(g, "head");
-        let l = g.read_all(vec![(logits, c.vocab)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
+        let logits = logits.or_else(|| self.head_launches()).expect("this card has the head");
+        self.prof.mark(&self.gpu, "head");
+        let l = self.gpu.read_all(vec![(logits, c.vocab)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
         self.layer_s[3].set(self.layer_s[3].get() + tl.elapsed().as_secs_f64());
         self.job_mark(true);
         Ok(l)
     }
 
+    /// The output mixer and the head behind the last layer; where the logits will be. `None`: another card has them.
+    fn head_launches(&self) -> Option<Handle> {
+        let (g, w, c) = (&self.gpu, &self.ws, &self.m.cfg);
+        let (head, output) = self.head.as_ref().zip(self.output.as_ref())?;
+        self.hc_block(head, &w.res);
+        Some(match &self.head_nat {
+            // one small launch puts the activation in the order that kernel reads, then the head
+            Some(nat) => nat.launch(g, &w.cur, 1),
+            None => {
+                qmv(g, &self.tab, output, &w.cur, c.n_embd, 0, &w.logits, c.vocab, 0);
+                w.logits.clone()
+            }
+        })
+    }
+
     /// The routed experts of a layer whose experts are only partly on the card (`LB_Q4_LANE=1`). `act` = the experts' input on the host.
     /// Misses are split between the CPU and a copy by the costs measured at load; the card computes its experts meanwhile. Afterwards an
     /// expert the CPU had to compute takes the slot of one used less, when the difference in recent use pays for the copy.
+    /// `flow`: what adds the experts up is among the launches that are kept back, so the CPU computes every miss and then lets them go.
     #[allow(clippy::too_many_arguments)]
-    fn measured_moe(m: &Model<'a>, (g, w, tab, pin_routes, near): (&Gpu, &Ws, &Handle, &Handle, Option<&(HostBuf, HostBuf)>), writer: Option<&BarWriter>, pl: &mut PinLayer, lane: &mut Lane, slots: &mut Slots, mut disk: Option<&mut crate::stage::Stage>, (il, first): (usize, bool), ids: &[usize], act: &[f32], found: Option<&[u32]>) {
+    fn measured_moe(m: &Model<'a>, (g, w, tab, pin_routes, near): (&Gpu, &Ws, &Handle, &Handle, Option<&(HostBuf, HostBuf)>), writer: Option<&BarWriter>, pl: &mut PinLayer, lane: &mut Lane, slots: &mut Slots, mut disk: Option<&mut crate::stage::Stage>, (il, first): (usize, bool), ids: &[usize], act: &[f32], found: Option<&[u32]>, flow: bool) {
         let c = &m.cfg;
         let (ne, hc, ff, kk) = (c.n_embd, c.hc, c.ff_exp, c.n_used);
         let hl = &m.layers[il];
@@ -2510,7 +2590,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         lane.missed = miss.len();
         // the experts used most lately are the ones worth a copy
         miss.sort_by(|&a, &b| bank.heat[ids[a]].total_cmp(&bank.heat[ids[b]]));
-        let (cpu, copy) = miss.split_at(lane.costs[*ci].to_cpu[miss.len()]);
+        let (cpu, copy) = miss.split_at(if flow { miss.len() } else { lane.costs[*ci].to_cpu[miss.len()] });
         for &k in copy {
             let (s, _) = bank.victim(ids).expect("more slots than experts a token");
             write_slot(g, &slot_h(&pl.h, s), expert_bytes(m, disk.as_deref(), il, ids[k]), stride);
@@ -2569,11 +2649,15 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 }
             }
         }
-        let f = match near {
-            Some((from, rows)) if !cpu.is_empty() => g.qw_moe_combine_from(&w.zeros, &w.ey, &rows.h, &from.h, &w.w8, &w.sh_o, &w.sg, 1, 0, ne, kk),
-            _ => g.qw_moe_combine(&w.zeros, &w.ey, &w.w8, &w.sh_o, &w.sg, 1, 0, ne, kk),
-        };
-        g.q4_hc_combine(&w.res, &f, &w.inj, ne, hc);
+        if flow {
+            g.go();
+        } else {
+            let f = match near {
+                Some((from, rows)) if !cpu.is_empty() => g.qw_moe_combine_from(&w.zeros, &w.ey, &rows.h, &from.h, &w.w8, &w.sh_o, &w.sg, 1, 0, ne, kk),
+                _ => g.qw_moe_combine(&w.zeros, &w.ey, &w.w8, &w.sh_o, &w.sg, 1, 0, ne, kk),
+            };
+            g.q4_hc_combine(&w.res, &f, &w.inj, ne, hc);
+        }
         // for the coming tokens
         let margin = lane.margin(*ci);
         for &k in cpu.iter().rev() {
@@ -2793,6 +2877,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     } else {
                     for i in 0..n {
                         let a = if let Some(ix) = idx {
+                            if let Some(v) = self.picks(pos0 + i) {
+                                g.qw_write_u32(&wb.cnt[i], &v);
+                            }
                             self.attn_qsa(ix, &vw(&wb.cur, i, ne), (&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv)), (qn, kn, kc, vc), (ks.as_ref(), vs.as_ref()), &wb.pos[i], &wb.cnt[i], pos0 + i)?
                         } else if let (Some(ks), Some(vs)) = (ks, vs) { g.qw_attention_q8(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, (kc, ks, vc, vs), &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) } else { g.qw_attention(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, kc, vc, &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) };
                         g.q4_copy(&a, &wb.att, nh * hd, nb * wb.s_att, i * wb.s_att);

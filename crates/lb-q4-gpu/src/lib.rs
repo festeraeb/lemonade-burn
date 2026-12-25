@@ -25,6 +25,7 @@ pub mod iq;
 pub use cubecl::server::Handle;
 pub mod inkling_ops;
 pub mod q8mv;
+pub mod spans;
 pub mod iqgemm;
 pub mod lowq;
 pub mod plane_probe;

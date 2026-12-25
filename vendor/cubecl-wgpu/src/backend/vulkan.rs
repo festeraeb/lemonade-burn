@@ -279,6 +279,20 @@ pub(crate) fn create_storage_buffer(
         (heap >= largest / 2).then_some(idx)
     });
 
+    // Vendored addition: a buffer the program watches while the card works on (`asked::next_is_watched`).
+    let watched_type = crate::asked::take_watched(desc.size)
+        .then(|| {
+            find_type(
+                MemoryPropertyFlags::HOST_VISIBLE
+                    | MemoryPropertyFlags::HOST_COHERENT
+                    | MemoryPropertyFlags::HOST_CACHED
+                    | MemoryPropertyFlags::DEVICE_COHERENT_AMD
+                    | MemoryPropertyFlags::DEVICE_UNCACHED_AMD,
+            )
+        })
+        .flatten();
+    let unified_type = watched_type.or(unified_type);
+
     let memory_type_idx = unified_type
         .or_else(|| find_type(MemoryPropertyFlags::DEVICE_LOCAL))
         .ok_or_else(|| IoError::Unknown {
@@ -318,6 +332,9 @@ pub(crate) fn create_storage_buffer(
                     .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
                     .map_err(|err| as_io_error(err, desc.size))?
             };
+            if watched_type.is_some() {
+                crate::asked::watched_made(ptr as usize);
+            }
             NonNull::new(ptr as *mut u8).map(HostPtr)
         }
         None => None,

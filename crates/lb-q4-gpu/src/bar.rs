@@ -59,7 +59,69 @@ impl Place {
     }
 }
 
+/// A buffer launches write and the CPU looks at while the card works on: it lies in RAM and the card writes past its own cache. What a layer has
+/// for the CPU is seen a microsecond after it is written; a read through the queue takes the end of a submission, a copy, an interrupt and the
+/// library's bookkeeping. The launch that writes the last word begins when those that write the rest have ended.
+pub struct Mail {
+    pub h: Handle,
+    place: Place,
+    words: usize,
+}
+
+impl Mail {
+    pub fn words(&self) -> usize {
+        self.words
+    }
+
+    /// The word that says that the rest is there.
+    pub fn seal(&self) -> usize {
+        self.words - 1
+    }
+
+    /// Wait for the seal and break it, so that the next one can be waited for.
+    pub fn wait(&self) -> Result<(), String> {
+        // SAFETY: inside the buffer, which `place` holds; 4 bytes that are only ever read and written whole
+        let seal = unsafe { &*((self.place.base + 4 * self.seal()) as *const std::sync::atomic::AtomicU32) };
+        let t = std::time::Instant::now();
+        let mut looks = 0u32;
+        while seal.load(Ordering::Acquire) == 0 {
+            std::hint::spin_loop();
+            looks = looks.wrapping_add(1);
+            if looks % 4096 == 0 {
+                match t.elapsed().as_millis() {
+                    0..5 => {}
+                    5..20_000 => std::thread::sleep(std::time::Duration::from_micros(50)),
+                    _ => return Err("the card has not answered for 20 seconds".into()),
+                }
+            }
+        }
+        seal.store(0, Ordering::Release);
+        Ok(())
+    }
+
+    /// `n` words from word `at` on, as they are now.
+    pub fn read(&self, at: usize, n: usize) -> Vec<u32> {
+        assert!(at + n <= self.words, "{n} words at {at} of a buffer of {}", self.words);
+        // SAFETY: inside the buffer, which `place` holds
+        (at..at + n).map(|i| unsafe { ((self.place.base + 4 * i) as *const u32).read_volatile() }).collect()
+    }
+}
+
 impl Gpu {
+    /// A buffer of at least `words` words and a seal for launches to write and the CPU to look at, or `None` where there is no such memory.
+    pub fn mail(&self, words: usize) -> Option<Mail> {
+        if self.is_cuda() {
+            return None;
+        }
+        // (a size the allocator does not round)
+        let words = (words + 1).next_multiple_of(64);
+        cubecl::wgpu::next_is_watched(words as u64 * 4);
+        let h = self.client.memory_persistent_allocation(words, |n| self.upload_u32(vec![0u32; n]));
+        let place = self.place(&h)?;
+        self.sync().ok()?;
+        cubecl::wgpu::is_watched(place.base).then_some(Mail { h, place, words })
+    }
+
     /// Where the CPU reaches buffer `h`, or `None` when it cannot (CUDA, a small BAR, or `CUBECL_WGPU_BAR` not set).
     pub fn place(&self, h: &Handle) -> Option<Place> {
         if self.is_cuda() {

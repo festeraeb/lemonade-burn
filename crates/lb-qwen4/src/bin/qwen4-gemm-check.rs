@@ -5,6 +5,8 @@
 //! `--native`: one token instead. Every dense matrix of the file through this path's matvec (`iq::qmv`) and through the native-layout
 //! kernel of its format (`lb_q4_gpu::kquant`: Q8_0, Q5_K, Q6_K; the Qwen 3.6 path runs on those), `--reps` launches in a chain and one
 //! wait: microseconds a launch on this card, and the largest difference between the two results.
+//!
+//! `--shapes`: every F32, Q8_0, Q4_K, Q5_K and Q6_K matrix of the file through `lb_q4_gpu::spans` in every shape it can take, against `iq::qmv`; the fastest first.
 use anyhow::Result;
 use clap::Parser;
 use lb_gguf::{GgufSet, QuantMat};
@@ -25,6 +27,12 @@ struct Args {
     /// one token: this path's matvec against the native-layout kernel of the format, where the format has one
     #[arg(long)]
     native: bool,
+    /// one token: the matrices of `lb_q4_gpu::spans` in every shape
+    #[arg(long)]
+    shapes: bool,
+    /// `--shapes`: only matrices with this in their name
+    #[arg(long, default_value = "")]
+    only: String,
     /// launches in a chain for `--native` (the 248,320-row head takes a tenth of them)
     #[arg(long, default_value_t = 64)]
     reps: usize,
@@ -133,6 +141,101 @@ fn native_check(a: &Args, set: &GgufSet, gpu: &lb_q4_gpu::Gpu) -> Result<i32> {
     Ok(bad)
 }
 
+/// `--shapes`: see the module docs.
+fn shapes_check(a: &Args, set: &GgufSet, gpu: &lb_q4_gpu::Gpu) -> Result<i32> {
+    use lb_q4_gpu::spans::{can, launch, Experts, Job, Shape};
+    let e = |s: String| anyhow::anyhow!(s);
+    let tab = tables(gpu);
+    println!("card: planes {} (sizes {} to {})", if gpu.use_plane { "on" } else { "off" }, gpu.plane_size.0, gpu.plane_size.1);
+    let mut bad = 0;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut names: Vec<String> = Vec::new();
+    for il in 0..40 {
+        for role in ["hc_attn_down_inject", "hc_attn_up", "attn_qkv_gate", "ssm_beta_alpha", "ssm_out", "attn_q", "attn_k", "attn_output", "ffn_gate_inp", "ffn_down_shexp", "ffn_gate_exps", "ffn_down_exps"] {
+            names.push(format!("blk.{il}.{role}.weight"));
+        }
+    }
+    names.push("output_hc_down_inject.weight".into());
+    names.push("output_hc_up.weight".into());
+    names.push("output.weight".into());
+    for name in names {
+        let Ok(q) = lb_qwen4::matrix(set, &name) else { continue };
+        if !name.contains(&a.only) || !seen.insert((format!("{:?}", q.ty), q.rows, q.cols)) {
+            continue;
+        }
+        // the experts of a layer are one matrix in the file: eight of them, picked at random
+        let exps = name.contains("_exps");
+        let (rows, cols) = (if exps { q.rows / 256 } else { q.rows }, q.cols);
+        let whole = IqMat::upload(gpu, q.ty, q.rows, cols, q.bytes).map_err(e)?;
+        let m = IqMat { rows, ..whole };
+        if !lb_q4_gpu::spans::fits(&m) {
+            println!("{name} {:?} {rows} x {cols}: not for this kernel", q.ty);
+            continue;
+        }
+        let nk = if exps { 8 } else { 1 };
+        let reps = if rows > 100_000 { (a.reps / 10).max(2) } else { a.reps };
+        let ids: Vec<u32> = (0..nk as u32).flat_map(|i| [(i * 37 + 11) % 256, i]).collect();
+        let ids = gpu.upload_u32(ids);
+        // the way down has activations of its own for every expert
+        let xs = if name.contains("down_exps") { cols } else { 0 };
+        let xl = cols + (nk - 1) * xs;
+        let x = gpu.upload_f32(&rnd(xl, 4242));
+        let ol = nk * rows;
+        let (o1, o2) = (gpu.upload_f32(&vec![0f32; ol]), gpu.upload_f32(&vec![0f32; ol]));
+        // microseconds a launch, and milliseconds until the first one is done: the kernel is built then
+        let timed = |f: &mut dyn FnMut()| -> Result<(f64, f64)> {
+            let t = Instant::now();
+            f();
+            gpu.sync_recycle().map_err(e)?;
+            let built = t.elapsed().as_secs_f64() * 1e3;
+            let t = Instant::now();
+            for _ in 0..reps {
+                f();
+            }
+            gpu.sync_recycle().map_err(e)?;
+            Ok((t.elapsed().as_secs_f64() * 1e6 / reps as f64, built))
+        };
+        // the activation of the way up is applied with the product
+        let acts: &[(u32, f32)] = if name.contains("hc") && name.contains("up") { &[(0, 1.0), (1, 0.7)] } else { &[(0, 1.0)] };
+        for &(act, xscale) in acts {
+            let (us_old, built_old) = timed(&mut || {
+                if exps {
+                    lb_q4_gpu::iq::qmv_multi(gpu, &tab, &m, &x, xl, 0, &o1, ol, 0, nk, rows * m.row_bytes, xs, &ids, 2 * nk)
+                } else if act == 0 {
+                    qmv(gpu, &tab, &m, &x, cols, 0, &o1, rows, 0)
+                } else {
+                    lb_q4_gpu::iq::qmv_silu(gpu, &tab, &m, &x, cols, 0, &o1, rows, 0, xscale)
+                }
+            })?;
+            let want = gpu.read_all(vec![(o1.clone(), ol)]).map_err(e)?.remove(0);
+            let mut runs = Vec::new();
+            for direct in [true, false] {
+                for lanes in [4, 8, 16, 32, 64, 128] {
+                    for rr in [1, 2, 4] {
+                        let s = Shape { lanes, rows: rr, direct };
+                        let experts = exps.then_some(Experts { bytes: rows * m.row_bytes, ids: &ids, ids_len: 2 * nk, per: nk, stride: 0 });
+                        let j = Job { x: &x, x_len: xl, x_off: 0, x_stride: xs, x_div: 1, out: &o2, out_len: ol, o_off: 0, nk, act, xscale, experts };
+                        if !can(&m, &j, s) || !(1..=8).contains(&(lb_q4_gpu::spans::spans(&m) / lanes)) {
+                            continue;
+                        }
+                        let (us, built) = timed(&mut || launch(gpu, &m, &j, s))?;
+                        let got = gpu.read_all(vec![(o2.clone(), ol)]).map_err(e)?.remove(0);
+                        let d = diff(&want, &got);
+                        bad += (d > a.bound) as i32;
+                        runs.push((us, s, d, built));
+                    }
+                }
+            }
+            runs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            println!("{name} {:?} {nk} x {rows} x {cols}{}: this path {us_old:.1} us, built in {built_old:.0} ms", q.ty, if act == 1 { " silu" } else { "" });
+            for (us, s, d, built) in &runs {
+                println!("  {us:>7.1} us {:>5.2}x  {:>3} units a row, {} rows a unit, x {}  {d:.1e}  built in {built:.0} ms{}", us_old / us, s.lanes, s.rows, if s.direct { "direct" } else { "shared" }, if *d <= a.bound { "" } else { "  <-- FAIL" });
+            }
+        }
+    }
+    Ok(bad)
+}
+
 fn rnd(n: usize, seed: u64) -> Vec<f32> {
     let mut s = seed | 1;
     (0..n)
@@ -157,6 +260,13 @@ fn main() -> Result<()> {
     let gpu = lb_qwen4::dev::open_gpu()?;
     if a.native {
         let bad = native_check(&a, &set, &gpu)?;
+        println!("{}", if bad == 0 { "all within the bound".into() } else { format!("{bad} FAILED") });
+        std::process::exit((bad > 0) as i32)
+    }
+    if a.shapes {
+        // the other side of the comparison is the kernel for every format
+        unsafe { std::env::set_var("LB_Q4_SPANS", "0") };
+        let bad = shapes_check(&a, &set, &gpu)?;
         println!("{}", if bad == 0 { "all within the bound".into() } else { format!("{bad} FAILED") });
         std::process::exit((bad > 0) as i32)
     }

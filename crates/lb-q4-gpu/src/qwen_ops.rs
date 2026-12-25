@@ -1270,6 +1270,28 @@ fn qw_slots_kernel(routes: &[u32], table: &[u32], pos: &mut [u32], #[comptime] k
     }
 }
 
+/// What the CPU needs of a layer behind its router, into a buffer it looks at (`bar::Mail`): the experts' input, the routing, and which of the
+/// routed experts the card has.
+#[cube(launch)]
+fn qw_tell_kernel(x: &[f32], routes: &[u32], pos: &[u32], mail: &mut [u32], #[comptime] n: usize, #[comptime] k: usize) {
+    let i = ABSOLUTE_POS as usize;
+    if i < n {
+        mail[i] = u32::reinterpret(x[i]);
+    } else if i < n + 2usize * k {
+        mail[i] = routes[i - n];
+    } else if i < n + 4usize * k {
+        mail[i] = pos[i - n - 2usize * k];
+    }
+}
+
+/// The word that says that the rest is there.
+#[cube(launch)]
+fn qw_seal_kernel(mail: &mut [u32], #[comptime] at: usize) {
+    if ABSOLUTE_POS == 0usize {
+        mail[at] = 1u32;
+    }
+}
+
 /// As `qw_moe_combine_kernel`; the row of an expert the card does not have (`ids[2r] == NO_EXPERT`) comes from `cpu`.
 #[cube(launch)]
 fn qw_moe_combine_from_kernel(x: &[f32], down: &[f32], cpu: &[f32], ids: &[u32], weights: &[f32], shared: &[f32], sgate: &[f32], out: &mut [f32], #[comptime] n: usize, #[comptime] k: usize, #[comptime] sg_off: usize) {
@@ -1539,6 +1561,18 @@ impl Gpu {
         unsafe {
             qw_slots_kernel::launch(&self.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(k.next_power_of_two().max(32) as u32), BufferArg::from_raw_parts(routes.clone(), 2 * k), BufferArg::from_raw_parts(table.clone(), n_expert), BufferArg::from_raw_parts(pos.clone(), 2 * k), k);
             self.tr("qw_slots", 0);
+        }
+    }
+
+    /// `x` (`[n]`), `routes` and `pos` (`[2k]` each) one behind the other into `mail`, then its seal.
+    pub fn qw_tell(&self, x: &Handle, routes: &Handle, pos: &Handle, mail: &crate::bar::Mail, n: usize, k: usize) {
+        assert!(n + 4 * k <= mail.seal());
+        let words = mail.words();
+        unsafe {
+            qw_tell_kernel::launch(&self.client, self.qw_cubes(n + 4 * k), CubeDim::new_1d(self.cube_dim as u32), BufferArg::from_raw_parts(x.clone(), n), BufferArg::from_raw_parts(routes.clone(), 2 * k), BufferArg::from_raw_parts(pos.clone(), 2 * k), BufferArg::from_raw_parts(mail.h.clone(), words), n, k);
+            self.tr("qw_tell", 0);
+            qw_seal_kernel::launch(&self.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(32), BufferArg::from_raw_parts(mail.h.clone(), words), mail.seal());
+            self.tr("qw_seal", 0);
         }
     }
 

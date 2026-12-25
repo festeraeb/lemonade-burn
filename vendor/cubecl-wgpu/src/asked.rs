@@ -1,6 +1,7 @@
 //! Vendored addition: what the program prefers where its user set no switch. Looked at when the first device or stream opens.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::Mutex;
 
 static MAPPED: AtomicBool = AtomicBool::new(false);
 static SPIN_US: AtomicU32 = AtomicU32::new(0);
@@ -9,6 +10,41 @@ static TASKS: AtomicU32 = AtomicU32::new(32);
 /// `ProfilingToken` id that asks `abandon_profile` for something else: hand what is queued to the card now. The client has a call for that
 /// (`flush`) which waits for the device thread; this one goes with the launches and nobody waits.
 pub const SUBMIT_NOW: u64 = u64::MAX - 1;
+
+/// As [`SUBMIT_NOW`], a token id: what is queued goes to the card, and the launches from here on are put together and kept back until [`GO`],
+/// however many they are. For launches that wait for something the CPU is still computing: their commands are written meanwhile. Between the two
+/// a stream takes no write, no read and no sync (it panics: the order of the queue would not be the program's any more).
+pub const HOLD: u64 = u64::MAX - 2;
+/// Write the commands of what is kept back now (else [`GO`] does it).
+pub const READY: u64 = u64::MAX - 3;
+/// What was kept back goes to the card, and nothing is kept back from here on.
+pub const GO: u64 = u64::MAX - 4;
+
+static WATCHED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static MADE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// The next buffer of `bytes` bytes (a persistent allocation takes exactly that) shall lie where the CPU sees what a launch writes while the card
+/// works on: in RAM, past the card's own cache (`VK_AMD_device_coherent_memory`). [`is_watched`] says whether it does.
+pub fn next_is_watched(bytes: u64) {
+    WATCHED.lock().expect("watched buffers").push(bytes);
+}
+
+/// Is the buffer this process sees at `address` one of those?
+pub fn is_watched(address: usize) -> bool {
+    MADE.lock().expect("watched buffers").contains(&address)
+}
+
+#[allow(dead_code)]
+pub(crate) fn take_watched(bytes: u64) -> bool {
+    let mut w = WATCHED.lock().expect("watched buffers");
+    let at = w.iter().position(|&b| b == bytes);
+    at.map(|i| w.swap_remove(i)).is_some()
+}
+
+#[allow(dead_code)]
+pub(crate) fn watched_made(address: usize) {
+    MADE.lock().expect("watched buffers").push(address);
+}
 
 /// Map card memory on a discrete GPU whose whole memory the CPU can reach (`CUBECL_WGPU_BAR=0` or `1` wins).
 pub fn prefer_mapped_card_memory(on: bool) {
