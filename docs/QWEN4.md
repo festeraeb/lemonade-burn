@@ -1656,3 +1656,40 @@ At eight misses 0.46-1.00 against 5.0-6.0, and 0.56-0.68 against 6.4-10.3. The C
 
 (b1 ran alone, da and the 6700 XT at the same time; one run each.) Through Lemonade, Q4_K_XL on both MI25s at once, hot card, a 1,860-token prompt: first
 word 92.4 -> 25.9 s, writing 7.5 -> 12.8; 762 tokens: 35.9 -> 9.2 s, 9.5 -> 14.5. The first figures also had half the file in the other socket's RAM.
+
+## Round 22 (2026-12-25): GTX 1070, page-locked experts, looking ahead with the later layers' routers, reading over one stage
+
+Card: GTX 1070 (8 GB, Pascal, 8-thread host, 31 GB RAM), UD-IQ2_M, no whole layers (`LB_Q4_RES=0`), 25 % of the experts on the card.
+
+**Page-locked experts.** At load the experts' part of the file mapping is registered with CUDA (`cuMemHostRegister`, 12.5 GB in 2.8 s) and the card
+fetches a missed expert from RAM itself: 0.09-0.11 ms against 0.47 through a staging copy and 0.39-0.44 on the CPU. So on this machine a miss belongs on the bus,
+not on the CPU: the reverse of round 21's c4. The engine measures both and decides. Skipped when less than `LB_LOCK_LEAVE_GB` (6) would stay free, on wgpu, or
+with `LB_NO_REGISTER=1`.
+
+**Which experts are on the card.** Profile at the start, live use after. The memory of use was too long and swaps were capped at 4: 172 misses a token against 42
+with "most recently used" on a text unlike the profile. `LB_Q4_HEAT_HALF` now follows the copy's cost, no cap.
+
+**Looking ahead** (`LB_Q4_AHEAD=N`, off). Layer L+n's own router run early on layer L's stream, 871 tokens, share of the 8 experts guessed with 8 guesses
+(`qwen4-check ahead`):
+
+| ahead | before L's experts | after |
+|---|---|---|
+| 1 | 74 % | 80 % |
+| 2 | 62 % | 66 % |
+| 3 | 53 % | |
+| 4 | 47 % | |
+
+Writing, tok/s, page-locked, one text (p4), one or two runs each: ring 20.3; bank without looking ahead 22.7-22.8; one ahead 21.9-22.0; one ahead with the cheap guess 22.6-22.7;
+two ahead 22.2. It does not pay here: a miss costs 0.1 ms, the guess costs as much. Not tried where a copy is dear (c4's AMD cards, 0.5 ms and up) or where experts come off an SSD.
+
+**Reading.** A batch's experts that are not on the card go into one buffer (`LB_Q4_COLD_SLOTS`, 128) and run as one launch a matrix kind, before one an expert.
+2,048 tokens, budget 3,700 MB, one run each:
+
+| | all | after the first batch |
+|---|---|---|
+| one launch an expert, batch 256 (budget as in the run before) | 87 | 96 |
+| stage, batch 256 | 135 | 159 |
+| stage 256 slots, batch 256 | 121 | 139 |
+| stage, `LB_Q4_BATCH=512` | 151 | 180 |
+
+Checks, 144 positions against the build before: one token at a time 144/144 top-1, max |d| 0; batch of 64 144/144, 1.8e-5. llama.cpp on the same card (24 layers' experts on the CPU): writes 12.9, reads 269.
