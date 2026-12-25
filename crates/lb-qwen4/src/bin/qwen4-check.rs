@@ -39,6 +39,8 @@ enum Cmd {
     /// teacher-forced MTP block logits: for every position k the MTP step (token k, trunk state of k-1), f32 `[n][vocab]`
     Mtp { #[arg(long)] tokens: PathBuf, #[arg(long)] out: PathBuf, #[arg(long)] limit: Option<usize>, /// with --kmax: first generated position (= prompt length); acceptance of k-token draft chains is simulated from there
         #[arg(long, default_value_t = 0)] prompt_len: usize, #[arg(long, default_value_t = 0)] kmax: usize },
+    /// how well a later layer's own router names its experts when asked early, and what loading those guesses would change (`--profile`)
+    Ahead { #[arg(long, value_delimiter = ',')] tokens: Vec<PathBuf>, #[arg(long)] profile: PathBuf, #[arg(long, value_delimiter = ',', default_value = "0.3,0.5,0.75")] share: Vec<f64>, #[arg(long, value_delimiter = ',', default_value = "2,4")] margin: Vec<f32> },
     Taps { #[arg(long)] tokens: PathBuf, #[arg(long = "ref")] refdir: PathBuf, #[arg(long, value_delimiter = ',')] pos: Vec<usize> },
 }
 
@@ -382,6 +384,50 @@ fn main() -> Result<()> {
             }
             // the file against the in-memory taps of the same pass: layer 0 rows, every kind
             let _ = (&mine, ());
+        }
+        Cmd::Ahead { tokens, profile, share, margin } => {
+            use lb_qwen4::ahead::{recall, replay, Seen, WAYS};
+            let m = Model::load(&g)?;
+            let c = &m.cfg;
+            let b = std::fs::read(&profile)?;
+            anyhow::ensure!(&b[..8] == b"LBQ4PRF1" && b.len() == 16 + 4 * c.n_layer * c.n_expert, "not a profile of this model");
+            let prof: Vec<u32> = b[16..].chunks_exact(4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect();
+            let mut seen: Vec<Seen> = Vec::new();
+            for f in &tokens {
+                let seq = read_u32(f)?;
+                let mut st = m.new_state();
+                let t0 = Instant::now();
+                for &t in &seq {
+                    let mut taps = Taps::new();
+                    m.forward(&mut st, t, false, Some(&mut taps));
+                    let mut take = |n: &str| -> Vec<Vec<f32>> { (0..c.n_layer).map(|il| taps.remove(&format!("{n}-{il}")).expect("tap")).collect() };
+                    let (mid, end, cur) = (take("ffn_inp_streams"), take("l_last"), (0..c.n_layer).map(|il| taps.remove(&format!("hc_mixed-{il}#1")).expect("tap")).collect::<Vec<_>>());
+                    let used = m.used(&cur);
+                    seen.push(Seen { used, guess: m.guesses(&mid, &end) });
+                }
+                eprintln!("{}: {} tokens in {:.0} s", f.display(), seq.len(), t0.elapsed().as_secs_f64());
+            }
+            println!("{} tokens; share of the {} used experts among the best m guesses", seen.len(), c.n_used);
+            let name = |w: usize| format!("{} layer L, {} ahead", if WAYS[w].0 { "after " } else { "before the experts of" }, WAYS[w].1);
+            for w in 0..WAYS.len() {
+                println!("  {:44} m=8 {:.3}  m=12 {:.3}  m=16 {:.3}", name(w), recall(&seen, w, 8, 0), recall(&seen, w, 12, 0), recall(&seen, w, 16, 0));
+            }
+            let mut cand: Vec<(u32, usize, usize)> = (0..c.n_layer).flat_map(|il| (0..c.n_expert).map(move |e| (il, e))).map(|(il, e)| (prof[il * c.n_expert + e], il, e)).collect();
+            cand.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            for &sh in &share {
+                let mut on = vec![Vec::new(); c.n_layer];
+                cand.iter().take((cand.len() as f64 * sh) as usize).for_each(|&(_, il, e)| on[il].push(e));
+                for &mg in &margin {
+                    let r = replay(&seen, &prof, c.n_expert, &on, 0, mg, 4, None);
+                    println!("card holds {:.0} % of the experts, a swap must gain {mg} uses: misses a token {:.1}, swaps {:.1}", sh * 100.0, r.miss, r.swap);
+                    for w in 0..WAYS.len() {
+                        for k in [2usize, 4, 6, 8, 12] {
+                            let r = replay(&seen, &prof, c.n_expert, &on, 0, mg, 4, Some((w, k)));
+                            println!("  {:44} best {k:2}: misses {:6.1}  loaded early {:6.1}, used {:6.1} ({:.0} %)  swaps {:.1}", name(w), r.miss, r.early, r.right, 100.0 * r.right / r.early.max(1e-9), r.swap);
+                        }
+                    }
+                }
+            }
         }
         Cmd::Taps { tokens, refdir, pos } => {
             let m = Model::load(&g)?;

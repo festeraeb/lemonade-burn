@@ -1496,6 +1496,41 @@ impl Gpu {
         self.client.write(h, Bytes::from_elems(v));
     }
 
+    /// Page-lock the pool's buffers for writes of `n` words now, up to its cap: the first write through each would pay about a millisecond.
+    pub fn warm_pinned(&self, n: usize) {
+        #[cfg(feature = "cuda")]
+        if let Some(p) = &self.pinned {
+            let mut held = Vec::new();
+            while let Some(b) = p.take(n * 4) {
+                held.push(b);
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = n;
+    }
+
+    /// Write `bytes` at `at` bytes into a device buffer straight from the page-locked mapping they lie in: no host copy. False (nothing
+    /// written) when they are not in one.
+    pub fn write_registered(&self, h: &Handle, at: usize, bytes: &[u8]) -> bool {
+        let Some(b) = self.registered_slice(bytes) else { return false };
+        self.client.write(&h.clone().offset_start(at as u64), b);
+        true
+    }
+
+    /// Overwrite `n` words of a device buffer with what `fill` writes, from page-locked memory when the pool has it: one host copy and
+    /// a DMA the host does not wait for (from pageable memory the driver copies once more, and may wait for the stream). `fill` must
+    /// assign every word that matters: the buffer may hold an earlier upload.
+    pub fn write_u32_with(&self, h: &Handle, n: usize, fill: impl FnOnce(&mut [u32])) {
+        #[cfg(feature = "cuda")]
+        if let Some(mut buf) = self.pinned.as_ref().and_then(|p| p.take(n * 4)) {
+            fill(buf.as_mut_u32());
+            return self.client.write(h, buf.into_bytes());
+        }
+        let mut v = vec![0u32; n];
+        fill(&mut v);
+        self.write_u32_owned(h, v);
+    }
+
     /// Read buffers of any element type back in **one** synchronisation, then recycle this
     /// round's scratch (as [`Gpu::read_all`]). `want` is the byte count to keep from each.
     pub fn read_raw(&self, handles: Vec<(Handle, usize)>) -> Result<Vec<Vec<u8>>, String> {

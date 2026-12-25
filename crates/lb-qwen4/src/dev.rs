@@ -105,6 +105,8 @@ struct PinLayer {
     idx: Vec<u32>,
     /// `LB_Q4_LANE=1`: the slots change hands while answering, and `class` is the layer's entry in the measured costs
     bank: Option<(Bank, usize)>,
+    /// (rank, expert) named early for this layer in the running token and not on the card then
+    guessed: Vec<(usize, usize)>,
 }
 
 /// Where the bytes of one expert of one layer live on the host: gate, up, down.
@@ -113,6 +115,26 @@ type ExpertSrc<'q> = [&'q [u8]; 3];
 /// Pack gate | up | down (each part padded to 4 bytes) into the words of one slot: one host copy.
 fn pack_slot(bytes: ExpertSrc<'_>, slot_bytes: usize) -> Vec<u32> {
     let mut words = vec![0u32; slot_bytes / 4];
+    pack_into(bytes, &mut words);
+    words
+}
+
+/// An expert's three matrices into a slot of the card, queued (from page-locked memory on CUDA).
+fn write_slot(g: &Gpu, h: &Handle, bytes: ExpertSrc<'_>, slot_bytes: usize) {
+    // page-locked file bytes: the card fetches the three matrices out of RAM itself
+    if bytes.iter().all(|b| g.is_registered(b)) {
+        let mut o = 0usize;
+        for b in bytes {
+            g.write_registered(h, o, b);
+            o = (o + b.len()).div_ceil(4) * 4;
+        }
+        return;
+    }
+    g.write_u32_with(h, slot_bytes / 4, |w| pack_into(bytes, w));
+}
+
+fn pack_into(bytes: ExpertSrc<'_>, words: &mut [u32]) {
+    let slot_bytes = words.len() * 4;
     // SAFETY: a u32 slice viewed as bytes (every bit pattern valid, alignment only relaxes); x86-64 is little endian like the file and the shaders
     let buf: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, slot_bytes) };
     let mut o = 0usize;
@@ -120,7 +142,15 @@ fn pack_slot(bytes: ExpertSrc<'_>, slot_bytes: usize) -> Vec<u32> {
         buf[o..o + b.len()].copy_from_slice(b);
         o = (o + b.len()).div_ceil(4) * 4;
     }
-    words
+}
+
+/// Buffers of an early routing (`LB_Q4_AHEAD`): a later layer's mixer and router run on this layer's streams.
+struct EarlyWs {
+    xn: Handle,
+    lo: Handle,
+    gate: Handle,
+    cur: Handle,
+    logits: Handle,
 }
 
 struct Ws {
@@ -747,6 +777,8 @@ pub struct DevModel<'m, 'a> {
     /// the one-token path's logits come from it
     head_nat: Option<lb_q4_gpu::GpuQ5KNative>,
     ws: Ws,
+    early: EarlyWs,
+    side: lb_q4_gpu::SideStream,
     wb: WsB,
     mtp: Option<DevMtp>,
     /// what a rejected draft needs to go back: made by the first speculative pass (`SpecKeep`)
@@ -871,11 +903,17 @@ impl Slots {
             victim_of.push((e, s));
         }
         let sb = self.slot_bytes;
-        let packed: Vec<Vec<u32>> = victim_of.par_iter().map(|&(e, _)| pack_slot(src(e), sb)).collect();
-        for ((_, s), w) in victim_of.iter().zip(packed) {
-            gpu.write_u32_owned(&self.handles[*s], w);
-            self.bytes_in += sb as u64;
+        if gpu.has_pinned() {
+            for (e, s) in &victim_of {
+                write_slot(gpu, &self.handles[*s], src(*e), sb);
+            }
+        } else {
+            let packed: Vec<Vec<u32>> = victim_of.par_iter().map(|&(e, _)| pack_slot(src(e), sb)).collect();
+            for ((_, s), w) in victim_of.iter().zip(packed) {
+                gpu.write_u32_owned(&self.handles[*s], w);
+            }
         }
+        self.bytes_in += (sb * victim_of.len()) as u64;
         for (i, &e) in ids.iter().enumerate() {
             if out[i] == usize::MAX {
                 out[i] = self.map[&(il, e)];
@@ -890,6 +928,38 @@ impl<'m, 'a> DevModel<'m, 'a> {
     /// Upload the dense weights and size the expert slot pool to `budget_mb` MB (at least 8 slots).
     pub fn new(m: &'m Model<'a>, gpu: Gpu, cap: usize, budget_mb: usize) -> Result<Self> {
         Self::new_range(m, gpu, cap, budget_mb, 0..m.cfg.n_layer)
+    }
+
+    /// Page-lock the part of the model file that holds the experts of `layers`, so a copy to the card needs no host copy (CUDA only;
+    /// `LB_NO_REGISTER=1` = never). Not when that would leave the machine less than `LB_LOCK_LEAVE_GB` (6) of memory.
+    #[cfg(feature = "cuda")]
+    fn lock_experts(gpu: &Gpu, layers: &[crate::Layer<'a>]) -> bool {
+        let ends = layers.iter().flat_map(|l| [l.gate_exps.bytes, l.up_exps.bytes, l.down_exps.bytes]).map(|b| b.as_ptr_range());
+        let (lo, hi) = ends.fold((usize::MAX, 0), |(lo, hi), r| (lo.min(r.start as usize), hi.max(r.end as usize)));
+        let leave = std::env::var("LB_LOCK_LEAVE_GB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(6) << 30;
+        // the file's own pages count as available: what matters is what the lock leaves for everything else
+        let avail = std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| m.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<usize>().ok()).unwrap_or(0) << 10;
+        if hi <= lo || std::env::var_os("LB_NO_REGISTER").is_some() || avail < (hi - lo) + leave {
+            eprintln!("qwen4 device: experts not page-locked ({:.1} GB wanted, {:.1} GB available)", hi.saturating_sub(lo) as f64 / 1e9, avail as f64 / 1e9);
+            return false;
+        }
+        let t = std::time::Instant::now();
+        // SAFETY: the range runs from the first to the last expert byte of one read-only file mapping, borrowed for 'a, which outlives this
+        // model and its `Gpu`; nothing writes it. (Experts split over several files are refused by the driver as an unmapped range.)
+        match unsafe { gpu.register_mapping(std::slice::from_raw_parts(lo as *const u8, hi - lo)) } {
+            Ok(n) => {
+                eprintln!("qwen4 device: page-locked {:.1} GB of experts in {:.1} s; the card fetches them from RAM itself", n as f64 / 1e9, t.elapsed().as_secs_f64());
+                true
+            }
+            Err(e) => {
+                eprintln!("qwen4 device: experts not page-locked: {e}");
+                false
+            }
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    fn lock_experts(_: &Gpu, _: &[crate::Layer<'a>]) -> bool {
+        false
     }
 
     /// As [`new`](Self::new) for the trunk layers `range` only (one stage of a [`crate::pipe::Pipe`]): the first stage embeds the token, the
@@ -994,6 +1064,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
             iq: zeros(&gpu, c.idx_heads.max(1) * 128),
             cnt: gpu.upload_u32(vec![0u32; 2]),
         };
+        let side = gpu.side_stream();
+        let early = EarlyWs { xn: zeros(&gpu, hcd), lo: zeros(&gpu, c.hc_lr + c.hc), gate: zeros(&gpu, hcd), cur: zeros(&gpu, ne), logits: zeros(&gpu, c.n_expert + 1) };
         let nb: usize = batch_tokens(&gpu);
         let wb = {
             let (nh, hd2) = (c.n_head, c.head_dim);
@@ -1114,6 +1186,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
             let part = |q: &QuantMat<'a>| { let per = q.row_bytes() * q.rows / c.n_expert; QuantMat { ty: q.ty, rows: q.rows / c.n_expert, cols: q.cols, bytes: &q.bytes[e * per..(e + 1) * per] } };
             (part(&l.gate_exps), part(&l.up_exps), part(&l.down_exps))
         };
+        let locked = r_layers < nl && Self::lock_experts(&gpu, &mine[r_layers..]);
+        if r_layers < nl && !locked {
+            gpu.warm_pinned(slot_bytes / 4);
+        }
         let lane = time_it.then(|| {
             // one entry per expert size among the layers that can miss, timed on the last such layer
             let mut sizes: Vec<(usize, usize)> = Vec::new();
@@ -1138,7 +1214,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     for d in dst.iter().take(j) {
                         let e = at.replace(at.get() + 1) % c.n_expert;
                         let (g, u, dn) = expert(sizes[ci].1, e);
-                        gpu.write_u32_owned(d, pack_slot([g.bytes, u.bytes, dn.bytes], sizes[ci].0));
+                        write_slot(&gpu, d, [g.bytes, u.bytes, dn.bytes], sizes[ci].0);
                     }
                     let _ = gpu.sync();
                     (t.elapsed().as_secs_f64() - idle).max(0.0) * 1e3
@@ -1151,7 +1227,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let lane = lane.filter(|l| {
             let pays = l.pays();
             eprintln!("qwen4 device: a missed expert is {}{}", if pays { "computed on the CPU where that is measured to be faster" } else { "copied to the card: measured faster than the CPU" }, if asked.is_some() { " (LB_Q4_LANE set by hand)" } else { "" });
-            pays || asked.is_some()
+            // with the file page-locked the same path is the faster one for copies too: a layer's experts are one buffer and three launches
+            // (c3: 22.8 tok/s against 20.3 over single slots, docs/QWEN4.md round 22)
+            pays || locked || asked.is_some()
         });
         let lane_on = lane.is_some();
         let expert_mb: Option<usize> = std::env::var("LB_Q4_EXPERT_MB").ok().and_then(|v| v.parse().ok()).or(lane_on.then_some(slot_budget / 1_000_000));
@@ -1226,7 +1304,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 });
                 // an allocation of exactly this size: the pools round a layer up to a 465 MiB page
                 let h = gpu.client.memory_persistent_allocation(words, |w| gpu.upload_u32(w));
-                pins[il] = Some(PinLayer { h, words: nw, stride, n: np, idx, bank });
+                pins[il] = Some(PinLayer { h, words: nw, stride, n: np, idx, bank, guessed: Vec::new() });
                 let _ = gpu.sync();
             }
             eprintln!("qwen4 device: pinned {npin} hot experts ({:.0} MB + {:.0} MB staging) in {} layer buffers from the profile in {:.1}s; they carry {}; LRU ring {} slots", used as f64 / 1e6, staging as f64 / 1e6, nl - r_layers, t0.elapsed().as_secs_f64(), if tot == 0 { "nothing known: no LB_Q4_PROFILE, the start is a guess and is slower until the use is learned".to_string() } else { format!("{:.1}% of the profile's routing picks", 100.0 * covered as f64 / tot as f64) }, n_slots);
@@ -1234,7 +1312,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let pin_routes = gpu.upload_u32(vec![0u32; 2 * c.n_used]);
         eprintln!("qwen4 device: layers {l0}..{l1}{}: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", if last { " + head" } else { "" }, bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, nl * c.n_expert);
         let batch_pipe = ["LB_Q4_BATCH_PIPE", "LB_Q4_PIPE"].iter().find_map(|k| std::env::var(k).ok().and_then(|v| v.parse().ok())).unwrap_or(2);
-        Ok(DevModel { batch_pipe, pins, lane, pin_routes, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var("LB_Q4_FLUSH").map_or(lane_on, |v| v != "0"), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, table, tab, l0, l1, layers, head, output, head_nat, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
+        Ok(DevModel { early, side, batch_pipe, pins, lane, pin_routes, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var("LB_Q4_FLUSH").map_or(lane_on, |v| v != "0"), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, table, tab, l0, l1, layers, head, output, head_nat, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
     }
 
     fn job_mark(&self, record: bool) {
@@ -1765,19 +1843,45 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
     }
 
+    /// The experts layer `il + d` would choose if its input were this layer's: its own router (`LB_Q4_AHEAD_MIXER=1`: also its own mixer).
+    /// Queued behind this layer's router; returns the layer and the buffer of (expert, _) pairs. `None` when there is no such layer or it holds all its experts.
+    fn early_route(&self, il: usize) -> Option<(usize, Handle)> {
+        let lane = self.lane.as_ref()?;
+        let t = il + lane.ahead;
+        if lane.ahead == 0 || t >= self.l1 || self.pins[t].is_none() {
+            return None;
+        }
+        let (c, e, g) = (&self.m.cfg, &self.early, &self.gpu);
+        let dl = &self.layers[t - self.l0];
+        let input = if lane.ahead_mixer {
+            self.hc_block_into(&dl.hc_ffn, &self.ws.res, (&e.xn, &e.lo, &e.gate, &e.cur));
+            &e.cur
+        } else {
+            &self.ws.cur
+        };
+        qmv(g, &self.tab, &dl.rt, input, c.n_embd, 0, &e.logits, c.n_expert + 1, 0);
+        let (routes, _) = g.qw_route(&e.logits, c.n_expert, c.n_used);
+        Some((t, routes))
+    }
+
     fn hc_block(&self, h: &DHc, x: &Handle) {
+        let w = &self.ws;
+        self.hc_block_into(h, x, (&w.xn, &w.lo, &w.gate, &w.cur));
+    }
+
+    fn hc_block_into(&self, h: &DHc, x: &Handle, (xn, lo, gate, cur): (&Handle, &Handle, &Handle, &Handle)) {
         let c = &self.m.cfg;
-        let (g, w, tab) = (&self.gpu, &self.ws, &self.tab);
+        let (g, tab) = (&self.gpu, &self.tab);
         let (ne, hc, hcd) = (c.n_embd, c.hc, c.hc_dim());
         let lo_len = c.hc_lr + c.hc;
-        g.q4_rms_rows(x, &h.norm, &w.xn, hc, ne, hcd, ne, c.eps);
+        g.q4_rms_rows(x, &h.norm, xn, hc, ne, hcd, ne, c.eps);
         // one launch for down (+ the injection logits when the block has them), silu folded into the up launch
         match &h.dn_inj {
-            Some(m) => qmv(g, tab, m, &w.xn, hcd, 0, &w.lo, lo_len, 0),
-            None => qmv(g, tab, &h.down, &w.xn, hcd, 0, &w.lo, lo_len, 0),
+            Some(m) => qmv(g, tab, m, xn, hcd, 0, lo, lo_len, 0),
+            None => qmv(g, tab, &h.down, xn, hcd, 0, lo, lo_len, 0),
         }
-        qmv_silu(g, tab, &h.up, &w.lo, lo_len, 0, &w.gate, hcd, 0, 1.0 / hc as f32);
-        g.q4_hc_mix(&w.xn, &w.gate, &w.cur, ne, hc);
+        qmv_silu(g, tab, &h.up, lo, lo_len, 0, gate, hcd, 0, 1.0 / hc as f32);
+        g.q4_hc_mix(xn, gate, cur, ne, hc);
     }
 
     /// The card this model runs on (for the launch trace of `qwen4-gpu-check`, `LB_Q4_LAUNCHES`).
@@ -1855,6 +1959,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
         // resident layers keep the router's ids on the card; with the scrape on, their ids come back without a wait, after the layers
         let scraping = scraper().enabled();
         let mut res_reads: Vec<(usize, lb_q4_gpu::PendingRead<'_>)> = Vec::new();
+        // experts a later layer's router named early, still being read back
+        let mut guesses: Vec<(usize, lb_q4_gpu::PendingRead<'_>)> = Vec::new();
         // LB_Q4_PAD=N (measuring only): N more small launches in every layer, on a buffer nothing reads. The token's result is the same;
         // the time it adds, divided by N x layers, is what one small launch in the chain costs on this card.
         let pad_n: usize = std::env::var("LB_Q4_PAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -1976,8 +2082,19 @@ impl<'m, 'a> DevModel<'m, 'a> {
             let banked = self.lane.is_some() && self.pins[il].is_some();
             let mut act: Vec<f32> = Vec::new();
             let r: Vec<u32> = if banked {
-                // the experts' input comes back in the same wait, for those the CPU will compute
-                let v = g.read_finish(g.read_begin(vec![(routes.clone(), 8 * c.n_used), (w.cur.clone(), 4 * ne)])).map_err(|e| anyhow::anyhow!(e))?;
+                // the experts' input comes back in the same wait, for those the CPU will compute; a later layer's routing is queued behind it
+                let p = g.read_begin(vec![(routes.clone(), 8 * c.n_used), (w.cur.clone(), 4 * ne)]);
+                if let Some((t, h)) = self.early_route(il) {
+                    guesses.push((t, gref.read_begin(vec![(h, 8 * c.n_used)])));
+                }
+                // the card works on this layer up to its router: time to bring in what an earlier layer named for it
+                if let Some(i) = guesses.iter().position(|q| q.0 == il) {
+                    let (_, q) = guesses.swap_remove(i);
+                    let v = g.read_finish(q).map_err(|e| anyhow::anyhow!(e))?;
+                    let named: Vec<usize> = v[0].chunks_exact(4).step_by(2).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).collect();
+                    Self::bring_early(self.m, &self.gpu, il, self.pins[il].as_mut().expect("a banked layer"), self.lane.as_mut().expect("measured costs"), &mut self.slots, &named, &self.side);
+                }
+                let v = g.read_finish(p).map_err(|e| anyhow::anyhow!(e))?;
                 act = v[1].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
                 v[0].chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
             } else {
@@ -2015,9 +2132,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     } else {
                         let t0 = std::time::Instant::now();
                         let src = [eb(&hl.gate_exps, e, c.n_expert).0, eb(&hl.up_exps, e, c.n_expert).0, eb(&hl.down_exps, e, c.n_expert).0];
-                        let words = pack_slot(src, pl.stride);
                         let view = pl.h.clone().offset_start(((pl.n + nmiss) * pl.stride) as u64);
-                        g.write_u32_owned(&view, words);
+                        write_slot(g, &view, src, pl.stride);
                         pos_ids[2 * k] = (pl.n + nmiss) as u32;
                         nmiss += 1;
                         self.slots.misses += 1;
@@ -2121,8 +2237,14 @@ impl<'m, 'a> DevModel<'m, 'a> {
             lane.begin(1);
         }
         bank.fade(lane.fades);
+        // was each guess for this layer right? By rank among the guesses that were not on the card
+        for (rank, e) in pl.guessed.drain(..) {
+            lane.guess[rank].0 += 1;
+            lane.guess[rank].1 += ids.contains(&e) as u64;
+        }
         let part = |q: &QuantMat<'a>, e: usize| { let per = q.row_bytes() * q.rows / c.n_expert; QuantMat { ty: q.ty, rows: q.rows / c.n_expert, cols: q.cols, bytes: &q.bytes[e * per..(e + 1) * per] } };
-        let bytes = |e: usize| [part(&hl.gate_exps, e).bytes, part(&hl.up_exps, e).bytes, part(&hl.down_exps, e).bytes];
+        let bytes_of = |il: usize, e: usize| { let hl = &m.layers[il]; [part(&hl.gate_exps, e).bytes, part(&hl.up_exps, e).bytes, part(&hl.down_exps, e).bytes] };
+        let bytes = |e: usize| bytes_of(il, e);
         let (words, stride) = (pl.words, pl.stride);
         let slot_h = |h: &Handle, s: usize| h.clone().offset_start((s * stride) as u64);
         let mut miss: Vec<usize> = Vec::new();
@@ -2138,7 +2260,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let (cpu, copy) = miss.split_at(lane.costs[*ci].to_cpu[miss.len()]);
         for &k in copy {
             let (s, _) = bank.victim(ids).expect("more slots than experts a token");
-            g.write_u32_owned(&slot_h(&pl.h, s), pack_slot(bytes(ids[k]), stride));
+            write_slot(g, &slot_h(&pl.h, s), bytes(ids[k]), stride);
             bank.put(ids[k], s);
             slots.bytes_in += stride as u64;
             lane.n_copy += 1;
@@ -2165,7 +2287,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         if !cpu.is_empty() {
             let mats: Vec<_> = cpu.iter().map(|&k| (part(&hl.gate_exps, ids[k]), part(&hl.up_exps, ids[k]), part(&hl.down_exps, ids[k]))).collect();
-            lane.compute(&mats, act);
+            lane.compute(*ci, &mats, act);
             for (j, &k) in cpu.iter().enumerate() {
                 g.write_f32(&w.ey.clone().offset_start((k * ne * 4) as u64), &lane.out[j]);
             }
@@ -2180,13 +2302,42 @@ impl<'m, 'a> DevModel<'m, 'a> {
             let Some((s, cold)) = bank.victim(ids) else { break };
             if bank.heat[e] < cold + margin { break }
             let t = std::time::Instant::now();
-            g.write_u32_owned(&slot_h(&pl.h, s), pack_slot(bytes(e), stride));
+            write_slot(g, &slot_h(&pl.h, s), bytes(e), stride);
             bank.put(e, s);
             slots.bytes_in += stride as u64;
             lane.swapped_now += 1;
             lane.n_swap += 1;
             lane.swap_s += t.elapsed().as_secs_f64();
         }
+    }
+
+    /// Experts named early for layer `il` (best first) that are not on the card: copied on a stream of their own, so the card's work goes on.
+    /// Only ranks that have been right often enough to pay for a copy.
+    #[allow(clippy::too_many_arguments)]
+    fn bring_early(m: &Model<'a>, g: &Gpu, il: usize, pl: &mut PinLayer, lane: &mut Lane, slots: &mut Slots, named: &[usize], side: &lb_q4_gpu::SideStream) {
+        let ts = std::time::Instant::now();
+        let (hl, n) = (&m.layers[il], m.cfg.n_expert);
+        let part = |q: &QuantMat<'a>, e: usize| { let per = q.row_bytes() * q.rows / n; &q.bytes[e * per..(e + 1) * per] };
+        let (h, stride, guessed) = (&pl.h, pl.stride, &mut pl.guessed);
+        let (bk, ci) = pl.bank.as_mut().expect("a bank");
+        guessed.clear();
+        let need = lane.ahead_p.unwrap_or_else(|| lane.costs[*ci].guess_pays());
+        for (rank, &e) in named.iter().enumerate() {
+            if bk.idx[e] != u32::MAX {
+                continue;
+            }
+            guessed.push((rank, e));
+            if lane.guess_right(rank) < need {
+                continue;
+            }
+            let Some((s, _)) = bk.victim(named) else { break };
+            let put = || write_slot(g, &h.clone().offset_start((s * stride) as u64), [part(&hl.gate_exps, e), part(&hl.up_exps, e), part(&hl.down_exps, e)], stride);
+            if lane.ahead_side { g.on_stream(side, put) } else { put() }
+            bk.put(e, s);
+            slots.bytes_in += stride as u64;
+            lane.n_early += 1;
+        }
+        lane.early_s += ts.elapsed().as_secs_f64();
     }
 
     /// What the measured misses did so far (`None` without `LB_Q4_LANE`).
@@ -2497,7 +2648,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                             match bk.victim(&uniq) {
                                 Some((s, cold)) if bk.heat[e] > cold => {
                                     let part = |q: &QuantMat<'a>| { let per = q.row_bytes() * q.rows / c.n_expert; &q.bytes[e * per..(e + 1) * per] };
-                                    g.write_u32_owned(&ph.clone().offset_start((s * pstride) as u64), pack_slot([part(&hl.gate_exps), part(&hl.up_exps), part(&hl.down_exps)], pstride));
+                                    write_slot(g, &ph.clone().offset_start((s * pstride) as u64), [part(&hl.gate_exps), part(&hl.up_exps), part(&hl.down_exps)], pstride);
                                     bk.put(e, s);
                                     self.slots.misses += 1;
                                     self.slots.bytes_in += pstride as u64;
@@ -2582,7 +2733,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                             let Some((s, cold)) = bk.victim(&uniq) else { break };
                             if bk.heat[e] < cold + margin { break }
                             let t = std::time::Instant::now();
-                            g.write_u32_owned(&ph.clone().offset_start((s * pstride) as u64), pack_slot([eb(&hl.gate_exps, e, c.n_expert), eb(&hl.up_exps, e, c.n_expert), eb(&hl.down_exps, e, c.n_expert)], pstride));
+                            write_slot(g, &ph.clone().offset_start((s * pstride) as u64), [eb(&hl.gate_exps, e, c.n_expert), eb(&hl.up_exps, e, c.n_expert), eb(&hl.down_exps, e, c.n_expert)], pstride);
                             bk.put(e, s);
                             self.slots.bytes_in += pstride as u64;
                             lane.swapped_now += 1;

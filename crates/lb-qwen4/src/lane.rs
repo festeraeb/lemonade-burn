@@ -9,6 +9,9 @@ use lb_expert_host::spin::{swiglu_batch_any, swiglu_jobs, SpinPool};
 use lb_gguf::QuantMat;
 use std::time::{Duration, Instant};
 
+/// Swaps a token: what a swap must gain is the limit, not a count.
+const NO_LIMIT: usize = 1 << 20;
+
 /// Milliseconds for 0..=k experts of one size, and how many of `n` misses go to the CPU.
 #[derive(Clone, Debug)]
 pub struct Costs {
@@ -29,6 +32,10 @@ impl Costs {
         let to_cpu = (0..=k).map(|n| best_split(&cpu_ms, &copy_ms, n)).collect();
         Costs { stride, cpu_ms, copy_ms, to_cpu }
     }
+    /// The costs with the CPU `live` times as slow as when it was timed at load.
+    pub fn at(&self, live: f64) -> Costs {
+        Costs::new(self.stride, self.cpu_ms.iter().map(|v| v * live).collect(), self.copy_ms.clone())
+    }
     /// what one use of an expert costs when it is not on the card
     pub fn miss_ms(&self) -> f64 {
         self.cpu_ms[1].min(self.copy_ms[1])
@@ -36,6 +43,11 @@ impl Costs {
     /// uses an expert must be ahead of the one it replaces before copying it in pays
     pub fn margin(&self) -> f32 {
         (self.copy_ms[1] / self.miss_ms().max(1e-6)) as f32
+    }
+    /// how often a guess must be right for loading it early to pay: a copy takes this share of what a miss costs (never under 1 in 4: a
+    /// wrong guess also pushes an expert off the card)
+    pub fn guess_pays(&self) -> f64 {
+        (0.5 * self.copy_ms[1] / self.miss_ms().max(1e-6)).max(0.25)
     }
     /// uses in one batch from which copying an expert is cheaper than computing every use on the CPU (many at a time, both sides)
     pub fn copy_from(&self) -> usize {
@@ -46,7 +58,12 @@ impl Costs {
 
 pub struct Lane {
     pub pool: SpinPool,
+    /// the costs in use: as timed at load, the CPU side corrected by what it takes while answering
     pub costs: Vec<Costs>,
+    timed: Vec<Costs>,
+    /// how many times as long as at load the CPU takes while answering (it shares its cores with the driver, the server and other
+    /// programs then). Drifts back to 1, so a CPU that was given up on is tried again.
+    pub live: f64,
     /// results of the last [`Lane::compute`]
     pub out: Vec<Vec<f32>>,
     /// tokens in which a use loses half its weight
@@ -57,6 +74,18 @@ pub struct Lane {
     pub swapped_now: usize,
     /// how often the uses are halved before the pass that began last
     pub fades: u32,
+    /// layers a later layer's routing is asked early (`LB_Q4_AHEAD`, 0 = never)
+    pub ahead: usize,
+    /// the later layer's stream mixer too, not only its router: better guesses, more work for the card (`LB_Q4_AHEAD_MIXER=1`)
+    pub ahead_mixer: bool,
+    /// early copies on a device stream of their own (`LB_Q4_AHEAD_SIDE=1`)
+    pub ahead_side: bool,
+    /// load a guess when its rank was right at least this often (`LB_Q4_AHEAD_P`, else from the measured costs)
+    pub ahead_p: Option<f64>,
+    /// by rank of the guess: how many were not on the card, and how many of those their layer then used
+    pub guess: Vec<(u64, u64)>,
+    pub n_early: u64,
+    pub early_s: f64,
     pub n_cpu: u64,
     pub n_copy: u64,
     pub n_swap: u64,
@@ -127,12 +156,23 @@ impl Lane {
                 c
             })
             .collect();
-        Lane { pool, costs, out: vec![Vec::new(); k], half: env("LB_Q4_HEAT_HALF").unwrap_or(128).max(1), swaps: env("LB_Q4_SWAPS").unwrap_or(4), tokens: 0, swapped_now: 0, fades: 0, n_cpu: 0, n_copy: 0, n_swap: 0, cpu_s: 0.0, swap_s: 0.0 }
+        // the dearer a copy, the longer an expert must have been in use before it is worth one: 16 tokens where a copy costs one use, 128
+        // where it costs 8. Measured on c3, a copy at 1.0 to 1.5 uses, no limit on swaps, one run each: 128 / 32 / 8 tokens 12.1 / 15.2 /
+        // 16.0 tok/s on one text; 16 tokens against the old 128 and 4 swaps 17.5 / 16.7 on another (docs/QWEN4.md round 22)
+        let margin = costs.iter().map(|c| c.margin()).fold(1.0f32, f32::max);
+        let half = env("LB_Q4_HEAT_HALF").unwrap_or(((16.0 * margin) as usize).min(128)).max(1);
+        Lane { pool, timed: costs.clone(), costs, live: 1.0, out: vec![Vec::new(); k], half, swaps: env("LB_Q4_SWAPS").unwrap_or(NO_LIMIT), tokens: 0, swapped_now: 0, fades: 0, ahead: env("LB_Q4_AHEAD").unwrap_or(0), ahead_mixer: env("LB_Q4_AHEAD_MIXER") == Some(1), ahead_side: env("LB_Q4_AHEAD_SIDE") == Some(1), ahead_p: std::env::var("LB_Q4_AHEAD_P").ok().and_then(|v| v.parse().ok()), guess: vec![(0, 0); k], n_early: 0, early_s: 0.0, n_cpu: 0, n_copy: 0, n_swap: 0, cpu_s: 0.0, swap_s: 0.0 }
     }
 
     /// Does the CPU compute one missed expert sooner than the bus brings it, for some size of this file? One miss is the common case.
     pub fn pays(&self) -> bool {
         self.costs.iter().any(|c| c.to_cpu[1] == 1)
+    }
+
+    /// The share of guesses of this rank that were right so far (one right guess of one before any was seen: they are tried first).
+    pub fn guess_right(&self, rank: usize) -> f64 {
+        let (n, hit) = self.guess[rank];
+        (hit + 1) as f64 / (n + 1) as f64
     }
 
     pub fn class(&self, stride: usize) -> usize {
@@ -145,6 +185,16 @@ impl Lane {
         self.fades = ((self.tokens + n as u64) / h - self.tokens / h).min(32) as u32;
         self.tokens += n as u64;
         self.swapped_now = 0;
+        self.live = 1.0 + (self.live - 1.0) * 0.998f64.powi(n as i32);
+        if std::env::var_os("LB_Q4_LIVE").is_none_or(|v| v != "0") {
+            self.costs = self.timed.iter().map(|c| c.at(self.live)).collect();
+        }
+    }
+
+    /// One token's misses of class `ci` just took the CPU `ms`.
+    fn took(&mut self, ci: usize, n: usize, ms: f64) {
+        let ratio = (ms / self.timed[ci].cpu_ms[n].max(1e-6)).clamp(0.25, 16.0);
+        self.live += (ratio - self.live) / 16.0;
     }
 
     /// Experts for several tokens: (expert, index of its token in `xs`).
@@ -158,17 +208,20 @@ impl Lane {
         self.cpu_s += t.elapsed().as_secs_f64();
     }
 
-    pub fn compute(&mut self, mats: &[Expert<'_>], x: &[f32]) {
+    pub fn compute(&mut self, ci: usize, mats: &[Expert<'_>], x: &[f32]) {
         let t = Instant::now();
         swiglu_batch_any(&self.pool, mats, x, &mut self.out);
         self.n_cpu += mats.len() as u64;
-        self.cpu_s += t.elapsed().as_secs_f64();
+        let d = t.elapsed().as_secs_f64();
+        self.cpu_s += d;
+        self.took(ci, mats.len(), d * 1e3);
     }
 
     /// What was done with the misses so far.
     pub fn report(&self) -> String {
         let t = self.tokens.max(1) as f64;
-        format!("measured misses: a token {:.2} experts on the CPU ({:.2} ms), {:.2} copied and used at once, {:.2} swapped in for later ({:.2} ms)", self.n_cpu as f64 / t, self.cpu_s * 1e3 / t, self.n_copy as f64 / t, self.n_swap as f64 / t, self.swap_s * 1e3 / t)
+        let ahead = if self.ahead == 0 { String::new() } else { format!("; {} layers ahead {:.2} loaded early ({:.2} ms), guesses not on the card that were right, by rank: {}", self.ahead, self.n_early as f64 / t, self.early_s * 1e3 / t, self.guess.iter().map(|g| format!("{:.0}% of {:.1}", 100.0 * g.1 as f64 / g.0.max(1) as f64, g.0 as f64 / t)).collect::<Vec<_>>().join(", ")) };
+        format!("measured misses: the CPU takes {:.2} x the time measured at load; a token {:.2} experts on the CPU ({:.2} ms), {:.2} copied and used at once, {:.2} swapped in for later ({:.2} ms){ahead}", self.live, self.n_cpu as f64 / t, self.cpu_s * 1e3 / t, self.n_copy as f64 / t, self.n_swap as f64 / t, self.swap_s * 1e3 / t)
     }
 }
 
@@ -216,6 +269,14 @@ impl Bank {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cpu_that_is_slower_while_answering_loses_its_misses_and_is_tried_again() {
+        let c = Costs::new(4, (0..=8).map(|n| 0.34 * n as f64).collect(), (0..=8).map(|n| if n == 0 { 0.0 } else { 0.2 + 0.25 * n as f64 }).collect());
+        assert_eq!(c.to_cpu[1], 1);
+        assert_eq!(c.at(3.0).to_cpu, vec![0; 9]);
+        assert_eq!(c.at(1.0).to_cpu, c.to_cpu);
+    }
 
     #[test]
     fn the_cheaper_side_takes_the_misses() {

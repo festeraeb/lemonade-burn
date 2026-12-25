@@ -15,6 +15,7 @@
 //! * MoE: softmax router, 8 of 256 experts with renormalised weights, SwiGLU, sigmoid-gated shared expert;
 //! * head: the final HC mixer is the output norm, then `output.weight`.
 
+pub mod ahead;
 pub mod draft;
 pub mod ple;
 pub mod qsa;
@@ -439,6 +440,7 @@ impl<'a> Model<'a> {
             }
             hc_combine(c, &mut res, &a, &inj);
             put(il, Tap::FfnInp, hcd, &res);
+            tap(&mut taps, "ffn_inp_streams", il as i32, &res);
             let (cur2, inj2) = hc_mix(c, &l.hc_ffn, &res);
             tap(&mut taps, "hc_mixed#1", il as i32, &cur2);
             if let Some(hb) = hub {
@@ -844,6 +846,15 @@ static ROUTE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 fn route_trace_margin() -> Option<f32> {
     static M: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     *M.get_or_init(|| std::env::var("LB_Q4_TRACE_ROUTE").ok().and_then(|v| v.parse().ok()))
+}
+
+/// The `keep` experts a router scores highest, best first.
+pub fn route_ranked(c: &Config, router: &[f32], h: &[f32], keep: usize) -> Vec<usize> {
+    let l: Vec<f32> = (0..c.n_expert).map(|e| dot(&router[e * c.n_embd..(e + 1) * c.n_embd], h)).collect();
+    let mut idx: Vec<usize> = (0..c.n_expert).collect();
+    idx.sort_by(|&a, &b| l[b].total_cmp(&l[a]).then(a.cmp(&b)));
+    idx.truncate(keep);
+    idx
 }
 
 pub fn route(c: &Config, router: &[f32], h: &[f32]) -> (Vec<usize>, Vec<f32>) {
