@@ -1,4 +1,5 @@
-//! Exact CPU row kernels for the K-quants (Q4_K, Q5_K, Q6_K): f32 activations, weights unpacked in SIMD registers.
+//! Exact CPU row kernels for the K-quants (Q4_K, Q5_K, Q6_K) and the i-quants a mixed 2 to 3 bit file uses for its experts
+//! (IQ2_S, IQ3_XXS, IQ3_S: grid values, a sign bit a value, a scale every 16 or 32 values): f32 activations, weights unpacked in SIMD registers.
 //!
 //! The arithmetic of `dequant_row` followed by a dot: no activation rounding. Only the summation order differs (lanes, fused
 //! multiply-add, and the block minimums of Q4_K / Q5_K taken out of the sum: `sum((d q - m) x) = d sum(q x) - m sum(x)`, with
@@ -67,7 +68,7 @@ pub fn k_levels() -> Vec<KLevel> {
 
 /// Has this type a fast kernel on this CPU?
 pub fn is_fast(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K) && k_level() != KLevel::Reference
+    matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ2S | GgmlType::IQ3XXS | GgmlType::IQ3S) && k_level() != KLevel::Reference
 }
 
 /// Dot of one row with the activations on kernel `level` (panics if the CPU lacks it). `scratch` (`x.len()` values) is used by the
@@ -80,6 +81,9 @@ pub fn dot_row(level: KLevel, ty: GgmlType, row: &[u8], a: &ActF32<'_>, scratch:
             GgmlType::Q4K => 144,
             GgmlType::Q5K => 176,
             GgmlType::Q6K => 210,
+            GgmlType::IQ2S => 82,
+            GgmlType::IQ3XXS => 98,
+            GgmlType::IQ3S => 110,
             _ => 0,
         };
         if per != 0 {
@@ -91,6 +95,9 @@ pub fn dot_row(level: KLevel, ty: GgmlType, row: &[u8], a: &ActF32<'_>, scratch:
                     match ty {
                         GgmlType::Q4K => k45::<false>(row, a),
                         GgmlType::Q5K => k45::<true>(row, a),
+                        GgmlType::IQ2S => iq::<82>(row, a),
+                        GgmlType::IQ3XXS => iq::<98>(row, a),
+                        GgmlType::IQ3S => iq::<110>(row, a),
                         _ => k6(row, a),
                     }
                 };
@@ -101,6 +108,9 @@ pub fn dot_row(level: KLevel, ty: GgmlType, row: &[u8], a: &ActF32<'_>, scratch:
                 match ty {
                     GgmlType::Q4K => k45_avx::<false>(row, a),
                     GgmlType::Q5K => k45_avx::<true>(row, a),
+                    GgmlType::IQ2S => iq_avx::<82>(row, a),
+                    GgmlType::IQ3XXS => iq_avx::<98>(row, a),
+                    GgmlType::IQ3S => iq_avx::<110>(row, a),
                     _ => k6_avx(row, a),
                 }
             };
@@ -202,6 +212,94 @@ unsafe fn k6(row: &[u8], a: &ActF32<'_>) -> f32 {
         }
     }
     _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(acc[0], acc[1]), _mm512_add_ps(acc[2], acc[3])))
+}
+
+/// Values 32 `ib` .. 32 `ib` + 32 of an i-quant block of `PER` bytes: the 32 magnitudes, the 32 sign bits (1 = negative), and the
+/// scales of the first and the last 16 values, without the block's own scale. Layouts: `types.rs`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn iq_group<const PER: usize>(b: &[u8; PER], ib: usize) -> ([u64; 4], u32, f32, f32) {
+    use crate::iq_grids::{IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS};
+    let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let two = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
+    if PER == 82 {
+        let (h, sc) = (b[66 + ib] as usize, b[74 + ib]);
+        let g = |l: usize| IQ2S_GRID[b[2 + 4 * ib + l] as usize | ((h << (8 - 2 * l)) & 0x300)];
+        ([g(0), g(1), g(2), g(3)], u32_at(34 + 4 * ib), (0.5 + (sc & 15) as f32) * 0.25, (0.5 + (sc >> 4) as f32) * 0.25)
+    } else if PER == 98 {
+        let ss = u32_at(66 + 4 * ib);
+        let g = |l: usize| two(IQ3XXS_GRID[b[2 + 8 * ib + 2 * l] as usize], IQ3XXS_GRID[b[3 + 8 * ib + 2 * l] as usize]);
+        let k = |l: u32| (KSIGNS_IQ2XS[((ss >> (7 * l)) & 127) as usize] as u32) << (8 * l);
+        let sc = (0.5 + (ss >> 28) as f32) * 0.5;
+        ([g(0), g(1), g(2), g(3)], k(0) | k(1) | k(2) | k(3), sc, sc)
+    } else {
+        let h = b[66 + ib] as usize;
+        let g = |l: usize| {
+            let at = |i: usize| IQ3S_GRID[b[2 + 8 * ib + i] as usize | ((h << (8 - i)) & 256)];
+            two(at(2 * l), at(2 * l + 1))
+        };
+        let sc = (1 + 2 * ((b[106 + ib / 2] >> (4 * (ib % 2))) & 15) as i32) as f32;
+        ([g(0), g(1), g(2), g(3)], u32_at(74 + 4 * ib), sc, sc)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx2,fma")]
+unsafe fn iq<const PER: usize>(row: &[u8], a: &ActF32<'_>) -> f32 {
+    let zero = _mm512_setzero_ps();
+    let (mut acc0, mut acc1) = (zero, zero);
+    for (bi, b) in row.chunks_exact(PER).enumerate() {
+        let b: &[u8; PER] = b.try_into().unwrap();
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let xp = a.x.as_ptr().add(bi * 256);
+        for ib in 0..8 {
+            let (g, signs, s0, s1) = iq_group::<PER>(b, ib);
+            let mag = |i: usize| _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(g.as_ptr().add(i) as *const __m128i)));
+            // the value's sign goes to the activation
+            let act = |i: usize, k: u16| { let x = _mm512_loadu_ps(xp.add(32 * ib + i)); _mm512_mask_sub_ps(x, k, zero, x) };
+            acc0 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_set1_ps(d * s0), mag(0)), act(0, signs as u16), acc0);
+            acc1 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_set1_ps(d * s1), mag(2)), act(16, (signs >> 16) as u16), acc1);
+        }
+    }
+    _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1))
+}
+
+/// For each byte of sign bits: the sign bit of eight floats.
+#[cfg(target_arch = "x86_64")]
+static SIGN8: [[u32; 8]; 256] = {
+    let mut t = [[0u32; 8]; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut j = 0;
+        while j < 8 {
+            t[i][j] = ((i as u32 >> j) & 1) << 31;
+            j += 1;
+        }
+        i += 1;
+    }
+    t
+};
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,sse4.1")]
+unsafe fn iq_avx<const PER: usize>(row: &[u8], a: &ActF32<'_>) -> f32 {
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for (bi, b) in row.chunks_exact(PER).enumerate() {
+        let b: &[u8; PER] = b.try_into().unwrap();
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let xp = a.x.as_ptr().add(bi * 256);
+        for ib in 0..8 {
+            let (g, signs, s0, s1) = iq_group::<PER>(b, ib);
+            for l in 0..4 {
+                let sg = _mm256_loadu_ps(SIGN8[(signs >> (8 * l)) as usize & 255].as_ptr() as *const f32);
+                let x = _mm256_xor_ps(_mm256_loadu_ps(xp.add(32 * ib + 8 * l)), sg);
+                let m = f8(_mm_loadl_epi64(g.as_ptr().add(l) as *const __m128i));
+                let s = _mm256_set1_ps(d * if l < 2 { s0 } else { s1 });
+                acc[l] = _mm256_add_ps(acc[l], _mm256_mul_ps(_mm256_mul_ps(s, m), x));
+            }
+        }
+    }
+    hsum(_mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3])))
 }
 
 /// The low 8 bytes of `p` as 8 floats.
@@ -324,7 +422,7 @@ mod tests {
             s ^= s << 17;
             s
         };
-        for (ty, per, at) in [(GgmlType::Q4K, 144usize, vec![0usize, 2]), (GgmlType::Q5K, 176, vec![0, 2]), (GgmlType::Q6K, 210, vec![208])] {
+        for (ty, per, at) in [(GgmlType::Q4K, 144usize, vec![0usize, 2]), (GgmlType::Q5K, 176, vec![0, 2]), (GgmlType::Q6K, 210, vec![208]), (GgmlType::IQ2S, 82, vec![0]), (GgmlType::IQ3XXS, 98, vec![0]), (GgmlType::IQ3S, 110, vec![0])] {
             for blocks in [1usize, 2, 8] {
                 for _ in 0..50 {
                     let mut row: Vec<u8> = (0..blocks * per).map(|_| rnd() as u8).collect();

@@ -1,4 +1,4 @@
-//! The measured miss: what to do with a routed expert that is not on the card (`LB_Q4_LANE=1`).
+//! The measured miss: what to do with a routed expert that is not on the card (`LB_Q4_LANE`: not set = decide by the timing, 1 = always, 0 = never).
 //!
 //! At load the engine times, on this machine and for each expert size of the file, (a) computing 1..=k experts on the CPU and (b) copying
 //! 1..=k experts to the card. From these it takes, for every number of misses in a layer, the cheapest split between the two; it ranks the
@@ -128,6 +128,11 @@ impl Lane {
             })
             .collect();
         Lane { pool, costs, out: vec![Vec::new(); k], half: env("LB_Q4_HEAT_HALF").unwrap_or(128).max(1), swaps: env("LB_Q4_SWAPS").unwrap_or(4), tokens: 0, swapped_now: 0, fades: 0, n_cpu: 0, n_copy: 0, n_swap: 0, cpu_s: 0.0, swap_s: 0.0 }
+    }
+
+    /// Does the CPU compute one missed expert sooner than the bus brings it, for some size of this file? One miss is the common case.
+    pub fn pays(&self) -> bool {
+        self.costs.iter().any(|c| c.to_cpu[1] == 1)
     }
 
     pub fn class(&self, stride: usize) -> usize {

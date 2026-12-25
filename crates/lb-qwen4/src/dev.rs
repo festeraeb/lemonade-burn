@@ -1104,14 +1104,17 @@ impl<'m, 'a> DevModel<'m, 'a> {
         // Per-expert residency: `LB_Q4_EXPERT_MB=N` gives the slot-path layers N MB of experts on the card: the hottest experts by the routing profile
         // (`LB_Q4_PROFILE=file`) are PINNED, in one compact buffer per layer plus `n_used` staging slots for that token's misses; a small LRU ring
         // (`LB_Q4_COLD_SLOTS`, at least a batch's worth of picks) serves the batched path.
-        let lane_on = std::env::var("LB_Q4_LANE").is_ok_and(|v| v != "0") && r_layers < nl;
-        let expert_mb: Option<usize> = std::env::var("LB_Q4_EXPERT_MB").ok().and_then(|v| v.parse().ok()).or(lane_on.then_some(slot_budget / 1_000_000));
+        // `LB_Q4_LANE`: 1 = the measured miss, 0 = every miss is copied, not set = time both on this machine and take the CPU path only where
+        // the CPU computes a missed expert sooner than the bus brings it (an explicit slot layout is left as it was asked for).
+        let asked = std::env::var("LB_Q4_LANE").ok().filter(|v| !v.is_empty());
+        let laid_out = ["LB_Q4_EXPERT_MB", "LB_Q4_SLOTS"].iter().any(|k| std::env::var_os(k).is_some());
+        let time_it = r_layers < nl && asked.as_deref().map_or(!laid_out, |v| v != "0");
         let expert = |il: usize, e: usize| -> (QuantMat<'a>, QuantMat<'a>, QuantMat<'a>) {
             let l = &m.layers[il];
             let part = |q: &QuantMat<'a>| { let per = q.row_bytes() * q.rows / c.n_expert; QuantMat { ty: q.ty, rows: q.rows / c.n_expert, cols: q.cols, bytes: &q.bytes[e * per..(e + 1) * per] } };
             (part(&l.gate_exps), part(&l.up_exps), part(&l.down_exps))
         };
-        let lane = lane_on.then(|| {
+        let lane = time_it.then(|| {
             // one entry per expert size among the layers that can miss, timed on the last such layer
             let mut sizes: Vec<(usize, usize)> = Vec::new();
             for li in r_layers..nl {
@@ -1145,6 +1148,13 @@ impl<'m, 'a> DevModel<'m, 'a> {
             };
             Lane::measure(c.n_used, c.n_expert, c.n_embd, &classes, &copy)
         });
+        let lane = lane.filter(|l| {
+            let pays = l.pays();
+            eprintln!("qwen4 device: a missed expert is {}{}", if pays { "computed on the CPU where that is measured to be faster" } else { "copied to the card: measured faster than the CPU" }, if asked.is_some() { " (LB_Q4_LANE set by hand)" } else { "" });
+            pays || asked.is_some()
+        });
+        let lane_on = lane.is_some();
+        let expert_mb: Option<usize> = std::env::var("LB_Q4_EXPERT_MB").ok().and_then(|v| v.parse().ok()).or(lane_on.then_some(slot_budget / 1_000_000));
         let mut pins: Vec<Option<PinLayer>> = (0..c.n_layer).map(|_| None).collect();
         let n_slots = if let Some(_) = expert_mb {
             std::env::var("LB_Q4_COLD_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64).max(nb0.min(16) * c.n_used)
@@ -1219,7 +1229,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 pins[il] = Some(PinLayer { h, words: nw, stride, n: np, idx, bank });
                 let _ = gpu.sync();
             }
-            eprintln!("qwen4 device: pinned {npin} hot experts ({:.0} MB + {:.0} MB staging) in {} layer buffers from the profile in {:.1}s; they carry {:.1}% of the profile's routing picks; LRU ring {} slots", used as f64 / 1e6, staging as f64 / 1e6, nl - r_layers, t0.elapsed().as_secs_f64(), 100.0 * covered as f64 / tot.max(1) as f64, n_slots);
+            eprintln!("qwen4 device: pinned {npin} hot experts ({:.0} MB + {:.0} MB staging) in {} layer buffers from the profile in {:.1}s; they carry {}; LRU ring {} slots", used as f64 / 1e6, staging as f64 / 1e6, nl - r_layers, t0.elapsed().as_secs_f64(), if tot == 0 { "nothing known: no LB_Q4_PROFILE, the start is a guess and is slower until the use is learned".to_string() } else { format!("{:.1}% of the profile's routing picks", 100.0 * covered as f64 / tot as f64) }, n_slots);
         }
         let pin_routes = gpu.upload_u32(vec![0u32; 2 * c.n_used]);
         eprintln!("qwen4 device: layers {l0}..{l1}{}: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", if last { " + head" } else { "" }, bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, nl * c.n_expert);

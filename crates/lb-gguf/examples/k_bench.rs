@@ -1,4 +1,4 @@
-//! Time the K-quant row kernels (`lb_gguf::kernels_k`) this CPU can run, one thread, seeded rows.
+//! Time the K-quant and i-quant row kernels (`lb_gguf::kernels_k`) this CPU can run, one thread, seeded rows.
 //! usage: k_bench [cols=2048] [rows=512] [reps=20]
 use lb_gguf::kernels_k::{dot_row, k_level, k_levels, ActF32, KLevel};
 use lb_gguf::GgmlType;
@@ -17,7 +17,7 @@ fn main() {
     println!("best kernel on this CPU: {:?}; {rows} rows x {cols}, best of {reps}", k_level());
     let x: Vec<f32> = (0..cols).map(|_| (rnd() % 20001) as f32 / 10000.0 - 1.0).collect();
     let a = ActF32::new(&x);
-    for (ty, per, at) in [(GgmlType::Q4K, 144usize, vec![0usize, 2]), (GgmlType::Q5K, 176, vec![0, 2]), (GgmlType::Q6K, 210, vec![208])] {
+    for (ty, per, at) in [(GgmlType::Q4K, 144usize, vec![0usize, 2]), (GgmlType::Q5K, 176, vec![0, 2]), (GgmlType::Q6K, 210, vec![208]), (GgmlType::IQ2S, 82, vec![0]), (GgmlType::IQ3XXS, 98, vec![0]), (GgmlType::IQ3S, 110, vec![0])] {
         let rb = cols / 256 * per;
         let mut bytes: Vec<u8> = (0..rows * rb).map(|_| rnd() as u8).collect();
         for b in bytes.chunks_exact_mut(per) {
