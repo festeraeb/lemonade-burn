@@ -1592,3 +1592,7 @@ That portable form takes 2.6 ms a call against 0.3 ms on the 6700 XT: the next k
 
 **Hot MI25.** Same HIP load, both at 110 W, one at a time: hot 46/61/54 C (edge, junction, memory, still climbing), cool 31/37/43 C, at the
 same power and clocks and a slightly lower voltage. The chip and its settings are normal; the heat does not get out.
+
+**After the system update of c4** (kernel 7.2.8 -> 7.3.10, Mesa 26.3.2 -> 26.3.3), one run a card, first run after a reboot: 144/144 on all three
+cards; reading at 256: b1 178.4, da 181.4, 6700 XT 135.8; writing 23.3, 27.9, 20.9. b1 is lower than before the update (208 and 30.5); one run
+with cold files does not say whether the update did it. To repeat.
