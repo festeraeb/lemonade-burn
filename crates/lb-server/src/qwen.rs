@@ -157,7 +157,7 @@ impl QwenDev {
 impl Decoder for QwenDev {
     type Cache = QCache;
     type Checkpoint = QSnap;
-    fn checkpoint(&self, cache: &mut QCache) -> Option<QSnap> {
+    fn checkpoint(&self, cache: &mut QCache, _base: Option<&QSnap>) -> Option<QSnap> {
         self.settle();
         let t0 = std::time::Instant::now();
         let r = self.pipe.snapshot(cache.len);

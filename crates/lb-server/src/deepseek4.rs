@@ -108,7 +108,7 @@ impl Decoder for Ds4Dev {
         Ds4Cache { len: 0 }
     }
 
-    fn checkpoint(&self, _cache: &mut Ds4Cache) -> Option<Ds4Snap> {
+    fn checkpoint(&self, _cache: &mut Ds4Cache, _base: Option<&Ds4Snap>) -> Option<Ds4Snap> {
         None
     }
 

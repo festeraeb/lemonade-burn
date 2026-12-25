@@ -368,20 +368,63 @@ struct WsB {
 /// A snapshot of the sequence state on the card, kept in host memory: the delta-net conv / recurrent state of the 30 linear layers, the PLE
 /// conv history, and the K/V cells `0..len` of the 10 attention layers. Restoring it makes the device behave as if exactly the first `len`
 /// tokens had been run (the caller keeps the token ids).
+///
+/// A cell of the K/V cache never changes once its token has run, so a checkpoint taken later in the same sequence reads only the cells
+/// after the one before it and shares the others (`KvPart`): on a long conversation a checkpoint costs what the last turn added.
 pub struct DevCheckpoint {
     pub len: usize,
     lin: Vec<(Vec<f32>, Vec<f32>)>,
     ple: Vec<Vec<f32>>,
-    kv: Vec<(Vec<f32>, Vec<f32>)>,
+    kv: std::sync::Arc<KvPart>,
     /// QSA indexer state, one entry per attention layer when the model was built for a context beyond the selection budget (else
     /// empty): the raw keys of the current block `[kpool][128]` and the pooled keys of the complete blocks `[len / kpool][128]`
     /// (at least one block's worth). Both vectors are empty for an attention layer without an indexer.
     idx: Vec<(Vec<f32>, Vec<f32>)>,
 }
 
+/// The K/V cells `from ..` of a sequence, up to where the next part or the checkpoint ends: (K, V) of every attention layer.
+struct KvPart {
+    from: usize,
+    kv: Vec<(Vec<f32>, Vec<f32>)>,
+    before: Option<std::sync::Arc<KvPart>>,
+}
+
+impl KvPart {
+    fn bytes(&self) -> usize {
+        4 * self.kv.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>()
+    }
+}
+
+// a chain grows by two parts a turn: taken apart in a loop, not by one nested drop a part
+impl Drop for KvPart {
+    fn drop(&mut self) {
+        let mut next = self.before.take();
+        while let Some(mut p) = next.and_then(std::sync::Arc::into_inner) {
+            next = p.before.take();
+        }
+    }
+}
+
 impl DevCheckpoint {
+    /// The parts of the K/V cells, first cells first.
+    fn parts(&self) -> Vec<&std::sync::Arc<KvPart>> {
+        let mut v: Vec<_> = std::iter::successors(Some(&self.kv), |p| p.before.as_ref()).collect();
+        v.reverse();
+        v
+    }
+
+    /// Bytes of the state, the K/V cells shared with other checkpoints included.
     pub fn bytes(&self) -> usize {
-        4 * (self.lin.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>() + self.ple.iter().map(|a| a.len()).sum::<usize>() + self.kv.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>() + self.idx.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>())
+        self.pieces().iter().map(|p| p.1).sum()
+    }
+
+    /// What this checkpoint holds in host memory, piece by piece: (an address that is the piece's own, its bytes). Checkpoints of one
+    /// sequence share pieces; adding up the distinct ones gives what several checkpoints hold together.
+    pub fn pieces(&self) -> Vec<(usize, usize)> {
+        let own = 4 * (self.lin.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>() + self.ple.iter().map(|a| a.len()).sum::<usize>() + self.idx.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>());
+        let mut v = vec![(self.lin.as_ptr() as usize, own)];
+        v.extend(self.parts().iter().map(|p| (std::sync::Arc::as_ptr(p) as usize, p.bytes())));
+        v
     }
 
     /// Bytes of the part that does not grow with the sequence (delta-net state, PLE history, the indexer's current block; always f32)
@@ -402,7 +445,9 @@ impl DevCheckpoint {
             Ok(())
         };
         put(w, b"LBQ4CKP3")?;
-        for v in [enc as u32, self.lin.len() as u32, self.ple.len() as u32, self.kv.len() as u32, self.idx.len() as u32] {
+        let parts = self.parts();
+        let n_kv = self.kv.kv.len();
+        for v in [enc as u32, self.lin.len() as u32, self.ple.len() as u32, n_kv as u32, self.idx.len() as u32] {
             put(w, &v.to_le_bytes())?;
         }
         put(w, &(self.len as u64).to_le_bytes())?;
@@ -416,10 +461,14 @@ impl DevCheckpoint {
             put(w, &(v.len() as u64).to_le_bytes())?;
             put(w, f32_bytes(v))?;
         }
-        for (k, v) in &self.kv {
-            for x in [k, v] {
-                put(w, &(x.len() as u64).to_le_bytes())?;
-                put(w, &enc.encode(x)?)?;
+        for l in 0..n_kv {
+            for which in [0, 1] {
+                let xs: Vec<&Vec<f32>> = parts.iter().map(|p| if which == 0 { &p.kv[l].0 } else { &p.kv[l].1 }).collect();
+                put(w, &(xs.iter().map(|x| x.len()).sum::<usize>() as u64).to_le_bytes())?;
+                // a cell is 512 values, a whole number of q8_0 blocks: the parts one by one are the same bytes as in one go
+                for x in xs {
+                    put(w, &enc.encode(x)?)?;
+                }
             }
         }
         // the indexer keys stay f32: they decide WHICH cells are read, and they are 1/32 of the K/V bytes
@@ -493,7 +542,7 @@ impl DevCheckpoint {
         for _ in 0..ni {
             idx.push((f32v(r)?, f32v(r)?));
         }
-        Ok((DevCheckpoint { len, lin, ple, kv, idx }, enc))
+        Ok((DevCheckpoint { len, lin, ple, kv: std::sync::Arc::new(KvPart { from: 0, kv, before: None }), idx }, enc))
     }
 }
 
@@ -592,6 +641,12 @@ fn qsa_pick_on_card() -> bool {
 fn sel_trace_margin() -> Option<f32> {
     static M: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     *M.get_or_init(|| std::env::var("LB_Q4_TRACE_SEL").ok().and_then(|v| v.parse().ok()))
+}
+
+/// `n` of the `all` floats of a buffer, from the `at`-th on.
+fn cut(h: &Handle, at: usize, n: usize, all: usize) -> Handle {
+    assert!(at + n <= all);
+    h.clone().offset_start((at * 4) as u64).offset_end(((all - at - n) * 4) as u64)
 }
 
 /// Make both halves of a double-buffered conv state (`[2][3][ch]`) equal to the live one.
@@ -1888,11 +1943,18 @@ impl<'m, 'a> DevModel<'m, 'a> {
 
     /// Copy the sequence state after `len` tokens to the host (waits for the card).
     pub fn checkpoint(&self, len: usize) -> Result<DevCheckpoint> {
+        self.checkpoint_after(len, None)
+    }
+
+    /// [`checkpoint`](Self::checkpoint), given an earlier one of the same sequence: its K/V cells are shared, only those after it are read.
+    pub fn checkpoint_after(&self, len: usize, base: Option<&DevCheckpoint>) -> Result<DevCheckpoint> {
         if kv_q8() {
             bail!("checkpoints (prefix reuse, MTP rollback) copy the f32 KV cache; LB_Q4_KV=q8 does not support them yet");
         }
         let c = &self.m.cfg;
         let (ch, cell) = (c.conv_channels(), c.n_head_kv * c.head_dim);
+        let base = base.filter(|b| b.len <= len);
+        let from = base.map_or(0, |b| b.len);
         let mut hs: Vec<(Handle, usize)> = Vec::new();
         for l in &self.layers {
             match &l.mixer {
@@ -1901,11 +1963,16 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     hs.push((s.clone(), c.n_v_heads * c.head_k * c.head_k));
                 }
                 DMixer::Attn { kc, vc, idx, .. } => {
-                    hs.push((kc.clone(), len * cell));
-                    hs.push((vc.clone(), len * cell));
+                    // exactly these cells: a read copies all a handle names, here it would be the whole context
+                    if len > from {
+                        for h in [kc, vc] {
+                            hs.push((cut(h, from * cell, (len - from) * cell, self.cap * cell), (len - from) * cell));
+                        }
+                    }
                     if let Some(ix) = idx {
                         hs.push((ix.ring.clone(), c.kpool * 128));
-                        hs.push((ix.pool.clone(), (len / c.kpool).max(1) * 128));
+                        let n = (len / c.kpool).max(1) * 128;
+                        hs.push((cut(&ix.pool, 0, n, (self.cap / c.kpool).max(1) * 128), n));
                     }
                 }
             }
@@ -1937,7 +2004,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     lin.push((st, s));
                 }
                 DMixer::Attn { idx: ix, .. } => {
-                    kv.push((out.next().unwrap(), out.next().unwrap()));
+                    if len > from {
+                        kv.push((out.next().unwrap(), out.next().unwrap()));
+                    }
                     if ix.is_some() {
                         idx.push((out.next().unwrap(), out.next().unwrap()));
                     } else if any_idx {
@@ -1949,6 +2018,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 ple.push(out.next().unwrap());
             }
         }
+        let kv = match base {
+            Some(b) if len == from => b.kv.clone(),
+            _ => std::sync::Arc::new(KvPart { from, kv, before: base.map(|b| b.kv.clone()) }),
+        };
         Ok(DevCheckpoint { len, lin, ple, kv, idx })
     }
 
@@ -1972,9 +2045,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     li += 1;
                 }
                 DMixer::Attn { idx, .. } => {
-                    match cp.kv.get(ki) {
-                        Some((k, v)) if k.len() == cp.len * cell && v.len() == cp.len * cell => {}
-                        other => bail!("checkpoint: K/V of layer {il} is {:?} values, {} tokens of this model need {}", other.map(|(k, v)| (k.len(), v.len())), cp.len, cp.len * cell),
+                    let got = cp.parts().iter().try_fold((0, 0), |n, p| p.kv.get(ki).map(|(k, v)| (n.0 + k.len(), n.1 + v.len())));
+                    if got != Some((cp.len * cell, cp.len * cell)) {
+                        bail!("checkpoint: K/V of layer {il} is {got:?} values, {} tokens of this model need {}", cp.len, cp.len * cell);
                     }
                     if idx.is_some() {
                         // a context beyond the selection budget needs the indexer keys of every block read so far; a checkpoint
@@ -1996,14 +2069,24 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 pi += 1;
             }
         }
-        if (li, pi, ki) != (cp.lin.len(), cp.ple.len(), cp.kv.len()) {
-            bail!("checkpoint has {}/{}/{} delta-net / PLE / attention sections, this model has {li}/{pi}/{ki}", cp.lin.len(), cp.ple.len(), cp.kv.len());
+        if (li, pi, ki) != (cp.lin.len(), cp.ple.len(), cp.kv.kv.len()) {
+            bail!("checkpoint has {}/{}/{} delta-net / PLE / attention sections, this model has {li}/{pi}/{ki}", cp.lin.len(), cp.ple.len(), cp.kv.kv.len());
         }
         Ok(())
     }
 
     /// Put a checkpoint back on the card. K/V cells beyond `cp.len` are left as they are (never read: attention stops at the position).
     pub fn restore(&mut self, cp: &DevCheckpoint) {
+        self.put_back(cp, true);
+    }
+
+    /// [`restore`](Self::restore) when the card still holds the sequence the checkpoint was taken from (or one that begins with the same
+    /// `cp.len` tokens): its cells and pooled keys are there, only the running state goes back.
+    pub fn restore_same(&mut self, cp: &DevCheckpoint) {
+        self.put_back(cp, false);
+    }
+
+    fn put_back(&mut self, cp: &DevCheckpoint, cells: bool) {
         assert!(!kv_q8(), "restore with a q8 KV cache");
         let c = &self.m.cfg;
         let (mut li, mut pi, mut ki) = (0usize, 0usize, 0usize);
@@ -2022,18 +2105,19 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     li += 1;
                 }
                 DMixer::Attn { kc, vc, idx, .. } => {
-                    // a write of fewer floats than the buffer holds is a prefix write
                     let cell = c.n_head_kv * c.head_dim;
-                    let mut kb = vec![0f32; self.cap * cell];
-                    kb[..cp.kv[ki].0.len()].copy_from_slice(&cp.kv[ki].0);
-                    self.gpu.write_f32(kc, &kb);
-                    kb[..cp.kv[ki].1.len()].copy_from_slice(&cp.kv[ki].1);
-                    self.gpu.write_f32(vc, &kb);
+                    for p in cp.parts().iter().filter(|_| cells) {
+                        for (h, x) in [(kc, &p.kv[ki].0), (vc, &p.kv[ki].1)] {
+                            if !x.is_empty() {
+                                self.gpu.write_f32(&cut(h, p.from * cell, x.len(), self.cap * cell), x);
+                            }
+                        }
+                    }
                     if let (Some(ix), Some((ring, pool))) = (idx, cp.idx.get(ki)) {
                         self.gpu.write_f32(&ix.ring, ring);
-                        let mut pb = vec![0f32; (self.cap / c.kpool).max(1) * 128];
-                        pb[..pool.len()].copy_from_slice(pool);
-                        self.gpu.write_f32(&ix.pool, &pb);
+                        if cells {
+                            self.gpu.write_f32(&cut(&ix.pool, 0, pool.len(), (self.cap / c.kpool).max(1) * 128), pool);
+                        }
                     }
                     ki += 1;
                 }
@@ -3925,9 +4009,56 @@ mod ckp_tests {
             len,
             lin: (0..3).map(|i| (rnd(96, 10 + i), rnd(640, 20 + i))).collect(),
             ple: vec![rnd(72, 30)],
-            kv: (0..2).map(|i| (rnd(len * cell, 40 + i), rnd(len * cell, 50 + i))).collect(),
+            kv: std::sync::Arc::new(KvPart { from: 0, kv: (0..2).map(|i| (rnd(len * cell, 40 + i), rnd(len * cell, 50 + i))).collect(), before: None }),
             idx: Vec::new(),
         }
+    }
+
+    /// The same checkpoint with its cells in parts that end at `cuts`.
+    fn in_parts(cp: &DevCheckpoint, cuts: &[usize]) -> DevCheckpoint {
+        let cell = 512;
+        let mut before = None;
+        let mut from = 0;
+        for &to in cuts.iter().chain([&cp.len]) {
+            let kv = cp.kv.kv.iter().map(|(k, v)| (k[from * cell..to * cell].to_vec(), v[from * cell..to * cell].to_vec())).collect();
+            before = Some(std::sync::Arc::new(KvPart { from, kv, before: before.take() }));
+            from = to;
+        }
+        DevCheckpoint { len: cp.len, lin: cp.lin.clone(), ple: cp.ple.clone(), kv: before.unwrap(), idx: cp.idx.clone() }
+    }
+
+    #[test]
+    fn cells_in_parts_write_the_same_file_and_are_counted_once() {
+        let cp = sample(9);
+        let parts = in_parts(&cp, &[2, 3, 8]);
+        assert_eq!(parts.parts().iter().map(|p| p.from).collect::<Vec<_>>(), [0, 2, 3, 8]);
+        assert_eq!((parts.bytes(), parts.bytes_split()), (cp.bytes(), cp.bytes_split()));
+        for enc in [KvEnc::F32, KvEnc::F16, KvEnc::Q8] {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            cp.write_to(&mut a, enc).unwrap();
+            parts.write_to(&mut b, enc).unwrap();
+            assert_eq!(a, b);
+        }
+        // a later checkpoint of the same sequence shares the parts of the one before it
+        let last = std::sync::Arc::new(KvPart { from: 9, kv: vec![(rnd(1024, 70), rnd(1024, 71)); 2], before: Some(parts.kv.clone()) });
+        let later = DevCheckpoint { len: 11, lin: cp.lin.clone(), ple: cp.ple.clone(), kv: last, idx: Vec::new() };
+        let mut all: std::collections::HashMap<usize, usize> = parts.pieces().into_iter().collect();
+        let before = all.values().sum::<usize>();
+        all.extend(later.pieces());
+        let fixed = cp.bytes_split().0;
+        assert_eq!(all.values().sum::<usize>() - before, fixed + 4 * 4 * 1024);
+        // the shared part outlives the checkpoint it came with
+        drop(parts);
+        assert_eq!(later.parts().len(), 5);
+    }
+
+    #[test]
+    fn a_long_chain_of_parts_goes_without_running_out_of_stack() {
+        let mut p = None;
+        for from in 0..200_000 {
+            p = Some(std::sync::Arc::new(KvPart { from, kv: Vec::new(), before: p.take() }));
+        }
+        drop(p);
     }
 
     fn round_trip(cp: &DevCheckpoint, enc: KvEnc) -> (DevCheckpoint, usize) {
@@ -3949,7 +4080,7 @@ mod ckp_tests {
             assert_eq!((bits(&x.0), bits(&x.1)), (bits(&y.0), bits(&y.1)));
         }
         assert_eq!(bits(&cp.ple[0]), bits(&b.ple[0]));
-        for (x, y) in cp.kv.iter().zip(&b.kv) {
+        for (x, y) in cp.kv.kv.iter().zip(&b.kv.kv) {
             assert_eq!((bits(&x.0), bits(&x.1)), (bits(&y.0), bits(&y.1)));
         }
         // header 8 + 5*4 + 8, one u64 count per vector, then the data
@@ -3964,7 +4095,7 @@ mod ckp_tests {
             let (b, n) = round_trip(&cp, enc);
             assert_eq!(n, 36 + 8 * 11 + fixed + kv_bytes);
             assert_eq!(cp.lin[2].1.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), b.lin[2].1.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
-            for (x, y) in cp.kv.iter().zip(&b.kv) {
+            for (x, y) in cp.kv.kv.iter().zip(&b.kv.kv) {
                 for (orig, got) in [(&x.0, &y.0), (&x.1, &y.1)] {
                     assert_eq!(orig.len(), got.len());
                     for (blk_o, blk_g) in orig.chunks(32).zip(got.chunks(32)) {

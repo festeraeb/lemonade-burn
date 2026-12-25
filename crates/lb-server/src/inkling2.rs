@@ -77,7 +77,7 @@ impl Decoder for InkDev {
     fn new_cache(&self) -> InkCache {
         InkCache { len: 0 }
     }
-    fn checkpoint(&self, cache: &mut InkCache) -> Option<InkSnap> {
+    fn checkpoint(&self, cache: &mut InkCache, _base: Option<&InkSnap>) -> Option<InkSnap> {
         let s = self.seq.borrow();
         if s.cache.len != cache.len {
             return None;

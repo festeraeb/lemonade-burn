@@ -27,9 +27,19 @@ pub struct Qwen4Dev {
     cap: usize,
     bos: u32,
     vocab: usize,
+    /// how many tokens at the start of `dev`'s list are known to have run: their cells on the card are right (a pass that failed leaves
+    /// tokens in the list whose cells are not)
+    #[cfg(feature = "qwen4-gpu")]
+    sure: std::cell::Cell<usize>,
     hub: Mutex<Option<Arc<lb_capture::Hub>>>,
     /// what identifies these weights for saved reads (device path only)
     ident: Option<String>,
+}
+
+/// Lines about the time a request spends on its states (with the server's own request lines).
+#[cfg(feature = "qwen4-gpu")]
+fn trace() -> bool {
+    std::env::var_os("LB_TRACE_REQ").is_some()
 }
 
 /// The identity of a model file for saved reads: the architecture, the name it gives itself, its size and a hash of its first
@@ -288,13 +298,15 @@ pub fn load(path: &Path, ctx: usize, gpu: bool, budget_mb: usize) -> Result<(Qwe
         });
         RefCell::new(Ahead { next: Default::default(), k, floor, st: Default::default(), copy, gears })
     };
-    Ok((Qwen4Dev { model, st: RefCell::new(model.new_state()), #[cfg(feature = "qwen4-gpu")] ahead, #[cfg(feature = "qwen4-gpu")] dev, cap, bos: pad, vocab, hub: Mutex::new(None), ident }, codec, cap, chat_template))
+    Ok((Qwen4Dev { model, st: RefCell::new(model.new_state()), #[cfg(feature = "qwen4-gpu")] ahead, #[cfg(feature = "qwen4-gpu")] dev, #[cfg(feature = "qwen4-gpu")] sure: Default::default(), cap, bos: pad, vocab, hub: Mutex::new(None), ident }, codec, cap, chat_template))
 }
 
 impl Qwen4Dev {
     /// Put the card back to the `len` tokens the caller knows of (tokens accepted ahead of it are dropped).
     #[cfg(feature = "qwen4-gpu")]
     fn settle(&self, len: usize) {
+        // whatever runs next writes the cells from `len` on
+        self.sure.set(self.sure.get().min(len));
         let mut a = self.ahead.borrow_mut();
         let waiting = a.copy.as_ref().is_some_and(|c| !c.next.is_empty());
         if let Some(c) = a.copy.as_mut() {
@@ -376,6 +388,7 @@ impl Qwen4Dev {
             g.after(m, ms, c.price.ms(drafts.len() + 1));
         }
         c.price.took(drafts.len() + 1, ms);
+        self.sure.set(hist.len());
         cache.len += 1;
         Some(first)
     }
@@ -410,6 +423,7 @@ impl Qwen4Dev {
             let g = dm.spec_step(hist, tokens[0], a.k, a.floor, &mut a.st).expect("device checking pass");
             // g[0] answers this call; each accepted draft g[i] is what the caller will pass next, g[i + 1] its answer
             a.next.extend(g.windows(2).map(|w| (w[0], w[1])));
+            self.sure.set(hist.len());
             cache.len += 1;
             return Some(g[0]);
         }
@@ -469,6 +483,7 @@ impl Qwen4Dev {
                     }
                 }
                 cache.len += chunk.len();
+                self.sure.set(cache.len);
                 done = e;
             }
             return last;
@@ -494,14 +509,21 @@ impl Decoder for Qwen4Dev {
     fn new_cache(&self) -> QCache {
         QCache { len: 0 }
     }
-    fn checkpoint(&self, cache: &mut QCache) -> Option<QSnap> {
+    fn checkpoint(&self, cache: &mut QCache, base: Option<&QSnap>) -> Option<QSnap> {
         #[cfg(feature = "qwen4-gpu")]
         if let Some(d) = &self.dev {
+            let t0 = std::time::Instant::now();
             self.settle(cache.len);
             let d = d.borrow();
-            let cp = d.0.checkpoint(cache.len).ok()?;
+            // an earlier state of the sequence that is on the card: only what came after it is read
+            let base = base.and_then(|b| b.dev.as_ref()).filter(|(_, toks)| toks.len() <= cache.len && d.1.starts_with(toks));
+            let cp = d.0.checkpoint(cache.len, base.map(|b| &b.0[..])).ok()?;
+            if trace() {
+                eprintln!("qwen4: state after {} tokens read from the card in {:.0} ms ({} shared with an earlier one)", cache.len, t0.elapsed().as_secs_f64() * 1e3, base.map_or(0, |b| b.1.len()));
+            }
             return Some(QSnap { len: cache.len, state: None, dev: Some((cp, d.1[..cache.len].to_vec())) });
         }
+        let _ = base;
         Some(QSnap { len: cache.len, state: Some(self.st.borrow().clone()), #[cfg(feature = "qwen4-gpu")] dev: None })
     }
     fn rewind(&self, cache: &mut QCache, cp: &QSnap) -> bool {
@@ -516,10 +538,16 @@ impl Decoder for Qwen4Dev {
                     c.close(false);
                 }
             }
+            let t0 = std::time::Instant::now();
             let mut d = d.borrow_mut();
-            d.0.restore(dc);
+            let same = self.sure.get() >= toks.len() && d.1.starts_with(toks);
+            d.0.restore(dc, same);
             d.1 = toks.clone();
+            self.sure.set(toks.len());
             cache.len = cp.len;
+            if trace() {
+                eprintln!("qwen4: back to {} tokens in {:.0} ms ({})", cp.len, t0.elapsed().as_secs_f64() * 1e3, if same { "the cells were still there" } else { "all of the state" });
+            }
             return true;
         }
         let Some(state) = &cp.state else { return false };
@@ -534,6 +562,19 @@ impl Decoder for Qwen4Dev {
         }
         let _ = cp;
         0
+    }
+    fn checkpoint_pieces(&self, cp: &QSnap) -> Vec<(usize, usize)> {
+        #[cfg(feature = "qwen4-gpu")]
+        if let Some((dc, toks)) = &cp.dev {
+            return dc.iter().flat_map(|c| c.pieces()).chain([(toks.as_ptr() as usize, toks.len() * 4)]).collect();
+        }
+        vec![(cp as *const QSnap as usize, 0)]
+    }
+    fn whole_checkpoints(&self) -> bool {
+        #[cfg(feature = "qwen4-gpu")]
+        return self.dev.is_some();
+        #[cfg(not(feature = "qwen4-gpu"))]
+        false
     }
     fn state_identity(&self) -> Option<String> {
         #[cfg(feature = "qwen4-gpu")]

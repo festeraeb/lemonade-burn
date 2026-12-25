@@ -49,6 +49,7 @@ mod qwen4;
 #[cfg(feature = "deepseek4")]
 mod deepseek4;
 pub mod chat_template;
+pub mod kept;
 pub mod saved;
 pub mod tool_calls;
 pub mod tunables;
@@ -246,7 +247,8 @@ pub trait Decoder: Send + 'static {
     }
     /// A state the sequence can later be rewound to (prompt-prefix reuse). `None`: not supported.
     type Checkpoint: Send;
-    fn checkpoint(&self, _cache: &mut Self::Cache) -> Option<Self::Checkpoint> {
+    /// `base`: an earlier checkpoint of the same sequence; what the two have in common may be shared instead of copied again.
+    fn checkpoint(&self, _cache: &mut Self::Cache, _base: Option<&Self::Checkpoint>) -> Option<Self::Checkpoint> {
         None
     }
     /// Rewind `cache` to `cp`. False: the cache can no longer be used.
@@ -256,6 +258,15 @@ pub trait Decoder: Send + 'static {
     /// Host bytes a checkpoint holds (0: next to nothing). The checkpoints of a conversation are kept within `LB_PROMPT_CACHE_MB`.
     fn checkpoint_bytes(&self, _cp: &Self::Checkpoint) -> usize {
         0
+    }
+    /// The same, piece by piece, for checkpoints that share memory: (an address that is the piece's own, its bytes).
+    fn checkpoint_pieces(&self, cp: &Self::Checkpoint) -> Vec<(usize, usize)> {
+        vec![(cp as *const Self::Checkpoint as usize, self.checkpoint_bytes(cp))]
+    }
+    /// Is a checkpoint the whole state, so that [`Decoder::rewind`] can put it into a new cache, after other conversations have run? Then
+    /// conversations are kept in host memory when another one takes the card (`kept.rs`).
+    fn whole_checkpoints(&self) -> bool {
+        false
     }
     /// Saved reads on disk (`saved.rs`). What identifies the weights and the layout of a written state: a state is loaded only
     /// by a decoder whose identity is the same string. `None`: this decoder cannot write its state, so it has no saved reads.
@@ -300,7 +311,7 @@ impl Decoder for lb_lfm2::Lfm2 {
     fn new_cache(&self) -> Self::Cache {
         lb_lfm2::Lfm2::new_cache(self)
     }
-    fn checkpoint(&self, cache: &mut Self::Cache) -> Option<Self::Checkpoint> {
+    fn checkpoint(&self, cache: &mut Self::Cache, _base: Option<&Self::Checkpoint>) -> Option<Self::Checkpoint> {
         match lb_lfm2::Lfm2::checkpoint(self, cache) {
             Ok(cp) => Some(cp),
             Err(e) => {
@@ -359,16 +370,26 @@ struct Session<D: Decoder> {
     /// Every token run through `cache`, in order (prompt and answer tokens).
     seq: Vec<u32>,
     /// Checkpoints at earlier positions of `seq`, ascending (one per prompt end).
-    cps: Vec<(usize, D::Checkpoint)>,
+    cps: kept::Checkpoints<D::Checkpoint>,
+    /// How many tokens of `seq` were the last prompt.
+    asked: usize,
 }
 
 /// Checkpoints kept per conversation (the oldest go first).
 const MAX_CHECKPOINTS: usize = 16;
 
-/// Host memory the checkpoints of a conversation may hold (`LB_PROMPT_CACHE_MB`, default 8192): a decoder whose checkpoint is the
-/// whole sequence state (qwen4exp on a card: 41 kB a token) would hold 16 copies of a long context otherwise.
+/// Host memory the checkpoints may hold, of the conversation on the card and of those kept beside it together (`LB_PROMPT_CACHE_MB`;
+/// default: a sixteenth of the machine's memory, at most 8192). A decoder whose checkpoint is the whole sequence state (qwen4exp on a
+/// card) needs 41 kB a token and about 65 MB a checkpoint.
 fn prompt_cache_bytes() -> usize {
-    std::env::var("LB_PROMPT_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8192) << 20
+    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        let default = || {
+            let kb = std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<usize>().ok()));
+            kb.map_or(8192, |kb| (kb >> 14).clamp(512, 8192))
+        };
+        std::env::var("LB_PROMPT_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or_else(default) << 20
+    })
 }
 
 fn prompt_cache_on() -> bool {
@@ -395,7 +416,7 @@ fn warm_up<D: Decoder>(model: &D) {
         let mut cache = model.new_cache();
         let cut = n - (n / 3).max(1);
         model.forward(&toks[..cut], &mut cache, false);
-        let _ = model.checkpoint(&mut cache);
+        let _ = model.checkpoint(&mut cache, None);
         model.forward(&toks[cut..], &mut cache, false);
         for _ in 0..2 {
             model.forward(&[model.bos()], &mut cache, false);
@@ -409,6 +430,7 @@ fn warm_up<D: Decoder>(model: &D) {
 
 fn worker<D: Decoder>(mut model: D, codec: Arc<TextCodec>, rx: std_mpsc::Receiver<Job>, hub: Arc<lb_capture::Hub>, capture_ok: Arc<std::sync::atomic::AtomicBool>) {
     let mut session: Option<Session<D>> = None;
+    let mut shelf: kept::Shelf<D::Checkpoint> = Default::default();
     capture_ok.store(model.attach_capture(hub.clone()), Ordering::Release);
     // saved reads on disk: only for a decoder that can write its state, and only when LB_SAVED_READS_DIR names a folder
     let store = if prompt_cache_on() { saved::Store::from_env(model.state_identity()) } else { None };
@@ -423,7 +445,7 @@ fn worker<D: Decoder>(mut model: D, codec: Arc<TextCodec>, rx: std_mpsc::Receive
         let prev = if prompt_cache_on() && job.capture.is_none() { session.take() } else { None };
         session = None;
         let t_job = Instant::now();
-        let res = guarded(&model, || run_job(&model, &codec, &job, prev, &hub, store.as_ref().filter(|_| job.capture.is_none())));
+        let res = guarded(&model, || run_job(&model, &codec, &job, prev, &mut shelf, &hub, store.as_ref().filter(|_| job.capture.is_none())));
         hub.disarm(); // a no-op after a normal finish; a request that ended early must not leave a capture armed
         // The request record: what was asked and how it went, beside the scrape files of this request. Written however the
         // request ended. The scrape ids are taken every time, so one request's files never count for the next.
@@ -471,8 +493,7 @@ fn guarded<D: Decoder, T>(model: &D, work: impl FnOnce() -> T) -> std::thread::R
     res
 }
 
-fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Session<D>>, hub: &lb_capture::Hub, store: Option<&saved::Store>) -> Option<Session<D>> {
-    let to_vec = |t: burn::tensor::Tensor<2>| t.into_data().try_to_vec::<f32>().expect("logits");
+fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, mut prev: Option<Session<D>>, shelf: &mut kept::Shelf<D::Checkpoint>, hub: &lb_capture::Hub, store: Option<&saved::Store>) -> Option<Session<D>> {
     if let Some(spec) = &job.capture {
         if let Err(e) = hub.arm_request(spec.clone(), job.prompt.len() as u32, job.max_tokens as u32) {
             let _ = job.tx.send(Gen::Error(format!("capture: {e}")));
@@ -481,15 +502,48 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
     }
     let mut sampler = Sampler::new(job.params.clone());
     let t0 = Instant::now();
-    // reuse the kept conversation's state for the part of the prompt it shares
-    let mut reused: Option<(D::Cache, Vec<u32>, Vec<(usize, D::Checkpoint)>)> = None;
-    // tokens this prompt shares with the conversation in memory (where it parts from it)
-    let mut shared = 0usize;
-    if let Some(mut s) = prev {
-        let common = lb_lfm2::prefix::common_prefix(&s.seq, &job.prompt);
-        shared = common;
+    let cache_on = prompt_cache_on();
+    let tail = prompt_cache_tail();
+    // whether conversations are kept in host memory beside the one on the card
+    let keeps = cache_on && job.capture.is_none() && model.whole_checkpoints();
+    // reuse the state of the conversation on the card for the part of the prompt it shares
+    let mut reused: Option<(D::Cache, Vec<u32>, kept::Checkpoints<D::Checkpoint>)> = None;
+    // tokens this prompt shares with a conversation in memory (where it parts from it)
+    let mut shared = prev.as_ref().map_or(0, |s| lb_lfm2::prefix::common_prefix(&s.seq, &job.prompt));
+    let here = prev.as_ref().and_then(|s| {
         let pos: Vec<usize> = s.cps.iter().map(|(p, _)| *p).collect();
-        match lb_lfm2::prefix::reuse_point(&pos, s.seq.len(), job.prompt.len(), common) {
+        lb_lfm2::prefix::reuse_point(&pos, s.seq.len(), job.prompt.len(), shared)
+    });
+    // ... or that of a kept one, when it covers more
+    let mut found = None;
+    if keeps {
+        let next_turn = |s: &Session<D>| kept::next_turn(shared, s.asked, tail);
+        let (f, also) = shelf.find(&job.prompt, here.map_or(0, |h| h.0));
+        found = f.map(|f| shelf.take(f, &job.prompt, tail));
+        // this request is not the next turn of the conversation on the card: that one is kept before its state is overwritten
+        if let Some(s) = prev.as_mut().filter(|s| s.asked >= kept::MIN_KEEP && !next_turn(s)) {
+            // with its answer, when that is long enough to be worth a state of its own
+            if s.seq.len() >= s.cps.last().map_or(0, |c| c.0) + kept::MIN_KEEP {
+                if let Some(cp) = model.checkpoint(&mut s.cache, s.cps.last().map(|c| &*c.1)) {
+                    s.cps.push((s.seq.len(), std::rc::Rc::new(cp)));
+                }
+            }
+            shelf.put(kept::Kept { toks: s.seq.clone(), asked: s.asked, cps: s.cps.clone() });
+            shelf.trim(prompt_cache_bytes(), found.as_deref().unwrap_or(&[]), |c| model.checkpoint_pieces(c));
+        }
+        shared = shared.max(also);
+    }
+    if let Some(cps) = found {
+        let t = Instant::now();
+        let mut cache = model.new_cache();
+        let (at, cp) = cps.last().expect("a found state");
+        let at = *at;
+        if model.rewind(&mut cache, cp) {
+            eprintln!("lb-server: a kept conversation goes on: {at} of {} prompt tokens put back in {:.0} ms, {} more kept", job.prompt.len(), t.elapsed().as_secs_f64() * 1e3, shelf.len());
+            reused = Some((cache, job.prompt[..at].to_vec(), cps));
+        }
+    } else if let Some(mut s) = prev {
+        match here {
             Some((_, None)) => reused = Some((s.cache, s.seq, s.cps)),
             Some((at, Some(i))) => {
                 if model.rewind(&mut s.cache, &s.cps[i].1) {
@@ -514,7 +568,7 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
             if let Some(((c2, cp), load_s)) = got {
                 cache = c2;
                 seq = job.prompt[..f.n].to_vec();
-                cps = vec![(f.n, cp)];
+                cps = vec![(f.n, std::rc::Rc::new(cp))];
                 used.loaded_tokens = f.n;
                 used.load_s = load_s;
             }
@@ -524,15 +578,15 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
     // The end of a chat prompt (the assistant header, a closed reasoning block) is often not
     // repeated verbatim in the next turn's history, so a checkpoint is also kept a little before
     // the end: the prompt runs in two passes, all but the last `tail` tokens, then the tail.
-    let cache_on = prompt_cache_on();
-    let tail = prompt_cache_tail();
     let rest = job.prompt.len() - cached_tokens;
     let budget = prompt_cache_bytes();
-    let keep = |cache: &mut D::Cache, seq: &Vec<u32>, cps: &mut Vec<(usize, D::Checkpoint)>| {
-        if cache_on && cps.last().is_none_or(|(p, _)| *p < seq.len()) {
-            if let Some(cp) = model.checkpoint(cache) {
-                cps.push((seq.len(), cp));
-                while cps.len() > 1 && (cps.len() > MAX_CHECKPOINTS || cps.iter().map(|(_, c)| model.checkpoint_bytes(c)).sum::<usize>() > budget) {
+    let least = if keeps { kept::MIN_KEEP } else { 1 };
+    let mut keep = |cache: &mut D::Cache, seq: &Vec<u32>, cps: &mut kept::Checkpoints<D::Checkpoint>| {
+        if cache_on && seq.len() >= least && cps.last().is_none_or(|(p, _)| *p < seq.len()) {
+            if let Some(cp) = model.checkpoint(cache, cps.last().map(|c| &*c.1)) {
+                cps.push((seq.len(), std::rc::Rc::new(cp)));
+                // over the budget the other conversations go first, then the oldest states of this one
+                while (shelf.trim(budget, cps, |c| model.checkpoint_pieces(c)) > budget || cps.len() > MAX_CHECKPOINTS) && cps.len() > 1 {
                     cps.remove(0);
                 }
             }
@@ -549,6 +603,7 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
             }
             saved::stops(cached_tokens, job.prompt.len(), cut, shared, st.resume_step(), st.min_tokens)
         }
+        _ if keeps => saved::stops(cached_tokens, job.prompt.len(), cut, shared, None, kept::MIN_SHARED),
         _ => cut.map(|c| vec![(c, false)]).unwrap_or_default(),
     };
     let mut read_s = 0.0f64;
@@ -563,7 +618,7 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
         seq.extend_from_slice(&job.prompt[from..stop]);
         if resume_only {
             // a resume point of a long read is written now (a restart during the read is what it is for) and not kept in memory
-            if let (Some(st), Some(cp)) = (store, model.checkpoint(&mut cache)) {
+            if let (Some(st), Some(cp)) = (store, model.checkpoint(&mut cache, cps.last().map(|c| &*c.1))) {
                 match st.save(&seq, |w, enc| model.save_checkpoint(&cp, w, enc)) {
                     Ok(Some((_, bytes))) => {
                         eprintln!("lb-server: resume point at {} of {} prompt tokens saved ({:.0} MB)", seq.len(), job.prompt.len(), bytes as f64 / 1e6);
@@ -591,7 +646,6 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
     };
     read_s += t_last.elapsed().as_secs_f64();
     seq.extend_from_slice(&job.prompt[done..]);
-    keep(&mut cache, &seq, &mut cps);
     let prefill_s = t0.elapsed().as_secs_f64();
     if let Some(st) = store {
         st.note_read(rest, read_s);
@@ -627,7 +681,7 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
             Err(e) => {
                 let _ = job.tx.send(Gen::Error(e.to_string()));
                 tell(&text, n, "unfinished", Some(t1));
-                return Some(Session { cache, seq, cps });
+                return Some(Session { cache, seq, cps, asked: job.prompt.len() });
             }
         }
         if let Some(pos) = job.stop.iter().filter_map(|s| text.find(s.as_str())).min() {
@@ -647,12 +701,16 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
         if safe > sent {
             if job.tx.send(Gen::Text(text[sent..safe].to_string())).is_err() {
                 tell(&text, n, "unfinished", Some(t1));
-                return Some(Session { cache, seq, cps }); // client went away
+                return Some(Session { cache, seq, cps, asked: job.prompt.len() }); // client went away
             }
             sent = safe;
         }
         if n >= job.max_tokens {
             break;
+        }
+        if n == 1 {
+            // the state after the prompt, now that the first word is out
+            keep(&mut cache, &seq, &mut cps);
         }
         let g = if greedy { model.forward_argmax(&[next], &mut cache) } else { None };
         seq.push(next);
@@ -663,6 +721,9 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
     }
     if text.len() > sent {
         let _ = job.tx.send(Gen::Text(text[sent..].to_string()));
+    }
+    if seq.len() == job.prompt.len() {
+        keep(&mut cache, &seq, &mut cps); // an answer of one token at most
     }
     model.after_request(&job.prompt, &generated);
     tell(&text, n, finish, Some(t1));
@@ -710,7 +771,7 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, prev: Option<Ses
             st.remove(&job.prompt[..p]);
         }
     }
-    Some(Session { cache, seq, cps })
+    Some(Session { cache, seq, cps, asked: job.prompt.len() })
 }
 
 #[derive(Deserialize, Default)]
@@ -1835,6 +1896,134 @@ mod tests {
         fn discard_request(&self) {
             self.discards.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// A decoder whose card is a list of tokens: the next token depends on every one of them. A checkpoint is the list, so it is the whole
+    /// state. A cache that does not belong to what the card holds is caught.
+    #[derive(Default)]
+    struct Toy {
+        card: std::cell::RefCell<Vec<u32>>,
+        ran: AtomicUsize,
+    }
+    const TOY_VOCAB: u32 = 50;
+    impl Decoder for Toy {
+        type Cache = usize;
+        fn new_cache(&self) -> usize {
+            0
+        }
+        fn forward(&self, tokens: &[u32], cache: &mut usize, all: bool) -> Tensor<2> {
+            Tensor::from_data(burn::tensor::TensorData::new(self.forward_vec(tokens, cache, all), [1, TOY_VOCAB as usize]), &Device::flex())
+        }
+        fn forward_vec(&self, tokens: &[u32], cache: &mut usize, _: bool) -> Vec<f32> {
+            let mut card = self.card.borrow_mut();
+            if *cache == 0 {
+                card.clear();
+            }
+            assert_eq!(card.len(), *cache, "another conversation is on the card");
+            card.extend(tokens);
+            *cache = card.len();
+            self.ran.fetch_add(tokens.len(), Ordering::SeqCst);
+            let h = card.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &t| (h ^ t as u64).wrapping_mul(0x0000_0100_0000_01B3));
+            (0..TOY_VOCAB).map(|i| if i as u64 == (h >> 20) % TOY_VOCAB as u64 { 1.0 } else { 0.0 }).collect()
+        }
+        fn max_context(&self) -> usize {
+            1 << 20
+        }
+        fn bos(&self) -> u32 {
+            0
+        }
+        fn kernel_name(&self) -> &'static str {
+            "toy"
+        }
+        type Checkpoint = Vec<u32>;
+        fn checkpoint(&self, cache: &mut usize, _: Option<&Vec<u32>>) -> Option<Vec<u32>> {
+            Some(self.card.borrow()[..*cache].to_vec())
+        }
+        fn rewind(&self, cache: &mut usize, cp: &Vec<u32>) -> bool {
+            *self.card.borrow_mut() = cp.clone();
+            *cache = cp.len();
+            true
+        }
+        fn checkpoint_bytes(&self, cp: &Vec<u32>) -> usize {
+            cp.len() * 4
+        }
+        fn whole_checkpoints(&self) -> bool {
+            true
+        }
+    }
+
+    fn toy_codec() -> TextCodec {
+        let vocab = (0..TOY_VOCAB).map(|i| (format!("w{i}"), i)).collect();
+        let words = tokenizers::models::wordlevel::WordLevel::builder().vocab(vocab).unk_token("w0".into()).build().unwrap();
+        TextCodec { tok: tokenizers::Tokenizer::new(words), bos: 0, style: ChatStyle::ChatMl, stops: vec![] }
+    }
+
+    /// One request, as `worker` runs it: (the answer, tokens of the prompt that did not have to run).
+    fn ask(m: &Toy, c: &TextCodec, live: &mut Option<Session<Toy>>, shelf: &mut kept::Shelf<Vec<u32>>, prompt: &[u32], n: usize) -> (String, usize) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let job = Job { prompt: prompt.to_vec(), max_tokens: n, params: SamplingParams::default(), stop: vec![], capture: None, tx, asked: None, told: Default::default() };
+        let hub = lb_capture::Hub::new(None, 0, "toy", "toy");
+        *live = run_job(m, c, &job, live.take(), shelf, &hub, None);
+        let (mut text, mut kept) = (String::new(), 0);
+        while let Ok(g) = rx.try_recv() {
+            match g {
+                Gen::Text(t) => text.push_str(&t),
+                Gen::Done { cached_tokens, .. } => kept = cached_tokens,
+                Gen::Error(e) => panic!("{e}"),
+            }
+        }
+        (text, kept)
+    }
+
+    fn words(seed: u32, n: usize) -> Vec<u32> {
+        (0..n as u32).map(|i| (seed.wrapping_add(i).wrapping_mul(0x9E37_79B1) >> 13) % TOY_VOCAB).collect()
+    }
+
+    #[test]
+    fn chats_that_take_turns_answer_as_if_each_were_alone() {
+        let (m, c) = (Toy::default(), toy_codec());
+        let (mut live, mut shelf) = (None, kept::Shelf::default());
+        // four chats: two with the same long instructions, one of its own, one always new and short (a health check)
+        let start = words(1, 900);
+        let mut chats: Vec<Vec<u32>> = vec![start.clone(), start, words(7_000, 400), Vec::new()];
+        let mut from_start = 0;
+        let mut r = 12345u32;
+        for turn in 0..60u32 {
+            r = r.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let who = (r >> 16) as usize % 4;
+            let short = words(90_000 + turn, 30);
+            let prompt = if who == 3 {
+                short
+            } else {
+                let more = words(50_000 + turn, 20 + (r >> 8) as usize % 60);
+                chats[who].extend(more);
+                chats[who].clone()
+            };
+            let n = 1 + (r >> 4) as usize % 90;
+            let (text, _) = ask(&m, &c, &mut live, &mut shelf, &prompt, n);
+            let alone = Toy::default();
+            let (want, _) = ask(&alone, &c, &mut None, &mut kept::Shelf::default(), &prompt, n);
+            assert_eq!(text, want, "turn {turn}, chat {who}");
+            from_start += alone.ran.load(Ordering::SeqCst);
+            // the next turn's history: the answer as it was given, or (every third time) written differently
+            if who < 3 {
+                let words_said: Vec<u32> = m.card.borrow()[prompt.len()..].to_vec();
+                chats[who].extend(if turn % 3 == 0 { words(80_000 + turn, words_said.len()) } else { words_said });
+            }
+        }
+        let ran = m.ran.load(Ordering::SeqCst);
+        assert!(ran * 5 < from_start, "{ran} tokens ran, {from_start} without the kept states");
+    }
+
+    #[test]
+    fn a_health_check_between_two_turns_costs_the_chat_nothing() {
+        let (m, c) = (Toy::default(), toy_codec());
+        let (mut live, mut shelf) = (None, kept::Shelf::default());
+        let mut chat = words(1, 3000);
+        assert_eq!(ask(&m, &c, &mut live, &mut shelf, &chat, 5).1, 0);
+        assert_eq!(ask(&m, &c, &mut live, &mut shelf, &words(9_000, 30), 5).1, 0);
+        chat.extend(words(4_000, 40));
+        assert_eq!(ask(&m, &c, &mut live, &mut shelf, &chat, 5).1, 3000);
     }
 
     #[test]

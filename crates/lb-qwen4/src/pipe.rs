@@ -91,14 +91,19 @@ impl<'m, 'a> Pipe<'m, 'a> {
         }
     }
 
-    /// One checkpoint per card (each holds the state of its own layers).
-    pub fn checkpoint(&self, len: usize) -> Result<Vec<DevCheckpoint>> {
-        self.stages.iter().map(|s| s.checkpoint(len)).collect()
+    /// One checkpoint per card (each holds the state of its own layers). `base`: an earlier one of the same sequence, whose cells are shared.
+    pub fn checkpoint(&self, len: usize, base: Option<&[DevCheckpoint]>) -> Result<Vec<DevCheckpoint>> {
+        self.stages.iter().enumerate().map(|(i, s)| s.checkpoint_after(len, base.and_then(|b| b.get(i)))).collect()
     }
 
-    pub fn restore(&mut self, cps: &[DevCheckpoint]) {
+    /// `same`: the cards still hold the sequence the checkpoints were taken from ([`DevModel::restore_same`]).
+    pub fn restore(&mut self, cps: &[DevCheckpoint], same: bool) {
         for (s, cp) in self.stages.iter_mut().zip(cps) {
-            s.restore(cp);
+            if same {
+                s.restore_same(cp);
+            } else {
+                s.restore(cp);
+            }
         }
     }
 

@@ -1812,12 +1812,80 @@ Experts grouped over the batch (from 64 tokens on) against one product a pair: R
 routing of `qwen4-gemm-check` the pairs look faster up to 128 tokens: a real text asks for the same experts more often.)
 
 **Checks.** One token at a time, 144 positions against the run with everything in RAM: every combination above 144 of 144 and a largest difference of 0.0000, both cards, both files.
-Batches of 64, 40 and 23, both cards, with and without a memory limit, 871 positions against this repository's CPU path (`qwen4-check logits`): 871 of 871 and at most 0.0002,
+Batches of 64 and 23 on both cards, and of 64 on the MI25 with a limit of 5 GB, 871 positions against this repository's CPU path (`qwen4-check logits`): 871 of 871 and at most 0.0002,
 or 870 of 871 and 3.78 with every difference from position 462 on. There the eighth and the ninth expert of layer 16 are 4.8e-7 apart, one step of an f32
 (`LB_Q4_TRACE_ROUTE`), and which side of it a run falls on changes with who computes what. The same at position 854 (layer 20, 6.7e-6). Tests: `tests/kept_back.rs` (300 rounds on both
-cards), `tests/iq_matvec.rs`, `partial_write.rs`, the unit tests of `lb-expert-host`, `lb-qwen4`, `lb-q4-gpu`.
+cards), `tests/iq_matvec.rs` (both cards), the unit tests of `lb-expert-host`, `lb-qwen4`, `lb-q4-gpu`. (The message of commit 333dd68 also names batches of 40 and `partial_write.rs`:
+those had not run then; round 24 has them.)
 
 **Settings on c4:** `LB_Q4_RES=0`, a budget of 12,000 MB (MI25) or 9,500 MB (RX 6700 XT, with `LB_VK_SUBGROUP=32`) at 4K context, less by what a longer context takes.
 
-Not done: `spans` measured on CUDA; hold and go for layers that are whole on the card; the 64-lane form of the attention over a selection; the choice of `LB_Q4_RES` by the engine;
+Not done: `spans` measured on CUDA; hold and go for layers that are whole on the card; the 64-lane form of the attention over a selection (round 24); the choice of `LB_Q4_RES` by the engine;
 the indexer's BF16 matrices in `spans`; two batches under way at a time, so that the CPU works while the card is in the mixers.
+
+## Round 24 (2026-12-25): writing after long prompts, save points that cost what the last turn added, several conversations at once
+
+Machine, cards and files as in round 23, everything in RAM, no whole layers, 12,000 MB for the MI25 (Q4_K_XL) and 8,600 MB for the RX 6700 XT (IQ2_M), context 20,480.
+
+**After 2,048 tokens the MI25 wrote at half speed.** Every speed of round 23 was taken after a short prompt. Past `idx_top_k` cells each of the ten attention layers scores the blocks of
+its cache, picks 512 of them and gathers their cells, and on planes of 64 lanes the gather fell back to the portable kernel. Now (`qwen_ops.rs`):
+
+- the attention kernels, dense and over a list, take planes of 32 or of 64 lanes;
+- both cards run them as three launches over the whole card instead of one cube a head (`LB_QW_ATTN_SPLIT=1`, in the two profiles);
+- the pick finds its key four bits a round, with plane sums, instead of one bit (`qsa_select_wide_kernel`; `LB_Q4_QSA_PICK=portable`: the old one).
+
+`qwen4-pick-check`, ms a call:
+
+| | MI25 before → after | RX 6700 XT before → after |
+|---|---|---|
+| attention over 2,052 selected cells | 2.59 → 0.166 | 0.298 → 0.103 |
+| dense attention, 2,052 cells | 0.581 → 0.152 | 0.207 → 0.141 |
+| the pick, 640 / 2,048 / 5,120 blocks | 0.099 / 0.129 / 0.260 → 0.030 / 0.045 / 0.093 | 0.053 / 0.069 / 0.113 → 0.015 / 0.030 / 0.065 |
+
+Written tok/s after a prompt of so many tokens (`qwen4-gpu-check`, 100 tokens written):
+
+| | 400 | 1,700 | 2,400 | 4,000 |
+|---|---|---|---|---|
+| MI25, 333dd68 | | 39.03 | 20.74 | |
+| MI25, now | 47.74 | 46.55 | 41.58 | 41.50 |
+| RX 6700 XT, 333dd68 | | 60.14 | 51.85 | |
+| RX 6700 XT, now | 64.17 | 65.32 | 56.96 | 54.35 |
+
+**Save points.** `DevModel::checkpoint` read whole buffers: the space for 20,480 tokens, 840 MB, whatever the conversation's length, and `restore` wrote all of it back. The server took two for each
+request. "Hello" took 1.4 s to the first word, a second turn 1.1-1.3 s. Now a checkpoint reads exactly the cells it covers, and one that follows another of the same sequence only those after it: the
+others are shared (`KvPart`; the cells of a token never change). When the card still holds the text, going back writes the running state only (`restore_same`). Files on disk are as before.
+
+| 2,303 tokens | MI25 | RX 6700 XT |
+|---|---|---|
+| a checkpoint after 901 more tokens / of all | 118-131 / 173-192 ms | 93-140 / 174-225 ms |
+| back to it, the text still on the card | 16-28 ms | 17-40 ms |
+| back to it after another text | 36-39 ms | 55-63 ms |
+
+**Several conversations (`lb-server/src/kept.rs`).** The server kept the conversation on the card and nothing else: a 30-token health check between two turns cost the next turn its whole prompt.
+Now a conversation that has to leave the card stays in host memory with its save points, and goes on from there. Where two prompts of at least 256 common tokens part, a state is kept (before: only
+with saved reads on disk). `LB_PROMPT_CACHE_MB` bounds all of it together; the default is a sixteenth of the machine's memory, at most 8 GB (before: 8 GB for one conversation). 2,200 tokens are about
+160 MB. The one used longest ago goes first. Only for decoders whose checkpoint is the whole state (qwen4exp on a card); Inkling 2, LFM2 and qwen35 are as before. The state after a prompt is taken
+once the first word is out.
+
+Through the server on the MI25, seconds to the first word, prompts of 2,100-2,200 tokens; before = 333dd68:
+
+| request | before | now |
+|---|---|---|
+| chat A | 10.76 | 10.94 |
+| 29 tokens (a health check) | 0.33-0.39 | 0.20-0.25 |
+| chat A, second turn | 9.31 | 0.30 |
+| chat B, the same instructions, another question | 9.54 | 0.31 |
+| chat A, third turn, after another health check | 9.67 | 0.30 |
+| chat B, second turn | 9.44 | 0.36 |
+| chat A, fourth turn, after two health checks | 9.62 | 0.40 |
+| the turn after a 2,205-token prompt, nothing in between | 1.30 | 0.22 |
+
+**Checks.** One token at a time, 144 positions, both cards, both files: 144 of 144, largest difference 0.0000. Batches of 64 and 40 on both cards and of 64 on the MI25 with a limit of 5 GB, 871
+positions against the CPU path: 871 or 870 of 871 (the tie of round 23). `qwen4-pick-check` on both cards: 1,986 lists the same as the host's pick, the gather over `0..n` bit-identical to the
+dense attention at 13 lengths. `qwen4-prefix --long` with every product on the card (`LB_Q4_EXPERT_MB`, `--bits`, RX 6700 XT): save points after 1,301, 1,602 and 2,103 tokens, back to each of them, with
+the text on the card and after another one, 0 of 496,640 logits with other bits; where the CPU does a part of the products (both cards) the same top-1 and differences no larger than between two plain runs.
+Card tests on both cards: `partial_write` 3, `kept_back` 2, `iq_matvec` 9, `p100_variants_bitwise` 3 (the split attention against one launch, bit by bit), `rows_kernels_match_one_row` 3, all passed;
+`prefill_kernels_match_decode` and `decode_kernels_match_host` stop where round 18 says they do.
+The server: 60 turns of four chats in random order on a toy decoder give the answers each chat gives alone.
+
+Not done: block scores in plane-wide form; the running state (70 MB) kept on the card for the last save point; several conversations for Inkling 2 (its checkpoint would have to hold the K/V cells).
