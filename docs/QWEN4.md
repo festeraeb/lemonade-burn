@@ -1596,3 +1596,7 @@ same power and clocks and a slightly lower voltage. The chip and its settings ar
 **After the system update of c4** (kernel 7.2.8 -> 7.3.10, Mesa 26.3.2 -> 26.3.3), one run a card, first run after a reboot: 144/144 on all three
 cards; reading at 256: b1 178.4, da 181.4, 6700 XT 135.8; writing 23.3, 27.9, 20.9. b1 is lower than before the update (208 and 30.5); one run
 with cold files does not say whether the update did it. To repeat.
+
+**After the update of c4** (kernel 7.3.10-6, Mesa 26.3.3-1): 144/144 top-1 on all three cards. Reading at batch 256: b1 178.4 on the first run after
+the boot, then 199.2 and 204.2; da 181.4; 6700 XT 135.8. Writing: b1 23.3 on the first run, then 29.9; da 27.9; 6700 XT 20.9.
+The MI25s went back to 26 MHz and 4 W within seconds after the load; on the old kernel they stayed at 1207 MHz and 33 W for minutes.
