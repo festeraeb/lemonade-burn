@@ -2582,6 +2582,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 let banked = self.lane.is_some() && li >= self.res.len();
                 let mut act: Vec<f32> = Vec::new();
                 let rt: Vec<u32> = if banked {
+                    // the costs move here, before anything is decided on them: whether the input comes back and who computes must agree
+                    if li == self.res.len() {
+                        self.lane.as_mut().expect("measured costs").begin(n);
+                    }
                     // only this batch's rows: a read fetches all a handle covers, and these buffers hold the longest batch
                     let mut want = vec![(wb.routes.clone().offset_end(((nb - n) * 64 * 4) as u64), n * 64 * 4)];
                     // the experts' input comes back in the same wait, for those the CPU will compute, if it may get any
@@ -2632,9 +2636,6 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     }
                     if let Some((ph, pwords, pstride, (bk, ci))) = bank {
                         let lane = self.lane.as_mut().expect("measured costs");
-                        if li == self.res.len() {
-                            lane.begin(n);
-                        }
                         bk.fade(lane.fades);
                         let mut uses = vec![0usize; c.n_expert];
                         for &e in &ids {
@@ -2646,7 +2647,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                         self.slots.hits += here.len() as u64;
                         self.slots.pinned_hits += here.len() as u64;
                         // few uses: the CPU computes them; many: the expert is copied, for good when it is used more than one that is here
-                        let from = lane.costs[*ci].copy_from();
+                        let from = if act.is_empty() { 1 } else { lane.costs[*ci].copy_from() };
                         let (gone, by_cpu): (Vec<_>, Vec<_>) = gone.into_iter().partition(|&e| uses[e as usize] >= from);
                         let mut away: Vec<u32> = Vec::new();
                         for x in gone {
