@@ -1567,3 +1567,28 @@ bound is too tight for these cards). `decode_kernels_match_host` crashes inside 
 
 **RGP:** `MESA_VK_TRACE=rgp MESA_VK_TRACE_PER_SUBMIT=1` writes one capture a submit on both cards, without a display. About 36 submits of each
 are kept in `out/rgp`; not opened in the viewer yet.
+
+## Round 19 (2026-12-25): the MI25 reads in whole batches, and the hot MI25 against the cool one
+
+**Kernels.** The chunk delta rule, the chunk attention, the gather attention for batches and the f32 rows take `pw` lanes (32 or 64), so the
+whole-batch path runs on the MI25. `LB_Q4_BATCH64=0` goes back. Qwen 4 IQ2_M, 1,024 tokens of a book, speed after the first batch; the three
+cards ran at the same time:
+
+| card | old path, batch 128 | new, 128 | new, 256 |
+|---|---|---|---|
+| MI25 b1, 190 W | 47.6, 47.6 | 156.6, 157.0 | 207.7, 208.5 |
+| MI25 da (weak cooling), 110 W | 45.2 | - | 183.6, 186.9 |
+| 6700 XT, 32 lanes, COMPUTE | - | - | 136.7, 135.4 |
+
+A batch of 512 ran as 256. Server on b1, first word old -> new: edit 43.7 -> 14.7 s, extract 15.8 -> 4.4 s, talk 1.07 -> 0.89 s.
+Writing did not change (30.5 tok/s alone; edit 19.3, with `LB_Q4_COPY=3` 32.6).
+
+**Right answers.** 320 book tokens against the old one-token kernels: 320/320 top-1 on both MI25s and the 6700 XT, max |dlogit| 0.0003.
+Server texts the same, old and new and on all three cards. `qwen4-pick-check`: batch forms pass on both widths; on the MI25 it exits 1 because
+it wants the ONE-token gather attention bit-identical to the dense one, and there the portable form runs (differences up to 2.9e-7).
+That portable form takes 2.6 ms a call against 0.3 ms on the 6700 XT: the next kernel to write for 64 lanes.
+
+**No gain:** `LB_Q4_LANE=1` gives right answers now on both cards but is slower (MI25 30.5 -> 22.4, 6700 XT 22.4 -> 14.9 tok/s writing).
+
+**Hot MI25.** Same HIP load, both at 110 W, one at a time: hot 46/61/54 C (edge, junction, memory, still climbing), cool 31/37/43 C, at the
+same power and clocks and a slightly lower voltage. The chip and its settings are normal; the heat does not get out.
