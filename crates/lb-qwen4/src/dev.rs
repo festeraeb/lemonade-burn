@@ -2254,10 +2254,14 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         if let (Some(p), Some(t), true) = (&c.ple, &m.ple_table, self.has_ple()) {
             let mut e = vec![0f32; nb * 4096];
-            debug_assert_eq!(p.n_heads() * p.dim, 4096);
-            // one request for the whole batch
+            // one request for the whole batch; a token's rows are packed at the start of its 4096 values
             let want: Vec<usize> = (0..n).flat_map(|i| crate::ple::rows(p, &tokens[..=pos0 + i])).collect();
-            self.table.read(t, &want, &mut e[..want.len() * p.dim]);
+            let w = p.n_heads() * p.dim;
+            let mut got = vec![0f32; want.len() * p.dim];
+            self.table.read(t, &want, &mut got);
+            for (src, dst) in got.chunks_exact(w).zip(e.chunks_exact_mut(4096)) {
+                dst[..w].copy_from_slice(src);
+            }
             g.write_f32(&wb.ple_emb, &e);
         }
         // a later stage gets its streams from set_res_b
