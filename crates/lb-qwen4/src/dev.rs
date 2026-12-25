@@ -2098,7 +2098,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
             self.reset();
         }
         self.job_mark(false);
-        let mut tl = std::time::Instant::now();
+        let began = std::time::Instant::now();
+        let mut tl = began;
         self.gpu.qw_write_u32(&self.ws.pos, &[pos as u32]);
         if let (Some(p), Some(t), true) = (&c.ple, &m.ple_table, self.has_ple()) {
             let t0 = std::time::Instant::now();
@@ -2435,6 +2436,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
         while let Some(p) = pend.pop_front() {
             let _ = gref.read_finish(p);
         }
+        // (without the head: the same launches in every token)
+        if let Some(d) = &mut self.disk {
+            d.took(began.elapsed().as_secs_f64() * 1e3);
+        }
         for (il, p) in res_reads {
             if let Ok(v) = gref.read_finish(p) {
                 // the ids are the even words, as the read-backs above take them
@@ -2662,6 +2667,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
             self.reset();
         }
         self.job_mark(false);
+        if let Some(d) = &mut self.disk {
+            d.pause();
+        }
         let check = matches!(want, Want::Check | Want::CheckAll) && n > 1;
         if check {
             self.make_keep(n)?;

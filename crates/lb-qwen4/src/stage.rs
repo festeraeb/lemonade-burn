@@ -6,11 +6,13 @@
 //!
 //! - `LB_Q4_RAM_MB`: RAM for experts that are not on the card. Not set: only when they do not all fit in the RAM that is free, and then that
 //!   much; `0` = never (the mapped file and the system's file cache).
-//! - `LB_Q4_STAGE`: layers ahead a guess is made, `2` or `4,3`; `0` = no guesses. `LB_Q4_STAGE_BEST` guesses a layer (16, at most 32).
+//! - `LB_Q4_STAGE`: layers ahead a guess is made, `2` or `4,3`; `0` = no guesses. Not set: none at first, and two layers ahead for as long as
+//!   that is measured to be faster ([`Tries`]). `LB_Q4_STAGE_BEST` guesses a layer (16, at most 32).
 //!   One is read when guesses like it were right often enough for how busy the disk is, or at least `LB_Q4_STAGE_P` of the time.
 //! - `LB_Q4_RAM_CHECK=1` compares every expert that comes from RAM with the file (slow; for tests).
 //! - `LB_Q4_STAGE_RING` places for them (96), `LB_Q4_STAGE_THREADS` readers (8), `LB_Q4_STAGE_GUESSERS` of them for guesses (all; 1 on a slow disk).
 
+use lb_card_profile::learned::{Trial, Verdict};
 use lb_expert_host::ram::{Parts, RamTier};
 use rayon::prelude::*;
 
@@ -100,10 +102,50 @@ pub fn room() -> usize {
     least
 }
 
+/// A guess costs launches on the card and saves a wait for the disk. Which is more depends on the disk, the card, the RAM and the text, so both
+/// ways take turns while the engine writes, the faster one stays, and the question is asked again after [`AGAIN`] tokens. (c4, 2026-12-25: an
+/// MI25 with half of the experts and 5 GB of RAM for the others, from an Optane: 29.3 tok/s without guesses, 26.1 with; a 6700 XT with 6 GB of
+/// RAM, from a SATA disk: 23.9 and 21.6.)
+struct Tries {
+    trial: Option<Trial>,
+    on: bool,
+    /// tokens since the last verdict
+    since: u64,
+}
+
+const AGAIN: u64 = 4096;
+/// Layers ahead where a guess comes in time for a disk and is still right two times in three.
+const FAR: usize = 2;
+
+impl Tries {
+    /// The token took `ms`. Are there guesses in the next one?
+    fn took(&mut self, ms: f64) -> bool {
+        match self.trial.as_mut().map(|t| t.took(ms, 1.0)) {
+            None => {
+                self.since += 1;
+                if self.since >= AGAIN {
+                    self.trial = Some(Trial::default());
+                }
+            }
+            Some(Verdict::Open) => {}
+            Some(v) => {
+                let (was, faster) = (self.on, matches!(v, Verdict::Take { .. }));
+                let (Verdict::Take { gain, .. } | Verdict::Keep { gain }) = v else { unreachable!() };
+                self.on = was != faster;
+                eprintln!("qwen4 device: reading ahead on guesses {}: {:+.1} % while answering, {}", if was { "stopped" } else { "tried" }, gain * 100.0, if self.on { "they stay" } else { "no guesses" });
+                (self.trial, self.since) = (None, 0);
+            }
+        }
+        self.on != self.trial.as_ref().is_some_and(Trial::on_b)
+    }
+}
+
 pub struct Stage {
     pub ram: RamTier,
-    /// layers ahead a guess is made, farthest first; empty: no guesses
+    /// layers ahead a guess is made in the running token, farthest first; empty: no guesses
     pub ahead: Vec<usize>,
+    /// not when `LB_Q4_STAGE` says it
+    tries: Option<Tries>,
     /// guesses a layer
     pub best: usize,
     check: bool,
@@ -128,8 +170,10 @@ impl Stage {
         };
         // the load read what the card now has through the file cache: that room is wanted
         on_card.par_iter().flatten_iter().for_each(|b| give_up(b));
-        let mut ahead: Vec<usize> = std::env::var("LB_Q4_STAGE").unwrap_or_else(|_| "2".into()).split(',').filter_map(|x| x.trim().parse().ok()).filter(|&d| d > 0).collect();
+        let said = std::env::var("LB_Q4_STAGE").ok();
+        let mut ahead: Vec<usize> = said.iter().flat_map(|v| v.split(',')).filter_map(|x| x.trim().parse().ok()).filter(|&d| d > 0).collect();
         ahead.sort_unstable_by(|a, b| b.cmp(a));
+        let tries = said.is_none().then(|| Tries { trial: Some(Trial::default()), on: false, since: 0 });
         let best = num("LB_Q4_STAGE_BEST").unwrap_or(16).clamp(1, 32);
         match RamTier::new(layers, n_expert, order, bytes, num("LB_Q4_STAGE_RING").unwrap_or(96), KINDS, num("LB_Q4_STAGE_THREADS").unwrap_or(8)) {
             Ok(mut ram) => {
@@ -137,12 +181,26 @@ impl Stage {
                 if let Some(n) = num("LB_Q4_STAGE_GUESSERS") {
                     ram.guessers(n);
                 }
-                Some(Stage { ram, ahead, best, check: std::env::var_os("LB_Q4_RAM_CHECK").is_some() })
+                Some(Stage { ram, ahead, tries, best, check: std::env::var_os("LB_Q4_RAM_CHECK").is_some() })
             }
             Err(e) => {
                 eprintln!("qwen4 device: no expert store in RAM, the system's file cache does it: {e:#}");
                 None
             }
+        }
+    }
+
+    /// One token took `ms`: whether the next one guesses ([`Tries`]).
+    pub fn took(&mut self, ms: f64) {
+        if let Some(t) = &mut self.tries {
+            self.ahead = if t.took(ms) { vec![FAR] } else { Vec::new() };
+        }
+    }
+
+    /// Other work came in between (a batch of a prompt): a comparison that is half made starts over.
+    pub fn pause(&mut self) {
+        if let Some(t) = self.tries.as_mut().and_then(|t| t.trial.as_mut()) {
+            t.pause();
         }
     }
 
@@ -167,6 +225,33 @@ impl Stage {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// Tokens of 30 ms; with guesses they take `with` times as long.
+    fn answers(with: f64) -> (Vec<bool>, Tries) {
+        let mut t = Tries { trial: Some(Trial::default()), on: false, since: 0 };
+        let mut on = false;
+        let used = (0..6000)
+            .map(|i| {
+                let was = on;
+                on = t.took(30.0 * if on { with } else { 1.0 } * (1.0 + 0.02 * (i % 7) as f64));
+                was
+            })
+            .collect();
+        (used, t)
+    }
+
+    #[test]
+    fn guesses_stay_where_they_are_faster_and_nowhere_else() {
+        let share = |u: &[bool]| u.iter().filter(|&&b| b).count() as f64 / u.len() as f64;
+        for (with, on) in [(0.8, true), (1.1, false), (1.0, false)] {
+            let (used, t) = answers(with);
+            assert_eq!(t.on, on, "guesses make a token {with} x as long");
+            assert!((share(&used[2500..4000]) - on as u8 as f64).abs() < 1e-9, "between two trials one way is used");
+            assert!(!on || t.since < 2500, "asked again");
+        }
+    }
+
     #[test]
     fn a_longer_lead_is_a_higher_kind() {
         let of = |lead: f32| super::kind(0.01 * lead.exp(), 0.01);
