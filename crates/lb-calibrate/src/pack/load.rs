@@ -50,11 +50,17 @@ pub enum Layout {
 /// The layout the engine of an architecture takes, and why.
 pub fn engine_layout(arch: &str) -> (Layout, &'static str) {
     match arch {
-        "qwen4exp" => (Layout::WholeRing, "measured in docs/QWEN4.md round 7: whole layers + ring beat pinned experts at 6, 8 and 12 GB, because a layer that is not whole costs a host round trip"),
+        "qwen4exp" => (Layout::Ring, "measured in docs/QWEN4.md rounds 22 to 24 on an MI25, an RX 6700 XT and a GTX 1070: no whole layers, the most used experts of every layer on the card; a missed expert goes the way the engine measures as faster (CPU or copy)"),
         "inkling2_loop" => (Layout::Whole, "lb-inkling2 moves whole expert banks, the ones outside the loop first"),
         "lfm2moe" => (Layout::Ring, "measured in docs/ENGINE_E1_CACHE.md: the cache beat the fixed plan"),
         _ => (Layout::Experts, "our engine for this architecture takes no expert placement yet: the expert list and the use counts are for Nauti-Strata (--expert-profile)"),
     }
+}
+
+/// Cards the engine drives through Vulkan. Qwen 4 is faster there without whole layers even when all of them fit
+/// (docs/QWEN4.md round 23).
+pub fn is_amd(card_kind: &str) -> bool {
+    card_kind.starts_with("mi") || card_kind.starts_with("rx")
 }
 
 /// What a layer that needs the host, and one expert copied to the card, cost. Used to RANK splits, never shown as a speed.
@@ -287,7 +293,7 @@ pub fn plan(m: &ModelDesc, ask: Ask, hist: Option<(&Histogram, Evidence)>, recs:
     let slot = s.sizes.iter().copied().max().unwrap_or(0).max(1);
     if total == 0 {
         why = "no routed experts in this file".into();
-    } else if budget >= total {
+    } else if budget >= total && !(m.arch == "qwen4exp" && ask.layout == Layout::Auto && is_amd(&ask.card_kind)) {
         (layout, why, whole) = (Layout::Whole, "every expert fits".into(), all.clone());
     } else if fits {
         match layout {
@@ -418,7 +424,9 @@ pub fn plan(m: &ModelDesc, ask: Ask, hist: Option<(&Histogram, Evidence)>, recs:
     }
     let mut settings = Vec::new();
     match (m.arch.as_str(), layout) {
-        ("qwen4exp", _) if fits => settings.extend([format!("LB_Q4_RES={}", whole.len()), format!("LB_Q4_SLOTS={}", slots.max(m.top_k)), format!("--budget-mb {}", b as u64 / 1_000_000)]),
+        // no LB_Q4_SLOTS unless a ring of that size was asked for: naming it turns the engine's measured path off
+        ("qwen4exp", Layout::WholeRing) if fits => settings.extend([format!("LB_Q4_RES={}", whole.len()), format!("LB_Q4_SLOTS={}", slots.max(m.top_k)), format!("--gpu --gpu-budget-mb {}", b as u64 / 1_000_000)]),
+        ("qwen4exp", _) if fits => settings.extend([format!("LB_Q4_RES={}", whole.len()), format!("--gpu --gpu-budget-mb {}", b as u64 / 1_000_000)]),
         ("inkling2_loop", _) if fits => settings.push(format!("--budget-mb {}", b as u64 / 1_000_000)),
         ("lfm2moe", _) if fits => settings.extend([format!("--gpu --gpu-budget-mb {}", b as u64 / 1_000_000), "--placement-from-scrapes <use counts file>".into()]),
         _ => {}
@@ -646,6 +654,17 @@ mod tests {
             assert_eq!(sum(&p, Place::Ram) - 100 + whole + single, 320, "{arch}");
             assert_eq!(sum(&p, Place::Disk), 50);
         }
+    }
+
+    #[test]
+    fn qwen4_gets_the_settings_that_were_measured_fastest() {
+        let set = |kind: &str, free| plan(&moe("qwen4exp"), Ask { card_kind: kind.into(), ..ask(free) }, None, &[], 0).settings.join(" ");
+        for (kind, free, res) in [("mi25", 400, "0"), ("gtx1070", 400, "0"), ("mi25", 5000, "0"), ("rx6700xt", 5000, "0"), ("t10", 5000, "4")] {
+            let s = set(kind, free);
+            assert!(s.starts_with(&format!("LB_Q4_RES={res} --gpu --gpu-budget-mb")), "{kind} {free}: {s}");
+        }
+        let ring = plan(&moe("qwen4exp"), Ask { layout: Layout::WholeRing, ..ask(400) }, None, &[], 0);
+        assert!(ring.settings[1].starts_with("LB_Q4_SLOTS="), "a ring that was asked for is still named");
     }
 
     #[test]

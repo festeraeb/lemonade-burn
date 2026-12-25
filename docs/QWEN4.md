@@ -1891,3 +1891,17 @@ Card tests on both cards: `partial_write` 3, `kept_back` 2, `iq_matvec` 9, `p100
 The server: 60 turns of four chats in random order on a toy decoder give the answers each chat gives alone.
 
 Not done: block scores in plane-wide form; the running state (70 MB) kept on the card for the last save point; several conversations for Inkling 2 (its checkpoint would have to hold the K/V cells).
+
+**GTX 1070 (c3, CUDA, UD-IQ2_M, `LB_Q4_RES=0`, `LB_Q4_BATCH=512`).** Engine of the morning (acdc69f) and this one (1790651), same session, one run each; logits of the 144 forced
+positions the same (144/144, max |dlogit| 0.0000).
+
+| | acdc69f | 1790651 |
+|---|---|---|
+| 300 words after 144 tokens, tok/s | 22.90 | 24.47 |
+| 144 forced tokens, tok/s | 18.22 | 16.51 |
+| reading 2,400 tokens, after the first batch | 173.9 | 174.7 |
+| 100 words after 2,400 tokens | 19.38 | 20.28 |
+| second turn after a health check or another chat, first word (server) | 11.3-12.1 s | 0.61-0.71 s, the first time 1.61 s |
+| second chat with the same instructions, first word | 11.24 s | 0.66 s |
+
+The forced tokens are slower in this one pair (page-locking took 4.2 s against 1.3 s in the same runs, so the machine was not equally quiet); not looked into.

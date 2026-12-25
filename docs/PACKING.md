@@ -17,6 +17,11 @@ One planner: the expert choice is `lb_lfm2::moe::Placement`, now also right for 
 and Nauti-Strata's `--expert-profile` reads the same lines (give it a copy: it writes back). `packing/<model>.lbq4prf` is the form `LB_Q4_PROFILE` reads.
 Speeds in a plan are labelled `measured` (card-speeds.json) or `outside-estimate` (outside-recipes.json); an outside number shows only when nothing was measured.
 
+**Qwen 4 since 2026-12-25:** the plan is no whole layers and the most used experts of every layer on the card (`LB_Q4_RES=0`, `--gpu-budget-mb`), which was fastest on
+an MI25, an RX 6700 XT and a GTX 1070 (docs/QWEN4.md rounds 22 to 24). On a CUDA card that holds every expert all layers stay whole; on the AMD cards not even then. The
+plan no longer names `LB_Q4_SLOTS`, which turns the engine's measured path off. `--reserve-mib` in `packing/` is what makes the budget the one that ran on that card: MI25 2847,
+RX 6700 XT 1993, GTX 1070 2586. The two RTX 2060 plans take the GTX 1070's reserve and have not run. The next section is about the engine of 12-07; `--layout whole-ring` still makes that plan.
+
 ## Does the planner agree with what was measured?
 
 For Qwen4 the plan replays every split between whole layers and cache ring, and ranks them by host passes and copies, priced with the per-pass and per-copy
