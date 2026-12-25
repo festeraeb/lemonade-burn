@@ -8,7 +8,7 @@ use crate::lane::Bank;
 use crate::{hc_mix, route_ranked, Model};
 use rayon::prelude::*;
 
-pub const KEEP: usize = 16;
+pub const KEEP: usize = 64;
 /// (streams after the layer's experts?, layers ahead)
 pub const WAYS: [(bool, usize); 6] = [(false, 1), (false, 2), (false, 3), (false, 4), (true, 1), (true, 2)];
 
@@ -126,4 +126,70 @@ pub fn replay(seen: &[Seen], prof: &[u32], n_expert: usize, on_card: &[Vec<usize
     }
     let n = seen.len() as f64;
     Replay { miss: miss as f64 / n, swap: swap as f64 / n, early: early as f64 / n, right: right as f64 / n }
+}
+
+/// A tier below the card: `held` = share of all experts in card and RAM together, the rest on a disk. What was used longest ago goes first; `start` =
+/// the experts by the profile, hottest first. Before layer t runs, the best `m` guesses of way `w` that are not held are read from the disk
+/// (`guess` = None: nothing is read early). Counts only, no clock: a guess is taken as arrived. A token's (waits for the disk, early reads,
+/// early reads their layer used), averaged over the tokens from `skip` on.
+pub fn disk_tier(seen: &[Seen], start: &[(usize, usize)], n_expert: usize, held: f64, guess: Option<(usize, usize)>, skip: usize) -> (f64, f64, f64) {
+    let n_layer = seen[0].used.len();
+    let room = (start.len() as f64 * held) as usize;
+    let mut last = vec![0u64; n_layer * n_expert]; // 0 = on the disk only
+    let mut order: std::collections::BTreeMap<u64, usize> = Default::default();
+    let mut clock = 0u64;
+    let mut touch = |x: usize, last: &mut Vec<u64>, order: &mut std::collections::BTreeMap<u64, usize>| -> bool {
+        clock += 1;
+        let had = last[x] != 0;
+        if had {
+            order.remove(&last[x]);
+        } else if order.len() >= room {
+            let (_, old) = order.pop_first().expect("room for one");
+            last[old] = 0;
+        }
+        last[x] = clock;
+        order.insert(clock, x);
+        had
+    };
+    for &(il, e) in start.iter().take(room).rev() {
+        touch(il * n_expert + e, &mut last, &mut order);
+    }
+    let (mut wait, mut early, mut right) = (0u64, 0u64, 0u64);
+    for (i, s) in seen.iter().enumerate() {
+        let count = i >= skip;
+        for t in 0..n_layer {
+            if let Some((w, m)) = guess {
+                let g = &s.guess[w][t];
+                for &e in &g[..m.min(g.len())] {
+                    // a guess that is held already is not touched: only use keeps an expert
+                    if last[t * n_expert + e] == 0 {
+                        touch(t * n_expert + e, &mut last, &mut order);
+                        early += count as u64;
+                        right += (count && s.used[t].contains(&e)) as u64;
+                    }
+                }
+            }
+            for &e in &s.used[t] {
+                wait += (!touch(t * n_expert + e, &mut last, &mut order) && count) as u64;
+            }
+        }
+    }
+    let n = (seen.len() - skip).max(1) as f64;
+    (wait as f64 / n, early as f64 / n, right as f64 / n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two layers of four experts, room for two: the third expert waits for the disk, and does not when it was guessed.
+    #[test]
+    fn disk_tier_counts() {
+        let start: Vec<(usize, usize)> = (0..2).flat_map(|l| (0..4).map(move |e| (l, e))).collect();
+        let tok = || Seen { used: vec![vec![0], vec![2]], guess: (0..WAYS.len()).map(|_| vec![vec![], vec![2, 3]]).collect() };
+        let seen = [tok()];
+        assert_eq!(disk_tier(&seen, &start, 4, 0.25, None, 0), (1.0, 0.0, 0.0));
+        assert_eq!(disk_tier(&seen, &start, 4, 0.25, Some((2, 1)), 0), (0.0, 1.0, 1.0));
+        assert_eq!(disk_tier(&seen, &start, 4, 1.0, Some((2, 2)), 0), (0.0, 0.0, 0.0));
+    }
 }

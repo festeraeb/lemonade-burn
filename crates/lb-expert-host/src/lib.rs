@@ -12,6 +12,7 @@
 //! * [`expert`]: the CPU reference arithmetic (shared with the trunk's one-process path).
 //! * [`host`]: the host and its backends (CPU; device through `lb-q4-gpu` with `gpu`/`cuda`).
 //! * [`client`]: the trunk's end of a connection.
+//! * [`ram`]: RAM as a cache of the experts on a disk, with experts read ahead.
 //! * [`testgguf`]: a tiny synthetic MoE GGUF for tests.
 
 pub mod client;
@@ -19,6 +20,7 @@ pub mod expert;
 pub mod host;
 pub mod model;
 pub mod placement;
+pub mod ram;
 pub mod spin;
 #[cfg(feature = "rdma")]
 pub mod rdma;

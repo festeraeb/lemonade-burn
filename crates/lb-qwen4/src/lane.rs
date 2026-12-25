@@ -19,6 +19,8 @@ pub struct Costs {
     pub cpu_ms: Vec<f64>,
     pub copy_ms: Vec<f64>,
     pub to_cpu: Vec<usize>,
+    /// what a miss waits for the disk on top, on average over all misses (0 when RAM holds every expert): the same whoever computes it
+    pub wait_ms: f64,
 }
 
 /// The number of `n` misses to compute on the CPU: the cheapest `cpu[j] + copy[n - j]`; on a tie the CPU, which leaves the cache alone.
@@ -30,15 +32,15 @@ impl Costs {
     pub fn new(stride: usize, cpu_ms: Vec<f64>, copy_ms: Vec<f64>) -> Self {
         let k = cpu_ms.len() - 1;
         let to_cpu = (0..=k).map(|n| best_split(&cpu_ms, &copy_ms, n)).collect();
-        Costs { stride, cpu_ms, copy_ms, to_cpu }
+        Costs { stride, cpu_ms, copy_ms, to_cpu, wait_ms: 0.0 }
     }
-    /// The costs with the CPU `live` times as slow as when it was timed at load.
-    pub fn at(&self, live: f64) -> Costs {
-        Costs::new(self.stride, self.cpu_ms.iter().map(|v| v * live).collect(), self.copy_ms.clone())
+    /// The costs with the CPU `live` times as slow as when it was timed at load, and `wait_ms` for the disk.
+    pub fn at(&self, live: f64, wait_ms: f64) -> Costs {
+        Costs { wait_ms, ..Costs::new(self.stride, self.cpu_ms.iter().map(|v| v * live).collect(), self.copy_ms.clone()) }
     }
     /// what one use of an expert costs when it is not on the card
     pub fn miss_ms(&self) -> f64 {
-        self.cpu_ms[1].min(self.copy_ms[1])
+        self.cpu_ms[1].min(self.copy_ms[1]) + self.wait_ms
     }
     /// uses an expert must be ahead of the one it replaces before copying it in pays
     pub fn margin(&self) -> f32 {
@@ -56,14 +58,73 @@ impl Costs {
     }
 }
 
+/// The number of threads that compute experts. Which is best depends on what else the machine does at that moment, so for each the engine keeps
+/// what it took: the milliseconds for three experts when timed at load, times how much longer it took while answering.
+pub struct Gears {
+    /// (threads, milliseconds at load)
+    tried: Vec<(usize, f64)>,
+    live: Vec<f64>,
+    /// the one in use, and the one the costs were timed with
+    at: usize,
+    base: usize,
+    shifts: u64,
+}
+
+impl Gears {
+    /// `tried` = (threads, milliseconds at load), fewest first. Starts with the fewest threads within 5 % of the fastest.
+    pub fn new(tried: Vec<(usize, f64)>) -> Self {
+        let best = tried.iter().map(|t| t.1).fold(f64::INFINITY, f64::min);
+        let base = tried.iter().position(|t| t.1 <= best * 1.05).unwrap_or(0);
+        Gears { live: vec![1.0; tried.len()], tried, at: base, base, shifts: 0 }
+    }
+    pub fn threads(&self) -> usize {
+        self.tried[self.at].0
+    }
+    fn ms(&self, i: usize) -> f64 {
+        self.tried[i].1 * self.live[i]
+    }
+    /// how many times as long as timed at load an expert takes now
+    pub fn factor(&self) -> f64 {
+        self.ms(self.at) / self.ms_at_load()
+    }
+    fn ms_at_load(&self) -> f64 {
+        self.tried[self.base].1.max(1e-9)
+    }
+    /// Work just took `ratio` times as long as timed at load. A small step towards it, however far off it was: this follows what is usual, not
+    /// the few that something else held up.
+    fn took(&mut self, ratio: f64) {
+        let live = &mut self.live[self.at];
+        *live += (ratio * self.tried[self.base].1.max(1e-9) / self.tried[self.at].1.max(1e-9) - *live).clamp(-1.0, 1.0) / 16.0;
+    }
+    /// `n` tokens later: what was seen of a number of threads that is not in use gets old, so it is tried again after a while. True when another
+    /// number takes less than three quarters of the time now and is used from here on. (Up to 1.3 times as long as at load is normal while
+    /// answering, with any number of threads: no reason to try others.)
+    fn shift(&mut self, n: usize) -> bool {
+        for (i, l) in self.live.iter_mut().enumerate() {
+            let keep: f64 = if i == self.at { 0.998 } else { 0.99 };
+            *l = 1.0 + (*l - 1.0) * keep.powi(n as i32);
+        }
+        let best = (0..self.tried.len()).min_by(|&a, &b| self.ms(a).total_cmp(&self.ms(b))).unwrap_or(self.at);
+        let better = self.ms(best) < 0.75 * self.ms(self.at);
+        if better {
+            self.at = best;
+            self.shifts += 1;
+        }
+        better
+    }
+}
+
 pub struct Lane {
     pub pool: SpinPool,
     /// the costs in use: as timed at load, the CPU side corrected by what it takes while answering
     pub costs: Vec<Costs>,
     timed: Vec<Costs>,
-    /// how many times as long as at load the CPU takes while answering (it shares its cores with the driver, the server and other
-    /// programs then). Drifts back to 1, so a CPU that was given up on is tried again.
-    pub live: f64,
+    /// how many threads compute, and how much longer they take while answering than at load (they share the cores with the driver, the server and
+    /// other programs then). Drifts back to 1, so a CPU that was given up on is tried again.
+    pub gears: Gears,
+    /// what a miss waited for the disk lately, on average over all misses
+    pub wait_ms: f64,
+    waits_seen: u64,
     /// results of the last [`Lane::compute`]
     pub out: Vec<Vec<f32>>,
     /// tokens in which a use loses half its weight
@@ -117,8 +178,8 @@ fn time_cpu<'a>(pool: &SpinPool, j: usize, next: &mut usize, n_expert: usize, ex
 }
 
 impl Lane {
-    /// Pick the thread count (`LB_Q4_CPU_THREADS`, else the fewest threads within 5 % of the fastest) and time the CPU side.
-    /// `classes`: one (expert bytes, expert getter) per size; `copy(j)` copies `j` experts of that size to the card and waits.
+    /// Pick the number of threads (`LB_Q4_CPU_THREADS`, else the fewest within 5 % of the fastest; that can change while answering) and time the
+    /// CPU side. `classes`: one (expert bytes, expert getter) per size; `copy(j)` copies `j` experts of that size to the card and waits.
     pub fn measure<'a>(k: usize, n_expert: usize, n_embd: usize, classes: &[(usize, &dyn Fn(usize) -> Expert<'a>)], copy: &dyn Fn(usize, usize) -> f64) -> Self {
         let env = |n: &str| std::env::var(n).ok().and_then(|v| v.parse::<usize>().ok());
         let x: Vec<f32> = (0..n_embd).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
@@ -129,15 +190,27 @@ impl Lane {
             std::hint::black_box(all.par_iter().map(|b| b.iter().step_by(4096).map(|&v| v as u64).sum::<u64>()).sum::<u64>());
         }
         let allowed = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-        let mk = |t: usize| SpinPool::new(t, Duration::from_millis(5));
+        // some are left for the driver, the server and the readers of the disk: with all of them the CPU was fastest at load and 9 times slower
+        // while answering (c4, 20 threads on 20 CPUs: 8.3 tok/s for 12.3; docs/QWEN4.md round 23)
+        let most = allowed.saturating_sub((allowed / 8).max(2)).max(1);
+        let fixed = env("LB_Q4_CPU_THREADS").map(|t| t.max(1));
+        let pool = SpinPool::new(fixed.unwrap_or(most), Duration::from_millis(5));
         let mut next = 0usize;
-        let threads = env("LB_Q4_CPU_THREADS").unwrap_or_else(|| {
-            let tried: Vec<(usize, f64)> = [2usize, 4, 6, 8, 12, 16, 20, 24, 32].iter().filter(|&&t| t <= allowed).map(|&t| (t, time_cpu(&mk(t), 3.min(k), &mut next, n_expert, classes[0].1, &x))).collect();
-            let best = tried.iter().map(|t| t.1).fold(f64::INFINITY, f64::min);
+        let mut tried: Vec<(usize, f64)> = match fixed {
+            Some(_) => vec![(pool.threads(), 1.0)],
+            None => [1usize, 2, 4, 6, 8, 12, 16, 20, 24, 32].iter().filter(|&&t| t <= most && (t > 1 || most < 4)).map(|&t| (t, f64::INFINITY)).collect(),
+        };
+        if fixed.is_none() {
+            // twice, up and down again: a number something else disturbed once is not ruled out
+            for i in (0..tried.len()).chain((0..tried.len()).rev()) {
+                pool.set_threads(tried[i].0);
+                tried[i].1 = tried[i].1.min(time_cpu(&pool, 3.min(k), &mut next, n_expert, classes[0].1, &x));
+            }
             eprintln!("measured: 3 experts on the CPU by threads: {}", tried.iter().map(|(t, ms)| format!("{t}: {ms:.2} ms")).collect::<Vec<_>>().join(", "));
-            tried.iter().find(|t| t.1 <= best * 1.05).map(|t| t.0).unwrap_or(1)
-        });
-        let pool = mk(threads);
+        }
+        let gears = Gears::new(tried);
+        let threads = gears.threads();
+        pool.set_threads(threads);
         let costs: Vec<Costs> = classes
             .iter()
             .enumerate()
@@ -161,7 +234,7 @@ impl Lane {
         // 16.0 tok/s on one text; 16 tokens against the old 128 and 4 swaps 17.5 / 16.7 on another (docs/QWEN4.md round 22)
         let margin = costs.iter().map(|c| c.margin()).fold(1.0f32, f32::max);
         let half = env("LB_Q4_HEAT_HALF").unwrap_or(((16.0 * margin) as usize).min(128)).max(1);
-        Lane { pool, timed: costs.clone(), costs, live: 1.0, out: vec![Vec::new(); k], half, swaps: env("LB_Q4_SWAPS").unwrap_or(NO_LIMIT), tokens: 0, swapped_now: 0, fades: 0, ahead: env("LB_Q4_AHEAD").unwrap_or(0), ahead_mixer: env("LB_Q4_AHEAD_MIXER") == Some(1), ahead_side: env("LB_Q4_AHEAD_SIDE") == Some(1), ahead_p: std::env::var("LB_Q4_AHEAD_P").ok().and_then(|v| v.parse().ok()), guess: vec![(0, 0); k], n_early: 0, early_s: 0.0, n_cpu: 0, n_copy: 0, n_swap: 0, cpu_s: 0.0, swap_s: 0.0 }
+        Lane { pool, timed: costs.clone(), costs, gears, wait_ms: 0.0, waits_seen: 0, out: vec![Vec::new(); k], half, swaps: env("LB_Q4_SWAPS").unwrap_or(NO_LIMIT), tokens: 0, swapped_now: 0, fades: 0, ahead: env("LB_Q4_AHEAD").unwrap_or(0), ahead_mixer: env("LB_Q4_AHEAD_MIXER") == Some(1), ahead_side: env("LB_Q4_AHEAD_SIDE") == Some(1), ahead_p: std::env::var("LB_Q4_AHEAD_P").ok().and_then(|v| v.parse().ok()), guess: vec![(0, 0); k], n_early: 0, early_s: 0.0, n_cpu: 0, n_copy: 0, n_swap: 0, cpu_s: 0.0, swap_s: 0.0 }
     }
 
     /// Does the CPU compute one missed expert sooner than the bus brings it, for some size of this file? One miss is the common case.
@@ -185,16 +258,34 @@ impl Lane {
         self.fades = ((self.tokens + n as u64) / h - self.tokens / h).min(32) as u32;
         self.tokens += n as u64;
         self.swapped_now = 0;
-        self.live = 1.0 + (self.live - 1.0) * 0.998f64.powi(n as i32);
         if std::env::var_os("LB_Q4_LIVE").is_none_or(|v| v != "0") {
-            self.costs = self.timed.iter().map(|c| c.at(self.live)).collect();
+            if self.gears.shift(n) {
+                self.pool.set_threads(self.gears.threads());
+            }
+            self.costs = self.timed.iter().map(|c| c.at(self.gears.factor(), self.wait_ms)).collect();
         }
     }
 
-    /// One token's misses of class `ci` just took the CPU `ms`.
-    fn took(&mut self, ci: usize, n: usize, ms: f64) {
-        let ratio = (ms / self.timed[ci].cpu_ms[n].max(1e-6)).clamp(0.25, 16.0);
-        self.live += (ratio - self.live) / 16.0;
+    /// `n` misses waited `ms` for the disk before they could be computed or copied.
+    pub fn waited(&mut self, n: usize, ms: f64) {
+        self.wait_ms += (ms / n.max(1) as f64 - self.wait_ms) / 256.0;
+    }
+
+    /// One token's misses of class `ci` just took the CPU `ms`. Not counted when some of it was waiting for the disk (`disk`, or the system says
+    /// so): the copy to the card would have waited as long. (Counted as slowness it turned every miss into a copy: c4, half of the experts on
+    /// the disk, 6.4 tok/s for 12.4.)
+    fn took(&mut self, ci: usize, n: usize, ms: f64, disk: bool) {
+        let timed = self.timed[ci].cpu_ms[n].max(1e-6);
+        if disk {
+            return;
+        }
+        if ms > 2.0 * timed {
+            let w = crate::stage::disk_waits();
+            if std::mem::replace(&mut self.waits_seen, w) < w {
+                return;
+            }
+        }
+        self.gears.took(ms / timed);
     }
 
     /// Experts for several tokens: (expert, index of its token in `xs`).
@@ -208,20 +299,23 @@ impl Lane {
         self.cpu_s += t.elapsed().as_secs_f64();
     }
 
-    pub fn compute(&mut self, ci: usize, mats: &[Expert<'_>], x: &[f32]) {
+    /// Experts for one token; `disk`: their bytes may still have to come from the disk, so this says nothing about the CPU.
+    pub fn compute(&mut self, ci: usize, mats: &[Expert<'_>], x: &[f32], disk: bool) {
         let t = Instant::now();
         swiglu_batch_any(&self.pool, mats, x, &mut self.out);
         self.n_cpu += mats.len() as u64;
         let d = t.elapsed().as_secs_f64();
         self.cpu_s += d;
-        self.took(ci, mats.len(), d * 1e3);
+        self.took(ci, mats.len(), d * 1e3, disk);
     }
 
     /// What was done with the misses so far.
     pub fn report(&self) -> String {
         let t = self.tokens.max(1) as f64;
         let ahead = if self.ahead == 0 { String::new() } else { format!("; {} layers ahead {:.2} loaded early ({:.2} ms), guesses not on the card that were right, by rank: {}", self.ahead, self.n_early as f64 / t, self.early_s * 1e3 / t, self.guess.iter().map(|g| format!("{:.0}% of {:.1}", 100.0 * g.1 as f64 / g.0.max(1) as f64, g.0 as f64 / t)).collect::<Vec<_>>().join(", ")) };
-        format!("measured misses: the CPU takes {:.2} x the time measured at load; a token {:.2} experts on the CPU ({:.2} ms), {:.2} copied and used at once, {:.2} swapped in for later ({:.2} ms){ahead}", self.live, self.n_cpu as f64 / t, self.cpu_s * 1e3 / t, self.n_copy as f64 / t, self.n_swap as f64 / t, self.swap_s * 1e3 / t)
+        let disk = if self.wait_ms < 0.001 { String::new() } else { format!(", a miss waits {:.2} ms for the disk", self.wait_ms) };
+        let shifts = if self.gears.shifts == 0 { String::new() } else { format!(" (changed {} times)", self.gears.shifts) };
+        format!("measured misses: {} threads{shifts}, the CPU takes {:.2} x the time measured at load{disk}; a token {:.2} experts on the CPU ({:.2} ms), {:.2} copied and used at once, {:.2} swapped in for later ({:.2} ms){ahead}", self.gears.threads(), self.gears.factor(), self.n_cpu as f64 / t, self.cpu_s * 1e3 / t, self.n_copy as f64 / t, self.n_swap as f64 / t, self.swap_s * 1e3 / t)
     }
 }
 
@@ -274,8 +368,44 @@ mod tests {
     fn a_cpu_that_is_slower_while_answering_loses_its_misses_and_is_tried_again() {
         let c = Costs::new(4, (0..=8).map(|n| 0.34 * n as f64).collect(), (0..=8).map(|n| if n == 0 { 0.0 } else { 0.2 + 0.25 * n as f64 }).collect());
         assert_eq!(c.to_cpu[1], 1);
-        assert_eq!(c.at(3.0).to_cpu, vec![0; 9]);
-        assert_eq!(c.at(1.0).to_cpu, c.to_cpu);
+        assert_eq!(c.at(3.0, 0.0).to_cpu, vec![0; 9]);
+        assert_eq!(c.at(1.0, 0.0).to_cpu, c.to_cpu);
+        let d = c.at(1.0, 2.0);
+        assert_eq!(d.to_cpu, c.to_cpu, "both sides wait for the disk");
+        assert!(d.margin() < 0.25 && c.margin() > 1.0, "but what comes from the disk is worth a place on the card sooner");
+    }
+
+    #[test]
+    fn the_number_of_threads_follows_what_it_takes_while_answering() {
+        let mut g = Gears::new(vec![(4, 0.5), (8, 0.25), (12, 0.2), (16, 0.196)]);
+        assert_eq!(g.threads(), 12, "the fewest within 5 % of the fastest");
+        // one token has 40 experts for the CPU; `real` = times as long as at load with each number of threads
+        let run = |g: &mut Gears, tokens: usize, real: [f64; 4]| {
+            let mut used = [0usize; 4];
+            for _ in 0..tokens {
+                g.shift(1);
+                used[g.at] += 1;
+                for _ in 0..40 {
+                    let r = g.tried[g.at].1 * real[g.at] / g.tried[g.base].1;
+                    g.took(r);
+                }
+            }
+            used
+        };
+        let u = run(&mut g, 300, [1.1, 1.1, 1.15, 1.15]);
+        assert_eq!((u[0], u[1]), (0, 0), "as at load: no reason to use fewer ({u:?})");
+        assert!((g.factor() - 1.15).abs() < 0.05, "{}", g.factor());
+        // another program takes cores: many threads wait for one another
+        let u = run(&mut g, 300, [1.2, 1.3, 5.0, 9.0]);
+        assert!(u[1] > 270 && g.threads() == 8, "{u:?}");
+        assert!((g.factor() - 1.3 * 0.25 / 0.2).abs() < 0.1, "the costs are those of 8 threads now: {}", g.factor());
+        // it is gone again: back within some hundred tokens
+        run(&mut g, 600, [1.1, 1.1, 1.1, 1.1]);
+        assert!(g.threads() >= 12, "{}", g.threads());
+        // one number of threads, given by hand: never another
+        let mut g = Gears::new(vec![(20, 1.0)]);
+        g.took(9.0);
+        assert!(!g.shift(1) && g.threads() == 20 && g.factor() > 1.05);
     }
 
     #[test]

@@ -3,38 +3,50 @@
 //!
 //! A decode token asks the CPU for a few experts in each of ~14 layers, 0.3-1 ms apart. A rayon
 //! pool sleeps between those calls and pays a futex wake-up on every parallel region (and an expert
-//! has several), which cost more than the matvec itself. Here the workers spin on one generation
-//! counter for a while after the last job (so consecutive layers of a token find them awake), then
-//! block on a condvar so an idle server burns nothing (a wait that times out sleeps again). One `run` is one barrier: tasks are handed
-//! out through one atomic counter, the caller works too, and `run` returns when every worker is
-//! done with it.
+//! has several), which cost more than the matvec itself. Here the workers spin on one word
+//! for a while after the last job (so consecutive layers of a token find them awake), then
+//! block on a condvar so an idle server burns nothing (a wait that times out sleeps again).
+//!
+//! One `run` is one barrier: tasks are handed out through one atomic word, the caller works too, and `run` returns when every *task* is
+//! done. It does not wait for a worker without one: a worker that the system took off its core (for the driver, the server, another
+//! program) then holds up nobody. When it did wait for all of them, 20 threads on 20 CPUs took 9 times as long while answering as when
+//! they were timed at load (c4, 2026-12-25, docs/QWEN4.md round 23).
 
 use lb_gguf::kernels_f32x::dot_q4_0_f32x_at;
 use lb_gguf::kernels_i8::{dot_q4_0_i8_at, quantize_act_q8, simd_level};
 use lb_gguf::{GgmlType, QuantMat};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+/// No task to be had: the job is not published yet.
+const CLOSED: u64 = u32::MAX as u64;
+
 struct Shared {
-    gen: AtomicUsize,
-    next: AtomicUsize,
+    /// job number (high 32 bits) and its next task (low 32 bits, or `CLOSED`), in one word: who takes a task knows that the job it read is
+    /// still the one that runs
+    ticket: AtomicU64,
     n_tasks: AtomicUsize,
-    pending: AtomicUsize,
+    /// tasks of the job that are done
+    done: AtomicUsize,
+    failed: AtomicBool,
     job_data: AtomicUsize,
     job_vt: AtomicUsize,
+    /// workers that take part; the others sleep until this grows
+    active: AtomicUsize,
     sleepers: AtomicUsize,
     stop: AtomicBool,
     lock: Mutex<()>,
     cv: Condvar,
+    parked: Condvar,
     spin_for: Duration,
 }
 
 pub struct SpinPool {
     shared: Arc<Shared>,
     n_workers: usize,
-    // one caller at a time
-    gate: Mutex<()>,
+    // one caller at a time; the number of the last job
+    gate: Mutex<u32>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -47,6 +59,7 @@ impl Drop for SpinPool {
         {
             let _l = self.shared.lock.lock().expect("lock");
             self.shared.cv.notify_all();
+            self.shared.parked.notify_all();
         }
         for w in self.workers.drain(..) {
             let _ = w.join();
@@ -64,84 +77,144 @@ impl SpinPool {
         if threads > allowed {
             eprintln!("lb-expert-host: spin pool clamped from {threads} to {allowed} threads (process CPU affinity)");
         }
-        let threads = threads.min(allowed);
+        Self::with_exactly(threads.min(allowed), spin_for)
+    }
+
+    fn with_exactly(threads: usize, spin_for: Duration) -> Self {
         let n_workers = threads.saturating_sub(1);
         let shared = Arc::new(Shared {
-            gen: AtomicUsize::new(0),
-            next: AtomicUsize::new(0),
+            ticket: AtomicU64::new(CLOSED),
             n_tasks: AtomicUsize::new(0),
-            pending: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
             job_data: AtomicUsize::new(0),
             job_vt: AtomicUsize::new(0),
+            active: AtomicUsize::new(n_workers),
             sleepers: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
             lock: Mutex::new(()),
             cv: Condvar::new(),
+            parked: Condvar::new(),
             spin_for,
         });
         let workers = (0..n_workers)
             .map(|i| {
                 let s = shared.clone();
-                std::thread::Builder::new().name(format!("lb-spin-{i}")).spawn(move || worker(s)).expect("spawn spin worker")
+                std::thread::Builder::new().name(format!("lb-spin-{i}")).spawn(move || worker(s, i)).expect("spawn spin worker")
             })
             .collect();
-        Self { shared, n_workers, gate: Mutex::new(()), workers }
+        Self { shared, n_workers, gate: Mutex::new(0), workers }
     }
 
+    /// Threads that work on a job now, the caller among them.
     pub fn threads(&self) -> usize {
-        self.n_workers + 1
+        self.shared.active.load(Ordering::Relaxed) + 1
     }
 
-    /// Run `f(0..n_tasks)` across the pool and the caller; returns when all tasks are done.
+    /// From the next job on work with `threads` (at most as many as the pool was made with); the others sleep and leave their cores alone.
+    pub fn set_threads(&self, threads: usize) {
+        self.shared.active.store(threads.saturating_sub(1).min(self.n_workers), Ordering::SeqCst);
+        let _l = self.shared.lock.lock().expect("lock");
+        self.shared.parked.notify_all();
+        self.shared.cv.notify_all();
+    }
+
+    /// Run `f(0..n_tasks)` across the pool and the caller; returns when all tasks are done. Panics when one of them did.
     pub fn run(&self, n_tasks: usize, f: &(dyn Fn(usize) + Sync)) {
         if n_tasks == 0 {
             return;
         }
-        if self.n_workers == 0 || n_tasks == 1 {
+        let s = &*self.shared;
+        if n_tasks == 1 || s.active.load(Ordering::Relaxed) == 0 {
             (0..n_tasks).for_each(f);
             return;
         }
-        let _g = self.gate.lock().expect("spin pool gate");
-        let s = &*self.shared;
-        // SAFETY: the pointer is only used until `pending` reaches 0 below, while `f` is borrowed.
+        assert!((n_tasks as u64) < CLOSED, "too many tasks for one job");
+        let mut job = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        *job = job.wrapping_add(1);
+        let tag = (*job as u64) << 32;
+        // From here on nobody can take a task of the job before: its number is gone. Only then may what it said be overwritten (stores in
+        // this order, `Release`: a late worker that reads a new value finds the old number gone when it tries to take a task).
+        s.ticket.store(tag | CLOSED, Ordering::SeqCst);
+        // SAFETY: the pointer is used only by who took a task, and this waits below until all of them are done, while `f` is borrowed.
         let (data, vt): (usize, usize) = unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), (usize, usize)>(f) };
-        s.job_data.store(data, Ordering::Relaxed);
-        s.job_vt.store(vt, Ordering::Relaxed);
-        s.next.store(0, Ordering::Relaxed);
-        s.n_tasks.store(n_tasks, Ordering::Relaxed);
-        s.pending.store(self.n_workers, Ordering::Relaxed);
-        s.gen.fetch_add(1, Ordering::SeqCst);
+        s.job_data.store(data, Ordering::Release);
+        s.job_vt.store(vt, Ordering::Release);
+        s.n_tasks.store(n_tasks, Ordering::Release);
+        s.done.store(0, Ordering::Release);
+        s.ticket.store(tag, Ordering::SeqCst);
         if s.sleepers.load(Ordering::SeqCst) > 0 {
             let _l = s.lock.lock().expect("lock");
             s.cv.notify_all();
         }
-        loop {
-            let t = s.next.fetch_add(1, Ordering::Relaxed);
-            if t >= n_tasks {
-                break;
+        s.work(*job);
+        let mut spins = 0u32;
+        while s.done.load(Ordering::Acquire) != n_tasks {
+            spins = spins.wrapping_add(1);
+            if spins % 512 == 0 {
+                // the one we wait for may be waiting for this core
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
             }
-            f(t);
         }
-        while s.pending.load(Ordering::Acquire) != 0 {
-            std::hint::spin_loop();
+        if s.failed.swap(false, Ordering::Relaxed) {
+            panic!("a task on the spin pool panicked");
         }
     }
 }
 
-fn worker(s: Arc<Shared>) {
-    let mut seen = 0usize;
+impl Shared {
+    /// Take and do tasks of job number `job` until there are none left (or it is over).
+    fn work(&self, job: u32) {
+        let f = (self.job_data.load(Ordering::Acquire), self.job_vt.load(Ordering::Acquire));
+        let n = self.n_tasks.load(Ordering::Acquire) as u64;
+        let mut t = self.ticket.load(Ordering::Acquire);
+        while (t >> 32) as u32 == job && t & CLOSED < n {
+            match self.ticket.compare_exchange_weak(t, t + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    // SAFETY: the task was taken under this job's number, so its `run` has not returned (it waits for this task): the closure
+                    // lives, and what was read above belongs to it.
+                    let f: &(dyn Fn(usize) + Sync) = unsafe { std::mem::transmute::<(usize, usize), &(dyn Fn(usize) + Sync)>(f) };
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f((t & CLOSED) as usize))).is_err() {
+                        self.failed.store(true, Ordering::Relaxed);
+                    }
+                    self.done.fetch_add(1, Ordering::Release);
+                    t = self.ticket.load(Ordering::Acquire);
+                }
+                Err(now) => t = now,
+            }
+        }
+    }
+
+    /// The number of a published job other than `seen`.
+    fn news(&self, seen: u32) -> Option<u32> {
+        let t = self.ticket.load(Ordering::SeqCst);
+        ((t >> 32) as u32 != seen && t & CLOSED != CLOSED).then_some((t >> 32) as u32)
+    }
+}
+
+fn worker(s: Arc<Shared>, me: usize) {
+    let mut seen = 0u32;
     loop {
-        // wait for a new generation: spin, then block
+        // wait for a new job: spin, then block
         let mut t0: Option<Instant> = None;
         let mut spins = 0u32;
         loop {
-            let g = s.gen.load(Ordering::Acquire);
-            if g != seen {
-                seen = g;
-                break;
-            }
             if s.stop.load(Ordering::Relaxed) {
                 return;
+            }
+            if me >= s.active.load(Ordering::Relaxed) {
+                let mut l = s.lock.lock().expect("lock");
+                while me >= s.active.load(Ordering::SeqCst) && !s.stop.load(Ordering::SeqCst) {
+                    l = s.parked.wait(l).expect("cv");
+                }
+                t0 = None;
+                continue;
+            }
+            if let Some(job) = s.news(seen) {
+                seen = job;
+                break;
             }
             spins += 1;
             if spins & 255 == 0 {
@@ -151,28 +224,21 @@ fn worker(s: Arc<Shared>) {
                     s.sleepers.fetch_add(1, Ordering::SeqCst);
                     // asleep until there is a job or the pool ends: a wait that times out goes back to sleep, it does
                     // not start another round of spinning (that was `spin_for` of every `spin_for + 50 ms` on an idle pool)
-                    while s.gen.load(Ordering::SeqCst) == seen && !s.stop.load(Ordering::SeqCst) {
+                    while s.news(seen).is_none() && me < s.active.load(Ordering::SeqCst) && !s.stop.load(Ordering::SeqCst) {
                         l = s.cv.wait_timeout(l, Duration::from_millis(50)).expect("cv").0;
                     }
                     s.sleepers.fetch_sub(1, Ordering::SeqCst);
                     drop(l);
                     t0 = None;
+                } else {
+                    // a worker that only waits gives its core to whoever has something to do, such as the driver's thread
+                    std::thread::yield_now();
                 }
             } else {
                 std::hint::spin_loop();
             }
         }
-        // SAFETY: published by `run` before the generation bump this worker just saw.
-        let f: &(dyn Fn(usize) + Sync) = unsafe { std::mem::transmute::<(usize, usize), &(dyn Fn(usize) + Sync)>((s.job_data.load(Ordering::Relaxed), s.job_vt.load(Ordering::Relaxed))) };
-        let n = s.n_tasks.load(Ordering::Relaxed);
-        loop {
-            let t = s.next.fetch_add(1, Ordering::Relaxed);
-            if t >= n {
-                break;
-            }
-            f(t);
-        }
-        s.pending.fetch_sub(1, Ordering::Release);
+        s.work(seen);
     }
 }
 
@@ -353,6 +419,74 @@ mod tests {
         assert_eq!(hits.load(Ordering::Relaxed), 64);
         drop(pool);
         assert_eq!(Arc::strong_count(&shared), 1, "workers outlived their pool");
+    }
+
+    /// More threads than CPUs, jobs of changing size one right after another, the number of threads changed in between: every task is done
+    /// once, by the job it belongs to, and none after its job returned (the closures' data lives on, so that such a call would be seen).
+    #[test]
+    fn a_worker_that_comes_late_does_nothing_to_the_next_job() {
+        let allowed = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let pool = SpinPool::with_exactly((2 * allowed).min(48), Duration::from_micros(200));
+        let wrong = AtomicUsize::new(0);
+        let jobs: Vec<(AtomicBool, Vec<AtomicUsize>)> = (0..4000usize).map(|r| (AtomicBool::new(true), (0..2 + r * 7 % 61).map(|_| AtomicUsize::new(0)).collect())).collect();
+        for (r, (alive, hits)) in jobs.iter().enumerate() {
+            pool.run(hits.len(), &|t| {
+                if !alive.load(Ordering::SeqCst) || t >= hits.len() {
+                    wrong.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    hits[t].fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            alive.store(false, Ordering::SeqCst);
+            if r % 100 == 99 {
+                pool.set_threads(1 + r / 100 * 5 % 48);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(wrong.load(Ordering::SeqCst), 0);
+        assert!(jobs.iter().all(|(_, h)| h.iter().all(|h| h.load(Ordering::SeqCst) == 1)));
+    }
+
+    #[test]
+    fn fewer_threads_work_when_told_and_the_others_sleep() {
+        let pool = SpinPool::with_exactly(6, Duration::from_millis(1));
+        // every task waits until `want` threads have been seen (or two seconds): all that take part are counted, on a busy machine too
+        let who = |pool: &SpinPool, want: usize| {
+            let seen = Mutex::new(std::collections::HashSet::new());
+            let t = Instant::now();
+            pool.run(400, &|_| {
+                seen.lock().unwrap().insert(std::thread::current().id());
+                while seen.lock().unwrap().len() < want && t.elapsed() < Duration::from_secs(2) {
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+            });
+            seen.into_inner().unwrap().len()
+        };
+        assert_eq!((pool.threads(), who(&pool, 6)), (6, 6));
+        for n in [3, 1] {
+            pool.set_threads(n);
+            assert_eq!((pool.threads(), who(&pool, n)), (n, n));
+        }
+        pool.set_threads(99);
+        assert_eq!((pool.threads(), who(&pool, 6)), (6, 6));
+    }
+
+    #[test]
+    fn a_task_that_panics_fails_the_job_and_not_the_pool() {
+        let pool = SpinPool::with_exactly(4, Duration::from_millis(1));
+        let hits = AtomicUsize::new(0);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.run(64, &|t| {
+                hits.fetch_add(1, Ordering::Relaxed);
+                assert!(t != 17, "task 17, on purpose");
+            })
+        }));
+        assert!(r.is_err());
+        assert_eq!(hits.load(Ordering::Relaxed), 64, "the other tasks were done");
+        pool.run(8, &|_| {
+            hits.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(hits.load(Ordering::Relaxed), 72);
     }
 
     #[test]

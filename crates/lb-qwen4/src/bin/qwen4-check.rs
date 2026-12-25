@@ -40,7 +40,9 @@ enum Cmd {
     Mtp { #[arg(long)] tokens: PathBuf, #[arg(long)] out: PathBuf, #[arg(long)] limit: Option<usize>, /// with --kmax: first generated position (= prompt length); acceptance of k-token draft chains is simulated from there
         #[arg(long, default_value_t = 0)] prompt_len: usize, #[arg(long, default_value_t = 0)] kmax: usize },
     /// how well a later layer's own router names its experts when asked early, and what loading those guesses would change (`--profile`)
-    Ahead { #[arg(long, value_delimiter = ',')] tokens: Vec<PathBuf>, #[arg(long)] profile: PathBuf, #[arg(long, value_delimiter = ',', default_value = "0.3,0.5,0.75")] share: Vec<f64>, #[arg(long, value_delimiter = ',', default_value = "2,4")] margin: Vec<f32> },
+    Ahead { #[arg(long, value_delimiter = ',')] tokens: Vec<PathBuf>, #[arg(long)] profile: PathBuf, #[arg(long, value_delimiter = ',', default_value = "0.3,0.5,0.75")] share: Vec<f64>, #[arg(long, value_delimiter = ',', default_value = "2,4")] margin: Vec<f32>,
+        /// share of the experts in card and RAM together, the rest on a disk
+        #[arg(long, value_delimiter = ',', default_value = "0.4,0.6,0.8")] held: Vec<f64> },
     Taps { #[arg(long)] tokens: PathBuf, #[arg(long = "ref")] refdir: PathBuf, #[arg(long, value_delimiter = ',')] pos: Vec<usize> },
 }
 
@@ -385,8 +387,8 @@ fn main() -> Result<()> {
             // the file against the in-memory taps of the same pass: layer 0 rows, every kind
             let _ = (&mine, ());
         }
-        Cmd::Ahead { tokens, profile, share, margin } => {
-            use lb_qwen4::ahead::{recall, replay, Seen, WAYS};
+        Cmd::Ahead { tokens, profile, share, margin, held } => {
+            use lb_qwen4::ahead::{disk_tier, recall, replay, Seen, WAYS};
             let m = Model::load(&g)?;
             let c = &m.cfg;
             let b = std::fs::read(&profile)?;
@@ -410,10 +412,22 @@ fn main() -> Result<()> {
             println!("{} tokens; share of the {} used experts among the best m guesses", seen.len(), c.n_used);
             let name = |w: usize| format!("{} layer L, {} ahead", if WAYS[w].0 { "after " } else { "before the experts of" }, WAYS[w].1);
             for w in 0..WAYS.len() {
-                println!("  {:44} m=8 {:.3}  m=12 {:.3}  m=16 {:.3}", name(w), recall(&seen, w, 8, 0), recall(&seen, w, 12, 0), recall(&seen, w, 16, 0));
+                println!("  {:44} {}", name(w), [8usize, 12, 16, 24, 32, 48, 64].iter().map(|&k| format!("m={k} {:.3}", recall(&seen, w, k, 0))).collect::<Vec<_>>().join("  "));
             }
             let mut cand: Vec<(u32, usize, usize)> = (0..c.n_layer).flat_map(|il| (0..c.n_expert).map(move |e| (il, e))).map(|(il, e)| (prof[il * c.n_expert + e], il, e)).collect();
             cand.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            let start: Vec<(usize, usize)> = cand.iter().map(|x| (x.1, x.2)).collect();
+            for &h in &held {
+                let skip = seen.len() / 4;
+                let r = disk_tier(&seen, &start, c.n_expert, h, None, skip);
+                println!("card and RAM hold {:.0} %: {:.1} of {} experts a token wait for the disk", h * 100.0, r.0, c.n_layer * c.n_used);
+                for w in 1..4 {
+                    for k in [8usize, 16, 32, 64] {
+                        let r = disk_tier(&seen, &start, c.n_expert, h, Some((w, k)), skip);
+                        println!("  {:44} best {k:2}: wait {:5.2}  read early {:6.2}, used {:5.2}", name(w), r.0, r.1, r.2);
+                    }
+                }
+            }
             for &sh in &share {
                 let mut on = vec![Vec::new(); c.n_layer];
                 cand.iter().take((cand.len() as f64 * sh) as usize).for_each(|&(_, il, e)| on[il].push(e));

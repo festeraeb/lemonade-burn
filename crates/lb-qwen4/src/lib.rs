@@ -23,6 +23,7 @@ pub mod qsa;
 pub mod dev;
 // No card is needed for the costs and the slots: lb-calibrate replays the same rule over scrapes.
 pub mod lane;
+pub mod stage;
 #[cfg(feature = "gpu")]
 pub mod pipe;
 

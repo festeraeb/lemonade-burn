@@ -112,6 +112,27 @@ struct PinLayer {
 /// Where the bytes of one expert of one layer live on the host: gate, up, down.
 type ExpertSrc<'q> = [&'q [u8]; 3];
 
+/// How much an expert was used lately, for the store in RAM: less than 0 when the card has it.
+fn heat_of(p: &Option<PinLayer>, e: usize) -> f32 {
+    match p.as_ref().and_then(|p| p.bank.as_ref()) {
+        Some((b, _)) if b.idx[e] == u32::MAX => b.heat[e],
+        _ => -1.0,
+    }
+}
+
+/// An expert's bytes: from the store in RAM when there is one (after the disk, if need be), else from the mapped file.
+fn expert_bytes<'s>(m: &Model<'s>, disk: Option<&'s crate::stage::Stage>, il: usize, e: usize) -> ExpertSrc<'s> {
+    disk.and_then(|d| d.bytes(il, e, || expert_parts(m, il, e))).unwrap_or_else(|| expert_parts(m, il, e))
+}
+
+fn expert_parts<'a>(m: &Model<'a>, il: usize, e: usize) -> ExpertSrc<'a> {
+    let (l, n) = (&m.layers[il], m.cfg.n_expert);
+    [&l.gate_exps, &l.up_exps, &l.down_exps].map(|q| {
+        let per = q.row_bytes() * q.rows / n;
+        &q.bytes[e * per..(e + 1) * per]
+    })
+}
+
 /// Pack gate | up | down (each part padded to 4 bytes) into the words of one slot: one host copy.
 fn pack_slot(bytes: ExpertSrc<'_>, slot_bytes: usize) -> Vec<u32> {
     let mut words = vec![0u32; slot_bytes / 4];
@@ -778,6 +799,8 @@ pub struct DevModel<'m, 'a> {
     head_nat: Option<lb_q4_gpu::GpuQ5KNative>,
     ws: Ws,
     early: EarlyWs,
+    /// RAM as a cache of the experts on the disk, when they do not all fit (`LB_Q4_RAM_MB`)
+    disk: Option<crate::stage::Stage>,
     /// `(buffer, slots)`: a batch's experts that are not on the card, one buffer for all layers (with `lane`)
     stage: Option<(Handle, usize)>,
     side: lb_q4_gpu::SideStream,
@@ -983,11 +1006,22 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let has_ple = m.layers[l0..l1].iter().any(|l| l.ple.is_some());
         // With the table on a card (`LB_Q4_TABLE`) there is nothing to read: the point is to leave that RAM free.
         let table = crate::ple::TableRows::open(m.ple_table.as_ref().filter(|_| has_ple))?;
-        if let (Some(t), None, true, false) = (&m.ple_table, std::env::var_os("LB_Q4_NOWARM"), has_ple, table.is_far()) {
-            use rayon::prelude::*;
-            let t0 = std::time::Instant::now();
-            let sum: u64 = t.bytes.par_chunks(1 << 24).map(|ch| ch.iter().step_by(4096).fold(0u64, |a, &b| a + b as u64)).sum();
-            eprintln!("qwen4 device: n-gram table read through in {:.1}s ({})", t0.elapsed().as_secs_f64(), sum & 1);
+        // Not when RAM is too short for it and the experts that will not be on the card: an expert from the disk costs more than the rows.
+        let off_card = m.layers[l0..l1].iter().map(|l| l.gate_exps.bytes.len() + l.up_exps.bytes.len() + l.down_exps.bytes.len()).sum::<usize>().saturating_sub(budget_mb * 1_000_000);
+        let roomy = |t: &QuantMat<'_>| {
+            let (room, want) = (crate::stage::room(), t.bytes.len() + off_card + (2 << 30));
+            if room < want {
+                eprintln!("qwen4 device: the n-gram table stays on the disk: it and the experts want {:.1} GB of RAM, there is room for {:.1} GB", want as f64 / 1e9, room as f64 / 1e9);
+            }
+            room >= want
+        };
+        if let (Some(t), true) = (m.ple_table.as_ref().filter(|_| std::env::var_os("LB_Q4_NOWARM").is_none()), has_ple && !table.is_far()) {
+            if roomy(t) {
+                use rayon::prelude::*;
+                let t0 = std::time::Instant::now();
+                let sum: u64 = t.bytes.par_chunks(1 << 24).map(|ch| ch.iter().step_by(4096).fold(0u64, |a, &b| a + b as u64)).sum();
+                eprintln!("qwen4 device: n-gram table read through in {:.1}s ({})", t0.elapsed().as_secs_f64(), sum & 1);
+            }
         }
         let mut bytes = 0usize;
         let mut layers = Vec::new();
@@ -1243,6 +1277,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         // one an expert); the single slots are left for nothing but the smallest use
         let stage = lane_on.then(|| gpu.client.empty(n_slots * slot_bytes));
         let slots = Slots::new(&gpu, if lane_on { c.n_used } else { n_slots }, slot_bytes);
+        let mut disk: Option<crate::stage::Stage> = None;
         if let Some(mb) = expert_mb {
             let t0 = std::time::Instant::now();
             let prof: Vec<u32> = match std::env::var("LB_Q4_PROFILE") {
@@ -1312,12 +1347,20 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 pins[il] = Some(PinLayer { h, words: nw, stride, n: np, idx, bank, guessed: Vec::new() });
                 let _ = gpu.sync();
             }
+            if lane_on {
+                let rest: Vec<(usize, usize)> = cand[npin..].iter().map(|&(_, il, e)| (il, e)).collect();
+                let off: usize = rest.iter().map(|&(il, _)| strides[il - l0]).sum();
+                let whole = (l0..l0 + r_layers).flat_map(|il| (0..c.n_expert).map(move |e| (il, e)));
+                let here: Vec<_> = whole.chain(cand[..npin].iter().map(|&(_, il, e)| (il, e))).map(|(il, e)| expert_parts(m, il, e)).collect();
+                let layers: Vec<_> = (0..c.n_layer).map(|il| (l0 + r_layers..l1).contains(&il).then(|| { let l = &m.layers[il]; [l.gate_exps.bytes, l.up_exps.bytes, l.down_exps.bytes] })).collect();
+                disk = crate::stage::Stage::open(&layers, c.n_expert, &rest, off, &here);
+            }
             eprintln!("qwen4 device: pinned {npin} hot experts ({:.0} MB + {:.0} MB staging) in {} layer buffers from the profile in {:.1}s; they carry {}; LRU ring {} slots", used as f64 / 1e6, staging as f64 / 1e6, nl - r_layers, t0.elapsed().as_secs_f64(), if tot == 0 { "nothing known: no LB_Q4_PROFILE, the start is a guess and is slower until the use is learned".to_string() } else { format!("{:.1}% of the profile's routing picks", 100.0 * covered as f64 / tot as f64) }, n_slots);
         }
         let pin_routes = gpu.upload_u32(vec![0u32; 2 * c.n_used]);
         eprintln!("qwen4 device: layers {l0}..{l1}{}: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", if last { " + head" } else { "" }, bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, nl * c.n_expert);
         let batch_pipe = ["LB_Q4_BATCH_PIPE", "LB_Q4_PIPE"].iter().find_map(|k| std::env::var(k).ok().and_then(|v| v.parse().ok())).unwrap_or(2);
-        Ok(DevModel { early, stage: stage.map(|h| (h, n_slots)), side, batch_pipe, pins, lane, pin_routes, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var("LB_Q4_FLUSH").map_or(lane_on, |v| v != "0"), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, table, tab, l0, l1, layers, head, output, head_nat, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
+        Ok(DevModel { early, disk, stage: stage.map(|h| (h, n_slots)), side, batch_pipe, pins, lane, pin_routes, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var("LB_Q4_FLUSH").map_or(lane_on, |v| v != "0"), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, table, tab, l0, l1, layers, head, output, head_nat, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
     }
 
     fn job_mark(&self, record: bool) {
@@ -1852,21 +1895,27 @@ impl<'m, 'a> DevModel<'m, 'a> {
     /// Queued behind this layer's router; returns the layer and the buffer of (expert, _) pairs. `None` when there is no such layer or it holds all its experts.
     fn early_route(&self, il: usize) -> Option<(usize, Handle)> {
         let lane = self.lane.as_ref()?;
-        let t = il + lane.ahead;
-        if lane.ahead == 0 || t >= self.l1 || self.pins[t].is_none() {
+        self.route_early(il, lane.ahead, lane.ahead_mixer, self.m.cfg.n_used).map(|(t, h, _)| (t, h))
+    }
+
+    /// The best `k` experts of layer `il + d` by its own router, asked at layer `il`; `mixer`: through its own stream mixer. Returns the layer,
+    /// the (expert, _) pairs and the router's probabilities.
+    fn route_early(&self, il: usize, d: usize, mixer: bool, k: usize) -> Option<(usize, Handle, Handle)> {
+        let t = il + d;
+        if d == 0 || t >= self.l1 || self.pins[t].is_none() {
             return None;
         }
         let (c, e, g) = (&self.m.cfg, &self.early, &self.gpu);
         let dl = &self.layers[t - self.l0];
-        let input = if lane.ahead_mixer {
+        let input = if mixer {
             self.hc_block_into(&dl.hc_ffn, &self.ws.res, (&e.xn, &e.lo, &e.gate, &e.cur));
             &e.cur
         } else {
             &self.ws.cur
         };
         qmv(g, &self.tab, &dl.rt, input, c.n_embd, 0, &e.logits, c.n_expert + 1, 0);
-        let (routes, _) = g.qw_route(&e.logits, c.n_expert, c.n_used);
-        Some((t, routes))
+        let (routes, p) = g.qw_route(&e.logits, c.n_expert, k);
+        Some((t, routes, p))
     }
 
     fn hc_block(&self, h: &DHc, x: &Handle) {
@@ -1966,6 +2015,11 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let mut res_reads: Vec<(usize, lb_q4_gpu::PendingRead<'_>)> = Vec::new();
         // experts a later layer's router named early, still being read back
         let mut guesses: Vec<(usize, lb_q4_gpu::PendingRead<'_>)> = Vec::new();
+        // the same for the disk, more of them and farther ahead: (asked at layer, for layer, best first)
+        let mut far: std::collections::VecDeque<(usize, usize, lb_q4_gpu::PendingRead<'_>)> = Default::default();
+        if let Some(d) = &mut self.disk {
+            d.ram.tokens += 1;
+        }
         // LB_Q4_PAD=N (measuring only): N more small launches in every layer, on a buffer nothing reads. The token's result is the same;
         // the time it adds, divided by N x layers, is what one small launch in the chain costs on this card.
         let pad_n: usize = std::env::var("LB_Q4_PAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -2092,15 +2146,35 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 if let Some((t, h)) = self.early_route(il) {
                     guesses.push((t, gref.read_begin(vec![(h, 8 * c.n_used)])));
                 }
+                if let Some(d) = &self.disk {
+                    for &n in &d.ahead {
+                        if let Some((t, h, p)) = self.route_early(il, n, true, d.best) {
+                            far.push_back((il, t, gref.read_begin(vec![(h, 8 * d.best), (p, 4 * d.best)])));
+                        }
+                    }
+                }
                 // the card works on this layer up to its router: time to bring in what an earlier layer named for it
                 if let Some(i) = guesses.iter().position(|q| q.0 == il) {
                     let (_, q) = guesses.swap_remove(i);
                     let v = g.read_finish(q).map_err(|e| anyhow::anyhow!(e))?;
                     let named: Vec<usize> = v[0].chunks_exact(4).step_by(2).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).collect();
-                    Self::bring_early(self.m, &self.gpu, il, self.pins[il].as_mut().expect("a banked layer"), self.lane.as_mut().expect("measured costs"), &mut self.slots, &named, &self.side);
+                    Self::bring_early(self.m, &self.gpu, il, self.pins[il].as_mut().expect("a banked layer"), self.lane.as_mut().expect("measured costs"), &mut self.slots, &named, &self.side, self.disk.as_ref());
                 }
                 let v = g.read_finish(p).map_err(|e| anyhow::anyhow!(e))?;
                 act = v[1].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                // what the layers before this one asked about later layers was queued ahead of this layer's own work: it is here
+                while far.front().is_some_and(|q| q.0 < il) {
+                    let (_, t, q) = far.pop_front().expect("one is there");
+                    let named = g.read_finish(q).map_err(|e| anyhow::anyhow!(e))?;
+                    let bank = &self.pins[t].as_ref().expect("a banked layer").bank.as_ref().expect("a bank").0;
+                    if let (Some(d), true) = (&mut self.disk, t > il) {
+                        let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                        let p: Vec<f32> = named[1].chunks_exact(4).map(|b| f32::from_bits(word(b))).collect();
+                        let last = p[self.m.cfg.n_used.min(p.len()) - 1];
+                        let experts = named[0].chunks_exact(4).step_by(2).map(|b| word(b) as usize);
+                        d.ram.guess(t, experts.zip(&p).filter(|&(e, _)| bank.idx[e] == u32::MAX).map(|(e, &p)| (crate::stage::kind(p, last), e)));
+                    }
+                }
                 v[0].chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
             } else {
                 g.read_u32(&routes, 2 * c.n_used).map_err(|e| anyhow::anyhow!(e))?
@@ -2118,7 +2192,12 @@ impl<'m, 'a> DevModel<'m, 'a> {
             }
             self.scrape_routes(il, pos, &ids, c.n_used);
             if banked {
-                Self::measured_moe(self.m, (&self.gpu, &self.ws, &self.tab, &self.pin_routes), self.pins[il].as_mut().expect("a banked layer"), self.lane.as_mut().expect("measured costs"), &mut self.slots, (il, li == self.res.len()), &ids, &act);
+                if let Some(d) = &mut self.disk {
+                    let bank = &self.pins[il].as_ref().expect("a banked layer").bank.as_ref().expect("a bank").0;
+                    let gone: Vec<usize> = ids.iter().copied().filter(|&e| bank.idx[e] == u32::MAX).collect();
+                    d.ram.need(il, &gone, 1.0, &|t, e| heat_of(&self.pins[t], e));
+                }
+                Self::measured_moe(self.m, (&self.gpu, &self.ws, &self.tab, &self.pin_routes), self.pins[il].as_mut().expect("a banked layer"), self.lane.as_mut().expect("measured costs"), &mut self.slots, self.disk.as_mut(), (il, li == self.res.len()), &ids, &act);
                 self.prof.mark(&self.gpu, "moe_measured");
                 continue;
             }
@@ -2233,7 +2312,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
     /// Misses are split between the CPU and a copy by the costs measured at load; the card computes its experts meanwhile. Afterwards an
     /// expert the CPU had to compute takes the slot of one used less, when the difference in recent use pays for the copy.
     #[allow(clippy::too_many_arguments)]
-    fn measured_moe(m: &Model<'a>, (g, w, tab, pin_routes): (&Gpu, &Ws, &Handle, &Handle), pl: &mut PinLayer, lane: &mut Lane, slots: &mut Slots, (il, first): (usize, bool), ids: &[usize], act: &[f32]) {
+    fn measured_moe(m: &Model<'a>, (g, w, tab, pin_routes): (&Gpu, &Ws, &Handle, &Handle), pl: &mut PinLayer, lane: &mut Lane, slots: &mut Slots, mut disk: Option<&mut crate::stage::Stage>, (il, first): (usize, bool), ids: &[usize], act: &[f32]) {
         let c = &m.cfg;
         let (ne, hc, ff, kk) = (c.n_embd, c.hc, c.ff_exp, c.n_used);
         let hl = &m.layers[il];
@@ -2247,9 +2326,6 @@ impl<'m, 'a> DevModel<'m, 'a> {
             lane.guess[rank].0 += 1;
             lane.guess[rank].1 += ids.contains(&e) as u64;
         }
-        let part = |q: &QuantMat<'a>, e: usize| { let per = q.row_bytes() * q.rows / c.n_expert; QuantMat { ty: q.ty, rows: q.rows / c.n_expert, cols: q.cols, bytes: &q.bytes[e * per..(e + 1) * per] } };
-        let bytes_of = |il: usize, e: usize| { let hl = &m.layers[il]; [part(&hl.gate_exps, e).bytes, part(&hl.up_exps, e).bytes, part(&hl.down_exps, e).bytes] };
-        let bytes = |e: usize| bytes_of(il, e);
         let (words, stride) = (pl.words, pl.stride);
         let slot_h = |h: &Handle, s: usize| h.clone().offset_start((s * stride) as u64);
         let mut miss: Vec<usize> = Vec::new();
@@ -2265,7 +2341,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let (cpu, copy) = miss.split_at(lane.costs[*ci].to_cpu[miss.len()]);
         for &k in copy {
             let (s, _) = bank.victim(ids).expect("more slots than experts a token");
-            write_slot(g, &slot_h(&pl.h, s), bytes(ids[k]), stride);
+            write_slot(g, &slot_h(&pl.h, s), expert_bytes(m, disk.as_deref(), il, ids[k]), stride);
             bank.put(ids[k], s);
             slots.bytes_in += stride as u64;
             lane.n_copy += 1;
@@ -2291,10 +2367,22 @@ impl<'m, 'a> DevModel<'m, 'a> {
             qmv_multi(g, tab, &mkm(hl.down_exps.ty, ne, ff, pg + pu), &w.eh, kk * ff, 0, &w.ey, kk * ne, 0, kk, stride, ff, pr, 2 * kk);
         }
         if !cpu.is_empty() {
-            let mats: Vec<_> = cpu.iter().map(|&k| (part(&hl.gate_exps, ids[k]), part(&hl.up_exps, ids[k]), part(&hl.down_exps, ids[k]))).collect();
-            lane.compute(*ci, &mats, act);
-            for (j, &k) in cpu.iter().enumerate() {
-                g.write_f32(&w.ey.clone().offset_start((k * ne * 4) as u64), &lane.out[j]);
+            // a function, not a closure: the bytes of each round are borrowed for that round only
+            fn mat<'s>(q: &QuantMat<'_>, n: usize, bytes: &'s [u8]) -> QuantMat<'s> {
+                QuantMat { ty: q.ty, rows: q.rows / n, cols: q.cols, bytes }
+            }
+            let mut todo: Vec<usize> = cpu.to_vec();
+            while !todo.is_empty() {
+                // what is in RAM first; the rest is on its way from the disk meanwhile
+                let (now, from_map, ms) = crate::stage::Stage::next(disk.as_deref(), il, &mut todo, |k| ids[k]);
+                if disk.is_some() {
+                    lane.waited(now.len(), ms);
+                }
+                let mats: Vec<_> = now.iter().map(|&k| { let [x, y, z] = expert_bytes(m, disk.as_deref(), il, ids[k]); (mat(&hl.gate_exps, c.n_expert, x), mat(&hl.up_exps, c.n_expert, y), mat(&hl.down_exps, c.n_expert, z)) }).collect();
+                lane.compute(*ci, &mats, act, from_map);
+                for (j, &k) in now.iter().enumerate() {
+                    g.write_f32(&w.ey.clone().offset_start((k * ne * 4) as u64), &lane.out[j]);
+                }
             }
         }
         let f = g.qw_moe_combine(&w.zeros, &w.ey, &w.w8, &w.sh_o, &w.sg, 1, 0, ne, kk);
@@ -2307,8 +2395,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
             let Some((s, cold)) = bank.victim(ids) else { break };
             if bank.heat[e] < cold + margin { break }
             let t = std::time::Instant::now();
-            write_slot(g, &slot_h(&pl.h, s), bytes(e), stride);
+            write_slot(g, &slot_h(&pl.h, s), expert_bytes(m, disk.as_deref(), il, e), stride);
             bank.put(e, s);
+            if let Some(d) = &mut disk { d.ram.on_card(il, e) }
             slots.bytes_in += stride as u64;
             lane.swapped_now += 1;
             lane.n_swap += 1;
@@ -2319,7 +2408,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
     /// Experts named early for layer `il` (best first) that are not on the card: copied on a stream of their own, so the card's work goes on.
     /// Only ranks that have been right often enough to pay for a copy.
     #[allow(clippy::too_many_arguments)]
-    fn bring_early(m: &Model<'a>, g: &Gpu, il: usize, pl: &mut PinLayer, lane: &mut Lane, slots: &mut Slots, named: &[usize], side: &lb_q4_gpu::SideStream) {
+    fn bring_early(m: &Model<'a>, g: &Gpu, il: usize, pl: &mut PinLayer, lane: &mut Lane, slots: &mut Slots, named: &[usize], side: &lb_q4_gpu::SideStream, disk: Option<&crate::stage::Stage>) {
         let ts = std::time::Instant::now();
         let (hl, n) = (&m.layers[il], m.cfg.n_expert);
         let part = |q: &QuantMat<'a>, e: usize| { let per = q.row_bytes() * q.rows / n; &q.bytes[e * per..(e + 1) * per] };
@@ -2332,11 +2421,14 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 continue;
             }
             guessed.push((rank, e));
-            if lane.guess_right(rank) < need {
-                continue;
-            }
+            // from the disk it would hold up this thread; it is asked for by the farther guesses, and the CPU computes it if it comes too late
+            let from = match disk {
+                Some(d) => d.ram.ready(il, e),
+                None => Some([part(&hl.gate_exps, e), part(&hl.up_exps, e), part(&hl.down_exps, e)]),
+            };
+            let Some(from) = from.filter(|_| lane.guess_right(rank) >= need) else { continue };
             let Some((s, _)) = bk.victim(named) else { break };
-            let put = || write_slot(g, &h.clone().offset_start((s * stride) as u64), [part(&hl.gate_exps, e), part(&hl.up_exps, e), part(&hl.down_exps, e)], stride);
+            let put = || write_slot(g, &h.clone().offset_start((s * stride) as u64), from, stride);
             if lane.ahead_side { g.on_stream(side, put) } else { put() }
             bk.put(e, s);
             slots.bytes_in += stride as u64;
@@ -2347,7 +2439,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
 
     /// What the measured misses did so far (`None` without `LB_Q4_LANE`).
     pub fn lane_report(&self) -> Option<String> {
-        self.lane.as_ref().map(|l| l.report())
+        self.lane.as_ref().map(|l| l.report() + &self.disk.as_ref().map_or(String::new(), |d| format!("\n{}{}", d.ram.report(), if std::env::var_os("LB_Q4_STAGE_KINDS").is_some() { format!("\nguesses by kind: {}", d.ram.kinds()) } else { String::new() })))
     }
 
     /// Tokens a call of [`forward_batch`](Self::forward_batch) should get at most: the buffers' size (`LB_Q4_BATCH`), less when some layers'
@@ -2646,16 +2738,27 @@ impl<'m, 'a> DevModel<'m, 'a> {
                         let (mut here, gone): (Vec<u32>, Vec<u32>) = uniq.iter().map(|&e| e as u32).partition(|&e| bk.idx[e as usize] != u32::MAX);
                         self.slots.hits += here.len() as u64;
                         self.slots.pinned_hits += here.len() as u64;
+                        if let Some(d) = &mut self.disk {
+                            if li == self.res.len() {
+                                d.ram.tokens += n as u64;
+                            }
+                            let mut gone: Vec<usize> = gone.iter().map(|&e| e as usize).collect();
+                            gone.sort_by_key(|&e| std::cmp::Reverse(uses[e]));
+                            let pins = &self.pins;
+                            d.ram.need(il, &gone, 0.0, &|t, e| if t == il { if bk.idx[e] == u32::MAX { bk.heat[e] } else { -1.0 } } else { heat_of(&pins[t], e) });
+                        }
                         // few uses: the CPU computes them; many: the expert is copied, for good when it is used more than one that is here
                         let from = if act.is_empty() { 1 } else { lane.costs[*ci].copy_from() };
-                        let (gone, by_cpu): (Vec<_>, Vec<_>) = gone.into_iter().partition(|&e| uses[e as usize] >= from);
+                        let (mut gone, by_cpu): (Vec<_>, Vec<_>) = gone.into_iter().partition(|&e| uses[e as usize] >= from);
+                        if self.disk.is_some() {
+                            gone.sort_by_key(|&e| std::cmp::Reverse(uses[e as usize])); // the order they are read in
+                        }
                         let mut away: Vec<u32> = Vec::new();
                         for x in gone {
                             let e = x as usize;
                             match bk.victim(&uniq) {
                                 Some((s, cold)) if bk.heat[e] > cold => {
-                                    let part = |q: &QuantMat<'a>| { let per = q.row_bytes() * q.rows / c.n_expert; &q.bytes[e * per..(e + 1) * per] };
-                                    write_slot(g, &ph.clone().offset_start((s * pstride) as u64), [part(&hl.gate_exps), part(&hl.up_exps), part(&hl.down_exps)], pstride);
+                                    write_slot(g, &ph.clone().offset_start((s * pstride) as u64), expert_bytes(m, self.disk.as_ref(), il, e), pstride);
                                     bk.put(e, s);
                                     self.slots.misses += 1;
                                     self.slots.bytes_in += pstride as u64;
@@ -2701,7 +2804,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                                 for (j, &x) in part.iter().enumerate() {
                                     let e = x as usize;
                                     at[e] = j as u32;
-                                    write_slot(g, &stage.clone().offset_start((j * pstride) as u64), [eb(&hl.gate_exps, e, c.n_expert), eb(&hl.up_exps, e, c.n_expert), eb(&hl.down_exps, e, c.n_expert)], pstride);
+                                    write_slot(g, &stage.clone().offset_start((j * pstride) as u64), expert_bytes(m, self.disk.as_ref(), il, e), pstride);
                                     self.slots.misses += 1;
                                     self.slots.bytes_in += pstride as u64;
                                 }
@@ -2728,17 +2831,31 @@ impl<'m, 'a> DevModel<'m, 'a> {
                         }
                         }
                         if !cpu.is_empty() {
-                            let part = |q: &QuantMat<'a>, e: usize| { let per = q.row_bytes() * q.rows / c.n_expert; QuantMat { ty: q.ty, rows: q.rows / c.n_expert, cols: q.cols, bytes: &q.bytes[e * per..(e + 1) * per] } };
                             let xs: Vec<&[f32]> = act.chunks_exact(ne).collect();
-                            let jobs: Vec<_> = cpu.iter().map(|&s| { let e = ids[s] as usize; ((part(&hl.gate_exps, e), part(&hl.up_exps, e), part(&hl.down_exps, e)), s / kk) }).collect();
-                            lane.compute_jobs(&jobs, &xs);
-                            // the rows lie one after another ([token][rank][n_embd]): neighbours go in one write
-                            let mut i = 0;
-                            while i < cpu.len() {
-                                let mut j = i + 1;
-                                while j < cpu.len() && cpu[j] == cpu[j - 1] + 1 { j += 1 }
-                                g.write_f32(&wb.ey.clone().offset_start((cpu[i] * ne * 4) as u64), &lane.out[i..j].concat());
-                                i = j;
+                            let mat = |q: &QuantMat<'a>| (q.ty, q.rows / c.n_expert, q.cols);
+                            let kinds = [mat(&hl.gate_exps), mat(&hl.up_exps), mat(&hl.down_exps)];
+                            let mut todo = by_cpu.clone();
+                            while !todo.is_empty() {
+                                // what is in RAM first; the rest is on its way from the disk meanwhile
+                                let (now, _, ms) = crate::stage::Stage::next(self.disk.as_ref(), il, &mut todo, |e| e as usize);
+                                if self.disk.is_some() {
+                                    lane.waited(now.len(), ms);
+                                }
+                                let rows: Vec<usize> = cpu.iter().copied().filter(|&s| now.contains(&ids[s])).collect();
+                                let jobs: Vec<_> = rows.iter().map(|&s| {
+                                    let b = expert_bytes(m, self.disk.as_ref(), il, ids[s] as usize);
+                                    let [x, y, z] = [0, 1, 2].map(|i| { let (ty, rows, cols) = kinds[i]; QuantMat { ty, rows, cols, bytes: b[i] } });
+                                    ((x, y, z), s / kk)
+                                }).collect();
+                                lane.compute_jobs(&jobs, &xs);
+                                // the rows lie one after another ([token][rank][n_embd]): neighbours go in one write
+                                let mut i = 0;
+                                while i < rows.len() {
+                                    let mut j = i + 1;
+                                    while j < rows.len() && rows[j] == rows[j - 1] + 1 { j += 1 }
+                                    g.write_f32(&wb.ey.clone().offset_start((rows[i] * ne * 4) as u64), &lane.out[i..j].concat());
+                                    i = j;
+                                }
                             }
                         }
                         // for the coming tokens, as after a single token: queued behind the launches above, so they still read the old expert
@@ -2750,8 +2867,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
                             let Some((s, cold)) = bk.victim(&uniq) else { break };
                             if bk.heat[e] < cold + margin { break }
                             let t = std::time::Instant::now();
-                            write_slot(g, &ph.clone().offset_start((s * pstride) as u64), [eb(&hl.gate_exps, e, c.n_expert), eb(&hl.up_exps, e, c.n_expert), eb(&hl.down_exps, e, c.n_expert)], pstride);
+                            write_slot(g, &ph.clone().offset_start((s * pstride) as u64), expert_bytes(m, self.disk.as_ref(), il, e), pstride);
                             bk.put(e, s);
+                            if let Some(d) = &mut self.disk { d.ram.on_card(il, e) }
                             self.slots.bytes_in += pstride as u64;
                             lane.swapped_now += 1;
                             lane.n_swap += 1;

@@ -140,6 +140,8 @@ impl TableRows {
                 }
             }
         }
+        // a token's rows are all over the table: those that are only on the disk are asked for at once
+        crate::stage::ask_rows(want.iter().map(|&r| table.row(r)));
         for (&r, dst) in want.iter().zip(out.chunks_exact_mut(dim)) {
             table.dequant_row(r, dst);
         }
