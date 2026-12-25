@@ -1,0 +1,24 @@
+[package]
+name = "lb-table-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "A big lookup table (Qwen 4's 11.5 GB n-gram table) held once in a card's memory and read by every engine of the machine: rows by number over a local socket, byte for byte as in the file."
+
+[features]
+default = []
+# The host itself (wgpu on Vulkan). Without it only the client is built.
+host = ["dep:wgpu", "dep:pollster"]
+
+[dependencies]
+wgpu = { version = "30.0.1", optional = true }
+pollster = { version = "0.4", optional = true }
+lb-gguf.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+
+[[bin]]
+name = "lb-table-host"
+path = "src/bin/lb-table-host.rs"
+required-features = ["host"]

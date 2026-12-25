@@ -4203,6 +4203,7 @@ dependencies = [
  "lb-gguf",
  "lb-q4-gpu",
  "lb-qwen35",
+ "lb-table-host",
  "rayon",
  "tokenizers",
 ]
@@ -4245,6 +4246,17 @@ dependencies = [
  "clap",
  "half",
  "lb-gguf",
+]
+
+[[package]]
+name = "lb-table-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "lb-gguf",
+ "pollster",
+ "wgpu",
 ]
 
 [[package]]

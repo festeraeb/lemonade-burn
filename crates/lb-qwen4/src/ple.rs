@@ -97,6 +97,55 @@ pub fn gather(p: &PleConfig, table: &QuantMat<'_>, toks: &[u32]) -> Vec<f32> {
     e
 }
 
+/// Where the table's rows come from: the mapped file, or a card that holds the table for every engine of the machine
+/// (`LB_Q4_TABLE=tcp:127.0.0.1:8190`, see `lb-table-host`). `LB_Q4_TABLE_CHECK=1` compares every row from the card with the file.
+pub struct TableRows {
+    far: std::cell::RefCell<Option<lb_table_host::TableClient>>,
+    check: bool,
+}
+
+impl TableRows {
+    /// A host that is named but does not answer is an error: the operator asked for the table to be there.
+    pub fn open(table: Option<&QuantMat<'_>>) -> Result<Self> {
+        let far = match (std::env::var("LB_Q4_TABLE").ok().filter(|v| !v.is_empty()), table) {
+            (Some(at), Some(t)) => {
+                let c = lb_table_host::TableClient::connect(&at, t.rows, t.row_bytes())?;
+                eprintln!("qwen4 device: n-gram table rows come from {at}");
+                Some(c)
+            }
+            _ => None,
+        };
+        Ok(Self { far: std::cell::RefCell::new(far), check: std::env::var("LB_Q4_TABLE_CHECK").is_ok_and(|v| v == "1") })
+    }
+    pub fn is_far(&self) -> bool {
+        self.far.borrow().is_some()
+    }
+    /// The values of `want`, one row after the other. When the host fails, this and every later call read the file.
+    pub fn read(&self, table: &QuantMat<'_>, want: &[usize], out: &mut [f32]) {
+        let dim = table.cols;
+        let mut far = self.far.borrow_mut();
+        if let Some(c) = far.as_mut() {
+            let mut b = Vec::new();
+            match c.fetch(want, &mut b) {
+                Ok(()) => {
+                    for ((&r, src), dst) in want.iter().zip(b.chunks_exact(table.row_bytes())).zip(out.chunks_exact_mut(dim)) {
+                        assert!(!self.check || src == table.row(r), "n-gram table: row {r} from the card is not the row in the file");
+                        table.ty.dequant_row(src, dst);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("qwen4 device: the table host failed ({e:#}); reading the n-gram table from the file from now on");
+                    *far = None;
+                }
+            }
+        }
+        for (&r, dst) in want.iter().zip(out.chunks_exact_mut(dim)) {
+            table.dequant_row(r, dst);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

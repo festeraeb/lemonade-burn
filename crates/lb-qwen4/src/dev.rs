@@ -724,6 +724,8 @@ pub struct DevModel<'m, 'a> {
     /// wall time between two waits on the card (the longest is what amdgpu's 10 s job timeout sees)
     job_last: std::cell::Cell<Option<std::time::Instant>>,
     pub job_max: std::cell::Cell<f64>,
+    /// the n-gram table: the mapped file, or a card that holds it (`LB_Q4_TABLE`)
+    table: crate::ple::TableRows,
     /// seconds spent inside the per-resident-layer wait (the rest of a token is host-side encoding plus GPU time already overlapped)
     pub wait_s: std::cell::Cell<f64>,
     /// wall seconds in resident layers / in slot-path layers (all tokens so far)
@@ -907,7 +909,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
         // disk (measured 106 ms/token). Read it through once so the rows come from the page cache (`LB_Q4_NOWARM=1` skips).
         // Only the card holding the PLE layer reads it.
         let has_ple = m.layers[l0..l1].iter().any(|l| l.ple.is_some());
-        if let (Some(t), None, true) = (&m.ple_table, std::env::var_os("LB_Q4_NOWARM"), has_ple) {
+        // With the table on a card (`LB_Q4_TABLE`) there is nothing to read: the point is to leave that RAM free.
+        let table = crate::ple::TableRows::open(m.ple_table.as_ref().filter(|_| has_ple))?;
+        if let (Some(t), None, true, false) = (&m.ple_table, std::env::var_os("LB_Q4_NOWARM"), has_ple, table.is_far()) {
             use rayon::prelude::*;
             let t0 = std::time::Instant::now();
             let sum: u64 = t.bytes.par_chunks(1 << 24).map(|ch| ch.iter().step_by(4096).fold(0u64, |a, &b| a + b as u64)).sum();
@@ -1220,7 +1224,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let pin_routes = gpu.upload_u32(vec![0u32; 2 * c.n_used]);
         eprintln!("qwen4 device: layers {l0}..{l1}{}: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", if last { " + head" } else { "" }, bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, nl * c.n_expert);
         let batch_pipe = ["LB_Q4_BATCH_PIPE", "LB_Q4_PIPE"].iter().find_map(|k| std::env::var(k).ok().and_then(|v| v.parse().ok())).unwrap_or(2);
-        Ok(DevModel { batch_pipe, pins, lane, pin_routes, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var("LB_Q4_FLUSH").map_or(lane_on, |v| v != "0"), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, tab, l0, l1, layers, head, output, head_nat, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
+        Ok(DevModel { batch_pipe, pins, lane, pin_routes, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var("LB_Q4_FLUSH").map_or(lane_on, |v| v != "0"), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, table, tab, l0, l1, layers, head, output, head_nat, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
     }
 
     fn job_mark(&self, record: bool) {
@@ -1813,7 +1817,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
         self.gpu.qw_write_u32(&self.ws.pos, &[pos as u32]);
         if let (Some(p), Some(t), true) = (&c.ple, &m.ple_table, self.has_ple()) {
             let t0 = std::time::Instant::now();
-            let e = crate::ple::gather(p, t, tokens);
+            let want = crate::ple::rows(p, tokens);
+            let mut e = vec![0f32; want.len() * p.dim];
+            self.table.read(t, &want, &mut e);
             self.prof.add("host_ple_gather", t0.elapsed().as_secs_f64());
             self.gpu.write_f32(&self.ws.ple_emb, &e);
         }
@@ -2248,10 +2254,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         if let (Some(p), Some(t), true) = (&c.ple, &m.ple_table, self.has_ple()) {
             let mut e = vec![0f32; nb * 4096];
-            for i in 0..n {
-                let r = crate::ple::gather(p, t, &tokens[..=pos0 + i]);
-                e[i * 4096..i * 4096 + r.len()].copy_from_slice(&r);
-            }
+            debug_assert_eq!(p.n_heads() * p.dim, 4096);
+            // one request for the whole batch
+            let want: Vec<usize> = (0..n).flat_map(|i| crate::ple::rows(p, &tokens[..=pos0 + i])).collect();
+            self.table.read(t, &want, &mut e[..want.len() * p.dim]);
             g.write_f32(&wb.ple_emb, &e);
         }
         // a later stage gets its streams from set_res_b
