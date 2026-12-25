@@ -1600,3 +1600,28 @@ with cold files does not say whether the update did it. To repeat.
 **After the update of c4** (kernel 7.3.10-6, Mesa 26.3.3-1): 144/144 top-1 on all three cards. Reading at batch 256: b1 178.4 on the first run after
 the boot, then 199.2 and 204.2; da 181.4; 6700 XT 135.8. Writing: b1 23.3 on the first run, then 29.9; da 27.9; 6700 XT 20.9.
 The MI25s went back to 26 MHz and 4 W within seconds after the load; on the old kernel they stayed at 1207 MHz and 33 W for minutes.
+
+## Round 20 (2026-12-25): the n-gram table on a card of its own (`lb-table-host`, `LB_Q4_TABLE`)
+
+`lb-table-host --model FILE --device bus:0000:3d:00.0` holds the 11.5 GB table in one card's memory (11.3 GB used) and gives its rows to every
+engine of the machine over a local socket; `LB_Q4_TABLE=tcp:127.0.0.1:8190` makes the engine use it, `LB_Q4_TABLE_CHECK=1` compares each row
+with the file. If the host goes away the engine reads the file again. The table is then in no RAM at all.
+
+**Right answers.** 20,002 rows compared at start, 0 differ, on the 6700 XT and on the MI25. Logits with the table from the card and from the
+file are byte-identical: 512 positions in batches of 64 (b1), 64 one token at a time (da).
+
+**Cost.** 16 rows (one token): 0.11 ms on the 6700 XT, 0.15 ms on the MI25 back to back; about 0.6 to 1 ms while serving, 2 ms when the card sits at its idle
+clock. 4,096 rows (a batch of 256): 11 and 19 ms.
+
+**Through Lemonade on c4, both engines busy at once,** prompts of 1,860, 762 and 60 tokens (edit, extract, talk), first word in s / writing in tok/s:
+
+| engine | weights | edit | extract | talk |
+|---|---|---|---|---|
+| hot MI25, table on the 6700 XT | Q4_K_XL, 6 layers whole, half the file in the other socket's RAM | 92.4 / 7.5 | - | 5.9 / 11.6 |
+| cool MI25, 190 W, table on the 6700 XT | IQ2_M, 34 layers whole | 12.5-13.0 / 18.3 | 5.1 / 26.5 | 1.3 / 28.1 |
+| hot MI25, 110 W, table on the 6700 XT | same | 13.9-14.1 / 17.5 | 5.6 / 24.5 | 1.4 / 26.2 |
+
+(The first edit after a start took 17 s on both.) The Q4_K_XL row is one or two requests, not a series.
+
+Pitfalls: a file copied to the node lands in the page cache of the socket that copied it; drop it and read it once with
+`numactl --membind=` of the cards' socket.
