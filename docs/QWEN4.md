@@ -1687,7 +1687,7 @@ two ahead 22.2. It does not pay here: a miss costs 0.1 ms, the guess costs as mu
 
 | | all | after the first batch |
 |---|---|---|
-| one launch an expert, batch 256 (budget as in the run before) | 87 | 96 |
+| one launch an expert, batch 256, 189 MB fewer experts on the card | 87 | 96 |
 | stage, batch 256 | 135 | 159 |
 | stage 256 slots, batch 256 | 121 | 139 |
 | stage, `LB_Q4_BATCH=512` | 151 | 180 |
