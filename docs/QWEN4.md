@@ -1620,6 +1620,13 @@ clock. 4,096 rows (a batch of 256): 11 and 19 ms.
 | hot MI25, table on the 6700 XT | Q4_K_XL, 6 layers whole, half the file in the other socket's RAM | 92.4 / 7.5 | - | 5.9 / 11.6 |
 | cool MI25, 190 W, table on the 6700 XT | IQ2_M, 34 layers whole | 12.5-13.0 / 18.3 | 5.1 / 26.5 | 1.3 / 28.1 |
 | hot MI25, 110 W, table on the 6700 XT | same | 13.9-14.1 / 17.5 | 5.6 / 24.5 | 1.4 / 26.2 |
+| cool MI25, table on the hot MI25 | same | 13.0-13.2 / 18.1 | 5.1 / 26.7 | 1.2-1.3 / 28.4 |
+| 6700 XT, 26 layers whole, table on the hot MI25 | same | 20.7-22.4 / 17.8-19.5 | 7.6-8.6 / 18.6-20.0 | 2.0 / 22.7 |
+
+Same prompts at temperature 0, 220 tokens each: the MI25 and the 6700 XT give identical texts.
+
+**Heat, ten minutes of this:** hot MI25 at its 110 W limit holds 74-76 C junction, 57 edge, 59 memory from minute 3 on; the cool one 55 / 42 / 47 at
+about 130 W. With only the table on it the hot one sits at 30 C, 28 W (5.5 minutes); the 6700 XT reached 69 C.
 
 (The first edit after a start took 17 s on both.) The Q4_K_XL row is one or two requests, not a series.
 
