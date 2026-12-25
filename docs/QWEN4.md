@@ -1632,3 +1632,27 @@ about 130 W. With only the table on it the hot one sits at 30 C, 28 W (5.5 minut
 
 Pitfalls: a file copied to the node lands in the page cache of the socket that copied it; drop it and read it once with
 `numactl --membind=` of the cards' socket.
+
+## Round 21 (2026-12-25): the engine asks itself whether a missed expert goes to the CPU or over the bus
+
+`LB_Q4_LANE` not set now means: time both at load, and take the CPU path only if the CPU computes one missed expert sooner than the bus brings
+it. `0` always copies, `1` forces the measured path. An explicit slot layout (`LB_Q4_SLOTS`, `LB_Q4_EXPERT_MB`) is left alone. Give it `LB_Q4_PROFILE`:
+without one the first experts on the card are a guess (round 19's "no gain" was such a run, with slow CPU rows on top).
+
+**CPU rows for IQ2_S, IQ3_XXS, IQ3_S** (`lb_gguf::kernels_k`, exact, AVX-512 and AVX), one thread, 2,048 columns, Gold 6226: 15,482 / 15,070 / 15,281 ns ->
+460 / 575 / 698 with AVX-512, 886 / 877 / 979 with AVX. Checked against dequantise-then-dot by the unit test.
+
+One missed expert on c4 (Gold 6148), ms: IQ2_M 0.14-0.15 on the CPU (1.44 before) against 0.50-0.58 copied; Q4_K_XL 0.14-0.23 against 0.71-0.83.
+At eight misses 0.46-1.00 against 5.0-6.0, and 0.56-0.68 against 6.4-10.3. The CPU takes every miss on all three cards.
+
+144 forced and 200 written tokens, writing in tok/s, every miss copied -> the engine's own choice; 144/144 top-1, max |dlogit| 0.0000:
+
+| card | file | copied | own choice |
+|---|---|---|---|
+| MI25 b1, 190 W | Q4_K_XL, 6 whole layers | 7.77 | 14.13 |
+| MI25 b1 | IQ2_M, 34 whole layers | 28.18 | 29.59 |
+| MI25 da, 110 W | IQ2_M, 34 | 26.71 | 27.88 |
+| 6700 XT | IQ2_M, 26 | 21.23 | 34.88 |
+
+(b1 ran alone, da and the 6700 XT at the same time; one run each.) Through Lemonade, Q4_K_XL on both MI25s at once, hot card, a 1,860-token prompt: first
+word 92.4 -> 25.9 s, writing 7.5 -> 12.8; 762 tokens: 35.9 -> 9.2 s, 9.5 -> 14.5. The first figures also had half the file in the other socket's RAM.
