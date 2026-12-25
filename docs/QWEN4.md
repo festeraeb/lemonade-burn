@@ -1693,3 +1693,19 @@ two ahead 22.2. It does not pay here: a miss costs 0.1 ms, the guess costs as mu
 | stage, `LB_Q4_BATCH=512` | 151 | 180 |
 
 Checks, 144 positions against the build before: one token at a time 144/144 top-1, max |d| 0; batch of 64 144/144, 1.8e-5. llama.cpp on the same card (24 layers' experts on the CPU): writes 12.9, reads 269.
+
+**A fault of the stage change, found on the P100 and fixed (acdc69f).** A batch decided whether to bring the experts' input back before the live CPU costs moved, and decided who
+computes after: the CPU could get experts without their input (`spin.rs` index panic, then every request failed on that layer). The costs now move first. The failing case
+(P100, 36 whole layers, `LB_Q4_BATCH=512`) ran again and passed.
+
+**Tesla P100 (16 GB), t440, budget 10,800 MB, 16K context**, 300 written tokens and a 2,193-token prompt, by hand, one run each on a machine under other load (15-minute load 31-36 of 48):
+
+| build, whole layers | writes | reads |
+|---|---|---|
+| 865fcfd, 36 | 18.5 | 21 |
+| 45a8675, 36 | 33.3-33.7 | 218 |
+| 45a8675, 28 + hottest experts of the other 12 | 35.2-35.9 | 222 |
+| acdc69f, 36, batch 512 | 33.1-34.4 | 257 |
+| acdc69f, 28, batch 512 | 35.8 | 237 |
+
+Through Lemonade (28, 512): writes 35.3, reads 225, a 13,967-token prompt at 259. GTX 1070 through Lemonade (`LB_Q4_BATCH=512`): writes 20.8-22.1, reads 170-190.
