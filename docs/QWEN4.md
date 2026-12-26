@@ -1905,3 +1905,34 @@ positions the same (144/144, max |dlogit| 0.0000).
 | second chat with the same instructions, first word | 11.24 s | 0.66 s |
 
 The forced tokens are slower in this one pair (page-locking took 4.2 s against 1.3 s in the same runs, so the machine was not equally quiet); not looked into.
+
+## Round 25 (2026-12-26): prompts in half precision, two cards reading at once
+
+**Switches.** `LB_Q4_HALF_READ=1` reads prompt batches in f16 (off by default; writing stays f32). `LB_Q4_CARDS`, `LB_Q4_SPLIT` and `LB_Q4_BATCH` as before; with several
+cards and more than one batch the cards now work at the same time (`Pipe::read_prompt`). `LB_Q4_HALF_SKIP`, `LB_Q4_HALF_TILE`, `LB_Q4_DN_GROUP` and `LB_Q4_WIDE` put single old forms back.
+
+**Speed.** c1, Tesla T10 (layers 0-20) + Tesla P100 (21-39, 190 W limit), UD-Q4_K_XL, all experts on the cards, 36,391 tokens by 2,048:
+
+| | tok/s |
+|---|---|
+| f16 experts kernel, first form | 1,364 |
+| delta rule on 8 state rows a plane | 1,467 |
+| experts read-ahead, 128 x 128 tiles, attention in f16 | 1,723 |
+| hyper-connection steps in f16, weights off the input's register bank, input made ahead | 2,024, 2,006 |
+| the build that is deployed (c4dc7e7: large buffers allocated alone) | 1,977, 1,970 |
+
+Writing on two cards: 35 tok/s after that prompt, 40 after a short one. The drafting block (MTP) and copied drafts still need one card holding the whole model.
+For comparison, Scream-P100 states 2,067 (125 W) and 2,406 (185 W) read, 153 written with drafts, for the same file on two P100s; not run here.
+
+**Accuracy.** UD-IQ2_M, all layers, 3,484 places, f16 against f32 on this build: same top word in 98.68 % of places, in the top five in 99.97 %, KL median 1.9e-5, mean 5.4e-3, largest 1.4.
+Not measured for UD-Q4_K_XL over all places. Batches of 2,048 and 1,000 give bit-identical logits; 512 and 300 take other kernels (KL up to 8e-7) and write the same 24 words.
+
+**Card memory.** Two faults that only prompts of changing length show:
+- `Gpu::recycle` kept spare buffers by exact size, so every batch length left its own set on the card. Now a larger spare buffer serves a smaller request, and outgrown ones are dropped (`spare.rs`).
+- CubeCL's adaptive pool sizes its pages after the largest buffer it ever served. With a layer's experts in it, one small buffer more could take a 563 MiB page, and the card was full. On CUDA,
+  buffers from 1 MiB up are now allocated alone (`Gpu::alloc`, `alloc_from`).
+After such a failure the server answers `/health` with ok and every request fails: not fixed.
+
+**Tests.** Crate tests on the P100, `LB_Q4_HALF_READ` 0 and 1: all pass but `qk_rope_and_causal_attention_equal_decode_steps_with_gqa_and_a_prior_chunk` (one value 6e-8 off where
+the test asks for equal bits); it fails the same way at 4dbcccb, before this round. Through Lemonade on c1: 24 to 30,000 token prompts in mixed order, a tool call, a chat of five
+turns, three requests at once, a prompt too long: all answered as they should. The first long prompt after a start waits 12 to 34 s for the kernels to compile.
