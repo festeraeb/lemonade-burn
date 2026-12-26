@@ -476,7 +476,7 @@ fn run_pipe(p: &mut lb_qwen4::pipe::Pipe<'_, '_>, a: &Args) -> Result<()> {
             println!("read {} tokens by {nb} in {dt:.2}s = {:.1} tok/s; cards busy {:.2?} s; next word {}", seq.len(), seq.len() as f64 / dt, p.busy, argmax(&again));
             if std::env::var_os("LB_Q4_BPROF").is_some() {
                 for (i, s) in p.stages.iter().enumerate() {
-                    println!("  card {i}, seconds: ple {:.2}, hc {:.2}, delta-net {:.2}, route+shared {:.2}, experts {:.2}, grouping {:.2}, attention {:.2}", s.bprof[0].get(), s.bprof[1].get(), s.bprof[2].get(), s.bprof[3].get(), s.bprof[4].get(), s.bprof[6].get(), s.bprof[7].get());
+                    println!("  card {i}, seconds: ple {:.2}, hc {:.2}, delta-net {:.2}, route+shared {:.2}, experts {:.2}, grouping {:.2}, attention {:.2}, host input {:.2}, streams out {:.2}", s.bprof[0].get(), s.bprof[1].get(), s.bprof[2].get(), s.bprof[3].get(), s.bprof[4].get(), s.bprof[6].get(), s.bprof[7].get(), s.bprof[8].get(), s.bprof[9].get());
                 }
             }
         }

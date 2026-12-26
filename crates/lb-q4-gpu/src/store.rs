@@ -817,6 +817,11 @@ impl Gpu {
         self.client.write(h, Bytes::from_elems(x.to_vec()));
     }
 
+    /// [`Gpu::write_f32`] taking the values by value: no second host copy.
+    pub fn write_f32_owned(&self, h: &Handle, x: Vec<f32>) {
+        self.client.write(h, Bytes::from_elems(x));
+    }
+
     /// Put an owned, typed buffer on the device without copying it on the host first.
     ///
     /// `Client::create_from_slice` copies the blob **twice** before any backend sees it:
@@ -1078,7 +1083,15 @@ impl Gpu {
         let lens: Vec<usize> = handles.iter().map(|(_, n)| *n).collect();
         let hs: Vec<Handle> = handles.into_iter().map(|(h, _)| h).collect();
         let bytes = self.client.read(hs).map_err(|e| format!("GPU read failed: {e:?}"))?;
-        let out: Vec<Vec<f32>> = bytes.iter().zip(lens).map(|(b, n)| f32::from_bytes(b)[..n].to_vec()).collect();
+        // the bytes themselves where they can become the vector, else a copy
+        let own = |b: Bytes, n: usize| match b.try_into_vec::<f32>() {
+            Ok(mut v) => {
+                v.truncate(n);
+                v
+            }
+            Err(b) => f32::from_bytes(&b)[..n].to_vec(),
+        };
+        let out: Vec<Vec<f32>> = bytes.into_iter().zip(lens).map(|(b, n)| own(b, n)).collect();
         // the read synchronised, so nothing handed out before it is still in flight
         self.recycle();
         Ok(out)

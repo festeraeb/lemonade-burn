@@ -532,6 +532,86 @@ fn b_hc_mix4_kernel(xn: &[V4F], gate: &[V4F], mixed: &mut [V4F], inv: f32, n: u3
     }
 }
 
+#[cube]
+fn halves(a: V4F, b: V4F) -> Vector<u32, Const<4>> {
+    let mut v = Vector::<u32, Const<4>>::new(u32::reinterpret(crate::qsa_half::pair(a.extract(0usize), a.extract(1usize))));
+    v.insert(1usize, u32::reinterpret(crate::qsa_half::pair(a.extract(2usize), a.extract(3usize))));
+    v.insert(2usize, u32::reinterpret(crate::qsa_half::pair(b.extract(0usize), b.extract(1usize))));
+    v.insert(3usize, u32::reinterpret(crate::qsa_half::pair(b.extract(2usize), b.extract(3usize))));
+    v
+}
+
+/// `rms_rows4_kernel` with the result in half precision, eight numbers a word: what [`crate::iqgemm::iq_gemm_ready`] takes.
+#[cube(launch_unchecked)]
+fn rms_rows_half_kernel(x: &[V4F], w: &[V4F], out: &mut [Vector<u32, Const<4>>], eps: f32, #[comptime] n: usize, #[comptime] w_stride: usize, #[comptime] w_rows: usize) {
+    let mut sm = Shared::<[V4F]>::new_slice(64usize);
+    let row = CUBE_POS_X as usize;
+    let u = UNIT_POS as usize;
+    let nn = comptime!(n / 8usize);
+    let xb = row * comptime!(n / 4usize);
+    let mut ss = V4F::new(0.0f32);
+    let mut e = u;
+    while e < nn {
+        let (a, b) = (x[xb + 2usize * e], x[xb + 2usize * e + 1usize]);
+        ss += a * a;
+        ss += b * b;
+        e += 64usize;
+    }
+    sm[u] = ss;
+    sync_cube();
+    let mut st = 32usize;
+    while st > 0usize {
+        if u < st {
+            sm[u] = sm[u] + sm[u + st];
+        }
+        sync_cube();
+        st = st / 2usize;
+    }
+    let t = sm[0usize];
+    let tot = (t.extract(0usize) + t.extract(2usize)) + (t.extract(1usize) + t.extract(3usize));
+    let r = V4F::new(1.0f32 / Sqrt::sqrt(tot / (n as f32) + eps));
+    let wb = (row % w_rows) * comptime!(w_stride / 4usize);
+    let mut e = u;
+    while e < nn {
+        out[row * nn + e] = halves(x[xb + 2usize * e] * r * w[wb + 2usize * e], x[xb + 2usize * e + 1usize] * r * w[wb + 2usize * e + 1usize]);
+        e += 64usize;
+    }
+}
+
+/// `b_hc_mix_kernel` from half-precision `xn`; the result as f32 and, for the products that follow, as f16.
+#[cube(launch_unchecked)]
+fn b_hc_mix_half_kernel(xn: &[Vector<u32, Const<4>>], gate: &[V4F], mixed: &mut [V4F], mixed_h: &mut [Vector<u32, Const<4>>], inv: f32, n: u32, #[comptime] ne: usize, #[comptime] hc: usize) {
+    let i = ABSOLUTE_POS;
+    let q = comptime!(ne / 8usize);
+    if i < n as usize * q {
+        let o = (i / q) * comptime!(hc * ne / 8usize) + i % q;
+        let mut a = V4F::new(0.0f32);
+        let mut b = V4F::new(0.0f32);
+        #[unroll]
+        for s in 0..hc {
+            let v = xn[o + s * q];
+            let x = Vector::<f32, Const<2>>::cast_from(Vector::<half::f16, Const<2>>::reinterpret(v.extract(0usize)));
+            let y = Vector::<f32, Const<2>>::cast_from(Vector::<half::f16, Const<2>>::reinterpret(v.extract(1usize)));
+            let mut f = V4F::new(x.extract(0usize));
+            f.insert(1usize, x.extract(1usize));
+            f.insert(2usize, y.extract(0usize));
+            f.insert(3usize, y.extract(1usize));
+            a += f * sigmoid4(gate[2usize * (o + s * q)]);
+            let x = Vector::<f32, Const<2>>::cast_from(Vector::<half::f16, Const<2>>::reinterpret(v.extract(2usize)));
+            let y = Vector::<f32, Const<2>>::cast_from(Vector::<half::f16, Const<2>>::reinterpret(v.extract(3usize)));
+            let mut f = V4F::new(x.extract(0usize));
+            f.insert(1usize, x.extract(1usize));
+            f.insert(2usize, y.extract(0usize));
+            f.insert(3usize, y.extract(1usize));
+            b += f * sigmoid4(gate[2usize * (o + s * q) + 1usize]);
+        }
+        let (a, b) = (a * V4F::new(inv), b * V4F::new(inv));
+        mixed[2usize * i] = a;
+        mixed[2usize * i + 1usize] = b;
+        mixed_h[i] = halves(a, b);
+    }
+}
+
 /// `b_hc_combine_kernel`.
 #[cube(launch_unchecked)]
 fn b_hc_combine4_kernel(res: &mut [V4F], block: &[V4F], inject: &[f32], inv: f32, n: u32, inj_off: u32, #[comptime] ne: usize, #[comptime] hc: usize, #[comptime] inj_stride: usize, #[comptime] blk_stride: usize) {
@@ -620,6 +700,27 @@ impl Gpu {
             rms_rows_kernel::launch(&self.client, CubeCount::Static(rows as u32, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(x.clone(), rows * n), BufferArg::from_raw_parts(w.clone(), w_len), BufferArg::from_raw_parts(out.clone(), rows * n), n as u32, w_stride as u32, w_rows as u32, eps);
             self.tr("rms_rows", 0);
         }
+    }
+
+    /// Whether the half-precision forms of the hyper-connection steps run for these sizes.
+    pub fn hc_half_ok(&self, ne: usize) -> bool {
+        self.half_read() && self.half_skip & 32 == 0 && ne % 64 == 0 && by4(&[ne], &[])
+    }
+
+    /// [`Self::q4_rms_rows_b`] into f16 rows. `x` `[rows][n]`, `w` `[w_rows][w_stride]`.
+    pub fn hc_rms_half(&self, x: &Handle, w: &Handle, out: &Handle, rows: usize, n: usize, w_stride: usize, w_rows: usize, eps: f32) {
+        unsafe {
+            rms_rows_half_kernel::launch_unchecked(&self.client, CubeCount::Static(rows as u32, 1, 1), CubeDim::new_1d(64), BufferArg::from_raw_parts(x.clone(), rows * n / 4), BufferArg::from_raw_parts(w.clone(), ((w_rows - 1) * w_stride + n) / 4), BufferArg::from_raw_parts(out.clone(), rows * n / 8), eps, n, w_stride, w_rows);
+        }
+        self.tr("rms_rows", 0);
+    }
+
+    /// [`Self::q4_b_hc_mix`] from f16 rows; `mixed` in f32 and `mixed_h` in f16.
+    pub fn hc_mix_half(&self, xn: &Handle, gate: &Handle, mixed: &Handle, mixed_h: &Handle, ne: usize, hc: usize, n: usize) {
+        unsafe {
+            b_hc_mix_half_kernel::launch_unchecked(&self.client, blocks(ne * n / 8), CubeDim::new_1d(256), BufferArg::from_raw_parts(xn.clone(), ne * hc * n / 8), BufferArg::from_raw_parts(gate.clone(), ne * hc * n / 4), BufferArg::from_raw_parts(mixed.clone(), ne * n / 4), BufferArg::from_raw_parts(mixed_h.clone(), ne * n / 8), 1.0 / hc as f32, n as u32, ne, hc);
+        }
+        self.tr("b_hc_mix", 0);
     }
 
     pub fn q4_b_hc_mix(&self, xn: &Handle, gate: &Handle, mixed: &Handle, ne: usize, hc: usize, n: usize) {

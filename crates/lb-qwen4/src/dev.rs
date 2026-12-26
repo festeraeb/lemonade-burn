@@ -12,7 +12,7 @@ use anyhow::{bail, Result};
 use lb_gguf::{GgmlType, QuantMat};
 use lb_q4_gpu::bar::{BarWriter, HostBuf, Mail, Place, Put};
 use lb_q4_gpu::iq::{qmv, qmv_multi, qmv_pairs, qmv_silu, qmvn, qmvn_silu, qmvn_spans, tables, IqMat, NO_EXPERT};
-use lb_q4_gpu::iqgemm::{iq_gemm, iq_gemm_grouped, Groups};
+use lb_q4_gpu::iqgemm::{iq_gemm, iq_gemm_classes, iq_gemm_grouped, iq_gemm_ready, takes_half, Groups};
 use lb_q4_gpu::qsa_rows::QsaGeom;
 use lb_q4_gpu::Gpu;
 use lb_q4_gpu::cubecl_server::Handle;
@@ -318,6 +318,8 @@ struct WsB {
     xn: Handle,
     lo: Handle,
     gate: Handle,
+    /// `cur` in half precision, eight numbers a 16-byte word ([`DevModel::hc_block_b`] says when it is there)
+    cur_h: Handle,
     cur: Handle,
     qf: Handle,
     kraw: Handle,
@@ -818,6 +820,15 @@ fn mm(g: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len: usize, x_of
     }
 }
 
+/// [`mm`], from `xh` (the same rows in half precision) where they are there and the product takes them.
+#[allow(clippy::too_many_arguments)]
+fn mmc(g: &Gpu, tab: &Handle, xh: Option<&Handle>, m: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize) {
+    match xh {
+        Some(xh) if gemm_pays(g, m, n) && takes_half(g, m) => iq_gemm_ready(g, tab, m, n, xh, out, out_len, o_off, o_stride),
+        _ => mm(g, tab, m, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride),
+    }
+}
+
 /// As [`mm`] with `silu(x * scale)` on the activations.
 #[allow(clippy::too_many_arguments)]
 fn mm_silu(g: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize, scale: f32) {
@@ -927,6 +938,52 @@ impl Prof {
     }
 }
 
+/// What the processor makes for a batch: the n-gram rows (4096 values a token) and the token embeddings.
+pub struct HostIn {
+    pub pos0: usize,
+    pub n: usize,
+    ple: Option<Vec<f32>>,
+    emb: Option<Vec<f32>>,
+}
+
+impl HostIn {
+    fn new(m: &Model<'_>, table: &crate::ple::TableRows, toks: &[u32], pos0: usize, tokens: &[u32], ple: bool, emb: bool) -> Self {
+        Self::make(m, |t, w, o| table.read(t, w, o), toks, pos0, tokens, ple, emb)
+    }
+
+    /// With the table read from the file, on any thread. `tokens` up to and including the last of `toks`, as for `forward_batch`.
+    pub fn from_file(m: &Model<'_>, toks: &[u32], pos0: usize, tokens: &[u32], ple: bool) -> Self {
+        Self::make(m, crate::ple::read_file, toks, pos0, tokens, ple, true)
+    }
+
+    fn make(m: &Model<'_>, read: impl Fn(&QuantMat<'_>, &[usize], &mut [f32]), toks: &[u32], pos0: usize, tokens: &[u32], ple: bool, emb: bool) -> Self {
+        let (c, n) = (&m.cfg, toks.len());
+        let ple = match (&c.ple, &m.ple_table, ple) {
+            (Some(p), Some(t), true) => {
+                let mut e = vec![0f32; n * 4096];
+                // one request for the whole batch; a token's rows are packed at the start of its 4096 values
+                let want: Vec<usize> = (0..n).flat_map(|i| crate::ple::rows(p, &tokens[..=pos0 + i])).collect();
+                let w = p.n_heads() * p.dim;
+                let mut got = vec![0f32; want.len() * p.dim];
+                read(t, &want, &mut got);
+                for (src, dst) in got.chunks_exact(w).zip(e.chunks_exact_mut(4096)) {
+                    dst[..w].copy_from_slice(src);
+                }
+                Some(e)
+            }
+            _ => None,
+        };
+        let emb = emb.then(|| {
+            let mut e = vec![0f32; n * c.n_embd];
+            for (&t, row) in toks.iter().zip(e.chunks_exact_mut(c.n_embd)) {
+                m.tok_embd.dequant_row(t as usize, row);
+            }
+            e
+        });
+        HostIn { pos0, n, ple, emb }
+    }
+}
+
 /// All 256 experts of a layer on the card, `[expert][gate | up | down]`, each part 4-byte aligned.
 struct ResLayer {
     h: Handle,
@@ -948,6 +1005,7 @@ pub struct DevModel<'m, 'a> {
     pub job_max: std::cell::Cell<f64>,
     /// the n-gram table: the mapped file, or a card that holds it (`LB_Q4_TABLE`)
     table: crate::ple::TableRows,
+    next_in: Option<HostIn>,
     /// seconds spent inside the per-resident-layer wait (the rest of a token is host-side encoding plus GPU time already overlapped)
     pub wait_s: std::cell::Cell<f64>,
     /// wall seconds in resident layers / in slot-path layers (all tokens so far)
@@ -1011,7 +1069,7 @@ pub struct DevModel<'m, 'a> {
     cap: usize,
     pub dense_bytes: usize,
     /// host seconds per phase of `forward_batch` (ple, hc blocks, mixers, route+shared, resident experts, slot layers, waits, head)
-    pub bprof: [std::cell::Cell<f64>; 8],
+    pub bprof: [std::cell::Cell<f64>; 10],
 }
 
 fn per_part_b(q: &QuantMat<'_>, n_expert: usize) -> usize {
@@ -1301,6 +1359,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 xn: zeros(&gpu, nb * hcd),
                 lo: zeros(&gpu, nb * s_lo),
                 gate: zeros(&gpu, nb * hcd),
+                cur_h: zeros(&gpu, nb * ne / 2),
                 cur: zeros(&gpu, nb * ne),
                 qf: zeros(&gpu, nb * s_qf),
                 kraw: zeros(&gpu, nb * s_kv),
@@ -1573,7 +1632,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let _ = gpu.sync();
         eprintln!("qwen4 device: layers {l0}..{l1}{}: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", if last { " + head" } else { "" }, bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, nl * c.n_expert);
         let batch_pipe = ["LB_Q4_BATCH_PIPE", "LB_Q4_PIPE"].iter().find_map(|k| std::env::var(k).ok().and_then(|v| v.parse().ok())).unwrap_or(2);
-        Ok(DevModel { rows_at, stage_at, early, disk, stage: stage.map(|h| (h, n_slots)), side, batch_pipe, pins, lane, writer, pin_routes, near, lookup, card_pos, mail, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var("LB_Q4_FLUSH").map_or(lane_on, |v| v != "0"), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, table, tab, l0, l1, layers, head, output, head_nat, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
+        Ok(DevModel { rows_at, stage_at, early, disk, stage: stage.map(|h| (h, n_slots)), side, batch_pipe, pins, lane, writer, pin_routes, near, lookup, card_pos, mail, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var("LB_Q4_FLUSH").map_or(lane_on, |v| v != "0"), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, table, next_in: None, tab, l0, l1, layers, head, output, head_nat, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
     }
 
     fn job_mark(&self, record: bool) {
@@ -2221,11 +2280,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
     }
 
     /// Input of a stage that does not start the model: the streams of `n` tokens (`n * hc_dim` floats, `[token][hc_dim]`) for `forward_batch`.
-    pub fn set_res_b(&self, v: &[f32]) {
-        // padded to the whole buffer, as `restore` does (not relying on a short write being a prefix write)
-        let mut b = vec![0f32; self.wb.cap * self.m.cfg.hc_dim()];
-        b[..v.len()].copy_from_slice(v);
-        self.gpu.write_f32(&self.wb.res, &b);
+    pub fn set_res_b(&self, v: Vec<f32>) {
+        let all = self.wb.cap * self.m.cfg.hc_dim();
+        self.gpu.write_f32_owned(&self.wb.res.clone().offset_end(((all - v.len()) * 4) as u64), v);
     }
 
     /// One token at `pos` (sequence position, also the K/V slot). Returns the logits.
@@ -2842,17 +2899,45 @@ impl<'m, 'a> DevModel<'m, 'a> {
         self.wb.cap
     }
 
-    fn hc_block_b(&self, h: &DHc, x: &Handle, t0: usize, t1: usize) {
+    /// True when `wb.cur_h` has the result too, in half precision.
+    fn hc_block_b(&self, h: &DHc, x: &Handle, t0: usize, t1: usize) -> bool {
         let c = &self.m.cfg;
         let (g, wb, tab) = (&self.gpu, &self.wb, &self.tab);
         let (ne, hc, hcd) = (c.n_embd, c.hc, c.hc_dim());
         let n = t1 - t0;
         let vw = |h: &Handle, i: usize, st: usize| h.clone().offset_start((i * st * 4) as u64);
-        g.q4_rms_rows_b(&vw(x, t0, hcd), &h.norm, &vw(&wb.xn, t0, hcd), n * hc, ne, hcd, ne, hc, c.eps);
         let dn = h.dn_inj.as_ref().unwrap_or(&h.down);
+        if t0 == 0 && n >= 64 && g.hc_half_ok(ne) && hcd % 64 == 0 && gemm_pays(g, dn, n) && takes_half(g, dn) {
+            // the normed streams and the block's input are made in half precision once, for all the products that take them
+            g.hc_rms_half(x, &h.norm, &wb.xn, n * hc, ne, ne, hc, c.eps);
+            iq_gemm_ready(g, tab, dn, n, &wb.xn, &wb.lo, wb.cap * wb.s_lo, 0, wb.s_lo);
+            mm_silu(g, tab, &h.up, n, &wb.lo, wb.cap * wb.s_lo, 0, wb.s_lo, &wb.gate, wb.cap * hcd, 0, hcd, 1.0 / hc as f32);
+            g.hc_mix_half(&wb.xn, &wb.gate, &wb.cur, &wb.cur_h, ne, hc, n);
+            return true;
+        }
+        g.q4_rms_rows_b(&vw(x, t0, hcd), &h.norm, &vw(&wb.xn, t0, hcd), n * hc, ne, hcd, ne, hc, c.eps);
         mm(g, tab, dn, n, &wb.xn, wb.cap * hcd, t0 * hcd, hcd, &wb.lo, wb.cap * wb.s_lo, t0 * wb.s_lo, wb.s_lo);
         mm_silu(g, tab, &h.up, n, &wb.lo, wb.cap * wb.s_lo, t0 * wb.s_lo, wb.s_lo, &wb.gate, wb.cap * hcd, t0 * hcd, hcd, 1.0 / hc as f32);
         g.q4_b_hc_mix(&vw(&wb.xn, t0, hcd), &vw(&wb.gate, t0, hcd), &vw(&wb.cur, t0, ne), ne, hc, n);
+        false
+    }
+
+    /// Whether a [`HostIn`] made on another thread can serve this card's next batch: it starts the model and reads the n-gram table from the file.
+    pub fn takes_input_ahead(&self) -> bool {
+        self.l0 == 0 && !self.table.is_far()
+    }
+
+    pub(crate) fn model(&self) -> &'m Model<'a> {
+        self.m
+    }
+
+    pub fn has_ngrams(&self) -> bool {
+        self.has_ple()
+    }
+
+    /// The input of the next [`forward_batch`](Self::forward_batch) (used only when position and length are its own).
+    pub fn give_input(&mut self, i: HostIn) {
+        self.next_in = Some(i);
     }
 
     /// `toks.len()` consecutive tokens at positions `pos0..` through the whole model, layer by layer: the dense matvecs run once for the whole
@@ -2872,6 +2957,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
         if pos0 == 0 {
             self.reset();
         }
+        let t_in = std::time::Instant::now();
+        let ahead = self.next_in.take();
         self.job_mark(false);
         if let Some(d) = &mut self.disk {
             d.pause();
@@ -2897,25 +2984,17 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let gref: &Gpu = &self.gpu;
         let nb = wb.cap;
         let vw = |h: &Handle, i: usize, st: usize| h.clone().offset_start((i * st * 4) as u64);
-        if let (Some(p), Some(t), true) = (&c.ple, &m.ple_table, self.has_ple()) {
-            let mut e = vec![0f32; nb * 4096];
-            // one request for the whole batch; a token's rows are packed at the start of its 4096 values
-            let want: Vec<usize> = (0..n).flat_map(|i| crate::ple::rows(p, &tokens[..=pos0 + i])).collect();
-            let w = p.n_heads() * p.dim;
-            let mut got = vec![0f32; want.len() * p.dim];
-            self.table.read(t, &want, &mut got);
-            for (src, dst) in got.chunks_exact(w).zip(e.chunks_exact_mut(4096)) {
-                dst[..w].copy_from_slice(src);
-            }
-            g.write_f32(&wb.ple_emb, &e);
+        // made ahead by the pipe while the card did the batch before, or made here
+        let input = match ahead.filter(|i| i.pos0 == pos0 && i.n == n) {
+            Some(i) => i,
+            None => HostIn::new(m, &self.table, toks, pos0, tokens, self.has_ple(), self.l0 == 0),
+        };
+        if let Some(e) = input.ple {
+            g.write_f32_owned(&wb.ple_emb.clone().offset_end(((nb - n) * 4096 * 4) as u64), e);
         }
         // a later stage gets its streams from set_res_b
-        if self.l0 == 0 {
-            let mut emb = vec![0f32; nb * ne];
-            for (i, &t) in toks.iter().enumerate() {
-                m.tok_embd.dequant_row(t as usize, &mut emb[i * ne..(i + 1) * ne]);
-            }
-            g.write_f32(&wb.emb, &emb);
+        if let Some(emb) = input.emb {
+            g.write_f32_owned(&wb.emb.clone().offset_end(((nb - n) * ne * 4) as u64), emb);
             g.q4_hc_init_rows(&wb.emb, &wb.res, ne, hc, n);
         }
         let ts = c.rope_base.powf(-2.0 / c.n_rot as f32);
@@ -2925,6 +3004,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let ch = c.conv_channels();
         let mut tlap = std::time::Instant::now();
         let bp = &self.bprof;
+        bp[8].set(bp[8].get() + (tlap - t_in).as_secs_f64());
         let bsync = std::env::var_os("LB_Q4_BPROF").is_some();
         let early = self.prof.flush;
         let mut lap = |k: usize| {
@@ -2967,13 +3047,13 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 g.q4_ple_rows(&wb.pkey, &wb.pval, &wb.res, (&p.nk, &p.nq, &p.nc), &wb.pgated, &wb.pnorm, &p.cw, &p.hist, (ne, hc), pos0, n, pc.conv_kernel, pc.ngram, c.eps);
             }
             lap(0);
-            self.hc_block_b(&dl.hc_attn, &wb.res, 0, n);
+            let ready = self.hc_block_b(&dl.hc_attn, &wb.res, 0, n);
             lap(1);
             match &dl.mixer {
                 DMixer::Attn { q, k, v, o, qn, kn, kc, vc, ks, vs, idx } => {
-                    mm(g, tab, q, n, &wb.cur, nb * ne, 0, ne, &wb.qf, nb * wb.s_qf, 0, wb.s_qf);
-                    mm(g, tab, k, n, &wb.cur, nb * ne, 0, ne, &wb.kraw, nb * wb.s_kv, 0, wb.s_kv);
-                    mm(g, tab, v, n, &wb.cur, nb * ne, 0, ne, &wb.vraw, nb * wb.s_kv, 0, wb.s_kv);
+                    mmc(g, tab, ready.then_some(&wb.cur_h), q, n, &wb.cur, nb * ne, 0, ne, &wb.qf, nb * wb.s_qf, 0, wb.s_qf);
+                    mmc(g, tab, ready.then_some(&wb.cur_h), k, n, &wb.cur, nb * ne, 0, ne, &wb.kraw, nb * wb.s_kv, 0, wb.s_kv);
+                    mmc(g, tab, ready.then_some(&wb.cur_h), v, n, &wb.cur, nb * ne, 0, ne, &wb.vraw, nb * wb.s_kv, 0, wb.s_kv);
                     if rows_kernels && idx.is_none() && ks.is_none() {
                         assert!(wb.s_qf == nh * hd * 2 && wb.s_kv == nkv * hd, "attention strides");
                         let a = g.qp_attention(&wb.qf, &wb.kraw, &wb.vraw, qn, kn, kc, vc, &pp1, n, (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts);
@@ -2983,12 +3063,12 @@ impl<'m, 'a> DevModel<'m, 'a> {
                         assert!(wb.s_qf == nh * hd * 2 && wb.s_kv == nkv * hd, "attention strides");
                         let ge = QsaGeom { kp: c.kpool, n_top: c.idx_top_k / c.kpool, blocks: (self.cap / c.kpool).max(1), nq: c.idx_heads, half: c.n_rot / 2, eps: c.eps, theta_scale: ts };
                         let ik = g.scratch(n * 128 * 4);
-                        mm(g, tab, &ix.kk, n, &wb.cur, nb * ne, 0, ne, &ik, n * 128, 0, 128);
+                        mmc(g, tab, ready.then_some(&wb.cur_h), &ix.kk, n, &wb.cur, nb * ne, 0, ne, &ik, n * 128, 0, 128);
                         g.qsa_keys_rows(&ik, &ix.kn, &ix.ring, &ix.pool, &pp2, pos0, n, ge);
                         let (qo, gate) = g.qp_attn_prep_rows(&wb.qf, &wb.kraw, &wb.vraw, qn, kn, kc, vc, &pp1, n, (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts);
                         let iq = ((pos0 + n) / c.kpool > ge.n_top).then(|| {
                             let iq = g.scratch(n * c.idx_heads * 128 * 4);
-                            mm(g, tab, &ix.kq, n, &wb.cur, nb * ne, 0, ne, &iq, n * c.idx_heads * 128, 0, c.idx_heads * 128);
+                            mmc(g, tab, ready.then_some(&wb.cur_h), &ix.kq, n, &wb.cur, nb * ne, 0, ne, &iq, n * c.idx_heads * 128, 0, c.idx_heads * 128);
                             iq
                         });
                         let sel = g.qsa_select_rows(iq.as_ref(), &ix.qn, &ix.pool, &pp2, pos0, n, ge);
@@ -3011,9 +3091,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     // [qkv | z] is one tensor: its two row ranges go to two dense arrays, `z` behind the batch's `qkv`
                     assert!(wb.s_ba == 2 * c.n_v_heads && c.d_conv == 4, "delta-net strides");
                     let (zo, ql) = (nb * ch, nb * wb.s_qkv);
-                    mm(g, tab, &view(qz, 0, ch), n, &wb.cur, nb * ne, 0, ne, &wb.qkv, ql, 0, ch);
-                    mm(g, tab, &view(qz, ch, c.d_inner), n, &wb.cur, nb * ne, 0, ne, &wb.qkv, ql, zo, c.d_inner);
-                    mm(g, tab, ba, n, &wb.cur, nb * ne, 0, ne, &wb.ba, nb * wb.s_ba, 0, wb.s_ba);
+                    mmc(g, tab, ready.then_some(&wb.cur_h), &view(qz, 0, ch), n, &wb.cur, nb * ne, 0, ne, &wb.qkv, ql, 0, ch);
+                    mmc(g, tab, ready.then_some(&wb.cur_h), &view(qz, ch, c.d_inner), n, &wb.cur, nb * ne, 0, ne, &wb.qkv, ql, zo, c.d_inner);
+                    mmc(g, tab, ready.then_some(&wb.cur_h), ba, n, &wb.cur, nb * ne, 0, ne, &wb.ba, nb * wb.s_ba, 0, wb.s_ba);
                     let z = wb.qkv.clone().offset_start((zo * 4) as u64);
                     let kept = if check { self.keep.as_ref().unwrap().lin[li].as_ref() } else { None };
                     if let Some((c0, q0, _)) = kept {
@@ -3024,8 +3104,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     mm(g, tab, out, n, &o, n * c.d_inner, 0, c.d_inner, &wb.aout, nb * ne, 0, ne);
                 }
                 DMixer::Lin { qz, qkv: _, z: _, ba, conv, a, dt, norm, out, st2, s } => {
-                    mm(g, tab, qz, n, &wb.cur, nb * ne, 0, ne, &wb.qkv, nb * wb.s_qkv, 0, wb.s_qkv);
-                    mm(g, tab, ba, n, &wb.cur, nb * ne, 0, ne, &wb.ba, nb * wb.s_ba, 0, wb.s_ba);
+                    mmc(g, tab, ready.then_some(&wb.cur_h), qz, n, &wb.cur, nb * ne, 0, ne, &wb.qkv, nb * wb.s_qkv, 0, wb.s_qkv);
+                    mmc(g, tab, ready.then_some(&wb.cur_h), ba, n, &wb.cur, nb * ne, 0, ne, &wb.ba, nb * wb.s_ba, 0, wb.s_ba);
                     for i in 0..n {
                         let qkv_i = vw(&wb.qkv, i, wb.s_qkv);
                         let z_i = wb.qkv.clone().offset_start(((i * wb.s_qkv + ch) * 4) as u64);
@@ -3042,10 +3122,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
             }
             lap(if matches!(dl.mixer, DMixer::Attn { .. }) { 7 } else { 2 });
             g.q4_b_hc_combine(&wb.res, &wb.aout, nb * ne, &wb.lo, nb * wb.s_lo, ne, hc, n, c.hc_lr, wb.s_lo, ne);
-            self.hc_block_b(&dl.hc_ffn, &wb.res, 0, n);
+            let ready = self.hc_block_b(&dl.hc_ffn, &wb.res, 0, n);
             lap(1);
-            mm(g, tab, &dl.rt, n, &wb.cur, nb * ne, 0, ne, &wb.logits_r, nb * wb.s_rt, 0, wb.s_rt);
-            mm(g, tab, &dl.shgu, n, &wb.cur, nb * ne, 0, ne, &wb.sh_g, nb * wb.s_shg, 0, wb.s_shg);
+            mmc(g, tab, ready.then_some(&wb.cur_h), &dl.rt, n, &wb.cur, nb * ne, 0, ne, &wb.logits_r, nb * wb.s_rt, 0, wb.s_rt);
+            mmc(g, tab, ready.then_some(&wb.cur_h), &dl.shgu, n, &wb.cur, nb * ne, 0, ne, &wb.sh_g, nb * wb.s_shg, 0, wb.s_shg);
             g.qw_route_into(&wb.logits_r, nb * wb.s_rt, &wb.routes, nb * 64, &wb.weights, nb * 64, n, wb.s_rt, 64, 64, c.n_expert, kk);
             g.q4_b_silu_gu(&wb.sh_g, nb * wb.s_shg, &wb.sh_h, nb * wb.s_shh, c.ff_shexp, 1, wb.s_shg, wb.s_shh, n);
             mm(g, tab, &dl.sh_down, n, &wb.sh_h, nb * wb.s_shh, 0, wb.s_shh, &wb.sh_o, nb * ne, 0, ne);
@@ -3088,7 +3168,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 // every layer, resident or not, into the scrape (the profile counts above stay the slot-path layers' only)
                 self.scrape_routes(il, pos0, &ids.iter().map(|&e| e as usize).collect::<Vec<_>>(), kk);
                 // with a bank the slots are numbered another way below, and only when the batch is long enough for the grouped kernel
-                let grp = if banked { None } else { Some(Groups::new(g, &ids, c.n_expert)) };
+                let grp = if banked { None } else { Some(if li < self.res.len() { Groups::classed(g, &ids, c.n_expert) } else { Groups::new(g, &ids, c.n_expert) }) };
                 lap(6);
                 let mke = |h: &Handle, words: usize, ty: GgmlType, rows: usize, cols: usize, off: usize| IqMat { w: h.clone(), w_words: words, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols, row_bytes: ty.row_bytes(cols).unwrap(), w_off: off };
                 let (leg, leh, ley) = (nb * wb.s_eg, nb * wb.s_eh, nb * wb.s_ey);
@@ -3096,9 +3176,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     let r = &self.res[li];
                     assert!(r.off[1] == per_g);
                     let grp = grp.expect("grouped");
-                    iq_gemm_grouped(g, tab, &mke(&r.h, r.words, hl.gate_exps.ty, 2 * ff, ne, r.off[0]), &grp, grp.all(), r.stride, kk, &wb.cur, nb * ne, 0, ne, &wb.eg, leg, 0, 2 * ff);
+                    iq_gemm_classes(g, tab, &mke(&r.h, r.words, hl.gate_exps.ty, 2 * ff, ne, r.off[0]), &grp, r.stride, kk, ready.then_some(&wb.cur_h), &wb.cur, nb * ne, 0, ne, &wb.eg, leg, 0, 2 * ff);
                     g.q4_b_silu_gu(&wb.eg, leg, &wb.eh, leh, ff, kk, wb.s_eg, wb.s_eh, n);
-                    iq_gemm_grouped(g, tab, &mke(&r.h, r.words, hl.down_exps.ty, ne, ff, r.off[2]), &grp, grp.all(), r.stride, 1, &wb.eh, leh, 0, ff, &wb.ey, ley, 0, ne);
+                    iq_gemm_classes(g, tab, &mke(&r.h, r.words, hl.down_exps.ty, ne, ff, r.off[2]), &grp, r.stride, 1, None, &wb.eh, leh, 0, ff, &wb.ey, ley, 0, ne);
                 } else {
                     // experts in the slot ring: a buffer each, so a launch an expert
                     let uniq: Vec<usize> = match &grp {
@@ -3500,7 +3580,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         // a stage that does not end the model hands the streams of all n tokens to the next card
         let (Some(head), Some(output)) = (&self.head, &self.output) else {
-            let r = g.read_all(vec![(wb.res.clone(), n * hcd)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
+            let t = std::time::Instant::now();
+            let r = g.read_all(vec![(wb.res.clone().offset_end(((nb - n) * hcd * 4) as u64), n * hcd)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
+            bp[9].set(bp[9].get() + t.elapsed().as_secs_f64());
             self.job_mark(true);
             return Ok(r);
         };

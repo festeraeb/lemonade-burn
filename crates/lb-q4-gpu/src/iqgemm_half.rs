@@ -460,7 +460,8 @@ fn half_gemm_kernel(
 
 /// Which matrices are read in half precision. `skip` (`LB_Q4_HALF_SKIP`, bits added up) leaves some in f32: 1 = the ones the file keeps as floats
 /// (Qwen 4: the router and the indexer), 2 = short rows, up to 256 columns (the way up of the hyper-connections), 4 = rows of 8192 columns and
-/// more (the way down), 8 = Q8_0 (16 = the attention over the cache: `qsa_rows.rs`).
+/// more (the way down), 8 = Q8_0 (16 = the attention over the cache: `qsa_rows.rs`; 32 = the
+/// hyper-connection steps).
 pub(crate) fn takes(m: &IqMat, skip: u32) -> bool {
     let float = matches!(m.kind, crate::iq::K_F32 | crate::iq::K_F16 | crate::iq::K_BF16);
     !(skip & 1 != 0 && float || skip & 2 != 0 && m.cols <= 256 || skip & 4 != 0 && m.cols >= 8192 || skip & 8 != 0 && m.kind == crate::iq::K_Q8_0)
@@ -471,14 +472,27 @@ fn big_tiles() -> bool {
     *W.get_or_init(|| std::env::var("LB_Q4_HALF_TILE").map_or(true, |v| v != "64"))
 }
 
+/// The activations of a launch.
+pub(crate) enum Rows<'a> {
+    /// f32, to be converted
+    Floats { x: &'a Handle, x_len: usize, x_off: usize, x_stride: usize, act: u32, scale: f32 },
+    /// what the launch just before converted
+    Before,
+    /// f16 already, eight a word, rows of whole 64s
+    Ready(&'a Handle),
+}
+
 /// The launch of `iqgemm`, in half precision. `n` = token rows (dense) or slots (grouped, with their tiles).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn launch(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize, act: u32, scale: f32, tt: usize, (tile0, n_tiles, g): (usize, usize, Option<&Groups>), e_stride: usize, x_div: usize) {
+pub(crate) fn launch(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: Rows<'_>, out: &Handle, out_len: usize, o_off: usize, o_stride: usize, tt: usize, (tile0, n_tiles, g): (usize, usize, Option<&Groups>), e_stride: usize, x_div: usize) {
     let nx = n.div_ceil(x_div);
     let wpr = mat.cols.div_ceil(64) * 8;
     let words = nx * wpr;
     // one buffer, reused by every launch: they run in order on one queue
-    let xh = gpu.half_buf(words * 16);
+    let xh = match &x {
+        Rows::Ready(h) => (*h).clone(),
+        _ => gpu.half_buf(words * 16),
+    };
     let (p, pl, t, tl) = match g {
         Some(g) => (g.perm.clone(), g.slots, g.tiles.clone(), 3 * g.n_tiles),
         None => (tab.clone(), 1, tab.clone(), 1),
@@ -499,20 +513,22 @@ pub(crate) fn launch(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: &Handle,
     assert!(mat.w_off + mat.rows * mat.row_bytes <= mat.w_words * 4 && n_exp > 0, "half GEMM: the matrix ends past its buffer");
     assert!(o_off + (n - 1) * o_stride + mat.rows <= out_len, "half GEMM: the output ends past its buffer");
     unsafe {
-        half_rows_kernel::launch(
-            &gpu.client,
-            crate::cube_count(words, 256),
-            CubeDim::new_1d(256),
-            BufferArg::from_raw_parts(x.clone(), x_len),
-            BufferArg::from_raw_parts(xh.clone(), words),
-            x_off as u32,
-            x_stride as u32,
-            mat.cols as u32,
-            wpr as u32,
-            nx as u32,
-            scale,
-            act,
-        );
+        if let Rows::Floats { x, x_len, x_off, x_stride, act, scale } = x {
+            half_rows_kernel::launch(
+                &gpu.client,
+                crate::cube_count(words, 256),
+                CubeDim::new_1d(256),
+                BufferArg::from_raw_parts(x.clone(), x_len),
+                BufferArg::from_raw_parts(xh.clone(), words),
+                x_off as u32,
+                x_stride as u32,
+                mat.cols as u32,
+                wpr as u32,
+                nx as u32,
+                scale,
+                act,
+            );
+        }
         half_gemm_kernel::launch_unchecked(
             &gpu.client,
             CubeCount::Static(mat.rows.div_ceil(8 * rg) as u32, n_tiles as u32, 1),

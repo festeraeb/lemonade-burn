@@ -12,7 +12,7 @@ use clap::Parser;
 use lb_gguf::{GgufSet, QuantMat};
 use lb_q4_gpu::iq::{qmv, qmv_pairs, qmvn, qmvn_silu, qmvn_spans, tables, IqMat};
 use lb_q4_gpu::kquant::{GpuQ5KNative, GpuQ6KNative, GpuQ8Native};
-use lb_q4_gpu::iqgemm::{iq_gemm, iq_gemm_grouped, Groups};
+use lb_q4_gpu::iqgemm::{iq_gemm, iq_gemm_classes, Groups};
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -326,8 +326,8 @@ fn main() -> Result<()> {
                     let pairs = gpu.upload_u32(ids.iter().flat_map(|&i| [i, 0]).collect());
                     t_old = time(&mut || qmv_pairs(&gpu, &tab, &m1, &x, nx * cols, 0, &o1, nout * rows, 0, per, stride, cols, x_div, &pairs, 2 * per, kk, 2 * kk))?;
                     t_new = time(&mut || {
-                        let g = Groups::new(&gpu, &ids, 256);
-                        iq_gemm_grouped(&gpu, &tab, &m1, &g, g.all(), stride, x_div, &x, nx * cols, 0, cols, &o2, nout * rows, 0, rows)
+                        let g = Groups::classed(&gpu, &ids, 256);
+                        iq_gemm_classes(&gpu, &tab, &m1, &g, stride, x_div, None, &x, nx * cols, 0, cols, &o2, nout * rows, 0, rows)
                     })?;
                 } else {
                     let s = if silu { 0.25 } else { 1.0 };

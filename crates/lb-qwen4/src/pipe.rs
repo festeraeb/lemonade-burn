@@ -87,7 +87,7 @@ impl<'m, 'a> Pipe<'m, 'a> {
         let mut v = Vec::new();
         for (i, s) in self.stages.iter_mut().enumerate() {
             if i > 0 {
-                s.set_res_b(&v);
+                s.set_res_b(std::mem::take(&mut v));
             }
             v = s.forward_batch(toks, pos0, tokens, want)?;
         }
@@ -115,7 +115,7 @@ impl<'m, 'a> Pipe<'m, 'a> {
             for i in 0..cuts.len() {
                 for (k, s) in self.stages.iter_mut().enumerate() {
                     if k > 0 {
-                        s.set_res_b(&v);
+                        s.set_res_b(std::mem::take(&mut v));
                     }
                     v = run(s, i)?;
                 }
@@ -128,7 +128,21 @@ impl<'m, 'a> Pipe<'m, 'a> {
         std::thread::scope(|sc| {
             let mut from: Option<std::sync::mpsc::Receiver<Vec<f32>>> = None;
             let mut jobs = Vec::new();
+            // the processor's part of a batch (n-gram rows, embeddings) is made while the first card does the batch before
+            let mut ahead = self.stages[0].takes_input_ahead().then(|| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let (m, ple, cuts) = (self.stages[0].model(), self.stages[0].has_ngrams(), &cuts);
+                sc.spawn(move || {
+                    for &(a, e) in cuts {
+                        if tx.send(crate::dev::HostIn::from_file(m, &toks[a..e], pos0 + a, &tokens[..pos0 + e], ple)).is_err() {
+                            return;
+                        }
+                    }
+                });
+                rx
+            });
             for (s, busy) in self.stages.iter_mut().zip(self.busy.iter_mut()) {
+                let ahead = ahead.take();
                 // one batch may wait between two cards
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 let input = from.replace(rx);
@@ -138,10 +152,13 @@ impl<'m, 'a> Pipe<'m, 'a> {
                             if let Some(input) = &input {
                                 let Ok(v) = input.recv() else { return Ok(()) }; // the card before failed and says why
                                 let t = std::time::Instant::now();
-                                s.set_res_b(&v);
+                                s.set_res_b(v);
                                 *busy += t.elapsed().as_secs_f64();
                             }
                             let t = std::time::Instant::now();
+                            if let Some(i) = ahead.as_ref().and_then(|a| a.recv().ok()) {
+                                s.give_input(i);
+                            }
                             let v = run(s, i)?;
                             *busy += t.elapsed().as_secs_f64();
                             if tx.send(v).is_err() {

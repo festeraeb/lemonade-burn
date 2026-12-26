@@ -19,7 +19,7 @@ type V2F = Vector<f32, Const<2>>;
 const KT: usize = 512;
 
 #[cube]
-fn pair(a: f32, b: f32) -> V2H {
+pub(crate) fn pair(a: f32, b: f32) -> V2H {
     let mut h = V2H::new(half::f16::cast_from(a));
     h.insert(1usize, half::f16::cast_from(b));
     h

@@ -140,12 +140,30 @@ impl TableRows {
                 }
             }
         }
-        // a token's rows are all over the table: those that are only on the disk are asked for at once
-        crate::stage::ask_rows(want.iter().map(|&r| table.row(r)));
-        for (&r, dst) in want.iter().zip(out.chunks_exact_mut(dim)) {
-            table.dequant_row(r, dst);
-        }
+        read_file(table, want, out)
     }
+}
+
+/// [`TableRows::read`] from the mapped file.
+pub fn read_file(table: &QuantMat<'_>, want: &[usize], out: &mut [f32]) {
+    let dim = table.cols;
+        // a token's rows are all over the table: those that are only on the disk are asked for at once
+        let some = |want: &[usize], out: &mut [f32]| {
+            crate::stage::ask_rows(want.iter().map(|&r| table.row(r)));
+            for (&r, dst) in want.iter().zip(out.chunks_exact_mut(dim)) {
+                table.dequant_row(r, dst);
+            }
+        };
+        // a prompt batch asks for tens of thousands of rows: four threads (a card waits for them)
+        if want.len() < 4096 {
+            return some(want, out);
+        }
+        let part = want.len().div_ceil(4);
+        std::thread::scope(|s| {
+            for (w, o) in want.chunks(part).zip(out.chunks_mut(part * dim)) {
+                s.spawn(move || some(w, o));
+            }
+        });
 }
 
 #[cfg(test)]
