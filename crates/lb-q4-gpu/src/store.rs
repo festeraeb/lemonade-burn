@@ -40,6 +40,8 @@ macro_rules! gemm_launch {
 /// pathological growth (a long prefill with many distinct `m`).
 /// Spare buffers too small for the batch that has begun may hold this much together before they go back to the card.
 const OUTGROWN: usize = 128 << 20;
+/// With less than this left on the card beside a new scratch buffer, the spare ones go back first.
+const NEARLY_FULL: usize = 192 << 20;
 const POOL_PER_SIZE: usize = 1024; // a recorded verify pass holds a whole stage of same-size temporaries (17 layers x several)
 
 pub struct Gpu {
@@ -1048,6 +1050,33 @@ impl Gpu {
 
     /// Whether a buffer of `bytes` gets a card allocation of its own. CubeCL's pool carves pages the size of the largest buffer it ever served:
     /// with a layer's experts (over 500 MB) in it, one more small buffer can take a page of 563 MiB, which a card that is nearly full does not have.
+    /// Bytes free on the card now and its size, from the driver (CUDA; `None` elsewhere). Allocations still in the queue are not in it: sync first.
+    pub fn free_memory(&self) -> Option<(usize, usize)> {
+        #[cfg(feature = "cuda")]
+        if let Some(i) = self.cuda_index {
+            use cudarc::driver::result;
+            // SAFETY: the primary context of a valid device, retained while it is asked, made current on this thread as every host-side call here
+            // does (CubeCL sets its own before each of its calls), and released again.
+            return unsafe {
+                let dev = result::device::get(i as i32).ok()?;
+                let ctx = result::primary_ctx::retain(dev).ok()?;
+                let r = result::ctx::set_current(ctx).and_then(|_| result::mem_get_info()).ok();
+                let _ = result::primary_ctx::release(dev);
+                r
+            };
+        }
+        None
+    }
+
+    /// Give the scratch buffers nothing uses back to the card.
+    pub fn free_spare(&self) {
+        let _ = self.sync();
+        self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.free.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        let _ = self.client.memory_cleanup();
+        let _ = self.sync();
+    }
+
     fn alone(&self, bytes: usize) -> bool {
         bytes >= 1 << 20 && self.is_cuda()
     }
@@ -1079,6 +1108,11 @@ impl Gpu {
                 }
                 if bytes >= 1 << 20 && free.drop_outgrown(bytes, OUTGROWN) {
                     // refused while a graph is recorded: then they go with the next one
+                    let _ = self.client.memory_cleanup();
+                }
+                // the card is nearly full: what is only kept for later goes first
+                if bytes >= 1 << 20 && free.len() > 0 && self.free_memory().is_some_and(|(f, _)| f < bytes + NEARLY_FULL) {
+                    *free = Default::default();
                     let _ = self.client.memory_cleanup();
                 }
                 (bytes, self.alloc(bytes))

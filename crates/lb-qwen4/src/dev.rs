@@ -784,8 +784,22 @@ fn batch_kernels(gpu: &Gpu) -> bool {
     batch_rows() && !simple_delta_net(gpu) && (gpu.plane_size.1 == 32 || std::env::var("LB_Q4_BATCH64").map(|v| v != "0").unwrap_or(true))
 }
 
+/// Card memory left free for what the kernels ask for while they run, with batches of `nb` tokens.
+///
+/// Measured on a P100 (2026-12-26): from here to the lowest point of a run, 0.8 GB with batches of 2,048 tokens; with 256 a card with 0.84 GB ran
+/// out. Most of it is the same for every batch: the runtime's own, the compiled kernels, the first scratch buffers. `LB_Q4_SPARE_MB` sets it.
+fn spare_bytes(nb: usize) -> usize {
+    std::env::var("LB_Q4_SPARE_MB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(1_000_000_000 + nb * 150_000, |mb| mb * 1_000_000)
+}
+
+/// What the layers of `m` take of a card with batches of `nb` tokens, for choosing what goes where before anything is loaded. The buffers of the passes:
+/// measured on a P100 (2026-12-26), 0.88 GB with batches of 256 tokens and 1.84 GB with 2,048.
+pub fn need(m: &Model<'_>, nb: usize, cap: usize) -> crate::fit::Need {
+    crate::fit::Need::of(m, cap, if kv_q8() { 34.0 / 32.0 } else { 4.0 }, spare_bytes(nb) + 750_000_000 + nb * 540_000)
+}
+
 /// Tokens a prompt batch: `LB_Q4_BATCH` (1 to 4096; the buffers of a batch take about 0.4 MB of the card a token), by default 256 where the whole-batch kernels run and 16 elsewhere.
-fn batch_tokens(gpu: &Gpu) -> usize {
+pub fn batch_tokens(gpu: &Gpu) -> usize {
     let d = if batch_kernels(gpu) { 256 } else { 16 };
     std::env::var("LB_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(d).clamp(1, 4096)
 }
@@ -1197,6 +1211,33 @@ impl Slots {
     }
 }
 
+impl EarlyWs {
+    /// Every buffer, for [`DevModel::recover`].
+    fn all(&self) -> Vec<&Handle> {
+        let EarlyWs { xn, lo, gate, cur, logits } = self;
+        vec![xn, lo, gate, cur, logits]
+    }
+}
+
+impl Ws {
+    /// Every buffer, for [`DevModel::recover`].
+    fn all(&self) -> Vec<&Handle> {
+        let Ws { emb, res, xn, lo, gate, inj, cur, qf, kraw, vraw, aout, qkv, z, ba, logits_r, w8, sg, sh_g, sh_u, sh_h, sh_o, eg, eu, eh, ey, zeros, ple_emb, pkey, pval, pgated, pnorm, logits, pos, conv, dn_out, ikraw, iq, cnt } = self;
+        vec![emb, res, xn, lo, gate, inj, cur, qf, kraw, vraw, aout, qkv, z, ba, logits_r, w8, sg, sh_g, sh_u, sh_h, sh_o, eg, eu, eh, ey, zeros, ple_emb, pkey, pval, pgated, pnorm, logits, pos, conv, dn_out, ikraw, iq, cnt]
+    }
+}
+
+impl WsB {
+    /// Every buffer, for [`DevModel::recover`].
+    fn all(&self) -> Vec<&Handle> {
+        let WsB { emb, res, xn, lo, gate, cur_h, cur, qf, kraw, vraw, att, aout, qkv, ba, logits_r, sh_g, sh_h, sh_o, eg, eu, eh, ey, routes, weights, ple_emb, pkey, pval, pgated, pnorm, dn_out, logits, zeros, fo, conv, pos, cnt, .. } = self;
+        let mut v = vec![emb, res, xn, lo, gate, cur_h, cur, qf, kraw, vraw, att, aout, qkv, ba, logits_r, sh_g, sh_h, sh_o, eg, eu, eh, ey, routes, weights, ple_emb, pkey, pval, pgated, pnorm, dn_out, logits, zeros, fo, conv];
+        v.extend(pos);
+        v.extend(cnt);
+        v
+    }
+}
+
 impl<'m, 'a> DevModel<'m, 'a> {
     /// Upload the dense weights and size the expert slot pool to `budget_mb` MB (at least 8 slots).
     pub fn new(m: &'m Model<'a>, gpu: Gpu, cap: usize, budget_mb: usize) -> Result<Self> {
@@ -1246,6 +1287,20 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         let (l0, l1) = (range.start, range.end);
         let last = l1 == c.n_layer;
+        let asked_mb = budget_mb;
+        let before = gpu.free_memory();
+        let mb = |b: usize| b / 1_000_000;
+        // a first figure for the RAM that the experts off the card will want; the real one is taken when everything else is on the card
+        let budget_mb = match before {
+            Some((free, _)) => {
+                let fixed = need(m, batch_tokens(&gpu), cap).card(l0..l1, false);
+                if fixed > free {
+                    bail!("{}: layers {l0}..{l1} need {} MB before any expert, {} MB is free: a shorter context (--ctx), a smaller LB_Q4_BATCH, fewer layers on this card, or stop what else uses it", gpu.profile.key.name, mb(fixed), mb(free));
+                }
+                mb(crate::fit::room(free, fixed, asked_mb * 1_000_000))
+            }
+            None => if asked_mb == 0 { 9000 } else { asked_mb },
+        };
         // With a context beyond the QSA budget the MTP block attends to every cell (its own indexer is not run): it only drafts, the trunk checks.
         let tab = tables(&gpu);
         // the n-gram table is read at 16 random rows per token from an 11.5 GB mmap: cold, every row is a page fault that goes to the
@@ -1414,7 +1469,15 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let total_experts: usize = strides.iter().map(|s| s * c.n_expert).sum();
         // how many leading layers go resident: the largest r whose experts, plus a slot pool of at least half the experts of the
         // remaining layers, fit the budget
-        let budget = budget_mb * 1_000_000;
+        let _ = gpu.sync();
+        let budget = match gpu.free_memory() {
+            Some((free, total)) => {
+                let b = crate::fit::room(free, spare_bytes(nb), asked_mb * 1_000_000);
+                eprintln!("qwen4 device: {} of {} MB free with everything but the experts on the card ({} MB before), {} MB kept for the work: {} MB for experts of {} MB{}", mb(free), mb(total), before.map_or(0, |b| mb(b.0)), mb(spare_bytes(nb)), mb(b), mb(total_experts), if asked_mb * 1_000_000 > b { format!(" ({asked_mb} MB were asked for)") } else { String::new() });
+                b
+            }
+            None => budget_mb * 1_000_000,
+        };
         let mut r_layers = 0usize;
         let mut pre = 0usize;
         let mut prefix = vec![0usize];
@@ -1432,6 +1495,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
         // LB_Q4_RES=N forces the number of resident layers (the budget then only sizes the slot pool), LB_Q4_SLOTS=N the pool size
         if let Some(n) = std::env::var("LB_Q4_RES").ok().and_then(|v| v.parse::<usize>().ok()) {
             r_layers = n.min(nl);
+            if let Some((f, _)) = gpu.free_memory().filter(|(f, _)| prefix[r_layers] + spare_bytes(nb) > *f) {
+                bail!("LB_Q4_RES={n}: the experts of {r_layers} layers are {} MB, the card has room for {} MB", mb(prefix[r_layers]), mb(f.saturating_sub(spare_bytes(nb))));
+            }
         }
         let resident = r_layers > 0;
         let slot_budget = if r_layers == nl { 0 } else { budget.saturating_sub(prefix[r_layers]) };
@@ -3680,6 +3746,43 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
     }
 
+    /// After a pass that failed (the card was full): what it should have written counts as never written, and every later pass that touches it is
+    /// skipped. So give the scratch buffers back, write every buffer the passes write, and forget which experts the slots hold. The sequence
+    /// on the card is gone.
+    pub fn recover(&mut self) {
+        self.gpu.free_spare();
+        self.keep = None;
+        self.next_in = None;
+        self.last_pass = None;
+        let mut v = [self.early.all(), self.ws.all(), self.wb.all()].concat();
+        v.extend([&self.pin_routes, &self.card_pos]);
+        for l in self.layers.iter().chain(self.mtp.iter().map(|m| &m.layer)) {
+            match &l.mixer {
+                DMixer::Attn { kc, vc, ks, vs, idx, .. } => {
+                    v.extend([kc, vc]);
+                    v.extend(ks.iter().chain(vs));
+                    v.extend(idx.iter().flat_map(|i| [&i.ring, &i.pool, &i.sel]));
+                }
+                DMixer::Lin { st2, s, .. } => v.extend([st2, s]),
+            }
+            v.extend(l.ple.iter().map(|p| &p.hist));
+        }
+        if let Some(m) = &self.mtp {
+            v.extend([&m.en, &m.hn, &m.inp, &m.hsrc, &m.hprev, &m.hout]);
+        }
+        for i in 0..self.slots.handles.len() {
+            if !self.slots.pinned[i] {
+                self.slots.owner[i].take().map(|o| self.slots.map.remove(&o));
+                v.push(&self.slots.handles[i]);
+            }
+        }
+        v.extend(self.stage.iter().map(|s| &s.0));
+        for h in v {
+            self.gpu.write_u32_owned(h, vec![0u32; (h.size() / 4) as usize]);
+            // one at a time: the host copies wait for the card
+            let _ = self.gpu.sync();
+        }
+    }
     pub fn has_mtp(&self) -> bool {
         self.mtp.is_some()
     }

@@ -679,6 +679,23 @@ impl Decoder for Qwen4Dev {
             }
         }
     }
+    fn recover(&self) {
+        #[cfg(feature = "qwen4-gpu")]
+        if let Some(d) = &self.dev {
+            {
+                let mut a = self.ahead.borrow_mut();
+                a.next.clear();
+                if let Some(c) = a.copy.as_mut() {
+                    c.close(false);
+                }
+            }
+            // no cell on the card is that of a kept sequence any more
+            self.sure.set(0);
+            let mut d = d.borrow_mut();
+            d.1.clear();
+            d.0.stages.iter_mut().for_each(|s| s.recover());
+        }
+    }
     fn discard_request(&self) {
         #[cfg(feature = "qwen4-gpu")]
         lb_qwen4::dev::scraper().take();

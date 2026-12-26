@@ -67,7 +67,7 @@ struct Args {
     /// LFM2 only: directory of NautiBurn scrape files to plan the expert placement from.
     #[arg(long)]
     placement_from_scrapes: Option<PathBuf>,
-    /// LFM2 only (qwen4exp: MB of the card given to the expert slot cache, default 9000 for a 16 GB card): GPU byte budget for resident experts (MB); 0 = all experts on the CPU.
+    /// LFM2 only (qwen4exp: MB of experts on each card, never more than what is free; default: all that is free, or 9000 where the driver does not say): GPU byte budget for resident experts (MB); 0 = all experts on the CPU.
     #[arg(long, default_value_t = 0)]
     gpu_budget_mb: usize,
     /// LFM2 only (and qwen4exp: run the whole forward on the card, LB_WGPU_DEVICE / LB_CUDA_DEVICE): upload the planned residents to the GPU named by LB_WGPU_DEVICE and run
@@ -236,6 +236,9 @@ pub trait Decoder: Send + 'static {
     /// per-request state so it cannot leak into the next request. A no-op after a normal
     /// finish, which already consumed it.
     fn discard_request(&self) {}
+    /// After a pass that failed: make the card usable again (memory kept for later given back, half-written state cleared). No cache made before
+    /// may be used after it; checkpoints may.
+    fn recover(&self) {}
     /// The routing scraper of this decoder, when it has one: the request record is written beside its scrape files.
     fn scraper(&self) -> Option<&lb_capture::scrape::Scraper> {
         None
@@ -461,10 +464,20 @@ fn worker<D: Decoder>(mut model: D, codec: Arc<TextCodec>, rx: std_mpsc::Receive
         if std::env::var("LB_TRACE_REQ").is_ok() {
             eprintln!("lb-server: job of {} prompt tokens took {:.0} ms in the model thread", job.prompt.len(), t_job.elapsed().as_secs_f64() * 1e3);
         }
-        let res = res.map(|s| session = s);
-        if let Err(e) = res {
-            let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
-            let _ = job.tx.send(Gen::Error(format!("generation panicked: {msg}")));
+        match res {
+            Ok(s) => {
+                session = s;
+                set_fault(None);
+            }
+            Err(e) => {
+                // before the client hears of it, so that `/health` never says ok in between
+                set_fault(Some("a request failed; checking whether the model still answers".into()));
+                let _ = job.tx.send(Gen::Error(format!("generation panicked: {}", panic_text(&*e))));
+                let now = still_works(&model, job.prompt.len());
+                model.discard_request();
+                eprintln!("lb-server: a request failed; the model {}", now.as_ref().map_or_else(|e| format!("cannot answer any more: {e}"), |_| "still answers".into()));
+                set_fault(now.err());
+            }
         }
     }
 }
@@ -483,6 +496,30 @@ fn write_request_record(s: &lb_capture::scrape::Scraper, codec: &TextCodec, r: &
     };
     told.n_prompt_tokens = prompt.len();
     s.write_request(&asked, &told, scrapes)
+}
+
+/// After a request that panicked: whether the model still answers. A pass as long as the request's prompt (at most a large batch) on a new
+/// sequence, after [`Decoder::recover`]; what it says when it fails.
+fn still_works<D: Decoder>(model: &D, n: usize) -> Result<(), String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        model.recover();
+        let toks = vec![model.bos(); n.min(2048).min(model.max_context().saturating_sub(1)).max(1)];
+        model.forward_vec(&toks, &mut model.new_cache(), false);
+    }))
+    .map_err(|e| panic_text(&*e))
+}
+
+fn panic_text(e: &(dyn std::any::Any + Send)) -> String {
+    e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()
+}
+
+/// What `/health` answers: the status and its word.
+fn health_state(ready: bool, fault: Option<&str>) -> (StatusCode, &'static str) {
+    match (ready, fault) {
+        (false, _) => (StatusCode::SERVICE_UNAVAILABLE, "loading"),
+        (true, Some(_)) => (StatusCode::SERVICE_UNAVAILABLE, "error"),
+        (true, None) => (StatusCode::OK, "ok"),
+    }
 }
 
 /// Run one job's work; whatever happens (return, early return, panic) the decoder's
@@ -1314,9 +1351,19 @@ async fn models(State(st): State<Arc<AppState>>) -> Response {
 /// (503) until the model can answer at full speed.
 static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Why the model cannot answer, from the check after a request that failed; `None` again after the next one that works.
+static FAULT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn set_fault(f: Option<String>) {
+    *FAULT.lock().unwrap_or_else(|e| e.into_inner()) = f;
+}
+
 async fn health(State(st): State<Arc<AppState>>) -> Response {
-    if !READY.load(Ordering::Acquire) {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"status": "loading", "runtime": RUNTIME_NAME, "model": st.model_id, "detail": "warming up"}))).into_response();
+    let fault = FAULT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (code, word) = health_state(READY.load(Ordering::Acquire), fault.as_deref());
+    if code != StatusCode::OK {
+        let detail = if word == "loading" { "warming up".to_string() } else { fault.unwrap_or_default() };
+        return (code, Json(json!({"status": word, "runtime": RUNTIME_NAME, "model": st.model_id, "detail": detail}))).into_response();
     }
     Json(json!({"status": "ok", "runtime": RUNTIME_NAME, "version": env!("CARGO_PKG_VERSION"), "model": st.model_id, "model_loaded": st.model_id})).into_response()
 }
@@ -1510,7 +1557,7 @@ fn main() -> Result<()> {
             // the CPU reference decoder: loaded on the model thread like the qwen35 path
             let (ltx, lrx) = std_mpsc::channel();
             let (path, ctx_arg) = (args.model.clone(), args.ctx);
-            let (gpu_flag, budget_mb) = (args.gpu, if args.gpu_budget_mb > 0 { args.gpu_budget_mb as usize } else { 9000 });
+            let (gpu_flag, budget_mb) = (args.gpu, args.gpu_budget_mb);
             let (whub, wok) = (hub.clone(), capture_ok.clone());
             std::thread::Builder::new().name("lb-model".into()).spawn(move || match qwen4::load(&path, ctx_arg, gpu_flag, budget_mb) {
                 Ok((model, codec, ctx, chat_template)) => {
@@ -2024,6 +2071,59 @@ mod tests {
         assert_eq!(ask(&m, &c, &mut live, &mut shelf, &words(9_000, 30), 5).1, 0);
         chat.extend(words(4_000, 40));
         assert_eq!(ask(&m, &c, &mut live, &mut shelf, &chat, 5).1, 3000);
+    }
+
+    /// A decoder whose card can be full: then every pass panics, as an allocation that fails does.
+    struct Full {
+        full: std::cell::Cell<bool>,
+        /// whether giving the spare buffers back is enough
+        frees: bool,
+        longest: AtomicUsize,
+    }
+    impl Decoder for Full {
+        type Cache = ();
+        fn new_cache(&self) {}
+        fn forward(&self, _: &[u32], _: &mut (), _: bool) -> Tensor<2> {
+            unimplemented!()
+        }
+        fn forward_vec(&self, t: &[u32], _: &mut (), _: bool) -> Vec<f32> {
+            self.longest.fetch_max(t.len(), Ordering::SeqCst);
+            assert!(!self.full.get(), "out of memory");
+            vec![0.0]
+        }
+        fn recover(&self) {
+            if self.frees {
+                self.full.set(false);
+            }
+        }
+        fn max_context(&self) -> usize {
+            4096
+        }
+        fn bos(&self) -> u32 {
+            0
+        }
+        fn kernel_name(&self) -> &'static str {
+            "full"
+        }
+        type Checkpoint = ();
+    }
+
+    #[test]
+    fn health_tells_of_a_model_that_can_no_longer_answer() {
+        let m = |full, frees| Full { full: std::cell::Cell::new(full), frees, longest: AtomicUsize::new(0) };
+        // the card stays full: the fault is named, and /health is not ok
+        let f = still_works(&m(true, false), 9000).unwrap_err();
+        assert!(f.contains("out of memory"), "{f}");
+        assert_eq!(health_state(true, Some(&f)).0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(health_state(true, Some(&f)).1, "error");
+        // the spare buffers were what filled it; or one request was at fault: both go on
+        assert_eq!(still_works(&m(true, true), 9000), Ok(()));
+        let one = m(false, false);
+        assert_eq!(still_works(&one, 9000), Ok(()));
+        // tried with as much as the request had, but not longer than a large batch
+        assert_eq!(one.longest.load(Ordering::SeqCst), 2048);
+        assert_eq!(health_state(true, None), (StatusCode::OK, "ok"));
+        assert_eq!(health_state(false, None), (StatusCode::SERVICE_UNAVAILABLE, "loading"));
     }
 
     #[test]

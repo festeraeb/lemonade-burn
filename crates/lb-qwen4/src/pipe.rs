@@ -4,7 +4,8 @@
 //! wgpu cannot share memory between devices (ENGINE_VULKAN 10.3).
 //!
 //! Cards are named, never counted (ENGINE_VULKAN #5): `LB_Q4_CARDS=bus:0000:23:00.0,bus:0000:0c:00.0` (or `name:...`), in stage
-//! order; in a CUDA build `cuda:N` (the order inside `CUDA_VISIBLE_DEVICES`). `LB_Q4_SPLIT=20,20` = layers per stage (must sum to the layer count; default: an even split).
+//! order; in a CUDA build `cuda:N` (the order inside `CUDA_VISIBLE_DEVICES`). `LB_Q4_SPLIT=20,20` = layers per stage (must sum to the layer count; default: by
+//! the memory free on each card, see [`crate::fit`], or an even split where the driver does not say).
 
 use crate::dev::{DevCheckpoint, DevModel, SpecStats, Want};
 use crate::Model;
@@ -31,16 +32,28 @@ pub struct Pipe<'m, 'a> {
 }
 
 impl<'m, 'a> Pipe<'m, 'a> {
-    /// `cards[i]` (an `LB_WGPU_DEVICE` spec) runs `split[i]` layers; `budget_mb` is per card (see [`DevModel::new_range`]).
-    pub fn new(m: &'m Model<'a>, cards: &[String], split: &[usize], cap: usize, budget_mb: usize) -> Result<Self> {
+    /// `cards[i]` (an `LB_WGPU_DEVICE` spec) runs `split[i]` layers (`None`: chosen here); `budget_mb` is per card (see [`DevModel::new_range`]).
+    pub fn new(m: &'m Model<'a>, cards: &[String], split: Option<&[usize]>, cap: usize, budget_mb: usize) -> Result<Self> {
         let n = m.cfg.n_layer;
+        let gpus = cards.iter().map(|c| open_card(c)).collect::<Result<Vec<_>>>()?;
+        let split = match split {
+            Some(s) => s.to_vec(),
+            None => match gpus.iter().map(|g| g.free_memory().map(|f| f.0)).collect::<Option<Vec<_>>>() {
+                Some(free) => {
+                    let (s, left) = crate::dev::need(m, gpus.iter().map(crate::dev::batch_tokens).max().unwrap_or(1), cap).split(&free).ok_or_else(|| anyhow!("{} cards for {n} layers", free.len()))?;
+                    let mb: Vec<usize> = free.iter().map(|f| f >> 20).collect();
+                    eprintln!("qwen4 pipe: {mb:?} MiB free: layers {s:?}{}", if left < 0 { "; not every expert fits, the rest stays in RAM" } else { "" });
+                    s
+                }
+                None => (0..cards.len()).map(|i| n / cards.len() + usize::from(i < n % cards.len())).collect(),
+            },
+        };
         if cards.len() != split.len() || split.iter().sum::<usize>() != n || split.contains(&0) {
             bail!("cards {cards:?} and split {split:?} must pair up and cover {n} layers");
         }
         let mut stages = Vec::new();
         let mut first = 0;
-        for (spec, &cnt) in cards.iter().zip(split) {
-            let gpu = open_card(spec)?;
+        for ((spec, gpu), &cnt) in cards.iter().zip(gpus).zip(&split) {
             eprintln!("qwen4 pipe: stage {}: {spec}, layers {first}..{}", stages.len(), first + cnt);
             stages.push(DevModel::new_range(m, gpu, cap, budget_mb, first..first + cnt)?);
             first += cnt;
@@ -57,12 +70,11 @@ impl<'m, 'a> Pipe<'m, 'a> {
     pub fn from_env(m: &'m Model<'a>, cap: usize, budget_mb: usize) -> Result<Option<Self>> {
         let Ok(cards) = std::env::var("LB_Q4_CARDS") else { return Ok(None) };
         let cards: Vec<String> = cards.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-        let n = m.cfg.n_layer;
-        let split: Vec<usize> = match std::env::var("LB_Q4_SPLIT") {
-            Ok(s) => s.split(',').map(|v| v.trim().parse::<usize>().map_err(|e| anyhow!("LB_Q4_SPLIT {s}: {e}"))).collect::<Result<_>>()?,
-            Err(_) => (0..cards.len()).map(|i| n / cards.len() + usize::from(i < n % cards.len())).collect(),
+        let split: Option<Vec<usize>> = match std::env::var("LB_Q4_SPLIT") {
+            Ok(s) => Some(s.split(',').map(|v| v.trim().parse::<usize>().map_err(|e| anyhow!("LB_Q4_SPLIT {s}: {e}"))).collect::<Result<_>>()?),
+            Err(_) => None,
         };
-        Self::new(m, &cards, &split, cap, budget_mb).map(Some)
+        Self::new(m, &cards, split.as_deref(), cap, budget_mb).map(Some)
     }
 
     /// One token; the logits from the last card (empty when `want_logits` is false).

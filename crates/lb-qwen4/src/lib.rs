@@ -17,6 +17,7 @@
 
 pub mod ahead;
 pub mod draft;
+pub mod fit;
 pub mod ple;
 pub mod qsa;
 #[cfg(feature = "gpu")]

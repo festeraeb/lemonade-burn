@@ -47,6 +47,27 @@ struct Args {
     /// drafts, right and wrong in turn, the wrong ones taken back; every position's logits are compared with the one-token passes'
     #[arg(long, default_value_t = 0)]
     drafts: usize,
+    /// only say what would go where on cards with this many MB free each, comma separated, in stage order: `--cap` and `--batch` (0: 256) count.
+    /// No card is opened; `--tokens` and `--out` are not read
+    #[arg(long, value_delimiter = ',')]
+    plan: Vec<usize>,
+}
+
+/// See `--plan`: the layers of every card, and how much of what it is asked to hold it has room for.
+fn plan(m: &Model<'_>, a: &Args) -> Result<()> {
+    let need = lb_qwen4::dev::need(m, if a.batch == 0 { 256 } else { a.batch }, a.cap);
+    let free: Vec<usize> = a.plan.iter().map(|f| f * 1_000_000).collect();
+    let (split, left) = need.split(&free).context("more cards than layers")?;
+    let mb = |b: usize| b / 1_000_000;
+    let mut l0 = 0;
+    for (i, (&n, &f)) in split.iter().zip(&free).enumerate() {
+        let (r, x) = (l0..l0 + n, need.card(l0..l0 + n, false));
+        let e = need.card(r.clone(), true) - x;
+        println!("card {i}: {} MB free, layers {r:?}: {} MB without experts, {} MB of experts, {}", mb(f), mb(x), mb(e), if x + e <= f { format!("{} MB left", mb(f - x - e)) } else if x <= f { format!("{} MB of them stay in RAM", mb(x + e - f)) } else { "does not fit".into() });
+        l0 += n;
+    }
+    println!("split {split:?}, {}", if left >= 0 { "every expert on a card" } else { "not every expert fits" });
+    Ok(())
 }
 
 /// See `--drafts`. The wrong drafts start at every place of a pass in turn, so passes are taken back to every length, across the
@@ -216,6 +237,9 @@ fn main() -> Result<()> {
     let a = Args::parse();
     let g = GgufSet::open(&a.model).map_err(|e| anyhow::anyhow!("{e}"))?;
     let m = Model::load(&g)?;
+    if !a.plan.is_empty() {
+        return plan(&m, &a);
+    }
     // several cards (LB_Q4_CARDS / LB_Q4_SPLIT): the same teacher-forced pass and greedy decode through lb_qwen4::pipe
     let t0 = Instant::now();
     if let Some(mut p) = lb_qwen4::pipe::Pipe::from_env(&m, a.cap, a.budget_mb)? {
