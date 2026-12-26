@@ -492,7 +492,7 @@ impl Gpu {
         match &*b {
             Some((n, h)) if *n >= bytes => h.clone(),
             _ => {
-                let h = self.client.empty(bytes);
+                let h = self.alloc(bytes);
                 *b = Some((bytes, h.clone()));
                 h
             }
@@ -688,8 +688,8 @@ impl Gpu {
     pub fn transcode_iq4_xs_on_device_with(&self, raw: &Handle, n_super: usize, search: bool) -> ((Handle, usize), (Handle, usize)) {
         let n_blocks = 8 * n_super;
         let (n_qs, n_sc) = (n_blocks * 4, n_blocks / 2);
-        let qs = self.client.empty(n_qs * 4);
-        let sc = self.client.empty(n_sc * 4);
+        let qs = self.alloc(n_qs * 4);
+        let sc = self.alloc(n_sc * 4);
         let levels: Vec<f32> = lb_gguf::types::IQ4_LEVELS.iter().map(|&l| l as f32).collect();
         let lv = self.upload_f32(&levels);
         let n = self.const_u32(&[n_sc as u32]);
@@ -811,7 +811,7 @@ impl Gpu {
     }
 
     pub fn upload_f32(&self, x: &[f32]) -> Handle {
-        self.client.create(Bytes::from_elems(x.to_vec()))
+        self.alloc_from(Bytes::from_elems(x.to_vec()))
     }
 
     /// Overwrite a device buffer with `x` in place (stream-ordered after what is queued).
@@ -845,7 +845,7 @@ impl Gpu {
     /// takes `Bytes` as it is, and `Bytes::from_elems` erases the element type of a `Vec`
     /// without touching the data, so a repacked `Vec<u32>` reaches the device uncopied.
     pub fn upload_u32(&self, v: Vec<u32>) -> Handle {
-        self.client.create(Bytes::from_elems(v))
+        self.alloc_from(Bytes::from_elems(v))
     }
 
     /// Whether uploads can be written straight into page-locked memory (`upload_u32_with`,
@@ -885,7 +885,7 @@ impl Gpu {
     /// Upload a buffer from `take_pinned`: the DMA runs straight from it.
     #[cfg(feature = "cuda")]
     pub fn upload_pinned(&self, buf: crate::pinned::PinnedBuf) -> Handle {
-        self.client.create(buf.into_bytes())
+        self.alloc_from(buf.into_bytes())
     }
 
     /// `n` words produced by `fill`, uploaded from page-locked memory when the pool has it
@@ -895,7 +895,7 @@ impl Gpu {
         #[cfg(feature = "cuda")]
         if let Some(mut buf) = self.pinned.as_ref().and_then(|p| p.take(n * 4)) {
             fill(buf.as_mut_u32());
-            return self.client.create(buf.into_bytes());
+            return self.alloc_from(buf.into_bytes());
         }
         let mut v = vec![0u32; n];
         fill(&mut v);
@@ -912,7 +912,7 @@ impl Gpu {
         #[cfg(feature = "cuda")]
         if n_blocks > 0 && n_blocks % 2 == 0 && !self.host_repack.load(Ordering::Relaxed) {
             if let Some(raw) = self.registered_slice(&bytes[..n_blocks * 18]) {
-                let raw = self.client.create(raw);
+                let raw = self.alloc_from(raw);
                 return self.repack_on_device(raw, n_blocks);
             }
         }
@@ -920,7 +920,7 @@ impl Gpu {
         if let Some(pool) = self.pinned.as_ref() {
             if let (Some(mut qs), Some(mut sc)) = (pool.take(n_qs * 4), pool.take(n_sc * 4)) {
                 crate::repack_q4_0_into(bytes, n_blocks, qs.as_mut_u32(), sc.as_mut_u32());
-                return ((self.client.create(qs.into_bytes()), n_qs), (self.client.create(sc.into_bytes()), n_sc));
+                return ((self.alloc_from(qs.into_bytes()), n_qs), (self.alloc_from(sc.into_bytes()), n_sc));
             }
         }
         let (qs, sc) = crate::repack_q4_0(bytes, n_blocks);
@@ -933,8 +933,8 @@ impl Gpu {
     pub fn repack_on_device(&self, raw: Handle, n_blocks: usize) -> ((Handle, usize), (Handle, usize)) {
         assert!(n_blocks > 0 && n_blocks % 2 == 0, "device repack needs an even block count, got {n_blocks}");
         let (n_qs, n_sc) = (n_blocks * 4, n_blocks / 2);
-        let qs = self.client.empty(n_qs * 4);
-        let sc = self.client.empty(n_sc * 4);
+        let qs = self.alloc(n_qs * 4);
+        let sc = self.alloc(n_sc * 4);
         let n = self.const_u32(&[n_sc as u32]);
         unsafe {
             q4_0_repack_kernel::launch(
@@ -1046,6 +1046,22 @@ impl Gpu {
         self.profile.key.cuda_cc.is_some()
     }
 
+    /// Whether a buffer of `bytes` gets a card allocation of its own. CubeCL's pool carves pages the size of the largest buffer it ever served:
+    /// with a layer's experts (over 500 MB) in it, one more small buffer can take a page of 563 MiB, which a card that is nearly full does not have.
+    fn alone(&self, bytes: usize) -> bool {
+        bytes >= 1 << 20 && self.is_cuda()
+    }
+
+    /// An uninitialised buffer; see [`alone`](Self::alone) for the large ones, which go back to the card as soon as the last handle is dropped.
+    pub fn alloc(&self, bytes: usize) -> Handle {
+        if self.alone(bytes) { self.client.memory_dedicated_allocation((), |_| self.client.empty(bytes)) } else { self.client.empty(bytes) }
+    }
+
+    /// [`alloc`](Self::alloc) holding `data`.
+    pub fn alloc_from(&self, data: Bytes) -> Handle {
+        if self.alone(data.len()) { self.client.memory_dedicated_allocation(data, |d| self.client.create(d)) } else { self.client.create(data) }
+    }
+
     /// A scratch buffer of `bytes`, reusing a recycled one when one is free.
     ///
     /// `GpuQ4Mat::launch` and `GpuExpert::launch` allocated a fresh buffer for every
@@ -1065,7 +1081,7 @@ impl Gpu {
                     // refused while a graph is recorded: then they go with the next one
                     let _ = self.client.memory_cleanup();
                 }
-                (bytes, self.client.empty(bytes))
+                (bytes, self.alloc(bytes))
             }
         };
         drop(free);
@@ -1691,7 +1707,7 @@ impl GpuConv {
             in_proj: GpuQ4Mat::upload(gpu, in_proj)?,
             out_proj: GpuQ4Mat::upload(gpu, out_proj)?,
             conv: gpu.upload_f32(conv),
-            state: gpu.client.create(Bytes::from_elems(vec![0f32; (l - 1) * e])),
+            state: gpu.alloc_from(Bytes::from_elems(vec![0f32; (l - 1) * e])),
             dims: gpu.const_u32(&[e as u32, l as u32]),
             e,
             l,

@@ -1119,7 +1119,7 @@ fn up_hc(gpu: &Gpu, h: &Hc<'_>, bytes: &mut usize) -> Result<DHc> {
 
 impl Slots {
     fn new(gpu: &Gpu, n: usize, slot_bytes: usize) -> Self {
-        let handles = (0..n).map(|_| gpu.client.empty(slot_bytes)).collect();
+        let handles = (0..n).map(|_| gpu.alloc(slot_bytes)).collect();
         Slots { handles, slot_bytes, map: HashMap::new(), owner: vec![None; n], used: vec![0; n], pinned: vec![false; n], tick: 0, hits: 0, misses: 0, pinned_hits: 0, bytes_in: 0, fill_s: 0.0 }
     }
 
@@ -1486,7 +1486,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             }
             let get: Vec<(usize, Box<dyn Fn(usize) -> (QuantMat<'a>, QuantMat<'a>, QuantMat<'a>)>)> = sizes.iter().map(|&(st, il)| (st, Box::new(move |e| expert(il, e)) as Box<dyn Fn(usize) -> _>)).collect();
             let classes: Vec<(usize, &dyn Fn(usize) -> (QuantMat<'a>, QuantMat<'a>, QuantMat<'a>))> = get.iter().map(|(s, f)| (*s, &**f as &dyn Fn(usize) -> _)).collect();
-            let dst: Vec<Handle> = (0..c.n_used).map(|_| gpu.client.empty(slot_bytes)).collect();
+            let dst: Vec<Handle> = (0..c.n_used).map(|_| gpu.alloc(slot_bytes)).collect();
             let at = std::cell::Cell::new(0usize);
             // a copy as a miss does it: pack on the host, queue, and the card has it (the empty wait is taken off)
             let copy = |ci: usize, j: usize| -> f64 {
@@ -1534,7 +1534,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         // one an expert); the single slots are left for nothing but the smallest use
         let stage = lane_on.then(|| match &writer {
             Some(_) => gpu.client.memory_persistent_allocation(n_slots * slot_bytes / 4, |n| gpu.upload_u32(vec![0u32; n])),
-            None => gpu.client.empty(n_slots * slot_bytes),
+            None => gpu.alloc(n_slots * slot_bytes),
         });
         let stage_at = writer.as_ref().and(stage.as_ref()).and_then(|h| gpu.place(h));
         // (`LB_Q4_BATCH_DIRECT=0`: a batch's misses through the queue, one after the other, as without a writer)
