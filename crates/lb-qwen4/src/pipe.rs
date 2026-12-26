@@ -125,9 +125,13 @@ impl<'m, 'a> Pipe<'m, 'a> {
         // a thread a card. The device queue follows the thread, so each takes on the queue of this one, which the card's buffers belong to.
         let queue = lb_q4_gpu::SideStream::current();
         let (n, run) = (cuts.len(), &run);
-        std::thread::scope(|sc| {
-            let mut from: Option<std::sync::mpsc::Receiver<Vec<f32>>> = None;
+        let r = std::thread::scope(|sc| {
+            let mut from: Option<std::sync::mpsc::Receiver<(Vec<f32>, Option<lb_q4_gpu::Bytes>)>> = None;
             let mut jobs = Vec::new();
+            let last_card = self.stages.len() - 1;
+            for (k, s) in self.stages.iter_mut().enumerate() {
+                s.keep_out = k < last_card;
+            }
             // the processor's part of a batch (n-gram rows, embeddings) is made while the first card does the batch before
             let mut ahead = self.stages[0].takes_input_ahead().then(|| {
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -152,7 +156,10 @@ impl<'m, 'a> Pipe<'m, 'a> {
                             if let Some(input) = &input {
                                 let Ok(v) = input.recv() else { return Ok(()) }; // the card before failed and says why
                                 let t = std::time::Instant::now();
-                                s.set_res_b(v);
+                                match v {
+                                    (_, Some(b)) => s.set_res_bytes(b),
+                                    (v, None) => s.set_res_b(v),
+                                }
                                 *busy += t.elapsed().as_secs_f64();
                             }
                             let t = std::time::Instant::now();
@@ -161,7 +168,7 @@ impl<'m, 'a> Pipe<'m, 'a> {
                             }
                             let v = run(s, i)?;
                             *busy += t.elapsed().as_secs_f64();
-                            if tx.send(v).is_err() {
+                            if tx.send((v, s.out.take())).is_err() {
                                 return Ok(());
                             }
                         }
@@ -171,13 +178,15 @@ impl<'m, 'a> Pipe<'m, 'a> {
             }
             let mut last = None;
             for v in from.take().expect("a card") {
-                last = Some(v);
+                last = Some(v.0);
             }
             for j in jobs {
                 j.join().map_err(|_| anyhow!("a card's thread panicked"))??;
             }
             last.ok_or_else(|| anyhow!("the cards returned nothing"))
-        })
+        });
+        self.stages.iter_mut().for_each(|s| s.keep_out = false);
+        r
     }
 
     /// The smallest batch capacity of the cards.

@@ -38,6 +38,8 @@ macro_rules! gemm_launch {
 
 /// Most free buffers to keep per size. Decode reuses a handful of sizes, so this only caps
 /// pathological growth (a long prefill with many distinct `m`).
+/// Spare buffers too small for the batch that has begun may hold this much together before they go back to the card.
+const OUTGROWN: usize = 128 << 20;
 const POOL_PER_SIZE: usize = 1024; // a recorded verify pass holds a whole stage of same-size temporaries (17 layers x several)
 
 pub struct Gpu {
@@ -65,7 +67,7 @@ pub struct Gpu {
     /// accuracy gate at fold 32 and is no faster than the f32 tiles at fold 8 (docs/PREFILL_SPLIT.md).
     pub fp16_pipe: bool,
     /// Recycled scratch buffers, keyed by byte size.
-    free: Mutex<HashMap<usize, Vec<Handle>>>,
+    free: Mutex<crate::spare::Spare<Handle>>,
     /// Scratch handed out since the last sync. Reusing one before the GPU has run would
     /// corrupt it, so these only return to `free` after `read_all` has synchronised.
     in_flight: Mutex<Vec<(usize, Handle)>>,
@@ -443,7 +445,7 @@ impl Gpu {
             cube_dim,
             use_plane,
             plane_size: (pmin, pmax),
-            free: Mutex::new(HashMap::new()),
+            free: Mutex::new(Default::default()),
             in_flight: Mutex::new(Vec::new()),
             #[cfg(feature = "cuda")]
             pinned,
@@ -817,6 +819,17 @@ impl Gpu {
         self.client.write(h, Bytes::from_elems(x.to_vec()));
     }
 
+    /// Read one buffer as the runtime gives it (pinned memory on CUDA, no copy), then recycle this round's scratch: for [`Gpu::write_bytes`] on another card.
+    pub fn read_bytes(&self, h: &Handle) -> Result<Bytes, String> {
+        let b = self.client.read(vec![h.clone()]).map_err(|e| format!("GPU read failed: {e:?}"))?.remove(0);
+        self.recycle();
+        Ok(b)
+    }
+
+    pub fn write_bytes(&self, h: &Handle, b: Bytes) {
+        self.client.write(h, b);
+    }
+
     /// [`Gpu::write_f32`] taking the values by value: no second host copy.
     pub fn write_f32_owned(&self, h: &Handle, x: Vec<f32>) {
         self.client.write(h, Bytes::from_elems(x));
@@ -1038,18 +1051,26 @@ impl Gpu {
     /// `GpuQ4Mat::launch` and `GpuExpert::launch` allocated a fresh buffer for every
     /// intermediate, which in decode is about four allocations per resident expert, so
     /// hundreds a token. Sizes repeat exactly, so recycling removes essentially all of them.
+    /// A larger one serves a smaller request (its end stays unused), and the ones a longer batch has outgrown go back to the
+    /// card: see [`crate::spare`].
     pub fn scratch(&self, bytes: usize) -> Handle {
-        let h = match self.free.lock().expect("scratch pool").get_mut(&bytes).and_then(Vec::pop) {
-            Some(h) => h,
+        let mut free = self.free.lock().expect("scratch pool");
+        let (size, h) = match free.take(bytes) {
+            Some(x) => x,
             None => {
                 if std::env::var("LB_SCRATCH_LOG").is_ok() {
                     eprintln!("scratch pool miss: {bytes} bytes");
                 }
-                self.client.empty(bytes)
+                if bytes >= 1 << 20 && free.drop_outgrown(bytes, OUTGROWN) {
+                    // refused while a graph is recorded: then they go with the next one
+                    let _ = self.client.memory_cleanup();
+                }
+                (bytes, self.client.empty(bytes))
             }
         };
-        self.in_flight.lock().expect("scratch pool").push((bytes, h.clone()));
-        h
+        drop(free);
+        self.in_flight.lock().expect("scratch pool").push((size, h.clone()));
+        if size > bytes { h.offset_end((size - bytes) as u64) } else { h }
     }
 
     /// Take every scratch handle handed out since the last recycle, without recycling them: a
@@ -1071,10 +1092,7 @@ impl Gpu {
         let taken: Vec<(usize, Handle)> = std::mem::take(&mut *self.in_flight.lock().expect("scratch pool"));
         let mut free = self.free.lock().expect("scratch pool");
         for (bytes, h) in taken {
-            let slot = free.entry(bytes).or_default();
-            if slot.len() < POOL_PER_SIZE {
-                slot.push(h);
-            }
+            free.give(bytes, h, POOL_PER_SIZE);
         }
     }
 
@@ -1099,7 +1117,7 @@ impl Gpu {
 
     /// Buffers currently held for reuse, for tests and reporting.
     pub fn pooled(&self) -> usize {
-        self.free.lock().expect("scratch pool").values().map(Vec::len).sum()
+        self.free.lock().expect("scratch pool").len()
     }
 
     /// A second device stream for work that must not queue behind the caller's (the expert

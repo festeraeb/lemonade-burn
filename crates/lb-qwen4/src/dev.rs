@@ -1006,6 +1006,9 @@ pub struct DevModel<'m, 'a> {
     /// the n-gram table: the mapped file, or a card that holds it (`LB_Q4_TABLE`)
     table: crate::ple::TableRows,
     next_in: Option<HostIn>,
+    /// Set by the pipe: a stage before the last leaves its streams in `out` as the runtime read them, and returns nothing.
+    pub keep_out: bool,
+    pub out: Option<lb_q4_gpu::Bytes>,
     /// seconds spent inside the per-resident-layer wait (the rest of a token is host-side encoding plus GPU time already overlapped)
     pub wait_s: std::cell::Cell<f64>,
     /// wall seconds in resident layers / in slot-path layers (all tokens so far)
@@ -1632,7 +1635,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let _ = gpu.sync();
         eprintln!("qwen4 device: layers {l0}..{l1}{}: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", if last { " + head" } else { "" }, bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, nl * c.n_expert);
         let batch_pipe = ["LB_Q4_BATCH_PIPE", "LB_Q4_PIPE"].iter().find_map(|k| std::env::var(k).ok().and_then(|v| v.parse().ok())).unwrap_or(2);
-        Ok(DevModel { rows_at, stage_at, early, disk, stage: stage.map(|h| (h, n_slots)), side, batch_pipe, pins, lane, writer, pin_routes, near, lookup, card_pos, mail, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var("LB_Q4_FLUSH").map_or(lane_on, |v| v != "0"), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, table, next_in: None, tab, l0, l1, layers, head, output, head_nat, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
+        Ok(DevModel { rows_at, stage_at, early, disk, stage: stage.map(|h| (h, n_slots)), side, batch_pipe, pins, lane, writer, pin_routes, near, lookup, card_pos, mail, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var("LB_Q4_FLUSH").map_or(lane_on, |v| v != "0"), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, table, next_in: None, keep_out: false, out: None, tab, l0, l1, layers, head, output, head_nat, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
     }
 
     fn job_mark(&self, record: bool) {
@@ -2283,6 +2286,12 @@ impl<'m, 'a> DevModel<'m, 'a> {
     pub fn set_res_b(&self, v: Vec<f32>) {
         let all = self.wb.cap * self.m.cfg.hc_dim();
         self.gpu.write_f32_owned(&self.wb.res.clone().offset_end(((all - v.len()) * 4) as u64), v);
+    }
+
+    /// [`set_res_b`](Self::set_res_b) from another card's `out`.
+    pub fn set_res_bytes(&self, b: lb_q4_gpu::Bytes) {
+        let all = self.wb.cap * self.m.cfg.hc_dim() * 4;
+        self.gpu.write_bytes(&self.wb.res.clone().offset_end((all - b.len()) as u64), b);
     }
 
     /// One token at `pos` (sequence position, also the K/V slot). Returns the logits.
@@ -3581,6 +3590,13 @@ impl<'m, 'a> DevModel<'m, 'a> {
         // a stage that does not end the model hands the streams of all n tokens to the next card
         let (Some(head), Some(output)) = (&self.head, &self.output) else {
             let t = std::time::Instant::now();
+            if self.keep_out {
+                let b = g.read_bytes(&wb.res.clone().offset_end(((nb - n) * hcd * 4) as u64)).map_err(|e| anyhow::anyhow!(e))?;
+                bp[9].set(bp[9].get() + t.elapsed().as_secs_f64());
+                self.job_mark(true);
+                self.out = Some(b);
+                return Ok(Vec::new());
+            }
             let r = g.read_all(vec![(wb.res.clone().offset_end(((nb - n) * hcd * 4) as u64), n * hcd)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
             bp[9].set(bp[9].get() + t.elapsed().as_secs_f64());
             self.job_mark(true);

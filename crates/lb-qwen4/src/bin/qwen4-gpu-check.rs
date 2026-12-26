@@ -390,7 +390,7 @@ fn main() -> Result<()> {
     let (h, mi) = dev.expert_stats();
     println!("teacher-forced {} positions in {:.1}s = {:.2} tok/s (expert slots: {h} hits, {mi} misses)", seq.len(), dt, seq.len() as f64 / dt);
     println!("longest wait-to-wait span so far: {:.0} ms (amdgpu kills a gfx job at 10000 ms)", dev.job_max.get() * 1e3);
-    if a.gen > 0 {
+    if a.gen > 0 && std::env::var_os("LB_Q4_PREFILL_ONLY").is_none() {
         let mut toks = seq.clone();
         let mut logits = dev.forward(*toks.last().unwrap(), toks.len() - 1, &toks)?;
         dev.prof.reset();
@@ -466,6 +466,7 @@ fn run_pipe(p: &mut lb_qwen4::pipe::Pipe<'_, '_>, a: &Args) -> Result<()> {
         p.read_prompt(&seq[..warm], 0, &seq[..warm], Want::Last)?;
         println!("first {warm} tokens in {:.2}s (includes shader compile)", t1.elapsed().as_secs_f64());
         let mut again = Vec::new();
+        let mut before: Option<Vec<f64>> = None;
         for nb in by {
             for s in &p.stages {
                 s.bprof.iter().for_each(|b| b.set(0.0));
@@ -474,6 +475,33 @@ fn run_pipe(p: &mut lb_qwen4::pipe::Pipe<'_, '_>, a: &Args) -> Result<()> {
             again = p.read_prompt_by(nb.min(p.batch_cap()), &seq, 0, &seq, Want::Last)?;
             let dt = t.elapsed().as_secs_f64();
             println!("read {} tokens by {nb} in {dt:.2}s = {:.1} tok/s; cards busy {:.2?} s; next word {}", seq.len(), seq.len() as f64 / dt, p.busy, argmax(&again));
+            // how near the best words are, and how far this pass is from the one before (other batch cuts must give nearly the same)
+            let logp = |v: &[f32]| -> Vec<f64> {
+                let m = v.iter().cloned().fold(f32::MIN, f32::max) as f64;
+                let z = v.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln();
+                v.iter().map(|&x| x as f64 - m - z).collect()
+            };
+            let lp = logp(&again);
+            let mut ix: Vec<usize> = (0..lp.len()).collect();
+            ix.select_nth_unstable_by(4, |&a, &b| lp[b].total_cmp(&lp[a]));
+            ix.truncate(5);
+            ix.sort_by(|&a, &b| lp[b].total_cmp(&lp[a]));
+            println!("read: best next words: {}", ix.iter().map(|&i| format!("{i} {:.1} %", 100.0 * lp[i].exp())).collect::<Vec<_>>().join(", "));
+            if let Some(q) = &before {
+                println!("read: KL against the pass before: {:.2e}", q.iter().zip(&lp).map(|(a, b)| a.exp() * (a - b)).sum::<f64>());
+            }
+            before = Some(lp);
+            if a.gen > 0 {
+                // writing on from this reading: the same words whatever the batches were
+                let mut toks = seq.clone();
+                let mut nx = argmax(&again) as u32;
+                let t = Instant::now();
+                for _ in 0..a.gen {
+                    toks.push(nx);
+                    nx = argmax(&p.forward(nx, toks.len() - 1, &toks)?) as u32;
+                }
+                println!("read: then wrote at {:.1} tok/s: {:?}", a.gen as f64 / t.elapsed().as_secs_f64(), &toks[seq.len()..]);
+            }
             if std::env::var_os("LB_Q4_BPROF").is_some() {
                 for (i, s) in p.stages.iter().enumerate() {
                     println!("  card {i}, seconds: ple {:.2}, hc {:.2}, delta-net {:.2}, route+shared {:.2}, experts {:.2}, grouping {:.2}, attention {:.2}, host input {:.2}, streams out {:.2}", s.bprof[0].get(), s.bprof[1].get(), s.bprof[2].get(), s.bprof[3].get(), s.bprof[4].get(), s.bprof[6].get(), s.bprof[7].get(), s.bprof[8].get(), s.bprof[9].get());
