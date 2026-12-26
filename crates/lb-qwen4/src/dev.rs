@@ -2992,7 +2992,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                             iq
                         });
                         let sel = g.qsa_select_rows(iq.as_ref(), &ix.qn, &ix.pool, &pp2, pos0, n, ge);
-                        let a = g.qsa_attention_rows(&qo, &gate, kc, vc, &sel, &pp2, n, (nh, nkv, hd, self.cap), ge);
+                        let a = g.qsa_attention_rows(&qo, &gate, kc, vc, &sel, &pp2, pos0 + n, n, (nh, nkv, hd, self.cap), ge);
                         mm(g, tab, o, n, &a, n * nh * hd, 0, nh * hd, &wb.aout, nb * ne, 0, ne);
                     } else {
                     for i in 0..n {

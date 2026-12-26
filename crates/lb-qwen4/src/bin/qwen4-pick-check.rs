@@ -89,7 +89,7 @@ fn check_rows(g: &lb_q4_gpu::Gpu, rng: &mut Rng, (kp, top_k): (usize, usize), to
         if compare {
             let q = part(&iq, nq * 128);
             let sel = g.qsa_select_rows(((p0 + m) / kp > ge.n_top).then_some(&q), &w, &p2, &pp2, p0, m, ge);
-            let o = g.qsa_attention_rows(&qo, &gate, &k2, &v2, &sel, &pp2, m, (nh, nkv, hd, cap), ge);
+            let o = g.qsa_attention_rows(&qo, &gate, &k2, &v2, &sel, &pp2, p0 + m, m, (nh, nkv, hd, cap), ge);
             lists = g.read_u32(&sel, m * smax).map_err(e)?;
             outs = g.read_all(vec![(o, m * nh * hd)]).map_err(e)?.remove(0);
         }
@@ -139,7 +139,7 @@ fn check_rows(g: &lb_q4_gpu::Gpu, rng: &mut Rng, (kp, top_k): (usize, usize), to
     };
     let (sp, sr) = (same(&p1, &p2, (total / kp) * 128)?, same(&r1, &r2, kp * 128)?);
     let (sk, sv) = (same(&k1, &k2, total * nkv * hd)?, same(&v1, &v2, total * nkv * hd)?);
-    let far = worst > 1e-5 * largest.max(1.0);
+    let far = worst > if g.half_read() { 2e-3 } else { 1e-5 } * largest.max(1.0);
     println!("batch forms, blocks of {kp}, budget {top_k}, {total} tokens in batches of {cuts:?}: pooled keys {}, ring {}, K cache {}, V cache {}; {past} tokens past the budget, {lists_bad} lists different; attention max abs difference {worst:.2e}, largest value {largest:.3}",
         if sp { "same bits" } else { "DIFFERENT" }, if sr { "same bits" } else { "DIFFERENT" }, if sk { "same bits" } else { "DIFFERENT" }, if sv { "same bits" } else { "DIFFERENT" });
     if past == 0 {
@@ -178,7 +178,7 @@ fn time_rows(g: &lb_q4_gpu::Gpu, rng: &mut Rng, p0: usize, m: usize) -> Result<(
         g.qsa_keys_rows(&ik, &w, &ring, &pool, &pp2, p0, m, ge);
         let (qo, gate) = g.qp_attn_prep_rows(&qf, &kr, &vr, &w, &w, &kc, &vc, &pp1, m, (nh, nkv, hd, half, cap), ge.eps, ge.theta_scale);
         let sel = g.qsa_select_rows(Some(&iq), &w, &pool, &pp2, p0, m, ge);
-        let _ = g.qsa_attention_rows(&qo, &gate, &kc, &vc, &sel, &pp2, m, (nh, nkv, hd, cap), ge);
+        let _ = g.qsa_attention_rows(&qo, &gate, &kc, &vc, &sel, &pp2, p0 + m, m, (nh, nkv, hd, cap), ge);
     };
     let time = |f: &dyn Fn(), reps: usize| -> Result<f64> {
         f();

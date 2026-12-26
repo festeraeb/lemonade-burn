@@ -32,7 +32,7 @@ pub(crate) fn halve(p: &mut Array<f32>, #[comptime] n: usize, #[comptime] mask: 
 
 /// Gather attention, a cube (256 units, planes of 32) a (key/value head, token) for its eight query heads: scores in tiles of `KT` keys, joined by an
 /// online softmax, then `* sigmoid(gate)`.
-#[cube(launch)]
+#[cube(launch_unchecked)]
 fn qsa_heads_kernel(
     q: &[f32], kc: &[f32], vc: &[f32], gate: &[f32], out: &mut [f32], sel: &[u32], pp: &[u32],
     #[comptime] nh: usize, #[comptime] nkv: usize, #[comptime] kp: usize, #[comptime] n_top: usize, #[comptime] smax: usize,
@@ -172,7 +172,7 @@ fn qsa_heads_kernel(
 }
 
 /// Block scores `[m][stride]` of `ST` tokens a cube, a unit a block. The sums of `qsr_score_kernel`, in its order.
-#[cube(launch)]
+#[cube(launch_unchecked)]
 fn qsa_scores_kernel(qo: &[V4F], pool: &[V4F], scores: &mut [f32], pp: &[u32], #[comptime] nq: usize, #[comptime] kp: usize, stride: usize) {
     let u = UNIT_POS as usize;
     let j = CUBE_POS_X as usize * 256usize + u;
@@ -250,7 +250,7 @@ impl Gpu {
         let smax = ge.smax();
         let out = self.scratch(m * nh * hd * 4);
         unsafe {
-            qsa_heads_kernel::launch(
+            qsa_heads_kernel::launch_unchecked(
                 &self.client, CubeCount::Static(nkv as u32, m as u32, 1), CubeDim::new_1d(256),
                 BufferArg::from_raw_parts(qo.clone(), m * nh * hd), BufferArg::from_raw_parts(kc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(vc.clone(), cap * nkv * hd),
                 BufferArg::from_raw_parts(gate.clone(), m * nh * hd), BufferArg::from_raw_parts(out.clone(), m * nh * hd), BufferArg::from_raw_parts(sel.clone(), m * smax),
@@ -263,7 +263,7 @@ impl Gpu {
 
     pub(crate) fn qsa_scores_tiled(&self, qo: Handle, pool: &Handle, scores: &Handle, pp: &Handle, m: usize, stride: usize, ge: QsaGeom) {
         unsafe {
-            qsa_scores_kernel::launch(
+            qsa_scores_kernel::launch_unchecked(
                 &self.client, CubeCount::Static((stride / 256) as u32, m.div_ceil(ST) as u32, 1), CubeDim::new_1d(256),
                 BufferArg::from_raw_parts(qo, m * ge.nq * 32), BufferArg::from_raw_parts(pool.clone(), ge.blocks * 32), BufferArg::from_raw_parts(scores.clone(), m * stride),
                 BufferArg::from_raw_parts(pp.clone(), 2), ge.nq, ge.kp, stride,

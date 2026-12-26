@@ -456,11 +456,15 @@ impl Gpu {
     }
 
     /// The attention of `m` tokens over their lists `sel` (from [`Gpu::qsa_select_rows`]), `[m][nh * hd]` in scratch, gated. `qo` and `gate` `[m][nh][hd]` and
-    /// the caches as `qp_attn_prep_rows` leaves them: every token's K and V are in the cache.
+    /// the caches as `qp_attn_prep_rows` leaves them: every token's K and V are in the cache, `end` of them.
     #[allow(clippy::too_many_arguments)]
-    pub fn qsa_attention_rows(&self, qo: &Handle, gate: &Handle, kc: &Handle, vc: &Handle, sel: &Handle, pp: &Handle, m: usize, (nh, nkv, hd, cap): (usize, usize, usize, usize), ge: QsaGeom) -> Handle {
-        assert!(hd == 256 && self.qsa_rows_ok());
+    pub fn qsa_attention_rows(&self, qo: &Handle, gate: &Handle, kc: &Handle, vc: &Handle, sel: &Handle, pp: &Handle, end: usize, m: usize, (nh, nkv, hd, cap): (usize, usize, usize, usize), ge: QsaGeom) -> Handle {
+        assert!(hd == 256 && self.qsa_rows_ok() && end <= cap);
         if self.qsa_heads_ok(nh, nkv, hd) {
+            // half precision keeps a packed copy of one layer's cache in scratch: not for very long contexts, where that is a gigabyte
+            if self.half_read() && self.half_skip & 16 == 0 && cap <= 1 << 17 {
+                return self.qsa_half(qo, gate, kc, vc, sel, pp, end, m, (nh, nkv, cap), ge);
+            }
             return self.qsa_heads(qo, gate, kc, vc, sel, pp, m, (nh, nkv, cap), ge);
         }
         let smax = ge.smax();

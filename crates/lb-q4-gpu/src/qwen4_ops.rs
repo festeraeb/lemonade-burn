@@ -470,6 +470,123 @@ fn ple_b_kernel(res: &mut [f32], gated: &[f32], normalized: &[f32], cw: &[f32], 
     }
 }
 
+type V4F = Vector<f32, Const<4>>;
+
+// The batch steps between the matrix products touch every number of the four residual streams (8192 a token) several times a layer. These forms take
+// four numbers a unit, have the sizes as constants (no 64-bit divisions by a run-time number) and clamp no index: the launchers check the lengths.
+// The same sums in the same order as the plain forms above.
+
+/// `rms_rows_kernel`, a cube of 64 units a row.
+#[cube(launch_unchecked)]
+fn rms_rows4_kernel(x: &[V4F], w: &[V4F], out: &mut [V4F], eps: f32, #[comptime] n: usize, #[comptime] w_stride: usize, #[comptime] w_rows: usize) {
+    let mut sm = Shared::<[V4F]>::new_slice(64usize);
+    let row = CUBE_POS_X as usize;
+    let u = UNIT_POS as usize;
+    let nn = comptime!(n / 4usize);
+    let mut ss = V4F::new(0.0f32);
+    let mut e = u;
+    while e < nn {
+        let v = x[row * nn + e];
+        ss += v * v;
+        e += 64usize;
+    }
+    sm[u] = ss;
+    sync_cube();
+    let mut st = 32usize;
+    while st > 0usize {
+        if u < st {
+            sm[u] = sm[u] + sm[u + st];
+        }
+        sync_cube();
+        st = st / 2usize;
+    }
+    let t = sm[0usize];
+    let tot = (t.extract(0usize) + t.extract(2usize)) + (t.extract(1usize) + t.extract(3usize));
+    let r = V4F::new(1.0f32 / Sqrt::sqrt(tot / (n as f32) + eps));
+    let wb = (row % w_rows) * comptime!(w_stride / 4usize);
+    let mut e = u;
+    while e < nn {
+        out[row * nn + e] = x[row * nn + e] * r * w[wb + e];
+        e += 64usize;
+    }
+}
+
+#[cube]
+fn sigmoid4(x: V4F) -> V4F {
+    V4F::new(1.0f32) / (V4F::new(1.0f32) + Exp::exp(-x))
+}
+
+/// `b_hc_mix_kernel`.
+#[cube(launch_unchecked)]
+fn b_hc_mix4_kernel(xn: &[V4F], gate: &[V4F], mixed: &mut [V4F], inv: f32, n: u32, #[comptime] ne: usize, #[comptime] hc: usize) {
+    let i = ABSOLUTE_POS;
+    let q = comptime!(ne / 4usize);
+    if i < n as usize * q {
+        let o = (i / q) * comptime!(hc * ne / 4usize) + i % q;
+        let mut acc = V4F::new(0.0f32);
+        #[unroll]
+        for s in 0..hc {
+            acc += xn[o + s * q] * sigmoid4(gate[o + s * q]);
+        }
+        mixed[i] = acc * V4F::new(inv);
+    }
+}
+
+/// `b_hc_combine_kernel`.
+#[cube(launch_unchecked)]
+fn b_hc_combine4_kernel(res: &mut [V4F], block: &[V4F], inject: &[f32], inv: f32, n: u32, inj_off: u32, #[comptime] ne: usize, #[comptime] hc: usize, #[comptime] inj_stride: usize, #[comptime] blk_stride: usize) {
+    let i = ABSOLUTE_POS;
+    let per = comptime!(ne * hc / 4usize);
+    if i < n as usize * per {
+        let t = i / per;
+        let r = i % per;
+        let s = r / comptime!(ne / 4usize);
+        let e = r % comptime!(ne / 4usize);
+        let f = sigmoid_f(inject[inj_off as usize + t * inj_stride + s] * inv);
+        res[i] += block[t * comptime!(blk_stride / 4usize) + e] * V4F::new(2.0f32) * V4F::new(f);
+    }
+}
+
+/// `b_silu_gu_kernel`.
+#[cube(launch_unchecked)]
+fn b_silu_gu4_kernel(gu: &[V4F], out: &mut [V4F], n: u32, #[comptime] ff: usize, #[comptime] kk: usize, #[comptime] s_in: usize, #[comptime] s_out: usize) {
+    let i = ABSOLUTE_POS;
+    let per = comptime!(kk * ff / 4usize);
+    let q = comptime!(ff / 4usize);
+    if i < n as usize * per {
+        let t = i / per;
+        let j = i % per;
+        let o = t * comptime!(s_in / 4usize) + (j / q) * comptime!(2usize * ff / 4usize) + j % q;
+        let a = gu[o];
+        out[t * comptime!(s_out / 4usize) + j] = a / (V4F::new(1.0f32) + Exp::exp(-a)) * gu[o + q];
+    }
+}
+
+/// `b_moe_combine_kernel`.
+#[cube(launch_unchecked)]
+fn b_moe_combine4_kernel(down: &[V4F], weights: &[f32], shared: &[V4F], sgate: &[f32], out: &mut [V4F], n: u32, sg_off: u32, #[comptime] ne: usize, #[comptime] k: usize, #[comptime] w_stride: usize, #[comptime] d_stride: usize, #[comptime] sh_stride: usize, #[comptime] sg_stride: usize) {
+    let i = ABSOLUTE_POS;
+    let q = comptime!(ne / 4usize);
+    if i < n as usize * q {
+        let t = i / q;
+        let e = i % q;
+        let mut acc = V4F::new(0.0f32);
+        let db = t * comptime!(d_stride / 4usize) + e;
+        #[unroll]
+        for r in 0..k {
+            acc += V4F::new(weights[t * w_stride + r]) * down[db + r * q];
+        }
+        acc += V4F::new(sigmoid_f(sgate[t * sg_stride + sg_off as usize])) * shared[t * comptime!(sh_stride / 4usize) + e];
+        out[i] = acc;
+    }
+}
+
+/// Whether the four-wide forms can run: sizes and strides in whole fours, buffers that start on 16 bytes. `LB_Q4_WIDE=0`: never.
+fn by4(sizes: &[usize], bufs: &[&Handle]) -> bool {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| std::env::var("LB_Q4_WIDE").map_or(true, |v| v != "0")) && sizes.iter().all(|v| v % 4 == 0) && bufs.iter().all(|h| h.offset_start.unwrap_or(0) % 16 == 0)
+}
+
 fn blocks(n: usize) -> CubeCount {
     CubeCount::Static(n.div_ceil(256).max(1) as u32, 1, 1)
 }
@@ -492,6 +609,13 @@ impl Gpu {
     /// `rows` rows, row `r` scaled by gamma row `r % w_rows` (a batch of tokens x `w_rows` streams).
     #[allow(clippy::too_many_arguments)]
     pub fn q4_rms_rows_b(&self, x: &Handle, w: &Handle, out: &Handle, rows: usize, n: usize, w_len: usize, w_stride: usize, w_rows: usize, eps: f32) {
+        if by4(&[n, w_stride], &[x, w, out]) && w_len >= (w_rows - 1) * w_stride + n {
+            unsafe {
+                rms_rows4_kernel::launch_unchecked(&self.client, CubeCount::Static(rows as u32, 1, 1), CubeDim::new_1d(64), BufferArg::from_raw_parts(x.clone(), rows * n / 4), BufferArg::from_raw_parts(w.clone(), w_len / 4), BufferArg::from_raw_parts(out.clone(), rows * n / 4), eps, n, w_stride, w_rows);
+            }
+            self.tr("rms_rows", 0);
+            return;
+        }
         unsafe {
             rms_rows_kernel::launch(&self.client, CubeCount::Static(rows as u32, 1, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(x.clone(), rows * n), BufferArg::from_raw_parts(w.clone(), w_len), BufferArg::from_raw_parts(out.clone(), rows * n), n as u32, w_stride as u32, w_rows as u32, eps);
             self.tr("rms_rows", 0);
@@ -499,6 +623,14 @@ impl Gpu {
     }
 
     pub fn q4_b_hc_mix(&self, xn: &Handle, gate: &Handle, mixed: &Handle, ne: usize, hc: usize, n: usize) {
+        if by4(&[ne], &[xn, gate, mixed]) {
+            let l = ne * hc * n / 4;
+            unsafe {
+                b_hc_mix4_kernel::launch_unchecked(&self.client, blocks(ne * n / 4), CubeDim::new_1d(256), BufferArg::from_raw_parts(xn.clone(), l), BufferArg::from_raw_parts(gate.clone(), l), BufferArg::from_raw_parts(mixed.clone(), ne * n / 4), 1.0 / hc as f32, n as u32, ne, hc);
+            }
+            self.tr("b_hc_mix", 0);
+            return;
+        }
         unsafe {
             b_hc_mix_kernel::launch(&self.client, blocks(ne * n), CubeDim::new_1d(256), BufferArg::from_raw_parts(xn.clone(), ne * hc * n), BufferArg::from_raw_parts(gate.clone(), ne * hc * n), BufferArg::from_raw_parts(mixed.clone(), ne * n), ne as u32, hc as u32, 1.0 / hc as f32, n as u32);
             self.tr("b_hc_mix", 0);
@@ -506,6 +638,13 @@ impl Gpu {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn q4_b_hc_combine(&self, res: &Handle, block: &Handle, blk_len: usize, inject: &Handle, inj_len: usize, ne: usize, hc: usize, n: usize, inj_off: usize, inj_stride: usize, blk_stride: usize) {
+        if by4(&[ne, blk_stride], &[res, block]) && blk_len >= (n - 1) * blk_stride + ne && inj_len >= inj_off + (n - 1) * inj_stride + hc {
+            unsafe {
+                b_hc_combine4_kernel::launch_unchecked(&self.client, blocks(ne * hc * n / 4), CubeDim::new_1d(256), BufferArg::from_raw_parts(res.clone(), ne * hc * n / 4), BufferArg::from_raw_parts(block.clone(), blk_len / 4), BufferArg::from_raw_parts(inject.clone(), inj_len), 1.0 / hc as f32, n as u32, inj_off as u32, ne, hc, inj_stride, blk_stride);
+            }
+            self.tr("b_hc_combine", 0);
+            return;
+        }
         unsafe {
             b_hc_combine_kernel::launch(&self.client, blocks(ne * hc * n), CubeDim::new_1d(256), BufferArg::from_raw_parts(res.clone(), ne * hc * n), BufferArg::from_raw_parts(block.clone(), blk_len), BufferArg::from_raw_parts(inject.clone(), inj_len), ne as u32, hc as u32, 1.0 / hc as f32, n as u32, inj_off as u32, inj_stride as u32, blk_stride as u32);
             self.tr("b_hc_combine", 0);
@@ -513,6 +652,13 @@ impl Gpu {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn q4_b_silu_gu(&self, gu: &Handle, gu_len: usize, out: &Handle, out_len: usize, ff: usize, kk: usize, s_in: usize, s_out: usize, n: usize) {
+        if by4(&[ff, s_in, s_out], &[gu, out]) && gu_len >= (n - 1) * s_in + 2 * kk * ff && out_len >= (n - 1) * s_out + kk * ff {
+            unsafe {
+                b_silu_gu4_kernel::launch_unchecked(&self.client, blocks(ff * kk * n / 4), CubeDim::new_1d(256), BufferArg::from_raw_parts(gu.clone(), gu_len / 4), BufferArg::from_raw_parts(out.clone(), out_len / 4), n as u32, ff, kk, s_in, s_out);
+            }
+            self.tr("b_silu_gu", 0);
+            return;
+        }
         unsafe {
             b_silu_gu_kernel::launch(&self.client, blocks(ff * kk * n), CubeDim::new_1d(256), BufferArg::from_raw_parts(gu.clone(), gu_len), BufferArg::from_raw_parts(out.clone(), out_len), ff as u32, kk as u32, s_in as u32, s_out as u32, n as u32);
             self.tr("b_silu_gu", 0);
@@ -520,6 +666,15 @@ impl Gpu {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn q4_b_moe_combine(&self, down: &Handle, d_len: usize, weights: &Handle, w_len: usize, shared: &Handle, sh_len: usize, sgate: &Handle, sg_len: usize, out: &Handle, ne: usize, k: usize, n: usize, w_stride: usize, d_stride: usize, sh_stride: usize, sg_stride: usize, sg_off: usize) {
+        if by4(&[ne, d_stride, sh_stride], &[down, shared, out])
+            && d_len >= (n - 1) * d_stride + k * ne && w_len >= (n - 1) * w_stride + k && sh_len >= (n - 1) * sh_stride + ne && sg_len >= (n - 1) * sg_stride + sg_off + 1
+        {
+            unsafe {
+                b_moe_combine4_kernel::launch_unchecked(&self.client, blocks(ne * n / 4), CubeDim::new_1d(256), BufferArg::from_raw_parts(down.clone(), d_len / 4), BufferArg::from_raw_parts(weights.clone(), w_len), BufferArg::from_raw_parts(shared.clone(), sh_len / 4), BufferArg::from_raw_parts(sgate.clone(), sg_len), BufferArg::from_raw_parts(out.clone(), ne * n / 4), n as u32, sg_off as u32, ne, k, w_stride, d_stride, sh_stride, sg_stride);
+            }
+            self.tr("b_moe_combine", 0);
+            return;
+        }
         unsafe {
             b_moe_combine_kernel::launch(&self.client, blocks(ne * n), CubeDim::new_1d(256), BufferArg::from_raw_parts(down.clone(), d_len), BufferArg::from_raw_parts(weights.clone(), w_len), BufferArg::from_raw_parts(shared.clone(), sh_len), BufferArg::from_raw_parts(sgate.clone(), sg_len), BufferArg::from_raw_parts(out.clone(), ne * n), ne as u32, k as u32, n as u32, w_stride as u32, d_stride as u32, sh_stride as u32, sg_stride as u32, sg_off as u32);
             self.tr("b_moe_combine", 0);

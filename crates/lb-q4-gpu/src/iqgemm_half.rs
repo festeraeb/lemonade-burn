@@ -458,7 +458,7 @@ fn half_gemm_kernel(
 
 /// Which matrices are read in half precision. `skip` (`LB_Q4_HALF_SKIP`, bits added up) leaves some in f32: 1 = the ones the file keeps as floats
 /// (Qwen 4: the router and the indexer), 2 = short rows, up to 256 columns (the way up of the hyper-connections), 4 = rows of 8192 columns and
-/// more (the way down), 8 = Q8_0.
+/// more (the way down), 8 = Q8_0 (16 = the attention over the cache: `qsa_rows.rs`).
 pub(crate) fn takes(m: &IqMat, skip: u32) -> bool {
     let float = matches!(m.kind, crate::iq::K_F32 | crate::iq::K_F16 | crate::iq::K_BF16);
     !(skip & 1 != 0 && float || skip & 2 != 0 && m.cols <= 256 || skip & 4 != 0 && m.cols >= 8192 || skip & 8 != 0 && m.kind == crate::iq::K_Q8_0)

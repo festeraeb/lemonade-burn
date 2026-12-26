@@ -38,6 +38,7 @@ pub mod qgemm;
 mod dn_rows;
 pub mod qprefill;
 mod qsa_heads;
+mod qsa_half;
 pub mod qsa_rows;
 pub mod qwen_ops;
 pub mod prefill;

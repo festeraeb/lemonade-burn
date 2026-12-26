@@ -11,7 +11,7 @@ type Handle = cubecl::server::Handle;
 type V4F = Vector<f32, Const<4>>;
 
 /// `k . q` of every (token, key head): a cube (128 units) a pair.
-#[cube(launch)]
+#[cube(launch_unchecked)]
 fn dn_kq_kernel(conv: &[V4F], kq: &mut [f32], #[comptime] nk: usize, #[comptime] hk: usize, #[comptime] ch: usize) {
     let at = CUBE_POS_X as usize * 32usize + (UNIT_POS / 32u32) as usize;
     let n = kq.len();
@@ -30,7 +30,7 @@ fn dn_kq_kernel(conv: &[V4F], kq: &mut [f32], #[comptime] nk: usize, #[comptime]
 
 /// A plane (32 lanes) a group of `r` rows of one head's state, four numbers of each row a lane, for the whole batch.
 /// `lr` = log2(r). After the halving steps lane bit 0 says which sum a lane has (0: with the key, 1: with the query), the next `lr` bits its row.
-#[cube(launch)]
+#[cube(launch_unchecked)]
 fn dn_group_kernel(
     s: &mut [V4F], conv: &[V4F], vals: &[f32], beta: &[f32], g: &[f32], kq: &[f32], raw: &mut [f32], mtok: &[u32],
     #[comptime] nk: usize, #[comptime] nv: usize, #[comptime] hk: usize, #[comptime] ch: usize, #[comptime] r: usize, #[comptime] lr: u32,
@@ -147,8 +147,8 @@ impl Gpu {
         let kq = self.scratch(m * nk * 4);
         let mh = self.const_u32(&[m as u32]);
         unsafe {
-            dn_kq_kernel::launch(&self.client, CubeCount::Static((m * nk).div_ceil(32) as u32, 1, 1), CubeDim::new_1d(1024), BufferArg::from_raw_parts(conv.clone(), m * ch / 4), BufferArg::from_raw_parts(kq.clone(), m * nk), nk, hk, ch);
-            dn_group_kernel::launch(
+            dn_kq_kernel::launch_unchecked(&self.client, CubeCount::Static((m * nk).div_ceil(32) as u32, 1, 1), CubeDim::new_1d(1024), BufferArg::from_raw_parts(conv.clone(), m * ch / 4), BufferArg::from_raw_parts(kq.clone(), m * nk), nk, hk, ch);
+            dn_group_kernel::launch_unchecked(
                 &self.client, CubeCount::Static((nv * hk / r / 4) as u32, 1, 1), CubeDim::new_1d(128),
                 BufferArg::from_raw_parts(s.clone(), nv * hk * hk / 4), BufferArg::from_raw_parts(conv.clone(), m * ch / 4), BufferArg::from_raw_parts(conv.clone(), m * ch),
                 BufferArg::from_raw_parts(beta.clone(), m * nv), BufferArg::from_raw_parts(g.clone(), m * nv), BufferArg::from_raw_parts(kq, m * nk),
