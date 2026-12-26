@@ -1055,7 +1055,7 @@ pub struct DevModel<'m, 'a> {
     /// what a rejected draft needs to go back: made by the first speculative pass (`SpecKeep`)
     keep: Option<SpecKeep>,
     /// `(position, tokens)` of the last `spec_step` pass
-    last_pass: Option<(usize, usize)>,
+    pub(crate) last_pass: Option<(usize, usize)>,
     slots: Slots,
     pins: Vec<Option<PinLayer>>,
     /// measured costs of a miss and the CPU side (`LB_Q4_LANE=1`)

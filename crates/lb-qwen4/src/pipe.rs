@@ -254,20 +254,22 @@ impl<'m, 'a> Pipe<'m, 'a> {
         }
     }
 
-    /// [`DevModel::check_most`]: 0 on a model split over cards (its passes hand the streams on without a way back).
+    /// [`DevModel::check_most`]: the fewest of any card.
     pub fn check_most(&self) -> usize {
-        match self.stages.as_slice() {
-            [s] => s.check_most(),
-            _ => 0,
-        }
+        self.stages.iter().map(|s| s.check_most()).min().unwrap_or(0)
     }
 
-    /// [`DevModel::check`] (one card only).
+    /// [`DevModel::check`] through every card: each keeps what it needs to take the pass back for its own layers.
     pub fn check(&mut self, seq: &mut Vec<u32>, x: u32, drafts: &[u32], argmax: bool) -> Result<Vec<f32>> {
-        match self.stages.as_mut_slice() {
-            [s] => s.check(seq, x, drafts, argmax),
-            _ => bail!("drafts are checked on a one-card model"),
+        let p1 = seq.len();
+        seq.push(x);
+        seq.extend_from_slice(drafts);
+        let batch = seq[p1..].to_vec();
+        let l = self.forward_batch(&batch, p1, seq, if argmax { Want::Check } else { Want::CheckAll })?;
+        for s in &mut self.stages {
+            s.last_pass = Some((p1, batch.len()));
         }
+        Ok(l)
     }
 
     /// [`DevModel::take_back`] on every card.

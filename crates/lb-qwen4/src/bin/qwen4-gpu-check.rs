@@ -72,13 +72,14 @@ fn plan(m: &Model<'_>, a: &Args) -> Result<()> {
 
 /// See `--drafts`. The wrong drafts start at every place of a pass in turn, so passes are taken back to every length, across the
 /// borders of the indexer's blocks too.
-fn drafts_check(dev: &mut DevModel, a: &Args) -> Result<()> {
+fn drafts_check(dev: &mut lb_qwen4::pipe::Pipe<'_, '_>, a: &Args) -> Result<()> {
     let b = std::fs::read(&a.tokens).context("tokens")?;
     let mut prompt: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     prompt.truncate(a.limit.unwrap_or(usize::MAX));
-    let vocab = dev.config().vocab;
+    let (vocab, kp) = (dev.stages[0].config().vocab, dev.stages[0].config().kpool.max(1));
     anyhow::ensure!(a.drafts < dev.check_most(), "a pass of {} tokens cannot be taken back here: at most {}", a.drafts + 1, dev.check_most());
-    let prefill = |dev: &mut DevModel| -> Result<Vec<f32>> {
+    let prefill = |dev: &mut lb_qwen4::pipe::Pipe<'_, '_>| -> Result<Vec<f32>> {
+        dev.reset();
         let (nb, mut s0, mut last) = (dev.batch_cap(), 0, Vec::new());
         while s0 < prompt.len() {
             let e = (s0 + nb).min(prompt.len());
@@ -123,7 +124,6 @@ fn drafts_check(dev: &mut DevModel, a: &Args) -> Result<()> {
             if kept < all {
                 dev.take_back(kept);
                 seq.truncate(kept);
-                let kp = dev.config().kpool.max(1);
                 borders += (all / kp != kept / kp) as usize;
             }
             passes += 1;
@@ -244,6 +244,9 @@ fn main() -> Result<()> {
     let t0 = Instant::now();
     if let Some(mut p) = lb_qwen4::pipe::Pipe::from_env(&m, a.cap, a.budget_mb)? {
         eprintln!("pipe ready in {:.1}s ({} cards)", t0.elapsed().as_secs_f64(), p.stages.len());
+        if a.drafts > 0 {
+            return drafts_check(&mut p, &a);
+        }
         return run_pipe(&mut p, &a);
     }
     let gpu = lb_qwen4::dev::open_gpu()?;
@@ -251,7 +254,7 @@ fn main() -> Result<()> {
     let mut dev = DevModel::new(&m, gpu, a.cap, a.budget_mb)?;
     eprintln!("device model ready in {:.1}s", t0.elapsed().as_secs_f64());
     if a.drafts > 0 {
-        return drafts_check(&mut dev, &a);
+        return drafts_check(&mut lb_qwen4::pipe::Pipe::single(dev), &a);
     }
     if std::env::var_os("LB_Q4_BENCHB").is_some() {
         dev.bench_batch();

@@ -289,7 +289,11 @@ pub fn load(path: &Path, ctx: usize, gpu: bool, budget_mb: usize) -> Result<(Qwe
         let most = most.min(room.saturating_sub(1)).min(lb_qwen4::draft::MOST - 1);
         let copy = (most > 0).then(|| {
             eprintln!("qwen4: drafts copied from the context: at most {most} a pass, as many as their measured price is worth");
-            Copy { most, text: Default::default(), price: lb_qwen4::draft::Price::new(0.35, 0.03), next: Default::default(), open: None, counts: [0; 4] }
+            let mut price = lb_qwen4::draft::Price::new(0.35, 0.03);
+            if let Some(d) = &dev {
+                price_passes(&mut d.borrow_mut().0, most, pad, &mut price);
+            }
+            Copy { most, text: Default::default(), price, next: Default::default(), open: None, counts: [0; 4] }
         });
         // one card only: the stages of a split model would each need their own
         let gears = dev.as_ref().and_then(|d| {
@@ -299,6 +303,43 @@ pub fn load(path: &Path, ctx: usize, gpu: bool, budget_mb: usize) -> Result<(Qwe
         RefCell::new(Ahead { next: Default::default(), k, floor, st: Default::default(), copy, gears })
     };
     Ok((Qwen4Dev { model, st: RefCell::new(model.new_state()), #[cfg(feature = "qwen4-gpu")] ahead, #[cfg(feature = "qwen4-gpu")] dev, #[cfg(feature = "qwen4-gpu")] sure: Default::default(), cap, bos: pad, vocab, hub: Mutex::new(None), ident }, codec, cap, chat_template))
+}
+
+/// Run a pass of every length that may check drafts, and tell `price` what each takes. The first pass of a length compiles its kernels: that second
+/// was taken for its price, and drafts were given up after two passes (two stages, 2026-12-26: 1,097 ms for a pass of four tokens).
+#[cfg(feature = "qwen4-gpu")]
+fn price_passes(dm: &mut lb_qwen4::pipe::Pipe<'_, '_>, most: usize, tok: u32, price: &mut lb_qwen4::draft::Price) {
+    const TIMES: usize = 4;
+    let ran = (|| -> Result<Vec<f64>> {
+        dm.reset();
+        let mut seq = vec![tok; 8];
+        dm.forward_batch(&seq, 0, &seq, lb_qwen4::dev::Want::Last)?;
+        (1..=most + 1)
+            .map(|n| {
+                let mut took = [0f64; TIMES];
+                for t in &mut took {
+                    let start = std::time::Instant::now();
+                    if n == 1 {
+                        seq.push(tok);
+                        dm.forward_opt(tok, seq.len() - 1, &seq, true)?;
+                    } else {
+                        dm.check(&mut seq, tok, &vec![tok; n - 1], true)?;
+                    }
+                    *t = start.elapsed().as_secs_f64() * 1e3;
+                }
+                // the first one compiles
+                Ok(took[1..].iter().copied().fold(f64::MAX, f64::min))
+            })
+            .collect()
+    })();
+    dm.reset();
+    match ran {
+        Ok(ms) => {
+            eprintln!("qwen4: a pass of 1 to {} tokens takes {ms:.1?} ms", most + 1);
+            ms.iter().enumerate().for_each(|(i, &t)| price.took(i + 1, t));
+        }
+        Err(e) => eprintln!("qwen4: passes not timed: {e}"),
+    }
 }
 
 impl Qwen4Dev {

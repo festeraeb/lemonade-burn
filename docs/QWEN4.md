@@ -1921,7 +1921,7 @@ cards and more than one batch the cards now work at the same time (`Pipe::read_p
 | hyper-connection steps in f16, weights off the input's register bank, input made ahead | 2,024, 2,006 |
 | the build that is deployed (c4dc7e7: large buffers allocated alone) | 1,977, 1,970 |
 
-Writing on two cards: 35 tok/s after that prompt, 40 after a short one. The drafting block (MTP) and copied drafts still need one card holding the whole model.
+Writing on two cards: 35 tok/s after that prompt, 40 after a short one. The drafting block (MTP) still needs one card holding the whole model; copied drafts run over several cards since round 26.
 For comparison, Scream-P100 states 2,067 (125 W) and 2,406 (185 W) read, 153 written with drafts, for the same file on two P100s; not run here.
 
 **Accuracy.** UD-IQ2_M, all layers, 3,484 places, f16 against f32 on this build: same top word in 98.68 % of places, in the top five in 99.97 %, KL median 1.9e-5, mean 5.4e-3, largest 1.4.
@@ -1931,8 +1931,30 @@ Not measured for UD-Q4_K_XL over all places. Batches of 2,048 and 1,000 give bit
 - `Gpu::recycle` kept spare buffers by exact size, so every batch length left its own set on the card. Now a larger spare buffer serves a smaller request, and outgrown ones are dropped (`spare.rs`).
 - CubeCL's adaptive pool sizes its pages after the largest buffer it ever served. With a layer's experts in it, one small buffer more could take a 563 MiB page, and the card was full. On CUDA,
   buffers from 1 MiB up are now allocated alone (`Gpu::alloc`, `alloc_from`).
-After such a failure the server answers `/health` with ok and every request fails: not fixed.
+After such a failure the server answered `/health` with ok and every request failed: fixed in round 26.
 
 **Tests.** Crate tests on the P100, `LB_Q4_HALF_READ` 0 and 1: all pass but `qk_rope_and_causal_attention_equal_decode_steps_with_gqa_and_a_prior_chunk` (one value 6e-8 off where
 the test asks for equal bits); it fails the same way at 4dbcccb, before this round. Through Lemonade on c1: 24 to 30,000 token prompts in mixed order, a tool call, a chat of five
 turns, three requests at once, a prompt too long: all answered as they should. The first long prompt after a start waits 12 to 34 s for the kernels to compile.
+
+## Round 26 (2026-12-26): what the card has free, faults that show, copied drafts over several cards
+
+Measured on t440's P100 alone. c1 (T10 + P100) was held for a drive swap: **nothing of this round has run on two real cards yet.** "Two stages" below is one P100 opened twice.
+
+**Memory (CUDA).** With the weights, caches and batch buffers on the card, the engine asks the driver what is free, keeps some for the work and gives the rest to experts.
+- `--gpu-budget-mb` is now an upper limit; leave it out for all that is free. Before, the number was believed.
+- Kept for the work: 1.0 GB + 0.15 MB a batch token (`LB_Q4_SPARE_MB` sets it). With 0.5 GB and batches of 256 the third request ran out of memory.
+- `LB_Q4_SPLIT` left out: layers are split so that the fuller card has the most left over (`fit.rs`). `qwen4-gpu-check --plan 16700,17060 --cap 36864 --batch 2048` shows it
+  without a card. For c1's two cards and UD-Q4_K_XL that is 21,19, the split found by hand.
+- A card that cannot hold its layers even without experts, or `LB_Q4_RES` layers that do not fit: the start ends with the sizes and what to change.
+- Not on Vulkan: no free memory from the driver there, so the budget (default 9000) and an even split, as before.
+
+**After a full card.** CubeCL marks what a failed launch should have written, and skips every later launch that reads it, so one failure ended every request until a restart. Now the working
+buffers are written again (`DevModel::recover`), and a pass as long as the failed prompt (at most 2,048 tokens) is tried. `/health` says `error` (503) from the failure until that pass
+works. Tested by filling the card from another program: that request fails, the next one (16,928 tokens) is answered, no restart.
+
+**Copied drafts over cards** (`LB_Q4_COPY=3`, at most 3 with this model). Two stages, 48 tokens, all drafts right and one wrong in every pass: the same most likely token at every place, logit
+difference 0. Through the server, a file to print again with one name changed: 33 to 43 tok/s, the same words. The first pass of a length compiles its kernels, and that time was taken for its
+price (1,097 ms; really 64), so drafting stopped after two tries; now each length is timed at the start.
+
+**Tests.** Half-precision accuracy as in round 25, every figure. Server 64, split 4; crate tests as in round 25, with the same one known failure.
