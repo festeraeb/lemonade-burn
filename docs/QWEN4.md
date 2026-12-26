@@ -1958,3 +1958,10 @@ difference 0. Through the server, a file to print again with one name changed: 3
 price (1,097 ms; really 64), so drafting stopped after two tries; now each length is timed at the start.
 
 **Tests.** Half-precision accuracy as in round 25, every figure. Server 64, split 4; crate tests as in round 25, with the same one known failure.
+
+### Round 26 on the T10 + P100 of c1 (2026-12-26, build 9fea3b0, UD-Q4_K_XL, batch 2,048, context 36,864)
+
+- **Answers.** 23 of 23 checked answers right through Lemonade (up to 30,089 tokens, a growing conversation, three at once, a tool call); a prompt over the context is refused and the next one answered. Lowest free memory 1,111 MiB on the T10, 1,718 MiB on the P100.
+- **Split.** The engine picks 22 + 18 layers here (`--plan` with this morning's numbers said 21 + 19). It evens out the free memory, not the work: 36,391 tokens read at 1,950 and 1,940 tok/s, against 2,019 with `LB_Q4_SPLIT=21,19` (one run). Same words. The c1 adapter therefore sets 21,19. Open: weigh the split by the time each card needs.
+- **Copied drafts.** Printing a file again with one name changed: 58.4 and 58.4 tok/s with drafts, 36.7 and 38.6 without. New text: 40.2 with, 40.3 without. Same words in all four cases.
+- **Not good yet.** The first request with a tool list after a start took 22.8 s before the first word (187 tokens), the first 4,000-token prompt 9.2 s. Cause not looked into.
