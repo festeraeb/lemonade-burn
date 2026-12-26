@@ -371,10 +371,12 @@ fn half_gemm_kernel(
             }
             #[unroll]
             for q in 0..4usize {
-                let mut p = V4U::new(wv[4usize * q]);
-                p.insert(1usize, wv[4usize * q + 1usize]);
-                p.insert(2usize, wv[4usize * q + 2usize]);
-                p.insert(3usize, wv[4usize * q + 3usize]);
+                // a quarter turn on: a loaded word lies in four registers of banks 0-3, and a P100 takes a cycle more for a product whose weight
+                // and activation come from one bank
+                let mut p = V4U::new(wv[4usize * q + 3usize]);
+                p.insert(1usize, wv[4usize * q]);
+                p.insert(2usize, wv[4usize * q + 1usize]);
+                p.insert(3usize, wv[4usize * q + 2usize]);
                 ws[lr * 8usize + ((4usize * us + q) ^ (lr & 7usize))] = p;
             }
         }
@@ -422,7 +424,7 @@ fn half_gemm_kernel(
                         let a = V2H::reinterpret(xr[i].extract(q));
                         #[unroll]
                         for r in 0..8usize {
-                            acc[i * 8usize + r] = fma(V2H::reinterpret(wr[r].extract(q)), a, acc[i * 8usize + r]);
+                            acc[i * 8usize + r] = fma(V2H::reinterpret(wr[r].extract(comptime!((q + 1usize) % 4usize))), a, acc[i * 8usize + r]);
                         }
                     }
                 }
@@ -483,7 +485,7 @@ pub(crate) fn launch(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: &Handle,
     };
     // a big dense product goes in tiles of 128 rows by 128 tokens (8 x 8 a unit: half the shared-memory reads a product), where there are three or
     // more of them for each of some 56 compute units; `LB_Q4_HALF_TILE` = 64 keeps the small ones
-    let big = g.is_none() && mat.cols % 64 == 0 && (mat.rows / 128) * (n / 128) >= 168 && big_tiles();
+    let big = g.is_none() && mat.cols >= 1024 && mat.cols % 64 == 0 && (mat.rows / 128) * (n / 128) >= 168 && big_tiles();
     let (rg, tl, tt) = if big { (16usize, 8usize, 128usize) } else { (8, 4, tt) };
     let n_tiles = if big { n.div_ceil(128) } else { n_tiles };
     let on16 = [mat.w_off, mat.row_bytes, e_stride, mat.w.offset_start.unwrap_or(0) as usize].iter().all(|v| v % 16 == 0);
