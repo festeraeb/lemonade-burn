@@ -614,26 +614,39 @@ impl Gpu {
         let out = self.scratch(m * nv * hk * 4);
         let raw = self.scratch(m * nv * hk * 4);
         let e = self.const_f32(&[eps]);
-        let mh = self.const_u32(&[m as u32]);
-        let keep = hist.is_some() && m > 1;
-        let (hb, hn) = if keep { (hist.unwrap().clone(), (m - 1) * nv * hk * hk) } else { (self.scratch(4), 1) };
-        // a cube of 128 units is 4 planes of 32 or 2 of 64, a plane a state row
-        let pw = self.plane_size.1 as usize;
-        assert!(self.use_plane && matches!(pw, 32 | 64) && hk == 128, "delta rule over a chunk needs planes of 32 or 64");
-        let rpc = 128 / pw;
+        let hist = hist.filter(|_| m > 1);
         unsafe {
             qp_conv_rows_kernel::launch(&self.client, crate::cube_count(m * ch, self.cube_dim), CubeDim::new_1d(self.cube_dim as u32), BufferArg::from_raw_parts(qkv.clone(), m * ch), BufferArg::from_raw_parts(conv_w.clone(), ch * 4), BufferArg::from_raw_parts(conv_state.clone(), 2 * 3 * ch), BufferArg::from_raw_parts(conv.clone(), m * ch), BufferArg::from_raw_parts(pp.clone(), 2), ch);
             qp_conv_state_kernel::launch(&self.client, crate::cube_count(ch, self.cube_dim), CubeDim::new_1d(self.cube_dim as u32), BufferArg::from_raw_parts(qkv.clone(), m * ch), BufferArg::from_raw_parts(conv_state.clone(), 2 * 3 * ch), BufferArg::from_raw_parts(pp.clone(), 2), ch);
             qp_l2_rows_kernel::launch(&self.client, CubeCount::Static((2 * nk) as u32, m as u32, 1), CubeDim::new_1d(128), BufferArg::from_raw_parts(conv.clone(), m * ch), BufferArg::from_raw_parts(e.clone(), 1), hk, ch);
             qp_scalars_rows_kernel::launch(&self.client, crate::cube_count(m * nv, self.cube_dim), CubeDim::new_1d(self.cube_dim as u32), BufferArg::from_raw_parts(ba.clone(), m * 2 * nv), BufferArg::from_raw_parts(dt.clone(), nv), BufferArg::from_raw_parts(a.clone(), nv), BufferArg::from_raw_parts(beta.clone(), m * nv), BufferArg::from_raw_parts(g.clone(), m * nv), nv);
+            if hist.is_none() && crate::dn_rows::group_wanted() > 0 && self.dn_group_ok(hk) && ch % 4 == 0 {
+                self.dn_group_rows(s, &conv, &beta, &g, &raw, m, (ch, nk, nv, hk), crate::dn_rows::group_wanted());
+            } else {
+                self.dn_one_row(s, &conv, &beta, &g, &raw, m, (ch, nk, nv, hk), hist);
+            }
+            qp_gnorm_rows_kernel::launch(&self.client, CubeCount::Static(nv as u32, m as u32, 1), CubeDim::new_1d(128), BufferArg::from_raw_parts(raw, m * nv * hk), BufferArg::from_raw_parts(z.clone(), m * nv * hk), BufferArg::from_raw_parts(norm_w.clone(), hk), BufferArg::from_raw_parts(out.clone(), m * nv * hk), BufferArg::from_raw_parts(e, 1), nv, hk, sigmoid_gate);
+        }
+        out
+    }
+
+    /// The recurrence over `m` tokens, a state row a plane: see `qp_dn_rec_kernel`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dn_one_row(&self, s: &Handle, conv: &Handle, beta: &Handle, g: &Handle, raw: &Handle, m: usize, (ch, nk, nv, hk): (usize, usize, usize, usize), hist: Option<&Handle>) {
+        let mh = self.const_u32(&[m as u32]);
+        let keep = hist.is_some();
+        let (hb, hn) = if let Some(h) = hist { (h.clone(), (m - 1) * nv * hk * hk) } else { (self.scratch(4), 1) };
+        // a cube of 128 units is 4 planes of 32 or 2 of 64, a plane a state row
+        let pw = self.plane_size.1 as usize;
+        assert!(self.use_plane && matches!(pw, 32 | 64) && hk == 128, "delta rule over a chunk needs planes of 32 or 64");
+        let rpc = 128 / pw;
+        unsafe {
             qp_dn_rec_kernel::launch(
                 &self.client, CubeCount::Static((nv * hk / rpc) as u32, 1, 1), CubeDim::new_1d(128),
                 BufferArg::from_raw_parts(s.clone(), nv * hk * hk), BufferArg::from_raw_parts(conv.clone(), m * ch), BufferArg::from_raw_parts(beta.clone(), m * nv), BufferArg::from_raw_parts(g.clone(), m * nv),
                 BufferArg::from_raw_parts(raw.clone(), m * nv * hk), BufferArg::from_raw_parts(mh, 1), BufferArg::from_raw_parts(hb, hn), nk, nv, hk, ch, keep, pw, hk / pw, rpc,
             );
-            qp_gnorm_rows_kernel::launch(&self.client, CubeCount::Static(nv as u32, m as u32, 1), CubeDim::new_1d(128), BufferArg::from_raw_parts(raw, m * nv * hk), BufferArg::from_raw_parts(z.clone(), m * nv * hk), BufferArg::from_raw_parts(norm_w.clone(), hk), BufferArg::from_raw_parts(out.clone(), m * nv * hk), BufferArg::from_raw_parts(e, 1), nv, hk, sigmoid_gate);
         }
-        out
     }
 
     /// The conv state after the first `pp[1]` tokens of a chunk whose `qkv` rows are given, from the state before the chunk.

@@ -22,6 +22,9 @@ struct Args {
     time_blocks: Vec<usize>,
     #[arg(long, default_value_t = 1)]
     seed: u64,
+    /// only the delta rule of the mixers over a batch of this many tokens: the grouped forms against the one-row form and a host run in f64
+    #[arg(long)]
+    delta: Option<usize>,
 }
 
 struct Rng(u64);
@@ -194,10 +197,84 @@ fn time_rows(g: &lb_q4_gpu::Gpu, rng: &mut Rng, p0: usize, m: usize) -> Result<(
     Ok(())
 }
 
+/// The delta rule over `m` random tokens in the model's sizes (32 heads of 128 on 16 key heads).
+fn check_delta(g: &lb_q4_gpu::Gpu, rng: &mut Rng, m: usize) -> Result<()> {
+    let (nk, nv, hk) = (16usize, 32usize, 128usize);
+    let ch = (2 * nk + nv) * hk;
+    let e = |e| anyhow::anyhow!("{e}");
+    let mut rnd = |n: usize| -> Vec<f32> { (0..n).map(|_| (rng.unit() - 0.5) * 2.0).collect() };
+    let mut conv = rnd(m * ch);
+    for t in 0..m {
+        for h in 0..2 * nk {
+            let v = &mut conv[t * ch + h * hk..][..hk];
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.iter_mut().for_each(|x| *x /= n);
+        }
+    }
+    let s0: Vec<f32> = rnd(nv * hk * hk).iter().map(|x| x * 0.1).collect();
+    let beta: Vec<f32> = rnd(m * nv).iter().map(|x| 0.5 + 0.49 * x).collect();
+    let gg: Vec<f32> = rnd(m * nv).iter().map(|x| -0.02 * (1.0 + x)).collect();
+    // host, f64, the first, a middle and the last head
+    let heads = [0usize, 17, nv - 1];
+    let host = |h: usize| -> (Vec<f64>, Vec<f64>) {
+        let mut s: Vec<f64> = s0[h * hk * hk..][..hk * hk].iter().map(|&x| x as f64).collect();
+        let mut out = vec![0f64; m * hk];
+        for t in 0..m {
+            let c = &conv[t * ch..][..ch];
+            let (q, k, v) = (&c[(h % nk) * hk..][..hk], &c[(nk + h % nk) * hk..][..hk], &c[(2 * nk + h) * hk..][..hk]);
+            let (dec, bt) = ((gg[t * nv + h] as f64).exp(), beta[t * nv + h] as f64);
+            for i in 0..hk {
+                let r = &mut s[i * hk..][..hk];
+                r.iter_mut().for_each(|x| *x *= dec);
+                let d = (v[i] as f64 - r.iter().zip(k).map(|(a, b)| a * *b as f64).sum::<f64>()) * bt;
+                r.iter_mut().zip(k).for_each(|(a, b)| *a += d * *b as f64);
+                out[t * hk + i] = r.iter().zip(q).map(|(a, b)| a * *b as f64).sum::<f64>() / (hk as f64).sqrt();
+            }
+        }
+        (s, out)
+    };
+    let want: Vec<_> = heads.iter().map(|&h| host(h)).collect();
+    let (c, b, gh) = (g.upload_f32(&conv), g.upload_f32(&beta), g.upload_f32(&gg));
+    let raw = g.upload_f32(&vec![0f32; m * nv * hk]);
+    let mut bad = false;
+    for r in [1usize, 4, 8] {
+        let run = |s: &Handle| if r == 1 { g.dn_one_row(s, &c, &b, &gh, &raw, m, (ch, nk, nv, hk), None) } else { g.dn_group_rows(s, &c, &b, &gh, &raw, m, (ch, nk, nv, hk), r) };
+        let s = g.upload_f32(&s0);
+        run(&s);
+        let v = g.read_all(vec![(s.clone(), nv * hk * hk), (raw.clone(), m * nv * hk)]).map_err(e)?;
+        let (mut ds, mut dout, mut top) = (0f64, 0f64, 0f64);
+        for (&h, (ws, wo)) in heads.iter().zip(&want) {
+            for i in 0..hk * hk {
+                ds = ds.max((v[0][h * hk * hk + i] as f64 - ws[i]).abs());
+            }
+            for t in 0..m {
+                for i in 0..hk {
+                    let d = (v[1][(t * nv + h) * hk + i] as f64 - wo[t * hk + i]).abs();
+                    dout = if d.is_finite() { dout.max(d) } else { f64::INFINITY };
+                    top = top.max(wo[t * hk + i].abs());
+                }
+            }
+        }
+        bad |= !(ds < 1e-5 && dout < 1e-5);
+        let t = Instant::now();
+        for _ in 0..5 {
+            run(&s);
+            g.sync().map_err(e)?;
+            g.recycle();
+        }
+        println!("delta rule, {m} tokens, {r} rows a plane: {:.2} ms a layer; against the host in f64: state {ds:.1e}, output {dout:.1e} (largest output {top:.2})", t.elapsed().as_secs_f64() * 1e3 / 5.0);
+    }
+    anyhow::ensure!(!bad, "DIFFERENT: the delta rule is off");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let a = Args::parse();
     let g = lb_q4_gpu::Gpu::open().map_err(|e| anyhow::anyhow!(e))?;
     let mut rng = Rng(a.seed.max(1) * 0x9E37_79B9_7F4A_7C15);
+    if let Some(m) = a.delta {
+        return check_delta(&g, &mut rng, m);
+    }
     // (tokens a block, cell budget): the model's own geometry, and small ones that put the cut and the unit runs in odd places
     let geoms = [(4usize, 2048usize), (4, 64), (4, 8), (1, 7), (3, 12), (8, 64)];
     let mut lists = 0usize;

@@ -35,6 +35,7 @@ pub mod kimi_ops;
 pub mod kquant;
 pub mod littlebit;
 pub mod qgemm;
+mod dn_rows;
 pub mod qprefill;
 mod qsa_heads;
 pub mod qsa_rows;

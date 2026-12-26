@@ -140,19 +140,140 @@ fn dec_half(w: &[u32], tab: &[u32], base: usize, sb: usize, wv: &mut Array<u32>,
     }
 }
 
-/// A cube: `tt` token rows x `8 rg` weight rows, `rg * tt / 4` units, a unit 4 tokens x 8 rows. A step: 64 columns.
-#[cube(launch)]
+/// Words a sub-block of the straight formats needs, read ahead of its decoding: see [`load_raw`].
+const RAW: usize = 20;
+
+/// Nine words that cover 32 bytes from the even byte address `o` (the last one only when `o` is not on a word).
+#[cube]
+fn load9(w: &[u32], o: usize, raw: &mut Array<u32>, at: usize) {
+    let i = o >> 2usize;
+    #[unroll]
+    for k in 0..8usize {
+        raw[at + k] = w[i + k];
+    }
+    raw[at + 8usize] = w[i + 7usize + ((o & 2usize) >> 1usize)];
+}
+
+/// The bytes of [`load9`] as word `k`.
+#[cube]
+fn take9(raw: &Array<u32>, at: usize, k: usize, odd: bool) -> u32 {
+    select(odd, (raw[at + k] >> 16u32) | (raw[at + k + 1usize] << 16u32), raw[at + k])
+}
+
+/// The half word at the even byte address `o`.
+#[cube]
+fn half_at(w: &[u32], o: usize) -> u32 {
+    (w[o >> 2usize] >> (((o & 2usize) * 8usize) as u32)) & 65535u32
+}
+
+#[cube]
+fn four(v: V4U, raw: &mut Array<u32>, at: usize) {
+    #[unroll]
+    for i in 0..4usize {
+        raw[at + i] = v.extract(i);
+    }
+}
+
+/// The bytes of sub-block `sb` (32 weights) into registers, nothing else: the loads of the next step are under way while this one multiplies.
+/// Q8_0 (9 words, the first half word is the scale), Q4_K and Q5_K (blocks on 16 bytes: header, low bits, high bits), Q6_K (low bits, high bits, scales).
+#[cube]
+fn load_raw(w: &[u32], wa: &[V4U], base: usize, sb: usize, raw: &mut Array<u32>, #[comptime] at: usize, #[comptime] kind: u32) {
+    if kind == 1u32 {
+        let blk = base + sb * 34usize;
+        load9(w, blk + 2usize, raw, comptime!(at + 0usize));
+        raw[comptime!(at + 9usize)] = half_at(w, blk);
+        raw[comptime!(at + 10usize)] = (((blk + 2usize) & 2usize) >> 1usize) as u32;
+    } else if kind == 4u32 {
+        let blk = base + (sb / 8usize) * 210usize;
+        let s = sb % 8usize;
+        let h = s / 4usize;
+        let g = s % 4usize;
+        load9(w, blk + 64usize * h + (g % 2usize) * 32usize, raw, comptime!(at + 0usize));
+        load9(w, blk + 128usize + 32usize * h, raw, comptime!(at + 9usize));
+        raw[comptime!(at + 18usize)] = half_at(w, blk + 192usize + 8usize * h + 2usize * g) | (((blk & 2usize) as u32) << 30u32);
+        raw[comptime!(at + 19usize)] = half_at(w, blk + 208usize);
+    } else {
+        let n = if kind == 2u32 { 9usize } else { 11usize };
+        let blk = (base >> 4usize) + (sb / 8usize) * n;
+        let j = (sb % 8usize) / 2usize;
+        four(wa[blk], raw, comptime!(at + 0usize));
+        let q = blk + (n - 8usize) + 2usize * j;
+        four(wa[q], raw, comptime!(at + 4usize));
+        four(wa[q + 1usize], raw, comptime!(at + 8usize));
+        if kind == 3u32 {
+            four(wa[blk + 1usize], raw, comptime!(at + 12usize));
+            four(wa[blk + 2usize], raw, comptime!(at + 16usize));
+        }
+    }
+}
+
+/// [`dec_half`] from the words of [`load_raw`]: the same values.
+#[cube]
+fn dec_raw(raw: &Array<u32>, #[comptime] at: usize, sb: usize, wv: &mut Array<u32>, #[comptime] kind: u32) {
+    let zero = V2H::new(half::f16::new(0.0f32));
+    if kind == 1u32 {
+        let d = splat_h(f16_to_f32(raw[comptime!(at + 9usize)]));
+        let off = V2H::new(half::f16::new(1152.0f32));
+        let odd = raw[comptime!(at + 10usize)] != 0u32;
+        #[unroll]
+        for k in 0..8usize {
+            bytes4(take9(raw, comptime!(at + 0usize), k, odd) ^ 0x8080_8080u32, off, d, zero, wv, 2usize * k, false);
+        }
+    } else if kind == 4u32 {
+        let g = (sb % 4usize) as u32;
+        let d = f16_to_f32(raw[comptime!(at + 19usize)]);
+        let s0 = raw[comptime!(at + 18usize)] & 255u32;
+        let s1 = (raw[comptime!(at + 18usize)] >> 8u32) & 255u32;
+        let odd = (raw[comptime!(at + 18usize)] >> 31u32) != 0u32;
+        let a0 = splat_h(d * (s0 as f32 - 256.0f32 * ((s0 >> 7u32) as f32)));
+        let a1 = splat_h(d * (s1 as f32 - 256.0f32 * ((s1 >> 7u32) as f32)));
+        let off = V2H::new(half::f16::new(1056.0f32));
+        let lo = 4u32 * (g / 2u32);
+        #[unroll]
+        for k in 0..8usize {
+            let q = ((take9(raw, comptime!(at + 0usize), k, odd) >> lo) & 0x0f0f_0f0fu32) | (((take9(raw, comptime!(at + 9usize), k, odd) >> (2u32 * g)) & 0x0303_0303u32) << 4u32);
+            let a = if comptime!(k < 4usize) { a0 } else { a1 };
+            bytes4(q, off, a, zero, wv, 2usize * k, false);
+        }
+    } else {
+        let s = (sb % 8usize) as u32;
+        let hi = s % 2u32;
+        let d = f16_to_f32(raw[comptime!(at + 0usize)] & 65535u32);
+        let dmin = f16_to_f32(raw[comptime!(at + 0usize)] >> 16u32);
+        // header bytes 4..8 scales, 8..12 minima (6 bits each, the top two for the later four), 12..16 the later four's low halves
+        let sh = 8u32 * (s % 4u32);
+        let (a, b, c) = (raw[comptime!(at + 1usize)] >> sh, raw[comptime!(at + 2usize)] >> sh, raw[comptime!(at + 3usize)] >> sh);
+        let early = s < 4u32;
+        let scale = select(early, a & 63u32, (c & 15u32) | (((a >> 6u32) & 3u32) << 4u32));
+        let mn = select(early, b & 63u32, ((c >> 4u32) & 15u32) | (((b >> 6u32) & 3u32) << 4u32));
+        let a = splat_h(d * scale as f32);
+        let b = splat_h(0.0f32 - dmin * mn as f32);
+        let off = V2H::new(half::f16::new(1024.0f32));
+        #[unroll]
+        for k in 0..8usize {
+            let mut q = (raw[comptime!(at + 4usize + k)] >> (4u32 * hi)) & 0x0f0f_0f0fu32;
+            if kind == 3u32 {
+                q = q | (((raw[comptime!(at + 12usize + k)] >> s) & 0x0101_0101u32) << 4u32);
+            }
+            bytes4(q, off, a, b, wv, 2usize * k, true);
+        }
+    }
+}
+
+/// A cube: `tt` token rows x `8 rg` weight rows, `rg * tt / tl` units, a unit `tl` tokens x 8 rows. A step: 64 columns. `ahead` (Q8_0 and the K-quants
+/// whose blocks lie well): the next step's bytes are read before this step's products. No index is clamped: `launch` checks the sizes.
+#[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn half_gemm_kernel(
-    w: &[u32], tab: &[u32], x: &[V4U], perm: &[u32], tiles: &[u32], out: &mut [f32],
+    w: &[u32], wa: &[V4U], tab: &[u32], x: &[V4U], perm: &[u32], tiles: &[u32], out: &mut [f32],
     rows: u32, cols: u32, row_bytes: u32, w_off: u32, wpr: u32, o_off: u32, o_stride: u32, m: u32, e_stride: u32, x_div: u32, tile0: u32,
-    #[comptime] kind: u32, #[comptime] tt: usize, #[comptime] rg: usize, #[comptime] grouped: bool,
+    #[comptime] kind: u32, #[comptime] tt: usize, #[comptime] rg: usize, #[comptime] tl: usize, #[comptime] grouped: bool, #[comptime] ahead: bool,
 ) {
     let u = UNIT_POS as usize;
-    let units = comptime!(rg * tt / 4usize);
+    let units = comptime!(rg * tt / tl);
     let bm = comptime!(rg * 8usize);
     // weight units and activation words a unit stages in a step
-    let wu = comptime!(64usize / tt);
+    let wu = comptime!(16usize * tl / tt);
     let ni = u % rg;
     let ti = u / rg;
     let r0 = CUBE_POS_X as usize * bm;
@@ -171,7 +292,7 @@ fn half_gemm_kernel(
     }
     let mut ws = Shared::<[V4U]>::new_slice(comptime!(rg * 64usize));
     let mut xs = Shared::<[V4U]>::new_slice(comptime!(tt * 8usize));
-    let xw = comptime!(32usize / rg);
+    let xw = comptime!(8usize * tl / rg);
     let mut xb = Array::<usize>::new(xw);
     #[unroll]
     for j in 0..xw {
@@ -182,29 +303,66 @@ fn half_gemm_kernel(
             if comptime!(grouped) {
                 src = perm[t0 + tr] as usize / x_div as usize;
             }
-            xb[j] = src * wpr as usize;
+            xb[j] = src * wpr as usize + u % 8usize;
         }
     }
-    let mut sum = Array::<f32>::new(32usize);
-    let mut acc = Array::<V2H>::new(32usize);
+    let mut sum = Array::<f32>::new(comptime!(8usize * tl));
+    let mut acc = Array::<V2H>::new(comptime!(8usize * tl));
     let zero = V2H::new(half::f16::new(0.0f32));
     #[unroll]
-    for j in 0..32usize {
+    for j in 0..comptime!(8usize * tl) {
         sum[j] = 0.0f32;
         acc[j] = zero;
     }
+    // a unit goes through the 8 column groups by xor from its own: eight addresses, then constant distances a row
+    let mut wi = Array::<usize>::new(8usize);
+    let mut xi = Array::<usize>::new(8usize);
+    #[unroll]
+    for g in 0..8usize {
+        wi[g] = ni * 64usize + ((u & 7usize) ^ g);
+        xi[g] = ti * comptime!(tl * 8usize) + ((u & 7usize) ^ g);
+    }
     let mut wv = Array::<u32>::new(16usize);
-    let live = ti * 4usize < count && r0 + ni * 8usize < nrow;
+    let live = ti * tl < count && r0 + ni * 8usize < nrow;
     let nsb = cols as usize / 32usize;
+    let mut raw = Array::<u32>::new(comptime!(RAW * wu));
+    let mut xv = Array::<V4U>::new(xw);
+    // the weight row and half (32 columns) of each staged unit
+    let us = u % 2usize;
+    let mut there = Array::<bool>::new(wu);
+    let mut wb = Array::<usize>::new(wu);
+    #[unroll]
+    for j in 0..wu {
+        let row = r0 + (u + j * units) / 2usize;
+        there[j] = row < nrow;
+        wb[j] = base + row * row_bytes as usize;
+    }
     let mut kb = 0usize;
+    if comptime!(ahead) {
+        #[unroll]
+        for j in 0..wu {
+            if there[j] {
+                load_raw(w, wa, wb[j], us, &mut raw, comptime!(j * RAW), kind);
+            }
+        }
+    }
+    #[unroll]
+    for j in 0..xw {
+        xv[j] = V4U::new(0u32);
+        if (u + j * units) / 8usize < count {
+            xv[j] = x[xb[j]];
+        }
+    }
     while kb < nsb {
         #[unroll]
         for j in 0..wu {
-            let v = u + j * units;
-            let lr = v / 2usize;
-            let us = v % 2usize;
-            if r0 + lr < nrow && kb + us < nsb {
-                dec_half(w, tab, base + (r0 + lr) * row_bytes as usize, kb + us, &mut wv, kind);
+            let lr = (u + j * units) / 2usize;
+            if there[j] && kb + us < nsb {
+                if comptime!(ahead) {
+                    dec_raw(&raw, comptime!(j * RAW), kb + us, &mut wv, kind);
+                } else {
+                    dec_half(w, tab, wb[j], kb + us, &mut wv, kind);
+                }
             } else {
                 #[unroll]
                 for i in 0..16usize {
@@ -217,41 +375,50 @@ fn half_gemm_kernel(
                 p.insert(1usize, wv[4usize * q + 1usize]);
                 p.insert(2usize, wv[4usize * q + 2usize]);
                 p.insert(3usize, wv[4usize * q + 3usize]);
-                ws[lr * 8usize + ((4usize * us + q + lr) & 7usize)] = p;
+                ws[lr * 8usize + ((4usize * us + q) ^ (lr & 7usize))] = p;
             }
         }
         #[unroll]
         for j in 0..xw {
             let v = u + j * units;
             let tr = v / 8usize;
-            let cu = v % 8usize;
-            let mut p = V4U::new(0u32);
-            if tr < count {
-                p = x[xb[j] + kb * 4usize + cu];
+            xs[tr * 8usize + ((v & 7usize) ^ (tr % tl))] = xv[j];
+        }
+        let next = kb + 2usize;
+        if next < nsb {
+            if comptime!(ahead) {
+                #[unroll]
+                for j in 0..wu {
+                    if there[j] {
+                        load_raw(w, wa, wb[j], next + us, &mut raw, comptime!(j * RAW), kind);
+                    }
+                }
             }
-            xs[tr * 8usize + ((cu + tr) & 7usize)] = p;
+            #[unroll]
+            for j in 0..xw {
+                if (u + j * units) / 8usize < count {
+                    xv[j] = x[xb[j] + next * 4usize];
+                }
+            }
         }
         sync_cube();
         if live {
             #[unroll]
             for st in 0..8usize {
-                let cc = u + st;
                 let mut wr = Array::<V4U>::new(8usize);
-                let mut xr = Array::<V4U>::new(4usize);
+                let mut xr = Array::<V4U>::new(tl);
                 #[unroll]
                 for r in 0..8usize {
-                    let row = ni * 8usize + r;
-                    wr[r] = ws[row * 8usize + ((cc + row) & 7usize)];
+                    wr[r] = ws[wi[comptime!(st ^ r)] + comptime!(r * 8usize)];
                 }
                 #[unroll]
-                for i in 0..4usize {
-                    let row = ti * 4usize + i;
-                    xr[i] = xs[row * 8usize + ((cc + row) & 7usize)];
+                for i in 0..tl {
+                    xr[i] = xs[xi[comptime!(st ^ i)] + comptime!(i * 8usize)];
                 }
                 #[unroll]
                 for q in 0..4usize {
                     #[unroll]
-                    for i in 0..4usize {
+                    for i in 0..tl {
                         let a = V2H::reinterpret(xr[i].extract(q));
                         #[unroll]
                         for r in 0..8usize {
@@ -261,18 +428,18 @@ fn half_gemm_kernel(
                 }
             }
             #[unroll]
-            for j in 0..32usize {
+            for j in 0..comptime!(8usize * tl) {
                 let f = V2F::cast_from(acc[j]);
                 sum[j] += f.extract(0usize) + f.extract(1usize);
                 acc[j] = zero;
             }
         }
         sync_cube();
-        kb += 2usize;
+        kb = next;
     }
     #[unroll]
-    for i in 0..4usize {
-        let tr = ti * 4usize + i;
+    for i in 0..tl {
+        let tr = ti * tl + i;
         if tr < count {
             let mut dst = t0 + tr;
             if comptime!(grouped) {
@@ -297,6 +464,11 @@ pub(crate) fn takes(m: &IqMat, skip: u32) -> bool {
     !(skip & 1 != 0 && float || skip & 2 != 0 && m.cols <= 256 || skip & 4 != 0 && m.cols >= 8192 || skip & 8 != 0 && m.kind == crate::iq::K_Q8_0)
 }
 
+fn big_tiles() -> bool {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| std::env::var("LB_Q4_HALF_TILE").map_or(true, |v| v != "64"))
+}
+
 /// The launch of `iqgemm`, in half precision. `n` = token rows (dense) or slots (grouped, with their tiles).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn launch(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize, act: u32, scale: f32, tt: usize, (tile0, n_tiles, g): (usize, usize, Option<&Groups>), e_stride: usize, x_div: usize) {
@@ -309,7 +481,21 @@ pub(crate) fn launch(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: &Handle,
         Some(g) => (g.perm.clone(), g.slots, g.tiles.clone(), 3 * g.n_tiles),
         None => (tab.clone(), 1, tab.clone(), 1),
     };
-    let rg = 8usize;
+    // a big dense product goes in tiles of 128 rows by 128 tokens (8 x 8 a unit: half the shared-memory reads a product), where there are three or
+    // more of them for each of some 56 compute units; `LB_Q4_HALF_TILE` = 64 keeps the small ones
+    let big = g.is_none() && mat.cols % 64 == 0 && (mat.rows / 128) * (n / 128) >= 168 && big_tiles();
+    let (rg, tl, tt) = if big { (16usize, 8usize, 128usize) } else { (8, 4, tt) };
+    let n_tiles = if big { n.div_ceil(128) } else { n_tiles };
+    let on16 = [mat.w_off, mat.row_bytes, e_stride, mat.w.offset_start.unwrap_or(0) as usize].iter().all(|v| v % 16 == 0);
+    let ahead = match mat.kind {
+        crate::iq::K_Q8_0 | crate::iq::K_Q6K => mat.w_off % 2 == 0 && e_stride % 2 == 0,
+        crate::iq::K_Q4K | crate::iq::K_Q5K => on16,
+        _ => false,
+    };
+    // the kernel clamps no index: everything it can reach must be there
+    let n_exp = if g.is_some() && e_stride > 0 { (mat.w_words * 4 - mat.w_off).div_ceil(e_stride) } else { 1 };
+    assert!(mat.w_off + mat.rows * mat.row_bytes <= mat.w_words * 4 && n_exp > 0, "half GEMM: the matrix ends past its buffer");
+    assert!(o_off + (n - 1) * o_stride + mat.rows <= out_len, "half GEMM: the output ends past its buffer");
     unsafe {
         half_rows_kernel::launch(
             &gpu.client,
@@ -325,11 +511,12 @@ pub(crate) fn launch(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: &Handle,
             scale,
             act,
         );
-        half_gemm_kernel::launch(
+        half_gemm_kernel::launch_unchecked(
             &gpu.client,
             CubeCount::Static(mat.rows.div_ceil(8 * rg) as u32, n_tiles as u32, 1),
-            CubeDim::new_1d((rg * tt / 4) as u32),
+            CubeDim::new_1d((rg * tt / tl) as u32),
             BufferArg::from_raw_parts(mat.w.clone(), mat.w_words),
+            BufferArg::from_raw_parts(mat.w.clone(), mat.w_words / 4),
             BufferArg::from_raw_parts(tab.clone(), crate::iq::TAB_WORDS),
             BufferArg::from_raw_parts(xh, words),
             BufferArg::from_raw_parts(p, pl),
@@ -349,7 +536,9 @@ pub(crate) fn launch(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: &Handle,
             mat.kind,
             tt,
             rg,
+            tl,
             g.is_some(),
+            ahead,
         );
     }
 }

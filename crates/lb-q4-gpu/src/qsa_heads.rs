@@ -20,7 +20,7 @@ const ST: usize = 8;
 /// One halving step of eight sums over a plane: the lanes with bit `mask` clear keep the first half of `p[.. 2 n]`, the others the second, each
 /// with its partner's part added; the result is `p[.. n]`.
 #[cube]
-fn halve(p: &mut Array<f32>, #[comptime] n: usize, #[comptime] mask: u32) {
+pub(crate) fn halve(p: &mut Array<f32>, #[comptime] n: usize, #[comptime] mask: u32) {
     let low = (UNIT_POS_PLANE & mask) == 0u32;
     #[unroll]
     for i in 0..n {
