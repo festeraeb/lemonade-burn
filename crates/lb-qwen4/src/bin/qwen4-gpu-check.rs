@@ -459,7 +459,31 @@ fn run_pipe(p: &mut lb_qwen4::pipe::Pipe<'_, '_>, a: &Args) -> Result<()> {
     let mut f = std::io::BufWriter::new(std::fs::File::create(&a.out)?);
     let t1 = Instant::now();
     let mut t_one = None;
-    if a.batch > 0 {
+    if a.batch > 0 && std::env::var_os("LB_Q4_PREFILL_ONLY").is_some() {
+        // the prompt as a server reads it, in batches of each length of LB_Q4_READ_BY (default: the capacity); a first pass compiles
+        let by: Vec<usize> = std::env::var("LB_Q4_READ_BY").map_or(vec![p.batch_cap()], |v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
+        let warm = seq.len().min(4 * p.batch_cap());
+        p.read_prompt(&seq[..warm], 0, &seq[..warm], Want::Last)?;
+        println!("first {warm} tokens in {:.2}s (includes shader compile)", t1.elapsed().as_secs_f64());
+        let mut again = Vec::new();
+        for nb in by {
+            for s in &p.stages {
+                s.bprof.iter().for_each(|b| b.set(0.0));
+            }
+            let t = Instant::now();
+            again = p.read_prompt_by(nb.min(p.batch_cap()), &seq, 0, &seq, Want::Last)?;
+            let dt = t.elapsed().as_secs_f64();
+            println!("read {} tokens by {nb} in {dt:.2}s = {:.1} tok/s; cards busy {:.2?} s; next word {}", seq.len(), seq.len() as f64 / dt, p.busy, argmax(&again));
+            if std::env::var_os("LB_Q4_BPROF").is_some() {
+                for (i, s) in p.stages.iter().enumerate() {
+                    println!("  card {i}, seconds: ple {:.2}, hc {:.2}, delta-net {:.2}, route+shared {:.2}, experts {:.2}, grouping {:.2}, attention {:.2}", s.bprof[0].get(), s.bprof[1].get(), s.bprof[2].get(), s.bprof[3].get(), s.bprof[4].get(), s.bprof[6].get(), s.bprof[7].get());
+                }
+            }
+        }
+        for x in &again {
+            f.write_all(&x.to_le_bytes())?;
+        }
+    } else if a.batch > 0 {
         let nb = a.batch.min(p.batch_cap());
         let mut s0 = 0usize;
         while s0 < seq.len() {

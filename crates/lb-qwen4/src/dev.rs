@@ -757,6 +757,12 @@ pub enum Want {
 
 /// Rows of the batch path's logits buffer: a batch longer than this can ask for the last position only.
 pub const LOGIT_ROWS: usize = 64;
+
+/// [`LOGIT_ROWS`], or `LB_Q4_LOGIT_ROWS` for checks that compare every position of a long batch.
+fn logit_rows() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LB_Q4_LOGIT_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(LOGIT_ROWS).max(1))
+}
 /// From this many tokens a batch computes each expert once for all the slots that picked it (below, pair by pair on the card).
 const GROUP_FROM: usize = 64;
 
@@ -776,10 +782,10 @@ fn batch_kernels(gpu: &Gpu) -> bool {
     batch_rows() && !simple_delta_net(gpu) && (gpu.plane_size.1 == 32 || std::env::var("LB_Q4_BATCH64").map(|v| v != "0").unwrap_or(true))
 }
 
-/// Tokens a prompt batch: `LB_Q4_BATCH` (1 to 512), by default 256 where the whole-batch kernels run and 16 elsewhere.
+/// Tokens a prompt batch: `LB_Q4_BATCH` (1 to 4096; the buffers of a batch take about 0.4 MB of the card a token), by default 256 where the whole-batch kernels run and 16 elsewhere.
 fn batch_tokens(gpu: &Gpu) -> usize {
     let d = if batch_kernels(gpu) { 256 } else { 16 };
-    std::env::var("LB_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(d).clamp(1, 512)
+    std::env::var("LB_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(d).clamp(1, 4096)
 }
 
 /// `LB_Q4_BATCH_OLD=1`: the batch path of round 6 (token-by-token recurrent and attention kernels, no GEMM), for comparisons.
@@ -1319,7 +1325,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 pgated: zeros(&gpu, nb * hcd),
                 pnorm: zeros(&gpu, nb * hcd),
                 dn_out: zeros(&gpu, nb * s_dn),
-                logits: zeros(&gpu, nb.min(LOGIT_ROWS) * c.vocab),
+                logits: zeros(&gpu, nb.min(logit_rows()) * c.vocab),
                 zeros: zeros(&gpu, ne),
                 fo: zeros(&gpu, nb * ne),
                 conv: zeros(&gpu, ch),
@@ -2857,8 +2863,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
         if n == 0 || n > self.wb.cap {
             bail!("batch of {n} tokens: capacity {}", self.wb.cap);
         }
-        if !matches!(want, Want::None | Want::Last) && n > LOGIT_ROWS {
-            bail!("logits of every position: at most {LOGIT_ROWS} tokens a batch, got {n}");
+        if !matches!(want, Want::None | Want::Last) && n > logit_rows() {
+            bail!("logits of every position: at most {} tokens a batch, got {n}", logit_rows());
         }
         if pos0 + n > self.cap {
             bail!("position {} beyond the device context {}", pos0 + n, self.cap);
@@ -2891,9 +2897,6 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let gref: &Gpu = &self.gpu;
         let nb = wb.cap;
         let vw = |h: &Handle, i: usize, st: usize| h.clone().offset_start((i * st * 4) as u64);
-        for i in 0..n {
-            g.qw_write_u32(&wb.pos[i], &[(pos0 + i) as u32]);
-        }
         if let (Some(p), Some(t), true) = (&c.ple, &m.ple_table, self.has_ple()) {
             let mut e = vec![0f32; nb * 4096];
             // one request for the whole batch; a token's rows are packed at the start of its 4096 values
@@ -2913,9 +2916,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 m.tok_embd.dequant_row(t as usize, &mut emb[i * ne..(i + 1) * ne]);
             }
             g.write_f32(&wb.emb, &emb);
-            for i in 0..n {
-                g.q4_hc_init(&vw(&wb.emb, i, ne), &vw(&wb.res, i, hcd), ne, hc);
-            }
+            g.q4_hc_init_rows(&wb.emb, &wb.res, ne, hc, n);
         }
         let ts = c.rope_base.powf(-2.0 / c.n_rot as f32);
         let pipe_depth = self.batch_pipe;
@@ -2942,6 +2943,13 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let rows_kernels = n > 1 && batch_kernels(&self.gpu);
         // `LB_Q4_QSA_ROWS=0`: attention past the selection budget token by token, as before; a selection trace needs that path
         let qsa_rows = g.qsa_rows_ok() && qsa_pick_on_card() && sel_trace_margin().is_none() && std::env::var("LB_Q4_QSA_ROWS").map(|v| v != "0").unwrap_or(true);
+        // a position a token: only the paths that go token by token read them
+        let by_token = !rows_kernels || self.layers.iter().any(|l| matches!(&l.mixer, DMixer::Attn { ks, idx, .. } if ks.is_some() || (idx.is_some() && !qsa_rows)));
+        if by_token {
+            for i in 0..n {
+                g.qw_write_u32(&wb.pos[i], &[(pos0 + i) as u32]);
+            }
+        }
         let (rows_ok, has_lane, n_res) = (batch_rows(), self.lane.is_some(), self.res.len());
         let grouped_from = |li: usize| rows_ok && (n >= group_from() || (has_lane && li >= n_res));
         let (pp1, pp2) = (g.upload_u32(vec![pos0 as u32]), g.upload_u32(vec![pos0 as u32, n as u32]));
@@ -2956,11 +2964,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     let k = self.keep.as_ref().unwrap().ple.as_ref().unwrap();
                     g.q4_copy(&k.0, &k.1, k.2, k.2, 0);
                 }
-                for i in 0..n {
-                    let (pk, pv, rs, pg, pn) = (vw(&wb.pkey, i, hcd), vw(&wb.pval, i, ne), vw(&wb.res, i, hcd), vw(&wb.pgated, i, hcd), vw(&wb.pnorm, i, hcd));
-                    g.q4_ple_a(&pk, &pv, &rs, &p.nk, &p.nq, &p.nc, &pg, &pn, ne, hc, c.eps);
-                    g.q4_ple_b(&rs, &pg, &pn, &p.cw, &p.hist, hcd, pos0 + i, pc.conv_kernel, pc.ngram);
-                }
+                g.q4_ple_rows(&wb.pkey, &wb.pval, &wb.res, (&p.nk, &p.nq, &p.nc), &wb.pgated, &wb.pnorm, &p.cw, &p.hist, (ne, hc), pos0, n, pc.conv_kernel, pc.ngram, c.eps);
             }
             lap(0);
             self.hc_block_b(&dl.hc_attn, &wb.res, 0, n);
@@ -3507,7 +3511,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         let t0 = if want == Want::Last { n - 1 } else { 0 };
         self.hc_block_b(head, &wb.res, t0, n);
-        mm(g, tab, output, n - t0, &wb.cur, nb * ne, t0 * ne, ne, &wb.logits, nb.min(LOGIT_ROWS) * c.vocab, 0, c.vocab);
+        mm(g, tab, output, n - t0, &wb.cur, nb * ne, t0 * ne, ne, &wb.logits, nb.min(logit_rows()) * c.vocab, 0, c.vocab);
         if matches!(want, Want::Argmax | Want::Check) {
             let ix = g.qw_argmax_rows(&wb.logits, n, c.vocab);
             let l = g.read_all(vec![(ix, n)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
@@ -3704,7 +3708,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         let t0 = if matches!(want, Want::Last | Want::Argmax) { n - 1 } else { 0 };
         self.hc_block_b(&mt.head, &wb.res, t0, n);
-        qmvn(g, tab, self.output.as_ref().unwrap(), n - t0, &wb.cur, nb * ne, t0 * ne, ne, &wb.logits, nb.min(LOGIT_ROWS) * c.vocab, 0, c.vocab);
+        qmvn(g, tab, self.output.as_ref().unwrap(), n - t0, &wb.cur, nb * ne, t0 * ne, ne, &wb.logits, nb.min(logit_rows()) * c.vocab, 0, c.vocab);
         if want == Want::Argmax {
             let ix = g.qw_argmax_p(&wb.logits, c.vocab);
             return g.read_all(vec![(ix, 2)]).map(|mut v| v.remove(0)).map_err(|e| anyhow::anyhow!(e));

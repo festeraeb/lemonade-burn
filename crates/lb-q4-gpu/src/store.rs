@@ -107,6 +107,12 @@ pub struct Gpu {
     /// X7a: the math the Q4_0 rows kernels run in (`Q4_MATH_*`), per launch, live. Chosen at
     /// open by [`Q4Math::pick`] from the probed card and `LB_Q4_MATH`; `set_q4_math` switches it.
     q4_math: AtomicU32,
+    /// Read prompts with half-precision products (`iqgemm_half`): `LB_Q4_HALF_READ=1`, or live through [`Gpu::set_half_read`].
+    half_read: AtomicBool,
+    /// What stays f32 all the same (`iqgemm_half::takes`): `LB_Q4_HALF_SKIP`.
+    pub half_skip: u32,
+    /// The f16 activations of those launches, one buffer that grows.
+    half_buf: Mutex<Option<(usize, Handle)>>,
     /// CUDA compute capability `(major, minor)` of the card, when the cuda runtime is open.
     pub compute_capability: Option<(u32, u32)>,
     /// Diagnostic launch trace (`trace.rs`), off unless a caller starts it.
@@ -318,6 +324,11 @@ fn wgpu_card(spec: &str) -> (lb_card_profile::CardKey, Option<lb_ternary_gpu::ca
     }
 }
 
+/// f16 products at twice the f32 rate: sm_60 (P100), sm_62, and sm_70 up. The other Pascal cards (sm_61) run them at 1/64.
+fn fast_half(cc: Option<(u32, u32)>) -> bool {
+    cc.is_some_and(|c| c >= (6, 0) && c != (6, 1))
+}
+
 impl Gpu {
     /// The value of a card-profile knob for this card: the environment variable of that name, else the matched profile's value, else `None`
     /// (the caller's code default applies). Only knobs marked profile-capable in `lb_card_profile::KNOBS` come from a profile.
@@ -409,6 +420,8 @@ impl Gpu {
             },
             _ => None,
         };
+        let half_read = fast_half(compute_capability) && profile.var("LB_Q4_HALF_READ").is_some_and(|v| !v.is_empty() && v != "0");
+        let half_skip = profile.var("LB_Q4_HALF_SKIP").and_then(|v| v.parse().ok()).unwrap_or(0);
         let q4_math = Q4Math::pick_from(compute_capability, profile.var("LB_Q4_MATH"));
         let tensor_cores = {
             use cubecl::ir::{ElemType, FloatKind};
@@ -450,10 +463,38 @@ impl Gpu {
             q4_xshared: AtomicBool::new(std::env::var("LB_Q4_XSHARED").map(|v| v == "1").unwrap_or(false)),
             xshared_max_cols: std::env::var("LB_Q4_XSHARED_MAX_COLS").ok().and_then(|v| v.parse().ok()).unwrap_or(4096),
             q4_math: AtomicU32::new(q4_math.code()),
+            half_read: AtomicBool::new(half_read),
+            half_skip,
+            half_buf: Mutex::new(None),
             compute_capability,
             trace: Default::default(),
             kq,
         })
+    }
+
+    /// Whether prompts are read with half-precision products.
+    pub fn half_read(&self) -> bool {
+        self.half_read.load(Ordering::Relaxed)
+    }
+
+    /// Switch it, live. Stays off on a card whose f16 is slower than its f32; returns what is set.
+    pub fn set_half_read(&self, on: bool) -> bool {
+        let on = on && fast_half(self.compute_capability);
+        self.half_read.store(on, Ordering::Relaxed);
+        on
+    }
+
+    /// The f16 activation buffer, at least `bytes` long. Launches run in order on one queue, so all of them share it.
+    pub(crate) fn half_buf(&self, bytes: usize) -> Handle {
+        let mut b = self.half_buf.lock().expect("half buffer");
+        match &*b {
+            Some((n, h)) if *n >= bytes => h.clone(),
+            _ => {
+                let h = self.client.empty(bytes);
+                *b = Some((bytes, h.clone()));
+                h
+            }
+        }
     }
 
     /// The math code the Q4_0 rows kernels are launched with (`Q4_MATH_*`; see [`Q4Math`]).
@@ -1074,6 +1115,18 @@ pub struct PendingRead<'a> {
 /// A device stream other than the calling thread's (see [`Gpu::side_stream`]).
 #[derive(Clone, Copy, Debug)]
 pub struct SideStream(cubecl_environment::stream::StreamId);
+
+impl SideStream {
+    /// The stream of the calling thread, for another thread to go on with.
+    pub fn current() -> Self {
+        SideStream(cubecl_environment::stream::StreamId::current())
+    }
+
+    /// Run `f` with its device calls on this stream, whatever the card.
+    pub fn run<T>(self, f: impl FnOnce() -> T) -> T {
+        self.0.executes(f)
+    }
+}
 
 /// A Q8_0 matrix resident on the device (X7b follow-up; see `repack_q8_0`). Rows kernel only
 /// (4 rows a plane, f32 math, plane ops needed). Rows are padded to a multiple of 4 with zero

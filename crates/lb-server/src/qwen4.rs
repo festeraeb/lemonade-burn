@@ -452,6 +452,15 @@ impl Qwen4Dev {
             let mut last = None;
             let nb = dm.batch_cap();
             let mut done = 0usize;
+            // several cards and more than one batch: they read at the same time
+            if dm.stages.len() > 1 && tokens.len() > nb {
+                hist.extend_from_slice(tokens);
+                let w = if want_last { lb_qwen4::dev::Want::Last } else { lb_qwen4::dev::Want::None };
+                let l = dm.read_prompt(tokens, cache.len, hist, w).expect("device forward");
+                cache.len += tokens.len();
+                self.sure.set(cache.len);
+                return want_last.then_some(l);
+            }
             while done < tokens.len() {
                 let e = (done + nb).min(tokens.len());
                 let chunk = &tokens[done..e];

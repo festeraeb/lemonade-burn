@@ -433,11 +433,15 @@ impl Gpu {
                     BufferArg::from_raw_parts(pp.clone(), 2), BufferArg::from_raw_parts(pf, 2), ge.nq, ge.half,
                 );
                 self.tr("qsr_query", 0);
-                qsr_score_kernel::launch(
-                    &self.client, CubeCount::Static((stride / 256) as u32, m as u32, 1), CubeDim::new_1d(256),
-                    BufferArg::from_raw_parts(qo, m * ge.nq * 128), BufferArg::from_raw_parts(pool.clone(), ge.blocks * 128), BufferArg::from_raw_parts(scores.clone(), m * stride),
-                    BufferArg::from_raw_parts(pp.clone(), 2), ge.nq, ge.kp, stride,
-                );
+                if self.qsa_heads_scores() {
+                    self.qsa_scores_tiled(qo, pool, &scores, pp, m, stride, ge);
+                } else {
+                    qsr_score_kernel::launch(
+                        &self.client, CubeCount::Static((stride / 256) as u32, m as u32, 1), CubeDim::new_1d(256),
+                        BufferArg::from_raw_parts(qo, m * ge.nq * 128), BufferArg::from_raw_parts(pool.clone(), ge.blocks * 128), BufferArg::from_raw_parts(scores.clone(), m * stride),
+                        BufferArg::from_raw_parts(pp.clone(), 2), ge.nq, ge.kp, stride,
+                    );
+                }
                 self.tr("qsr_score", 0);
             } else {
                 assert!((p0 + m) / ge.kp <= ge.n_top, "tokens past the budget need their queries");
@@ -456,6 +460,9 @@ impl Gpu {
     #[allow(clippy::too_many_arguments)]
     pub fn qsa_attention_rows(&self, qo: &Handle, gate: &Handle, kc: &Handle, vc: &Handle, sel: &Handle, pp: &Handle, m: usize, (nh, nkv, hd, cap): (usize, usize, usize, usize), ge: QsaGeom) -> Handle {
         assert!(hd == 256 && self.qsa_rows_ok());
+        if self.qsa_heads_ok(nh, nkv, hd) {
+            return self.qsa_heads(qo, gate, kc, vc, sel, pp, m, (nh, nkv, cap), ge);
+        }
         let smax = ge.smax();
         let out = self.scratch(m * nh * hd * 4);
         unsafe {

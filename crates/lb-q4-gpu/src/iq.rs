@@ -106,12 +106,12 @@ pub fn tables(gpu: &Gpu) -> Handle {
 }
 
 #[cube]
-fn b8(w: &[u32], i: usize) -> u32 {
+pub(crate) fn b8(w: &[u32], i: usize) -> u32 {
     (w[i >> 2usize] >> (((i & 3usize) * 8usize) as u32)) & 255u32
 }
 
 #[cube]
-fn b16(w: &[u32], i: usize) -> u32 {
+pub(crate) fn b16(w: &[u32], i: usize) -> u32 {
     b8(w, i) | (b8(w, i + 1usize) << 8u32)
 }
 
@@ -133,7 +133,7 @@ pub(crate) fn x_act(v: f32, scale: f32, #[comptime] act: u32) -> f32 {
 
 /// 4 bytes at byte offset `o` (any alignment) as one little-endian word
 #[cube]
-fn ld32u(w: &[u32], o: usize) -> u32 {
+pub(crate) fn ld32u(w: &[u32], o: usize) -> u32 {
     let i = o >> 2usize;
     let sh = ((o & 3usize) * 8usize) as u32;
     let lo = w[i] >> sh;

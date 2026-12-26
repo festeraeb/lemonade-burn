@@ -4,15 +4,30 @@
 //! wgpu cannot share memory between devices (ENGINE_VULKAN 10.3).
 //!
 //! Cards are named, never counted (ENGINE_VULKAN #5): `LB_Q4_CARDS=bus:0000:23:00.0,bus:0000:0c:00.0` (or `name:...`), in stage
-//! order, and `LB_Q4_SPLIT=20,20` = layers per stage (must sum to the layer count; default: an even split).
+//! order; in a CUDA build `cuda:N` (the order inside `CUDA_VISIBLE_DEVICES`). `LB_Q4_SPLIT=20,20` = layers per stage (must sum to the layer count; default: an even split).
 
 use crate::dev::{DevCheckpoint, DevModel, SpecStats, Want};
 use crate::Model;
 use anyhow::{anyhow, bail, Result};
 use lb_q4_gpu::Gpu;
 
+/// A card by name: `cuda:N`, or an `LB_WGPU_DEVICE` spec.
+fn open_card(spec: &str) -> Result<Gpu> {
+    if let Some(n) = spec.strip_prefix("cuda:") {
+        let n: usize = n.parse().map_err(|e| anyhow!("{spec}: {e}"))?;
+        #[cfg(feature = "cuda")]
+        return Gpu::open_cuda(n).map_err(|e| anyhow!("{spec}: {e}"));
+        #[cfg(not(feature = "cuda"))]
+        bail!("cuda:{n}: this build has no CUDA");
+    }
+    lb_q4_gpu::bar::prefer_direct();
+    Gpu::open_wgpu(spec).map_err(|e| anyhow!("{spec}: {e}"))
+}
+
 pub struct Pipe<'m, 'a> {
     pub stages: Vec<DevModel<'m, 'a>>,
+    /// Seconds each card worked in the last [`read_prompt`](Self::read_prompt) that ran them at the same time.
+    pub busy: Vec<f64>,
 }
 
 impl<'m, 'a> Pipe<'m, 'a> {
@@ -25,18 +40,17 @@ impl<'m, 'a> Pipe<'m, 'a> {
         let mut stages = Vec::new();
         let mut first = 0;
         for (spec, &cnt) in cards.iter().zip(split) {
-            lb_q4_gpu::bar::prefer_direct();
-            let gpu = Gpu::open_wgpu(spec).map_err(|e| anyhow!("{spec}: {e}"))?;
+            let gpu = open_card(spec)?;
             eprintln!("qwen4 pipe: stage {}: {spec}, layers {first}..{}", stages.len(), first + cnt);
             stages.push(DevModel::new_range(m, gpu, cap, budget_mb, first..first + cnt)?);
             first += cnt;
         }
-        Ok(Pipe { stages })
+        Ok(Pipe { stages, busy: Vec::new() })
     }
 
     /// One card holding the whole model (what `DevModel::new` gives).
     pub fn single(d: DevModel<'m, 'a>) -> Self {
-        Pipe { stages: vec![d] }
+        Pipe { stages: vec![d], busy: Vec::new() }
     }
 
     /// From `LB_Q4_CARDS` / `LB_Q4_SPLIT`; `None` when `LB_Q4_CARDS` is unset (one card, as before).
@@ -78,6 +92,75 @@ impl<'m, 'a> Pipe<'m, 'a> {
             v = s.forward_batch(toks, pos0, tokens, want)?;
         }
         Ok(v)
+    }
+
+    /// `toks` at `pos0 ..` in batches of the cards' capacity, the cards working at the same time: while one runs a batch through its layers, the
+    /// one before it is already on the next batch. `tokens` is the sequence up to and including the last of `toks`. `want` is for the last batch
+    /// (the ones before give nothing); one that returns every position is not for here.
+    pub fn read_prompt(&mut self, toks: &[u32], pos0: usize, tokens: &[u32], want: Want) -> Result<Vec<f32>> {
+        let nb = self.batch_cap();
+        self.read_prompt_by(nb, toks, pos0, tokens, want)
+    }
+
+    /// [`read_prompt`](Self::read_prompt) in batches of `nb` tokens. Leaves in `busy` the seconds each card worked, for the split of the layers.
+    pub fn read_prompt_by(&mut self, nb: usize, toks: &[u32], pos0: usize, tokens: &[u32], want: Want) -> Result<Vec<f32>> {
+        self.busy = vec![0.0; self.stages.len()];
+        let cuts: Vec<(usize, usize)> = (0..toks.len()).step_by(nb).map(|a| (a, (a + nb).min(toks.len()))).collect();
+        let run = |s: &mut DevModel<'m, 'a>, i: usize| {
+            let (a, e) = cuts[i];
+            s.forward_batch(&toks[a..e], pos0 + a, &tokens[..pos0 + e], if i + 1 == cuts.len() { want } else { Want::None })
+        };
+        if self.stages.len() == 1 || cuts.len() == 1 {
+            let mut v = Vec::new();
+            for i in 0..cuts.len() {
+                for (k, s) in self.stages.iter_mut().enumerate() {
+                    if k > 0 {
+                        s.set_res_b(&v);
+                    }
+                    v = run(s, i)?;
+                }
+            }
+            return Ok(v);
+        }
+        // a thread a card. The device queue follows the thread, so each takes on the queue of this one, which the card's buffers belong to.
+        let queue = lb_q4_gpu::SideStream::current();
+        let (n, run) = (cuts.len(), &run);
+        std::thread::scope(|sc| {
+            let mut from: Option<std::sync::mpsc::Receiver<Vec<f32>>> = None;
+            let mut jobs = Vec::new();
+            for (s, busy) in self.stages.iter_mut().zip(self.busy.iter_mut()) {
+                // one batch may wait between two cards
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let input = from.replace(rx);
+                jobs.push(sc.spawn(move || {
+                    queue.run(|| -> Result<()> {
+                        for i in 0..n {
+                            if let Some(input) = &input {
+                                let Ok(v) = input.recv() else { return Ok(()) }; // the card before failed and says why
+                                let t = std::time::Instant::now();
+                                s.set_res_b(&v);
+                                *busy += t.elapsed().as_secs_f64();
+                            }
+                            let t = std::time::Instant::now();
+                            let v = run(s, i)?;
+                            *busy += t.elapsed().as_secs_f64();
+                            if tx.send(v).is_err() {
+                                return Ok(());
+                            }
+                        }
+                        Ok(())
+                    })
+                }));
+            }
+            let mut last = None;
+            for v in from.take().expect("a card") {
+                last = Some(v);
+            }
+            for j in jobs {
+                j.join().map_err(|_| anyhow!("a card's thread panicked"))??;
+            }
+            last.ok_or_else(|| anyhow!("the cards returned nothing"))
+        })
     }
 
     /// The smallest batch capacity of the cards.

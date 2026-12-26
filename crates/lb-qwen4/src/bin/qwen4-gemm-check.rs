@@ -30,6 +30,9 @@ struct Args {
     /// one token: the matrices of `lb_q4_gpu::spans` in every shape
     #[arg(long)]
     shapes: bool,
+    /// the GEMM in half precision (`lb_q4_gpu::iqgemm_half`): needs a wider `--bound`
+    #[arg(long)]
+    half: bool,
     /// `--shapes`: only matrices with this in their name
     #[arg(long, default_value = "")]
     only: String,
@@ -269,6 +272,9 @@ fn main() -> Result<()> {
         let bad = shapes_check(&a, &set, &gpu)?;
         println!("{}", if bad == 0 { "all within the bound".into() } else { format!("{bad} FAILED") });
         std::process::exit((bad > 0) as i32)
+    }
+    if a.half {
+        anyhow::ensure!(gpu.set_half_read(true), "this card has no fast half precision");
     }
     let tab = tables(&gpu);
     let mut bad = 0;

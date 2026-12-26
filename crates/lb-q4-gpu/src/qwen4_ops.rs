@@ -286,6 +286,108 @@ fn hc_init_kernel(emb: &[f32], res: &mut [f32], ne: u32, hc: u32) {
     }
 }
 
+/// [`ple_a_kernel`] for a batch: a cube a (stream, token), every array one row a token.
+#[cube(launch)]
+fn ple_a_rows_kernel(key: &[f32], value: &[f32], res: &[f32], nk: &[f32], nq: &[f32], nc: &[f32], gated: &mut [f32], normalized: &mut [f32], ne: u32, eps: f32) {
+    let mut sm = Shared::<[f32]>::new_slice(256usize);
+    let s = CUBE_POS_X as usize;
+    let n = ne as usize;
+    let tok = CUBE_POS_Y as usize;
+    let at = tok * CUBE_COUNT_X as usize * n + s * n;
+    let o = s * n;
+    let mut kk = 0.0f32;
+    let mut qq = 0.0f32;
+    let mut e = UNIT_POS as usize;
+    while e < n {
+        kk += key[at + e] * key[at + e];
+        qq += res[at + e] * res[at + e];
+        e += 256usize;
+    }
+    let kt = cube_sum256(&mut sm, kk);
+    let qt = cube_sum256(&mut sm, qq);
+    let kr = 1.0f32 / Sqrt::sqrt(kt / (n as f32) + eps);
+    let qr = 1.0f32 / Sqrt::sqrt(qt / (n as f32) + eps);
+    let mut dd = 0.0f32;
+    let mut e = UNIT_POS as usize;
+    while e < n {
+        dd += (key[at + e] * kr * nk[o + e]) * (res[at + e] * qr * nq[o + e]);
+        e += 256usize;
+    }
+    let d = cube_sum256(&mut sm, dd) / Sqrt::sqrt(n as f32);
+    let mut mag = Abs::abs(d);
+    if mag < 1.0e-6f32 {
+        mag = 1.0e-6f32;
+    }
+    mag = Sqrt::sqrt(mag);
+    let mut sg = 0.0f32;
+    if d > 0.0f32 {
+        sg = 1.0f32;
+    }
+    if d < 0.0f32 {
+        sg = -1.0f32;
+    }
+    let gate = sigmoid_f(sg * mag);
+    let mut gg = 0.0f32;
+    let mut e = UNIT_POS as usize;
+    while e < n {
+        let g = value[tok * n + e] * gate;
+        gated[at + e] = g;
+        gg += g * g;
+        e += 256usize;
+    }
+    let gt = cube_sum256(&mut sm, gg);
+    let gr = 1.0f32 / Sqrt::sqrt(gt / (n as f32) + eps);
+    let mut e = UNIT_POS as usize;
+    while e < n {
+        normalized[at + e] = gated[at + e] * gr * nc[o + e];
+        e += 256usize;
+    }
+}
+
+/// [`ple_b_kernel`] for a batch, a cube a (256 channels, token): a column the batch holds comes from `normalized`, an earlier one from the ring.
+#[cube(launch)]
+fn ple_b_rows_kernel(res: &mut [f32], gated: &[f32], normalized: &[f32], cw: &[f32], hist: &[f32], n: u32, t0: u32, kern: u32, dil: u32) {
+    let ch = CUBE_POS_X as usize * 256usize + UNIT_POS as usize;
+    let tok = CUBE_POS_Y as usize;
+    let nh = ((kern - 1u32) * dil) as usize;
+    let n = n as usize;
+    if ch < n {
+        let mut sum = 0.0f32;
+        for k in 0..kern as usize {
+            let back = (kern as usize - 1usize - k) * dil as usize;
+            let mut xv = 0.0f32;
+            if back <= tok {
+                xv = normalized[(tok - back) * n + ch];
+            } else {
+                xv = hist[((t0 as usize + tok + nh - back) % nh) * n + ch];
+            }
+            sum += cw[ch * kern as usize + k] * xv;
+        }
+        let c = sum / (1.0f32 + Exp::exp(-sum));
+        res[tok * n + ch] += gated[tok * n + ch] + c;
+    }
+}
+
+/// The batch's last columns into the ring (after [`ple_b_rows_kernel`], which reads it as it was). Cube `(256 channels, how far from the end)`.
+#[cube(launch)]
+fn ple_ring_kernel(normalized: &[f32], hist: &mut [f32], n: u32, t0: u32, m: u32, nh: u32) {
+    let ch = CUBE_POS_X as usize * 256usize + UNIT_POS as usize;
+    let tok = (m - 1u32 - CUBE_POS_Y) as usize;
+    if ch < n as usize {
+        hist[((t0 as usize + tok) % nh as usize) * n as usize + ch] = normalized[tok * n as usize + ch];
+    }
+}
+
+/// [`hc_init_kernel`] for a batch.
+#[cube(launch)]
+fn hc_init_rows_kernel(emb: &[f32], res: &mut [f32], ne: u32, hc: u32) {
+    let i = CUBE_POS_X as usize * 256usize + UNIT_POS as usize;
+    let tok = CUBE_POS_Y as usize;
+    if i < (ne * hc) as usize {
+        res[tok * (ne * hc) as usize + i] = emb[tok * ne as usize + i % ne as usize];
+    }
+}
+
 /// PLE, first half, one cube of 256 per stream `s`: `gated[s] = value * gate_s` with
 /// `gate_s = sigmoid(sgn(d) sqrt(max(|d|, 1e-6)))`, `d = (rms(key_s) * nk_s) . (rms(res_s) * nq_s) / sqrt(ne)`, and
 /// `normalized[s] = rms(gated[s]) * nc_s`.
@@ -486,6 +588,30 @@ impl Gpu {
         unsafe {
             ple_b_kernel::launch(&self.client, blocks(hcd), CubeDim::new_1d(256), BufferArg::from_raw_parts(res.clone(), hcd), BufferArg::from_raw_parts(gated.clone(), hcd), BufferArg::from_raw_parts(normalized.clone(), hcd), BufferArg::from_raw_parts(cw.clone(), hcd * kern), BufferArg::from_raw_parts(hist.clone(), nh * hcd), hcd as u32, t as u32, kern as u32, dil as u32);
             self.tr("ple_b", 0);
+        }
+    }
+    /// The n-gram step of a whole batch at positions `t0 ..`: every array one row a token, `hist` the ring of the tokens before.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4_ple_rows(&self, key: &Handle, value: &Handle, res: &Handle, (nk, nq, nc): (&Handle, &Handle, &Handle), gated: &Handle, normalized: &Handle, cw: &Handle, hist: &Handle, (ne, hc): (usize, usize), t0: usize, m: usize, kern: usize, dil: usize, eps: f32) {
+        let hcd = ne * hc;
+        let nh = (kern - 1) * dil;
+        let b = |h: &Handle, n: usize| unsafe { BufferArg::from_raw_parts(h.clone(), n) };
+        let rows = |m: usize| CubeCount::Static(hcd.div_ceil(256) as u32, m as u32, 1);
+        let d = CubeDim::new_1d(256);
+        unsafe {
+            ple_a_rows_kernel::launch(&self.client, CubeCount::Static(hc as u32, m as u32, 1), d, b(key, m * hcd), b(value, m * ne), b(res, m * hcd), b(nk, hcd), b(nq, hcd), b(nc, hcd), b(gated, m * hcd), b(normalized, m * hcd), ne as u32, eps);
+            self.tr("ple_a_rows", 0);
+            ple_b_rows_kernel::launch(&self.client, rows(m), d, b(res, m * hcd), b(gated, m * hcd), b(normalized, m * hcd), b(cw, hcd * kern), b(hist, nh * hcd), hcd as u32, t0 as u32, kern as u32, dil as u32);
+            self.tr("ple_b_rows", 0);
+            ple_ring_kernel::launch(&self.client, rows(m.min(nh)), d, b(normalized, m * hcd), b(hist, nh * hcd), hcd as u32, t0 as u32, m as u32, nh as u32);
+            self.tr("ple_ring", 0);
+        }
+    }
+    /// The streams of a batch from its embeddings.
+    pub fn q4_hc_init_rows(&self, emb: &Handle, res: &Handle, ne: usize, hc: usize, m: usize) {
+        unsafe {
+            hc_init_rows_kernel::launch(&self.client, CubeCount::Static((ne * hc).div_ceil(256) as u32, m as u32, 1), CubeDim::new_1d(256), BufferArg::from_raw_parts(emb.clone(), m * ne), BufferArg::from_raw_parts(res.clone(), m * ne * hc), ne as u32, hc as u32);
+            self.tr("hc_init_rows", 0);
         }
     }
 }

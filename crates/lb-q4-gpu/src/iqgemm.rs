@@ -201,8 +201,19 @@ pub fn group_slots(ids: &[u32], n_expert: usize, tt: usize) -> (Vec<u32>, Vec<u3
 
 impl Groups {
     pub fn new(gpu: &Gpu, ids: &[u32], n_expert: usize) -> Self {
-        // a batch of n tokens gives an expert n * k / n_expert slots on average: wide tiles would stand mostly empty
-        let tt = 16usize;
+        // a batch of n tokens gives an expert n * k / n_expert slots on average: wide tiles would stand mostly empty. Half precision unpacks
+        // a tile with twice the products a second, so there a fuller tile pays sooner (`LB_Q4_TILE` = 16, 32 or 64 fixes it).
+        let mean = ids.len() / {
+            let mut used = vec![false; n_expert];
+            ids.iter().for_each(|&e| used[e as usize] = true);
+            used.iter().filter(|&&u| u).count().max(1)
+        };
+        let tt = match std::env::var("LB_Q4_TILE").ok().and_then(|v| v.parse::<usize>().ok()) {
+            Some(t @ (16 | 32 | 64)) => t,
+            _ if gpu.half_read() && mean >= 48 => 64,
+            _ if gpu.half_read() && mean >= 12 => 32,
+            _ => 16,
+        };
         let (perm, tiles) = group_slots(ids, n_expert, tt);
         let n_tiles = tiles.len() / 3;
         let mut experts: Vec<(u32, usize, usize)> = Vec::new();
@@ -235,6 +246,10 @@ fn launch(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: &Handle, x_len: usi
         Some(g) => (g.perm.clone(), g.slots, g.tiles.clone(), 3 * g.n_tiles),
         None => (tab.clone(), 1, tab.clone(), 1),
     };
+    // one expert with a buffer of its own a launch would convert the whole batch's activations each time: that path stays f32
+    if gpu.half_read() && (g.is_none() || e_stride != 0) && crate::iqgemm_half::takes(mat, gpu.half_skip) {
+        return crate::iqgemm_half::launch(gpu, tab, mat, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, act, scale, tt, (tile0, n_tiles, g), e_stride, x_div);
+    }
     let sbn = if tt >= 32 && mat.cols % 64 == 0 { 2usize } else { 1 };
     unsafe {
         iq_gemm_kernel::launch(
