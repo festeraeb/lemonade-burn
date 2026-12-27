@@ -2028,3 +2028,45 @@ from the longer set (400-token texts, read 13,568), the others from a short one 
 Same engine build, fresh start each, first request of 691 tokens: warm-up 4: 28.8 s; 128: 8.4 s; 700: 2.9 s (the later prompts read alike in all three). The time moves to the start:
 27.6 s, during which `/health` says loading. A card now warms up with 700 tokens (`warm_up_tokens`), the CPU pass still with 4. Measured by setting `LB_WARMUP`
 on build 9fea3b0; a build with the new default has not been started on c1 yet.
+
+## Round 29 (2026-12-27): kernels for the P100 and the T10, and cheap passes of 2 to 4 tokens
+
+c1, Tesla T10 (21 layers) + Tesla P100 (19 layers), UD-Q4_K_XL, context 36,864, every expert on a card. Milliseconds a pass, the middle of 16
+(`qwen4-gpu-check --passes 4`); "check" also returns the likeliest token of every position and can be taken back.
+
+| | 1 written | check 2 | check 3 | check 4 |
+|---|---|---|---|---|
+| round 28 kernels, a read after every layer | 17.9 | 44.5 | 42.3 | 44.1 |
+| no reads inside a short pass (89cefdf) | 17.9 | 26.1 | 32.2 | 39.6 |
+| + weights decoded once for 2 to 4 tokens (`lb_q4_gpu::several`), BF16 in `spans` | 17.8 | 23.3 | 28.3 | 35.0 |
+
+(The first row already has the new one-token kernels; the build before them needed 24.4 ms for one token.)
+
+Server, the same five texts, 300 tokens each, greedy (tokens/s): story, explanation and code 40.3 -> 55.4; copying a file with one word changed 59.8 -> 102.1.
+
+**What it was**
+- *One matrix shape for all cards was wrong.* `spans::rule` now has rows for GP100 and for Turing and later: units a row and rows a unit, each measured with the
+  file's own matrices (`qwen4-gemm-check --shapes`). On these cards the activations belong in shared memory; straight from the buffer the same shape takes up to 3 times as long.
+- *Address sums.* LLVM could not fold offsets into loads because the sums could wrap. They are now marked no-wrap (vendor/cubecl-llvm, vendor/pliron-llvm); worth sending upstream.
+- *A pass of 2 cost 2.5 passes of 1* because every layer started a read-back, a leftover from cards that hang in long chains. Up to 8 tokens on CUDA now run through.
+  **First guess, wrong:** that the depth of those waits was too small. A depth of 64 changed nothing; starting the reads was the cost.
+- *A read of one position brought back the whole buffer* (64 MB, 23 ms). `store::first_bytes` cuts it to what was asked for: 41 -> 18.4 ms.
+- *BF16* (keys and values of the layer embeddings, the indexer): 8192 x 2048 in 234 us instead of 511 on the P100, 220 instead of 411 on the T10.
+
+`several` against the kernel before it, microseconds, P100 / T10: 12288 x 2048 Q8_0, 4 tokens 205 -> 138 / 210 -> 124; 8192 x 256 Q8_0, 4 tokens 97 -> 16 / 69 -> 16;
+output head Q6_K, 2 tokens 3,153 -> 1,505 / 2,436 -> 1,397. Rows of 4,096 and 8,192 weights and the F32 router gain nothing and keep the old kernel.
+
+**How much is left in the one-token kernels.** Plain CUDA written by hand (nvcc, the file's own layout) needs 70 us for 12288 x 2048 Q8_0 on the P100, ours 90; for the
+other matrices it is no faster than ours. Reading memory alone runs at 602 GB/s (P100) and 394 GB/s (T10). So on the T10 the large matrices are near the limit; the
+P100 might gain about 5 % of a pass, and only with weights stored in another order. A small launch costs a card about 2.3 us (round 16), so fusing them is worth 4 % at most.
+
+**Accuracy.** 871 of 871 positions with the CPU path's likeliest token on both cards (UD-IQ2_M, largest logit difference 6.2e-4 on the P100, 5.9e-4 on the T10). Passes of
+4 tokens on the pair, all drafts right or one wrong in every pass: 200 of 200 positions as in one-token passes.
+1,200 tokens of the Q4_K_XL file on the pair, build 89cefdf against this one: the same likeliest token at all 1,200, largest logit difference 6.8e-5.
+
+**The server's texts changed with this build, and why.** Three of five greedy texts part from the old build's within the first 130 words. Cause: the half-precision
+prompt read (`LB_Q4_HALF_READ=1`). A sum that differs in its last bit can round to another half, a step about 1,000 times larger. With `LB_Q4_HALF_READ=0` both builds write
+the same five texts to the letter (hash 4e3db027). So a text hash compares builds only with the half read off.
+
+Card tests: `prefill_kernels_match_decode` fails on both cards by one unit in the last place (0.19770558 against 0.19770552). It fails the same way on ddf0adb, before this
+round; left open.

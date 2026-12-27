@@ -44,6 +44,7 @@ mod qsa_half;
 pub mod qsa_rows;
 pub mod qwen_ops;
 pub mod prefill;
+pub mod several;
 pub mod store;
 pub mod trace;
 pub mod transcode;

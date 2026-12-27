@@ -6,7 +6,7 @@
 //! kernel of its format (`lb_q4_gpu::kquant`: Q8_0, Q5_K, Q6_K; the Qwen 3.6 path runs on those), `--reps` launches in a chain and one
 //! wait: microseconds a launch on this card, and the largest difference between the two results.
 //!
-//! `--shapes`: every F32, Q8_0, Q4_K, Q5_K and Q6_K matrix of the file through `lb_q4_gpu::spans` in every shape it can take, against `iq::qmv`; the fastest first.
+//! `--shapes`: every F32, BF16, Q8_0, Q4_K, Q5_K and Q6_K matrix of the file through `lb_q4_gpu::spans` in every shape it can take, against `iq::qmv`; the fastest first.
 use anyhow::Result;
 use clap::Parser;
 use lb_gguf::{GgufSet, QuantMat};
@@ -30,6 +30,9 @@ struct Args {
     /// one token: the matrices of `lb_q4_gpu::spans` in every shape
     #[arg(long)]
     shapes: bool,
+    /// `--shapes`: this many tokens at once (2 to 4) through `lb_q4_gpu::several`, against `iq::qmvn`
+    #[arg(long, default_value_t = 1)]
+    several: usize,
     /// the GEMM in half precision (`lb_q4_gpu::iqgemm_half`): needs a wider `--bound`
     #[arg(long)]
     half: bool,
@@ -154,7 +157,7 @@ fn shapes_check(a: &Args, set: &GgufSet, gpu: &lb_q4_gpu::Gpu) -> Result<i32> {
     let mut seen = std::collections::BTreeSet::new();
     let mut names: Vec<String> = Vec::new();
     for il in 0..40 {
-        for role in ["hc_attn_down_inject", "hc_attn_up", "attn_qkv_gate", "ssm_beta_alpha", "ssm_out", "attn_q", "attn_k", "attn_output", "ffn_gate_inp", "ffn_down_shexp", "ffn_gate_exps", "ffn_down_exps"] {
+        for role in ["hc_attn_down_inject", "hc_attn_up", "attn_qkv_gate", "ssm_beta_alpha", "ssm_out", "attn_q", "attn_k", "attn_output", "ffn_gate_inp", "ffn_down_shexp", "ffn_gate_exps", "ffn_down_exps", "indexer.k_proj", "indexer.q_proj", "ple_key", "ple_value"] {
             names.push(format!("blk.{il}.{role}.weight"));
         }
     }
@@ -239,6 +242,61 @@ fn shapes_check(a: &Args, set: &GgufSet, gpu: &lb_q4_gpu::Gpu) -> Result<i32> {
     Ok(bad)
 }
 
+/// `--shapes --several N`: the dense Q8_0, Q6_K, F32 and BF16 matrices, N tokens at once, in every shape of `lb_q4_gpu::several`.
+fn several_check(a: &Args, set: &GgufSet, gpu: &lb_q4_gpu::Gpu) -> Result<i32> {
+    use lb_q4_gpu::spans::{spans, Job, Shape};
+    let e = |s: String| anyhow::anyhow!(s);
+    let (tab, n, mut bad) = (tables(gpu), a.several, 0);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut names: Vec<String> = ["attn_qkv_gate", "ssm_out", "attn_q", "ssm_beta_alpha", "hc_attn_down_inject", "hc_attn_up", "ffn_gate_shexp", "ffn_down_shexp", "ffn_gate_inp", "indexer.k_proj", "indexer.q_proj", "ple_key", "ple_value"].iter().flat_map(|r| (0..40).map(move |il| format!("blk.{il}.{r}.weight"))).collect();
+    names.push("output.weight".into());
+    for name in names {
+        let Ok(q) = lb_qwen4::matrix(set, &name) else { continue };
+        if !name.contains(&a.only) || !seen.insert((format!("{:?}", q.ty), q.rows, q.cols)) {
+            continue;
+        }
+        let m = IqMat::upload(gpu, q.ty, q.rows, q.cols, q.bytes).map_err(e)?;
+        let (rows, cols, reps) = (q.rows, q.cols, if q.rows > 100_000 { (a.reps / 10).max(2) } else { a.reps });
+        let (act, xscale) = if name.contains("hc") && name.contains("up") { (1, 0.25) } else { (0, 1.0) };
+        let x = gpu.upload_f32(&rnd(n * cols, 4242));
+        let (o1, o2) = (gpu.upload_f32(&vec![0f32; n * rows]), gpu.upload_f32(&vec![0f32; n * rows]));
+        let timed = |f: &mut dyn FnMut()| -> Result<f64> {
+            f();
+            gpu.sync_recycle().map_err(e)?;
+            let t = Instant::now();
+            for _ in 0..reps {
+                f();
+            }
+            gpu.sync_recycle().map_err(e)?;
+            Ok(t.elapsed().as_secs_f64() * 1e6 / reps as f64)
+        };
+        let us_old = timed(&mut || if act == 1 { qmvn_silu(gpu, &tab, &m, n, &x, n * cols, 0, cols, &o1, n * rows, 0, rows, xscale) } else { qmvn(gpu, &tab, &m, n, &x, n * cols, 0, cols, &o1, n * rows, 0, rows) })?;
+        let want = gpu.read_all(vec![(o1.clone(), n * rows)]).map_err(e)?.remove(0);
+        let mut runs = Vec::new();
+        for direct in [true, false] {
+            for lanes in [4, 8, 16, 32, 64, 128] {
+                for rr in [1, 2, 4] {
+                    let s = Shape { lanes, rows: rr, direct };
+                    let j = Job { x: &x, x_len: n * cols, x_off: 0, x_stride: cols, x_div: 1, out: &o2, out_len: n * rows, o_off: 0, o_stride: rows, nk: n, act, xscale, experts: None };
+                    if !lb_q4_gpu::several::can(&m, &j, s) || !(1..=8).contains(&(spans(&m) / lanes)) {
+                        continue;
+                    }
+                    let us = timed(&mut || lb_q4_gpu::several::launch(gpu, &m, &j, s))?;
+                    let d = diff(&want, &gpu.read_all(vec![(o2.clone(), n * rows)]).map_err(e)?.remove(0));
+                    bad += (d > a.bound) as i32;
+                    runs.push((us, s, d));
+                }
+            }
+        }
+        runs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        println!("{name} {:?} {rows} x {cols}, {n} tokens: iq::qmvn {us_old:.1} us", q.ty);
+        for (us, s, d) in runs.iter().take(6).chain(runs.iter().skip(6).filter(|r| r.2 > a.bound)) {
+            println!("  {us:>7.1} us {:>5.2}x  {:>3} units a row, {} rows a unit, x {}  {d:.1e}{}", us_old / us, s.lanes, s.rows, if s.direct { "direct" } else { "shared" }, if *d <= a.bound { "" } else { "  <-- FAIL" });
+        }
+    }
+    Ok(bad)
+}
+
 fn rnd(n: usize, seed: u64) -> Vec<f32> {
     let mut s = seed | 1;
     (0..n)
@@ -269,7 +327,7 @@ fn main() -> Result<()> {
     if a.shapes {
         // the other side of the comparison is the kernel for every format
         unsafe { std::env::set_var("LB_Q4_SPANS", "0") };
-        let bad = shapes_check(&a, &set, &gpu)?;
+        let bad = if a.several > 1 { several_check(&a, &set, &gpu)? } else { shapes_check(&a, &set, &gpu)? };
         println!("{}", if bad == 0 { "all within the bound".into() } else { format!("{bad} FAILED") });
         std::process::exit((bad > 0) as i32)
     }

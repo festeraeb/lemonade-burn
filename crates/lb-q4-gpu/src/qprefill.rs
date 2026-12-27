@@ -617,15 +617,20 @@ impl Gpu {
         let hist = hist.filter(|_| m > 1);
         unsafe {
             qp_conv_rows_kernel::launch(&self.client, crate::cube_count(m * ch, self.cube_dim), CubeDim::new_1d(self.cube_dim as u32), BufferArg::from_raw_parts(qkv.clone(), m * ch), BufferArg::from_raw_parts(conv_w.clone(), ch * 4), BufferArg::from_raw_parts(conv_state.clone(), 2 * 3 * ch), BufferArg::from_raw_parts(conv.clone(), m * ch), BufferArg::from_raw_parts(pp.clone(), 2), ch);
+            self.tr("qp_conv", m);
             qp_conv_state_kernel::launch(&self.client, crate::cube_count(ch, self.cube_dim), CubeDim::new_1d(self.cube_dim as u32), BufferArg::from_raw_parts(qkv.clone(), m * ch), BufferArg::from_raw_parts(conv_state.clone(), 2 * 3 * ch), BufferArg::from_raw_parts(pp.clone(), 2), ch);
+            self.tr("qp_conv_state", m);
             qp_l2_rows_kernel::launch(&self.client, CubeCount::Static((2 * nk) as u32, m as u32, 1), CubeDim::new_1d(128), BufferArg::from_raw_parts(conv.clone(), m * ch), BufferArg::from_raw_parts(e.clone(), 1), hk, ch);
+            self.tr("qp_l2", m);
             qp_scalars_rows_kernel::launch(&self.client, crate::cube_count(m * nv, self.cube_dim), CubeDim::new_1d(self.cube_dim as u32), BufferArg::from_raw_parts(ba.clone(), m * 2 * nv), BufferArg::from_raw_parts(dt.clone(), nv), BufferArg::from_raw_parts(a.clone(), nv), BufferArg::from_raw_parts(beta.clone(), m * nv), BufferArg::from_raw_parts(g.clone(), m * nv), nv);
+            self.tr("qp_scalars", m);
             if hist.is_none() && crate::dn_rows::group_wanted() > 0 && self.dn_group_ok(hk) && ch % 4 == 0 {
                 self.dn_group_rows(s, &conv, &beta, &g, &raw, m, (ch, nk, nv, hk), crate::dn_rows::group_wanted());
             } else {
                 self.dn_one_row(s, &conv, &beta, &g, &raw, m, (ch, nk, nv, hk), hist);
             }
             qp_gnorm_rows_kernel::launch(&self.client, CubeCount::Static(nv as u32, m as u32, 1), CubeDim::new_1d(128), BufferArg::from_raw_parts(raw, m * nv * hk), BufferArg::from_raw_parts(z.clone(), m * nv * hk), BufferArg::from_raw_parts(norm_w.clone(), hk), BufferArg::from_raw_parts(out.clone(), m * nv * hk), BufferArg::from_raw_parts(e, 1), nv, hk, sigmoid_gate);
+            self.tr("qp_gnorm", m);
         }
         out
     }
@@ -646,6 +651,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(s.clone(), nv * hk * hk), BufferArg::from_raw_parts(conv.clone(), m * ch), BufferArg::from_raw_parts(beta.clone(), m * nv), BufferArg::from_raw_parts(g.clone(), m * nv),
                 BufferArg::from_raw_parts(raw.clone(), m * nv * hk), BufferArg::from_raw_parts(mh, 1), BufferArg::from_raw_parts(hb, hn), nk, nv, hk, ch, keep, pw, hk / pw, rpc,
             );
+            self.tr("qp_dn_rec", m);
         }
     }
 
@@ -653,6 +659,7 @@ impl Gpu {
     pub fn qp_conv_state(&self, qkv: &Handle, qkv_rows: usize, conv_state: &Handle, pp: &Handle, ch: usize) {
         unsafe {
             qp_conv_state_kernel::launch(&self.client, crate::cube_count(ch, self.cube_dim), CubeDim::new_1d(self.cube_dim as u32), BufferArg::from_raw_parts(qkv.clone(), qkv_rows * ch), BufferArg::from_raw_parts(conv_state.clone(), 2 * 3 * ch), BufferArg::from_raw_parts(pp.clone(), 2), ch);
+            self.tr("qp_conv_state", 1);
         }
     }
 
@@ -671,6 +678,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(kc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(vc.clone(), cap * nkv * hd),
                 BufferArg::from_raw_parts(pp.clone(), 1), BufferArg::from_raw_parts(pf, 2), nh, nkv, hd, half,
             );
+            self.tr("qp_attn_prep", m);
         }
         (qo, gate)
     }
@@ -689,6 +697,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(gate, m * nh * hd), BufferArg::from_raw_parts(out.clone(), m * nh * hd), BufferArg::from_raw_parts(pp.clone(), 1), nh, nkv, hd, pw, hd / pw,
             );
         }
+        self.tr("qp_attn", m);
         out
     }
 }

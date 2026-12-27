@@ -1,4 +1,4 @@
-//! Matvec on the bytes of the file, 64 weights at a time (Q8_0, Q4_K, Q5_K, F32) or 128 (Q6_K).
+//! Matvec on the bytes of the file, 64 weights at a time (Q8_0, Q4_K, Q5_K, F32, BF16) or 128 (Q6_K).
 //!
 //! 64 weights are a piece that begins at a whole word in three formats: two neighbouring Q8_0 blocks (34 bytes each, 17 words together), or a
 //! quarter of a Q4_K / Q5_K block (8 words of low bits, both halves of every byte; the 4 words at the head of the block hold the scales). So
@@ -13,7 +13,7 @@
 //! Which shape is fastest depends on the card and the matrix: `qwen4-gemm-check --shapes` measures them. Results against `iq::qmv`: the same up
 //! to the order of the additions.
 
-use crate::iq::{x_act, IqMat, K_F32, K_Q4K, K_Q5K, K_Q6K, K_Q8_0, NO_EXPERT};
+use crate::iq::{x_act, IqMat, K_BF16, K_F32, K_Q4K, K_Q5K, K_Q6K, K_Q8_0, NO_EXPERT};
 use crate::store::Gpu;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
@@ -61,13 +61,13 @@ pub struct Experts<'a> {
 /// The same index, for a compiler that now knows it to be small: `i + 1`, `i + 2`, .. in bytes do not pass 32 bits. Without that Mesa's cannot
 /// tell that the words lie side by side, and loads each one alone. (A Vega loads one word a unit, or four neighbours a unit, in the same time.)
 #[cube]
-fn below(i: usize) -> usize {
+pub(crate) fn below(i: usize) -> usize {
     clamp_max(i, 1073741696usize)
 }
 
 /// Byte `j` of a word as a signed number. (Two shifts of a signed word: the compilers of AMD and NVIDIA make one conversion of a byte of it.)
 #[cube]
-fn signed(v: u32, j: u32) -> f32 {
+pub(crate) fn signed(v: u32, j: u32) -> f32 {
     (i32::reinterpret(v << (24u32 - 8u32 * j)) >> 24i32) as f32
 }
 
@@ -79,7 +79,7 @@ fn byte(v: u32, j: u32) -> f32 {
 
 /// The scale of a block. Both kinds of half floats are worked out and one is taken: that is cheaper than a branch.
 #[cube]
-fn half(h: u32) -> f32 {
+pub(crate) fn half(h: u32) -> f32 {
     let small = (h & 1023u32) as f32 * 5.9604645e-8f32;
     let usual = f32::reinterpret(((h & 32767u32) << 13u32) + (112u32 << 23u32));
     let v = select((h & 31744u32) == 0u32, small, usual);
@@ -99,6 +99,25 @@ fn floats(w: &[u32], b: usize, xv: &Array<f32>) -> f32 {
         p1 += f32::reinterpret(w[b + 4usize * k + 1usize]) * xv[4usize * k + 1usize];
         p2 += f32::reinterpret(w[b + 4usize * k + 2usize]) * xv[4usize * k + 2usize];
         p3 += f32::reinterpret(w[b + 4usize * k + 3usize]) * xv[4usize * k + 3usize];
+    }
+    (p0 + p1) + (p2 + p3)
+}
+
+/// BF16: the 64 half words from word `b` on times `xv`. (The upper half of an f32: a shift makes the number.)
+#[cube]
+fn brains(w: &[u32], b: usize, xv: &Array<f32>) -> f32 {
+    let mut p0 = 0.0f32;
+    let mut p1 = 0.0f32;
+    let mut p2 = 0.0f32;
+    let mut p3 = 0.0f32;
+    #[unroll]
+    for k in 0..16usize {
+        let v = w[b + 2usize * k];
+        let z = w[b + 2usize * k + 1usize];
+        p0 += f32::reinterpret(v << 16u32) * xv[4usize * k];
+        p1 += f32::reinterpret(v & 0xffff_0000u32) * xv[4usize * k + 1usize];
+        p2 += f32::reinterpret(z << 16u32) * xv[4usize * k + 2usize];
+        p3 += f32::reinterpret(z & 0xffff_0000u32) * xv[4usize * k + 3usize];
     }
     (p0 + p1) + (p2 + p3)
 }
@@ -183,7 +202,7 @@ fn quarter(w: &[u32], b: usize, j: usize, xv: &Array<f32>, #[comptime] kind: u32
 
 /// The word that begins in the middle of `a` and ends in the middle of `b`, or `a`.
 #[cube]
-fn across(a: u32, b: u32, middle: bool) -> u32 {
+pub(crate) fn across(a: u32, b: u32, middle: bool) -> u32 {
     select(middle, (a >> 16u32) | (b << 16u32), a)
 }
 
@@ -241,7 +260,7 @@ fn half_block(w: &[u32], b: usize, j: usize, xv: &Array<f32>) -> f32 {
 
 /// Four weights of 6 bits, less 32, as four signed bytes: the low bits in the lower halves of `l`'s bytes, the high ones in the lowest two bits of `t`'s.
 #[cube]
-fn six(l: u32, t: u32) -> u32 {
+pub(crate) fn six(l: u32, t: u32) -> u32 {
     let q = (l & 0x0f0f_0f0fu32) | ((t & 0x0303_0303u32) << 4u32);
     // (96 more in every byte carries nothing over, and the top bit turned makes it 32 less)
     (q + 0x6060_6060u32) ^ 0x8080_8080u32
@@ -249,7 +268,7 @@ fn six(l: u32, t: u32) -> u32 {
 
 /// Halve the units that hold a part of a row: the first `s` take over from the next `s`.
 #[cube]
-fn fold2(sm: &mut Shared<[f32]>, u: usize, lane: usize, #[comptime] s: usize, #[comptime] rr: usize) {
+pub(crate) fn fold2(sm: &mut Shared<[f32]>, u: usize, lane: usize, #[comptime] s: usize, #[comptime] rr: usize) {
     if lane < s {
         #[unroll]
         for i in 0..rr {
@@ -261,7 +280,7 @@ fn fold2(sm: &mut Shared<[f32]>, u: usize, lane: usize, #[comptime] s: usize, #[
 
 /// As [`fold2`], from `4 * s` units to `s`.
 #[cube]
-fn fold4(sm: &mut Shared<[f32]>, u: usize, lane: usize, #[comptime] s: usize, #[comptime] rr: usize) {
+pub(crate) fn fold4(sm: &mut Shared<[f32]>, u: usize, lane: usize, #[comptime] s: usize, #[comptime] rr: usize) {
     if lane < s {
         #[unroll]
         for i in 0..rr {
@@ -361,12 +380,13 @@ fn spans_kernel(w: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], rows: u32, c
         // words a row, and words from one block (Q8_0, Q6_K: pair of blocks) to the next
         let block = comptime!(match kind {
             K_F32 => 64usize,
+            K_BF16 => 32usize,
             K_Q8_0 => 17usize,
             K_Q4K => 36usize,
             K_Q5K => 44usize,
             _ => 105usize,
         });
-        let step = spans / comptime!(if kind == K_Q8_0 || kind == K_F32 { 1usize } else { 4usize }) * block;
+        let step = spans / comptime!(if kind == K_Q8_0 || kind == K_F32 || kind == K_BF16 { 1usize } else { 4usize }) * block;
         let base = first + (r0 - k * rows as usize) * step;
         let mut p = lane;
         while p < spans {
@@ -406,6 +426,8 @@ fn spans_kernel(w: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], rows: u32, c
                     acc[i] += pair(w, below(row + p * block), &xv);
                 } else if kind == K_F32 {
                     acc[i] += floats(w, below(row + p * block), &xv);
+                } else if kind == K_BF16 {
+                    acc[i] += brains(w, below(row + p * block), &xv);
                 } else if kind == K_Q6K {
                     acc[i] += half_block(w, row + p / 4usize * block, p % 4usize, &xv);
                 } else {
@@ -484,6 +506,7 @@ fn spans_kernel(w: &[u32], x: &[f32], out: &mut [f32], ids: &[u32], rows: u32, c
 pub fn fits(m: &IqMat) -> bool {
     let (whole, bytes) = match m.kind {
         K_F32 => (64, m.cols * 4),
+        K_BF16 => (64, m.cols * 2),
         K_Q8_0 => (64, m.cols / 32 * 34),
         K_Q4K => (256, m.cols / 256 * 144),
         K_Q5K => (256, m.cols / 256 * 176),
@@ -520,6 +543,10 @@ pub fn can(m: &IqMat, j: &Job<'_>, s: Shape) -> bool {
 fn rule(cuda: Option<(u32, u32)>, half_a_plane: usize, kind: u32, n: usize) -> Option<(usize, usize, bool)> {
     if n < 4 {
         return None;
+    }
+    if kind == K_BF16 {
+        // measured with 2048 columns only, 128 to 8192 rows; on no AMD card
+        return (n == 32 && matches!(cuda, Some((7.., _) | (6, 0)))).then_some((32, 1, false));
     }
     let few = 1 << n.ilog2();
     Some(match cuda {
@@ -560,16 +587,21 @@ fn rule(cuda: Option<(u32, u32)>, half_a_plane: usize, kind: u32, n: usize) -> O
     })
 }
 
-/// Is one launch of this path for several tokens through a dense matrix with `n` pieces a row faster than `iq`'s kernel that reads a weight once for
-/// up to four of them? On a CUDA card only where the rows are short.
-pub fn for_several(cuda: Option<(u32, u32)>, n: usize) -> bool {
-    cuda.is_none() || n <= 8
+/// Is one launch of this path for several tokens through a dense matrix faster than a kernel that reads a weight once for up to four of them
+/// ([`crate::several`], `iq`'s)? Not on a CUDA card.
+pub fn for_several(cuda: Option<(u32, u32)>) -> bool {
+    cuda.is_none()
+}
+
+/// `LB_Q4_SPANS=0`: the kernels as they were before this path, everywhere.
+pub(crate) fn off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("LB_Q4_SPANS").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// The shape for this job, `None`: `iq::qmv_kernel` does it. See [`rule`]. `LB_Q4_SPANS=0`: the old kernel everywhere.
 pub fn pick(gpu: &Gpu, m: &IqMat, j: &Job<'_>) -> Option<Shape> {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *OFF.get_or_init(|| std::env::var("LB_Q4_SPANS").is_ok_and(|v| v.trim() == "0")) || !fits(m) {
+    if off() || !fits(m) {
         return None;
     }
     let half_a_plane = if gpu.use_plane { (gpu.plane_size.1 as usize / 2).clamp(8, 32) } else { 16 };
@@ -648,21 +680,11 @@ mod tests {
             (K_Q5K, 8, (4, 4, false), (8, 4, false)),
             (K_Q6K, 4, (4, 2, false), (4, 1, false)),
             (K_Q6K, 16, (16, 2, false), (16, 2, false)),   // the output head
+            (K_BF16, 32, (32, 1, false), (32, 1, false)),  // the keys of the layer embeddings and the indexer, 128 to 8192 rows
         ] {
             assert_eq!(rule(P100, 32, kind, n), Some(p100), "P100, format {kind}, {n} pieces");
             assert_eq!(rule(T10, 32, kind, n), Some(t10), "T10, format {kind}, {n} pieces");
         }
-    }
-
-    /// `qwen4-gemm-check --batch 2,3,4` on a P100 and a T10, 2026-12-27: 2 tokens through 12288 x 2048 take 140 us with every weight read once and 169
-    /// with it read for each token; through 8192 x 256 it is 64 against 21.
-    #[test]
-    fn several_tokens_take_this_path_on_cuda_only_through_short_rows() {
-        for cc in [P100, T10] {
-            assert!(for_several(cc, 4) && for_several(cc, 8));
-            assert!(!for_several(cc, 16) && !for_several(cc, 32) && !for_several(cc, 128));
-        }
-        assert!(for_several(None, 4) && for_several(None, 128));
     }
 
     #[test]
@@ -674,6 +696,11 @@ mod tests {
         assert_eq!(rule(None, 32, K_Q8_0, 128), Some((32, 2, true)));
         for cc in [P100, T10, None] {
             assert_eq!(rule(cc, 32, K_Q8_0, 3), None, "a row of three pieces");
+            assert_eq!(rule(cc, 32, K_BF16, 64), None, "BF16 was measured with 2048 columns only");
+        }
+        assert_eq!(rule(None, 32, K_BF16, 32), None, "and on no AMD card");
+        for cc in [P100, T10] {
+            assert!(rule(cc, 32, K_BF16, 32).is_some());
         }
     }
 }

@@ -1203,7 +1203,7 @@ pub fn qmvn_silu(gpu: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len
 /// As [`qmvn`] (`act` 1: as [`qmvn_silu`]) with one launch of [`crate::spans`] for all tokens. `false`: not a job for it, nothing is done.
 #[allow(clippy::too_many_arguments)]
 pub fn qmvn_spans(gpu: &Gpu, m: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize, act: u32, xscale: f32) -> bool {
-    if n > 1 && !crate::spans::for_several(gpu.compute_capability, crate::spans::spans(m)) {
+    if n > 1 && !crate::spans::for_several(gpu.compute_capability) {
         return false;
     }
     let job = crate::spans::Job { x, x_len, x_off, x_stride, x_div: 1, out, out_len, o_off, o_stride, nk: n, act, xscale, experts: None };
@@ -1223,6 +1223,11 @@ fn qmvn_act(gpu: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len: usi
             qmv(gpu, tab, m, x, x_len, x_off + t0 * x_stride, out, out_len, o_off + t0 * o_stride);
         } else if nt == 1 {
             qmv_multi_act(gpu, tab, m, x, x_len, x_off + t0 * x_stride, out, out_len, o_off + t0 * o_stride, 1, 0, 0, tab, TAB_WORDS, act, xscale);
+        } else if let Some((job, s)) = {
+            let job = crate::spans::Job { x, x_len, x_off: x_off + t0 * x_stride, x_stride, x_div: 1, out, out_len, o_off: o_off + t0 * o_stride, o_stride, nk: nt, act, xscale, experts: None };
+            crate::several::pick(gpu, m, &job).map(|s| (job, s))
+        } {
+            crate::several::launch(gpu, m, &job, s);
         } else {
             unsafe {
                 qmvn_kernel::launch(
