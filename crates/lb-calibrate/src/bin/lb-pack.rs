@@ -8,7 +8,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use lb_calibrate::fleet::model;
-use lb_calibrate::pack::{ahead, copied, duty, fold, load, replay, turns};
+use lb_calibrate::pack::{ahead, copied, duty, fold, load, pick, replay, turns};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -26,6 +26,8 @@ enum Cmd {
     Replay(ReplayArgs),
     /// What of a model goes on the card, into RAM and stays on disk, with bytes per line
     Plan(PlanArgs),
+    /// Which recipe to run a model file with on this machine, by kind of work, from measured speeds
+    Pick(PickArgs),
     /// Base layout against layouts per duty, over recorded requests in the order they were served (no speed measurement)
     Duties(DutiesArgs),
     /// Drafts copied from the context: tokens a pass over recorded answers (no speed measurement)
@@ -85,6 +87,45 @@ struct PlanArgs {
     /// Save the profile and the use counts here
     #[arg(long, env = "LB_PACK_DIR")]
     write: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct PickArgs {
+    #[arg(long)]
+    model: PathBuf,
+    /// chat, code, edit, agent, long-read, many; without it all of them, the best recipe each
+    #[arg(long)]
+    work: Option<String>,
+    /// Prompt tokens of a job, instead of the preset's
+    #[arg(long, requires = "work")]
+    read: Option<u32>,
+    /// Answer tokens of a job
+    #[arg(long, requires = "work")]
+    write: Option<u32>,
+    /// How many jobs come at the same moment
+    #[arg(long, requires = "work")]
+    callers: Option<u32>,
+    /// A saved `all-smi snapshot --format json` of another machine (default: this machine now)
+    #[arg(long, requires = "ram_mib")]
+    snapshot: Option<PathBuf>,
+    /// Free host RAM (default: this machine's now)
+    #[arg(long)]
+    ram_mib: Option<u64>,
+    /// Count every card as empty: what the machine could do once its seats are stopped
+    #[arg(long)]
+    empty: bool,
+    /// Context the untried ways are sized for
+    #[arg(long, default_value_t = 36864)]
+    ctx: usize,
+    #[arg(long, default_value_t = 1500)]
+    reserve_mib: u64,
+    /// Measured recipes; more files may be given
+    #[arg(long, default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packing/measured-recipes.json"))]
+    recipes: Vec<PathBuf>,
+    #[arg(long, default_value = "/codebase/repos/cesaropsserver/var/card-speeds.json")]
+    speeds: PathBuf,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -275,23 +316,27 @@ fn run_replay(a: ReplayArgs) -> Result<()> {
     Ok(())
 }
 
+fn all_smi() -> Result<String> {
+    let o = std::process::Command::new("all-smi").args(["snapshot", "--format", "json"]).output().context("all-smi")?;
+    if !o.status.success() {
+        bail!("all-smi snapshot failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+    }
+    Ok(String::from_utf8(o.stdout)?)
+}
+
 fn run_plan(a: PlanArgs) -> Result<()> {
     let m = model::from_gguf(&a.model)?;
     let s = replay::Shape::of(&m);
     let snap = match (&a.snapshot, a.live) {
         (Some(p), _) => Some((std::fs::read_to_string(p)?, p.display().to_string())),
         (None, true) => {
-            let o = std::process::Command::new("all-smi").args(["snapshot", "--format", "json"]).output().context("all-smi")?;
-            if !o.status.success() {
-                bail!("all-smi snapshot failed: {}", String::from_utf8_lossy(&o.stderr).trim());
-            }
-            Some((String::from_utf8(o.stdout)?, "all-smi now".to_string()))
+            Some((all_smi()?, "all-smi now".to_string()))
         }
         _ => None,
     };
     let (kind, free, source) = match (snap, a.free_mib) {
         (Some((text, from)), _) => {
-            let cards = load::cards_of_snapshot(&text)?;
+            let cards = load::cards_of_snapshot(&text, false)?;
             let (name, free) = cards.get(a.card).with_context(|| format!("card {} of {}", a.card, cards.len()))?.clone();
             let kind = a.card_kind.or_else(|| load::card_kind(&a.speeds, &name)).with_context(|| format!("no kind known for {name}: give --card-kind"))?;
             (kind, free, format!("card {} {name}, {from}", a.card))
@@ -328,6 +373,77 @@ fn run_plan(a: PlanArgs) -> Result<()> {
         for f in load::save(&d, &p, hist.as_ref().map(|x| &x.0))? {
             println!("  wrote {}", f.display());
         }
+    }
+    Ok(())
+}
+
+fn run_pick(a: PickArgs) -> Result<()> {
+    let m = model::from_gguf(&a.model)?;
+    let text = match &a.snapshot {
+        Some(p) => std::fs::read_to_string(p).with_context(|| p.display().to_string())?,
+        None => all_smi()?,
+    };
+    let cards = load::cards_of_snapshot(&text, a.empty)?.into_iter().map(|(name, free)| pick::Card { kind: load::card_kind(&a.speeds, &name).unwrap_or_else(|| name.clone()), name, free_bytes: free }).collect();
+    let s = pick::System { cards, ram_free_bytes: a.ram_mib.map(|x| x << 20).or_else(load::ram_free).context("--ram-mib")? };
+    let mut rows = Vec::new();
+    for f in &a.recipes {
+        rows.extend(pick::read_rows(f)?);
+    }
+    if a.speeds.exists() {
+        rows.extend(pick::rows_of_card_speeds(&std::fs::read_to_string(&a.speeds)?)?);
+    }
+    let works: Vec<pick::Work> = match &a.work {
+        Some(n) => {
+            let mut w = pick::work(n).with_context(|| format!("no work named {n}: {}", pick::WORKS.map(|w| w.0).join(", ")))?;
+            (w.read, w.write, w.callers) = (a.read.unwrap_or(w.read), a.write.unwrap_or(w.write), a.callers.unwrap_or(w.callers));
+            vec![w]
+        }
+        None => pick::WORKS.iter().filter_map(|w| pick::work(w.0)).collect(),
+    };
+    let file = a.model.display().to_string();
+    let picked: Vec<pick::Picked> = works.iter().map(|w| pick::rank(&rows, &file, &s, w)).collect();
+    let ways = pick::options(&m, &s, a.ctx, a.reserve_mib << 20);
+    // measured ways are not untried
+    let known = |o: &pick::Untried| {
+        let kinds = |c: &[usize]| { let mut v: Vec<String> = c.iter().map(|i| s.cards[*i].kind.clone()).collect(); v.sort(); v };
+        rows.iter().filter(|r| pick::same_file(r, &file)).any(|r| { let mut v = r.cards.clone(); v.sort(); r.recipe == o.recipe && r.engine == o.engine && v == kinds(&o.cards) })
+    };
+    let ways: Vec<pick::Untried> = ways.into_iter().filter(|o| !known(o)).collect();
+    if a.json {
+        let work: Vec<_> = works.iter().zip(&picked).map(|(w, p)| serde_json::json!({ "work": w, "picked": p })).collect();
+        println!("{}", serde_json::json!({ "file": file, "arch": m.arch, "system": s, "work": work, "untried": ways }));
+        return Ok(());
+    }
+    println!("{file}: {}, {:.1} GB", m.arch, m.total_bytes as f64 / 1e9);
+    println!("  {:.1} GB of RAM free", s.ram_free_bytes as f64 / 1e9);
+    for (i, c) in s.cards.iter().enumerate() {
+        let k = pick::kernels(&c.name).map_or("no kernel profile, the engine's defaults".into(), |(id, set)| format!("our engine's kernels: {id} ({set})"));
+        println!("  card {i} {}: {:.1} GB {}; {k}", c.name, c.free_bytes as f64 / 1e9, if a.empty { "in all" } else { "free" });
+    }
+    for (w, p) in works.iter().zip(&picked) {
+        if a.work.is_some() {
+            print!("{}", p.text(&s, w));
+        } else {
+            let mut one = p.clone();
+            one.ranked.truncate(1);
+            one.blocked.clear();
+            print!("{}", one.text(&s, w));
+        }
+    }
+    let mut best: Vec<&pick::Row> = Vec::new();
+    for r in picked.iter().filter_map(|p| p.ranked.first()).map(|r| &r.row) {
+        if !best.iter().any(|b| b.engine == r.engine && b.recipe == r.recipe && b.cards == r.cards) {
+            best.push(r);
+        }
+    }
+    for r in best {
+        println!("\n{} {} on {}: {}", r.engine, r.recipe, r.cards.join(" + "), r.note);
+        r.settings.iter().for_each(|x| println!("    {x}"));
+        println!("    measured {}: {}", r.date, r.source);
+    }
+    if !ways.is_empty() {
+        println!("\nuntried here (they fit by size; no speed known, test before use):");
+        ways.iter().for_each(|o| println!("  {} {}: {}{}", o.engine, o.recipe, o.what, if o.settings.is_empty() { String::new() } else { format!("  [{}]", o.settings.join("; ")) }));
     }
     Ok(())
 }
@@ -413,6 +529,7 @@ fn main() -> Result<()> {
         Cmd::Fold(a) => run_fold(a),
         Cmd::Replay(a) => run_replay(a),
         Cmd::Plan(a) => run_plan(a),
+        Cmd::Pick(a) => run_pick(a),
         Cmd::Duties(a) => run_duties(a),
         Cmd::Copied(a) => run_copied(a),
         Cmd::Ahead(a) => run_ahead(a),

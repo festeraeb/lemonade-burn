@@ -15,5 +15,6 @@ pub mod copied;
 pub mod duty;
 pub mod fold;
 pub mod load;
+pub mod pick;
 pub mod replay;
 pub mod turns;

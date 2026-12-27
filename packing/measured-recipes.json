@@ -1,0 +1,527 @@
+{
+ "_doc": "Measured ways to run a model file, read by `lb-pack pick`. One lane per engine that runs at the same time, measured while all of them worked. read: [prompt tokens, tokens a second]; write: tokens a second by kind of text. Only numbers somebody measured; no estimates.",
+ "rows": [
+  {
+   "model": "Qwen4-35B-A3B",
+   "quant": "Q4_K_XL",
+   "ctx": 36864,
+   "right": "6/6",
+   "date": "2026-12-27",
+   "engine": "lemonade-burn",
+   "recipe": "all-on-cards",
+   "cards": [
+    "t10",
+    "p100"
+   ],
+   "card_bytes": [
+    14626586624,
+    15584985088
+   ],
+   "ram_bytes": 1000000000,
+   "lanes": [
+    {
+     "read": [
+      [
+       516,
+       478
+      ],
+      [
+       1958,
+       840
+      ],
+      [
+       4232,
+       1169
+      ],
+      [
+       7390,
+       1472
+      ],
+      [
+       14942,
+       1660
+      ],
+      [
+       29126,
+       1755
+      ]
+     ],
+     "write": {
+      "text": 40.0,
+      "code": 40.2,
+      "copy": 59.3
+     }
+    }
+   ],
+   "settings": [
+    "LB_Q4_CARDS=cuda:0,cuda:1 LB_Q4_SPLIT=21,19 LB_Q4_RES=40",
+    "LB_Q4_HALF_READ=1 LB_Q4_BATCH=2048 LB_Q4_COPY=3",
+    "--gpu --ctx 36864"
+   ],
+   "source": "docs/QWEN4.md rounds 27 and 28, engine 9fea3b0, c1",
+   "note": "layers 0-20 on the T10, the rest on the P100; reading measured warm, the first request after a start took about 28 s longer"
+  },
+  {
+   "model": "Qwen4-35B-A3B",
+   "quant": "Q4_K_XL",
+   "ctx": 36864,
+   "right": "6/6",
+   "date": "2026-12-27",
+   "engine": "lemonade-burn",
+   "recipe": "hot-experts",
+   "cards": [
+    "t10",
+    "p100"
+   ],
+   "card_bytes": [
+    12273582080,
+    12623806464
+   ],
+   "ram_bytes": 35700000000,
+   "lanes": [
+    {
+     "read": [
+      [
+       14942,
+       869
+      ],
+      [
+       29126,
+       1236
+      ]
+     ],
+     "write": {
+      "text": 38.7,
+      "code": 35.2,
+      "copy": 48.9
+     }
+    }
+   ],
+   "settings": [
+    "LB_Q4_CARDS=cuda:0,cuda:1 LB_Q4_SPLIT=21,19 LB_Q4_RES=0 LB_Q4_PROFILE=packing/qwen4-35b-a3b.lbq4prf",
+    "LB_Q4_HALF_READ=1 LB_Q4_BATCH=2048 LB_Q4_COPY=3",
+    "--gpu --gpu-budget-mb 8000 --ctx 36864"
+   ],
+   "source": "docs/QWEN4.md round 27, engine 6be940e, c1",
+   "note": "8 GB of the most used experts on each card, the rest in RAM; short prompts not measured warm (the first one after a start is slow and is left out)"
+  },
+  {
+   "model": "Qwen4-35B-A3B",
+   "quant": "Q4_K_XL",
+   "ctx": 36864,
+   "right": "6/6",
+   "date": "2026-12-27",
+   "engine": "lemonade-burn",
+   "recipe": "engine-per-card",
+   "cards": [
+    "t10",
+    "p100"
+   ],
+   "card_bytes": [
+    15075377152,
+    15207497728
+   ],
+   "ram_bytes": 36000000000,
+   "lanes": [
+    {
+     "read": [
+      [
+       14942,
+       524
+      ],
+      [
+       29126,
+       537
+      ]
+     ],
+     "write": {
+      "text": 38.1,
+      "code": 32.2,
+      "copy": 41.0
+     }
+    },
+    {
+     "read": [
+      [
+       14942,
+       505
+      ],
+      [
+       29126,
+       502
+      ]
+     ],
+     "write": {
+      "text": 30.3,
+      "code": 25.8,
+      "copy": 36.0
+     }
+    }
+   ],
+   "settings": [
+    "one server per card, CUDA_VISIBLE_DEVICES=<card>",
+    "LB_Q4_RES=0 LB_Q4_PROFILE=packing/qwen4-35b-a3b.lbq4prf",
+    "LB_Q4_HALF_READ=1 LB_Q4_BATCH=2048 LB_Q4_COPY=3",
+    "--gpu --gpu-budget-mb 8000 --ctx 36864"
+   ],
+   "source": "docs/QWEN4.md round 27, engine 9fea3b0, c1",
+   "note": "two engines, one copy of the experts in RAM; short prompts not measured warm (the first one after a start is slow and is left out)"
+  },
+  {
+   "model": "Qwen4-35B-A3B",
+   "quant": "Q4_K_XL",
+   "ctx": 36864,
+   "right": "6/6",
+   "date": "2026-12-27",
+   "engine": "nauti-strata",
+   "recipe": "all-on-cards",
+   "cards": [
+    "p100",
+    "t10"
+   ],
+   "card_bytes": [
+    14850981888,
+    13997441024
+   ],
+   "ram_bytes": 12000000000,
+   "lanes": [
+    {
+     "read": [
+      [
+       516,
+       400
+      ],
+      [
+       1958,
+       644
+      ],
+      [
+       4232,
+       594
+      ],
+      [
+       7390,
+       620
+      ],
+      [
+       14942,
+       648
+      ],
+      [
+       29126,
+       690
+      ]
+     ],
+     "write": {
+      "text": 76.3,
+      "code": 106.1,
+      "copy": 171.0
+     }
+    }
+   ],
+   "settings": [
+    "nautistrata-serve --gpu 1,2 --ctx 36864",
+    "NAUTISTRATA_THREADS=8"
+   ],
+   "source": "docs/QWEN4.md round 28, Nauti-Strata 9deb5234a, c1",
+   "note": "thinking switched off per request; card numbers are nvidia-smi's"
+  },
+  {
+   "model": "Qwen4-35B-A3B",
+   "quant": "Q4_K_XL",
+   "ctx": 36864,
+   "right": "6/6",
+   "date": "2026-12-27",
+   "engine": "nauti-strata",
+   "recipe": "engine-per-card",
+   "cards": [
+    "t10",
+    "p100"
+   ],
+   "card_bytes": [
+    16119758848,
+    16465788928
+   ],
+   "ram_bytes": 33000000000,
+   "lanes": [
+    {
+     "read": [
+      [
+       516,
+       491
+      ],
+      [
+       1958,
+       550
+      ],
+      [
+       4232,
+       727
+      ],
+      [
+       7390,
+       709
+      ],
+      [
+       14942,
+       783
+      ],
+      [
+       29126,
+       798
+      ]
+     ],
+     "write": {
+      "text": 83.1,
+      "code": 90.0,
+      "copy": 152.8
+     }
+    },
+    {
+     "read": [
+      [
+       516,
+       302
+      ],
+      [
+       1958,
+       346
+      ],
+      [
+       4232,
+       374
+      ],
+      [
+       7390,
+       380
+      ],
+      [
+       14942,
+       396
+      ],
+      [
+       29126,
+       398
+      ]
+     ],
+     "write": {
+      "text": 59.5,
+      "code": 63.6,
+      "copy": 110.8
+     }
+    }
+   ],
+   "settings": [
+    "one nautistrata-serve per card: --gpu 2 and --gpu 1, --ctx 36864",
+    "NAUTISTRATA_THREADS=8"
+   ],
+   "source": "docs/QWEN4.md round 28, Nauti-Strata 9deb5234a, c1",
+   "note": "two engines, 11.3 GB of RAM shared and about 10.7 GB each of its own"
+  },
+  {
+   "model": "Muse-Glimmer-1.5-30B",
+   "quant": "Q4_K_XL",
+   "engine": "llama.cpp",
+   "cards": [
+    "t10",
+    "p100"
+   ],
+   "ram_bytes": 2000000000,
+   "ctx": 36864,
+   "right": "",
+   "date": "2026-12-27",
+   "recipe": "split-30-22-drafts",
+   "card_bytes": [
+    11730419712,
+    8110735360
+   ],
+   "lanes": [
+    {
+     "read": [
+      [
+       3697,
+       288
+      ],
+      [
+       13568,
+       297
+      ],
+      [
+       27413,
+       289
+      ]
+     ],
+     "write": {
+      "text": 28.9,
+      "code": 26.9,
+      "copy": 38.0
+     }
+    }
+   ],
+   "settings": [
+    "-dev CUDA0,CUDA1 -sm layer -ts 30,22 -ngl 99 -fa on -c 36864 -np 1",
+    "-md dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --spec-type draft-dflash2 -ngld 99 -devd CUDA0"
+   ],
+   "source": "docs/QWEN4.md round 28, llama.cpp 20261222-glimmer, c1",
+   "note": "30 layers and the drafter on the T10, 22 on the P100; checks: 17*23 right; the find-a-word checks were cut at 60 and 500 tokens while it was still thinking"
+  },
+  {
+   "model": "Muse-Glimmer-1.5-30B",
+   "quant": "Q4_K_XL",
+   "engine": "llama.cpp",
+   "cards": [
+    "t10",
+    "p100"
+   ],
+   "ram_bytes": 2000000000,
+   "ctx": 36864,
+   "right": "",
+   "date": "2026-12-27",
+   "recipe": "split-12-40-drafts",
+   "card_bytes": [
+    6638534656,
+    13200523264
+   ],
+   "lanes": [
+    {
+     "read": [
+      [
+       3697,
+       172
+      ],
+      [
+       13568,
+       172
+      ],
+      [
+       27413,
+       167
+      ]
+     ],
+     "write": {
+      "text": 22.9,
+      "code": 20.3
+     }
+    }
+   ],
+   "settings": [
+    "-dev CUDA0,CUDA1 -sm layer -ts 12,40 -ngl 99 -fa on -c 36864 -np 1",
+    "-md dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --spec-type draft-dflash2 -ngld 99 -devd CUDA0"
+   ],
+   "source": "docs/QWEN4.md round 28, llama.cpp 20261222-glimmer, c1",
+   "note": "12 layers and the drafter on the T10, 40 on the P100; checks: 17*23 right; the find-a-word checks were cut at 60 and 500 tokens while it was still thinking"
+  },
+  {
+   "model": "Muse-Glimmer-1.5-30B",
+   "quant": "Q4_K_XL",
+   "engine": "llama.cpp",
+   "cards": [
+    "t10",
+    "p100"
+   ],
+   "ram_bytes": 2000000000,
+   "ctx": 36864,
+   "right": "",
+   "date": "2026-12-27",
+   "recipe": "split-44-8",
+   "card_bytes": [
+    13307478016,
+    3419406336
+   ],
+   "lanes": [
+    {
+     "read": [
+      [
+       3995,
+       570
+      ]
+     ],
+     "write": {
+      "text": 20.8,
+      "code": 20.8
+     }
+    }
+   ],
+   "settings": [
+    "-dev CUDA0,CUDA1 -sm layer -ts 44,8 -ngl 99 -fa on -c 36864 -np 1"
+   ],
+   "source": "docs/QWEN4.md round 28, llama.cpp 20261222-glimmer, c1",
+   "note": "44 layers on the T10, 8 on the P100, no drafter; checks: 17*23 right; the find-a-word checks were cut at 60 and 500 tokens while it was still thinking"
+  },
+  {
+   "model": "Muse-Glimmer-1.5-30B",
+   "quant": "Q4_K_XL",
+   "engine": "llama.cpp",
+   "cards": [
+    "t10",
+    "p100"
+   ],
+   "ram_bytes": 2000000000,
+   "ctx": 36864,
+   "right": "",
+   "date": "2026-12-27",
+   "recipe": "split-30-22",
+   "card_bytes": [
+    9314500608,
+    7408189440
+   ],
+   "lanes": [
+    {
+     "read": [
+      [
+       3995,
+       303
+      ]
+     ],
+     "write": {
+      "text": 18.4,
+      "code": 18.4
+     }
+    }
+   ],
+   "settings": [
+    "-dev CUDA0,CUDA1 -sm layer -ts 30,22 -ngl 99 -fa on -c 36864 -np 1"
+   ],
+   "source": "docs/QWEN4.md round 28, llama.cpp 20261222-glimmer, c1",
+   "note": "30 layers on the T10, 22 on the P100, no drafter; checks: 17*23 right; the find-a-word checks were cut at 60 and 500 tokens while it was still thinking"
+  },
+  {
+   "model": "Muse-Glimmer-1.5-30B",
+   "quant": "Q4_K_XL",
+   "engine": "llama.cpp",
+   "cards": [
+    "t10",
+    "p100"
+   ],
+   "ram_bytes": 2000000000,
+   "ctx": 36864,
+   "right": "",
+   "date": "2026-12-27",
+   "recipe": "split-44-8-drafts",
+   "card_bytes": [
+    15723397120,
+    4121952256
+   ],
+   "lanes": [
+    {
+     "read": [
+      [
+       3995,
+       502
+      ]
+     ],
+     "write": {
+      "text": 33.4,
+      "code": 30.6
+     }
+    }
+   ],
+   "settings": [
+    "-dev CUDA0,CUDA1 -sm layer -ts 44,8 -ngl 99 -fa on -c 36864 -np 1",
+    "-md dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --spec-type draft-dflash2 -ngld 99 -devd CUDA0"
+   ],
+   "source": "docs/QWEN4.md round 28, llama.cpp 20261222-glimmer, c1",
+   "note": "44 layers and the drafter on the T10, 8 on the P100; checks: 17*23 right; the find-a-word checks were cut at 60 and 500 tokens while it was still thinking"
+  }
+ ]
+}

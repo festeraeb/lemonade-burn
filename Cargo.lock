@@ -3980,6 +3980,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "lb-card-profile",
  "lb-gguf",
  "lb-lfm2",
  "lb-qwen4",

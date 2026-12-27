@@ -501,14 +501,14 @@ pub fn card_kind(measured: &Path, name: &str) -> Option<String> {
     v.get("card_kinds")?.as_array()?.iter().find(|k| has(k))?.get("kind")?.as_str().map(String::from)
 }
 
-/// `(name, free bytes)` of every card in an `all-smi snapshot --format json`.
-pub fn cards_of_snapshot(text: &str) -> Result<Vec<(String, u64)>> {
+/// `(name, free bytes)` of every card in an `all-smi snapshot --format json`; `empty`: its whole memory, whatever runs there now.
+pub fn cards_of_snapshot(text: &str, empty: bool) -> Result<Vec<(String, u64)>> {
     let v: Value = serde_json::from_str(text).context("all-smi snapshot")?;
     let gpus = v.get("gpus").and_then(|g| g.as_array()).context("all-smi snapshot: no gpus list")?;
     gpus.iter()
         .map(|g| {
             let n = |k: &str| g.get(k).and_then(|x| x.as_u64()).with_context(|| format!("all-smi snapshot: no {k}"));
-            Ok((g.get("name").and_then(|x| x.as_str()).unwrap_or("?").to_string(), n("total_memory")?.saturating_sub(n("used_memory")?)))
+            Ok((g.get("name").and_then(|x| x.as_str()).unwrap_or("?").to_string(), n("total_memory")?.saturating_sub(if empty { 0 } else { n("used_memory")? })))
         })
         .collect()
 }
@@ -757,8 +757,9 @@ mod tests {
 
     #[test]
     fn snapshot_free_memory() {
-        let v = cards_of_snapshot(r#"{"gpus":[{"name":"Tesla P100-PCIE-16GB","total_memory":1000,"used_memory":400}]}"#).unwrap();
+        assert_eq!(cards_of_snapshot(r#"{"gpus":[{"name":"A","total_memory":1000,"used_memory":400}]}"#, true).unwrap()[0].1, 1000);
+        let v = cards_of_snapshot(r#"{"gpus":[{"name":"Tesla P100-PCIE-16GB","total_memory":1000,"used_memory":400}]}"#, false).unwrap();
         assert_eq!(v, [("Tesla P100-PCIE-16GB".to_string(), 600)]);
-        assert!(cards_of_snapshot("{}").is_err());
+        assert!(cards_of_snapshot("{}", false).is_err());
     }
 }

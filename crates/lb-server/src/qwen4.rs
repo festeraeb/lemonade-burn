@@ -247,10 +247,16 @@ fn text_codec(g: &GgufSet) -> Result<TextCodec> {
     Ok(TextCodec { tok, bos: pad, style: ChatStyle::Qwen4, stops: vec![eos, pad] })
 }
 
+/// Prompt tokens of the warm-up (`LB_WARMUP` overrides it). A card builds its kernels when they are first used, and a prompt batch uses others
+/// than a few tokens do: with 4 tokens the first request on c1's T10 + P100 waited about 28 s (docs/QWEN4.md round 28). The CPU pass runs about
+/// one token a second, so there a long warm-up would cost minutes.
+fn warm_up_tokens(gpu: bool) -> usize {
+    if gpu { 700 } else { 4 }
+}
+
 pub fn load(path: &Path, ctx: usize, gpu: bool, budget_mb: usize) -> Result<(Qwen4Dev, Arc<TextCodec>, usize, Option<String>)> {
-    // the CPU pass runs about one token per second: the default 96-token warm-up would cost minutes
     if std::env::var("LB_WARMUP").is_err() {
-        std::env::set_var("LB_WARMUP", "4");
+        std::env::set_var("LB_WARMUP", warm_up_tokens(gpu).to_string());
     }
     let g: &'static GgufSet = Box::leak(Box::new(GgufSet::open(path).map_err(|e| anyhow::anyhow!("{e}"))?));
     let model: &'static Model<'static> = Box::leak(Box::new(Model::load(g)?));
@@ -776,6 +782,13 @@ impl Decoder for Qwen4Dev {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On a card the warm-up has to be long enough to reach the kernels of a prompt batch, or the first request waits for them to be built.
+    #[test]
+    fn the_warm_up_on_a_card_reads_a_prompt_batch_and_on_the_cpu_a_few_tokens() {
+        assert_eq!(warm_up_tokens(false), 4);
+        assert!(warm_up_tokens(true) >= 128);
+    }
     use crate::tool_calls::{ToolCall, ToolSplit};
     use lb_model::text::StreamDecoder;
 

@@ -1983,3 +1983,48 @@ c1, Tesla T10 + Tesla P100, UD-Q4_K_XL, batch 2,048, context 36,864, `LB_Q4_RES=
 - Each card holds 7.0 GB of experts in the two-engine form (3,368 and 3,393 of 10,240; 82.3 % of the recorded picks), 7.4 GB in the one-engine form (98 % of the picks of its layers).
 - **Fault fixed:** the second card of one process got `CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED` and went on without the page lock (a copied expert 0.82-1.08 ms instead of about 0.2). The first card now locks the experts of all layers, portable, and the others share it. The gain in the table (1,003 to 1,236) is lock and profile together; they were not measured apart.
 - **Profile:** `packing/qwen4-35b-a3b.lbq4prf` is now the written tokens of 12-24 and 12-25 (124,216). Replay on 12-25 with 37 % of the experts held: profile of 12-21 76.6 %, written tokens of 12-24 alone 84.8 %, best a fixed set could do 85.3 %. For prompts it is poor in every form (38 %; built on prompts 61 %), which is why reading loses more than writing.
+
+## Round 28 (2026-12-27): against Nauti-Strata on the same cards; Muse Glimmer's baseline
+
+c1, Tesla T10 + Tesla P100 at stock power, the same file (UD-Q4_K_XL), context 36,864, greedy, thinking off, 6 of 6 check answers right for every run.
+Nauti-Strata 9deb5234a. Reading is warm (third round of prompts, nothing cached); the two longest are single runs. Tokens/s.
+
+| read | 516 | 1,958 | 4,232 | 7,390 | 14,942 | 29,126 |
+|---|---|---|---|---|---|---|
+| ours, everything on the two cards | 478 | 840 | 1,169 | 1,472 | 1,660 | 1,755 |
+| Strata over the two cards | 400 | 644 | 594 | 620 | 648 | 690 |
+
+| write | story | explain | code | copy a file |
+|---|---|---|---|---|
+| ours over the two cards | 40 | 40 | 40 | 59 |
+| Strata over the two cards | 76 | 87 | 106 | 171 |
+| ours, one engine a card, both at work (T10 / P100) | 38 / 30 | 36 / 29 | 32 / 26 | 41 / 36 |
+| Strata, one engine a card, both at work (T10 / P100) | 83 / 60 | 83 / 59 | 90 / 64 | 153 / 111 |
+
+- **We read faster at every length measured, they write 1.9 to 2.9 times faster.** They use the model's own draft layer (about one draft a pass, 54 % taken) and a pass of 2 tokens
+  costs them about 20 ms. Ours: 24.4 ms for 1 token, 45.6 for 2, 52.0 for 3, 62.7 for 4, and no draft layer on a split model (`Pipe::has_mtp` is false with two stages).
+  A cheap pass of 2 comes first: at 45.6 ms for two tokens even a draft that is always right gains little.
+- **Correction:** the 136 tok/s for a 4,063-token prompt in round 27 was the first long prompt after a start. It loses about 28 s once.
+
+**Muse Glimmer 1.5 30B (dense, UD-Q4_K_XL), llama.cpp, same cards**, context 36,864; "drafts" is its DFlash 2 drafter (Q4_K_M). Tokens/s. The two rows marked * are
+from the longer set (400-token texts, read 13,568), the others from a short one (250-token texts, read 3,995); the server's own timings.
+
+| layers T10 / P100 | drafter | read | story | explain | code |
+|---|---|---|---|---|---|
+| 12 / 40 | none | 173 | 16.0 | 16.0 | 16.0 |
+| 30 / 22 | none | 303 | 18.4 | 18.4 | 18.4 |
+| 44 / 8 | none | 570 | 20.8 | 20.8 | 20.8 |
+| 12 / 40 * | T10 | 172 | 23.6 | 21.5 | 20.3 |
+| 30 / 22 * | T10 | 297 | 28.9 | 28.9 | 26.9 |
+| 44 / 8 | T10 | 502 | 33.5 | 33.3 | 30.6 |
+| 44 / 8 | P100 | 480 | 31.8 | 31.7 | 28.8 |
+
+- Every layer moved from the P100 to the T10 takes about 0.45 ms off a written token (the same slope between 12, 30 and 44 layers), although the P100 has the faster memory. So in
+  llama.cpp the P100 is held back by its kernels. Our own Q4 one-row kernel read 310 to 320 GB/s of the P100's 605 (docs/WORK_TO_WEIGHTS.md): about level with a T10, not ahead of it.
+- 44 / 8 with the drafter fills the T10 (15.0 of 16 GiB).
+- 17 x 23 came back right in every short run. The find-a-word checks prove nothing here: the model was still thinking when its 60 or 500 tokens ran out.
+
+**Slow first request, found.** The server warmed up with 4 tokens, a value meant for the CPU pass, so the kernels of a prompt batch were built inside the first request.
+Same engine build, fresh start each, first request of 691 tokens: warm-up 4: 28.8 s; 128: 8.4 s; 700: 2.9 s (the later prompts read alike in all three). The time moves to the start:
+27.6 s, during which `/health` says loading. A card now warms up with 700 tokens (`warm_up_tokens`), the CPU pass still with 4. Measured by setting `LB_WARMUP`
+on build 9fea3b0; a build with the new default has not been started on c1 yet.

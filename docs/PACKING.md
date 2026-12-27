@@ -313,3 +313,20 @@ experts in RAM a token misses 12.3 of its picks (a quarter: 46.2, three quarters
 whole token of warning, and three of four reads are for nothing. An older run on LFM2.5 24B that asked the later layers' own routers named 64 % four layers
 ahead: that is the way to go on. t440's SATA SSDs give 247 MiB/s for one read of an expert at a time (4.7 ms each), and two of them add up fully (302 + 285): files
 spread over both disks are worth more than better guesses.
+
+## 2026-12-27: which recipe for which work (`lb-pack pick`)
+
+`lb-pack pick --model FILE` looks at the cards (all-smi), the RAM and the file, and gives the best measured recipe for each kind of work:
+chat, code, edit, agent, long-read, many. `--work long-read` ranks all of them; `--read`, `--write`, `--callers` change the job;
+`--snapshot FILE --ram-mib N` answers for another machine; `--empty` counts the cards as free; `--json` is for programs.
+
+* **Ranked by seconds for the job**, from measured reading and writing speeds (`packing/measured-recipes.json`, and the single-card runs of
+  card-speeds.json). Between two measured prompt lengths the time is interpolated; beyond them the nearest speed is used and the line says so.
+  With several callers an engine takes one job after the other.
+* **Other engines count the same.** When Nauti-Strata or llama.cpp is faster, that is the answer.
+* **A speed belongs to one file type on one set of card kinds.** A fine-tune or another file size never borrows it. A run with wrong answers ranks
+  behind every run without.
+* **Untried ways** are listed apart, from sizes only, with no speed. Measure one, add its row, and it is ranked.
+* The kernel settings per card are lb-card-profile's (docs/CARD_PROFILES.md); the engine takes them by itself and `pick` shows them.
+
+Not covered: it starts nothing, it does not know power or heat, and a row measured with two engines at work is used as it is for one caller.
