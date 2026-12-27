@@ -333,6 +333,13 @@ fn fast_half(cc: Option<(u32, u32)>) -> bool {
     cc.is_some_and(|c| c >= (6, 0) && c != (6, 1))
 }
 
+/// The first `bytes` bytes of what `h` covers: a read brings back all of its handle, so one row out of a buffer for 64 (the logits, 64 MB) took
+/// 6 ms of a 23 ms pass. Rounded up to whole words; a handle already shorter stays as it is.
+pub fn first_bytes(h: Handle, bytes: usize) -> Handle {
+    let (have, want) = (h.size_in_used(), bytes.next_multiple_of(4) as u64);
+    if have > want { h.offset_end(have - want) } else { h }
+}
+
 impl Gpu {
     /// The value of a card-profile knob for this card: the environment variable of that name, else the matched profile's value, else `None`
     /// (the caller's code default applies). Only knobs marked profile-capable in `lb_card_profile::KNOBS` come from a profile.
@@ -963,7 +970,7 @@ impl Gpu {
 
     /// Read `n` u32 words of a buffer back (synchronises).
     pub fn read_u32(&self, h: &Handle, n: usize) -> Result<Vec<u32>, String> {
-        let bytes = self.client.read(vec![h.clone()]).map_err(|e| format!("GPU read failed: {e:?}"))?;
+        let bytes = self.client.read(vec![first_bytes(h.clone(), n * 4)]).map_err(|e| format!("GPU read failed: {e:?}"))?;
         Ok(u32::from_bytes(&bytes[0])[..n].to_vec())
     }
 
@@ -1149,7 +1156,7 @@ impl Gpu {
     /// Read several f32 outputs back in one synchronisation, then recycle this round's scratch.
     pub fn read_all(&self, handles: Vec<(Handle, usize)>) -> Result<Vec<Vec<f32>>, String> {
         let lens: Vec<usize> = handles.iter().map(|(_, n)| *n).collect();
-        let hs: Vec<Handle> = handles.into_iter().map(|(h, _)| h).collect();
+        let hs: Vec<Handle> = handles.into_iter().map(|(h, n)| first_bytes(h, n * 4)).collect();
         let bytes = self.client.read(hs).map_err(|e| format!("GPU read failed: {e:?}"))?;
         // the bytes themselves where they can become the vector, else a copy
         let own = |b: Bytes, n: usize| match b.try_into_vec::<f32>() {
@@ -1624,7 +1631,7 @@ impl Gpu {
     /// The token's last `read_raw` recycles them.
     pub fn read_raw_keep(&self, handles: Vec<(Handle, usize)>) -> Result<Vec<Vec<u8>>, String> {
         let lens: Vec<usize> = handles.iter().map(|(_, n)| *n).collect();
-        let hs: Vec<Handle> = handles.into_iter().map(|(h, _)| h).collect();
+        let hs: Vec<Handle> = handles.into_iter().map(|(h, n)| first_bytes(h, n)).collect();
         let bytes = self.client.read(hs).map_err(|e| format!("GPU read failed: {e:?}"))?;
         Ok(bytes.iter().zip(lens).map(|(b, n)| b[..n].to_vec()).collect())
     }
@@ -1635,7 +1642,7 @@ impl Gpu {
     /// Like [`Gpu::read_raw_keep`] it does not recycle the scratch pool.
     pub fn read_begin(&self, handles: Vec<(Handle, usize)>) -> PendingRead<'_> {
         let lens: Vec<usize> = handles.iter().map(|(_, n)| *n).collect();
-        let hs: Vec<Handle> = handles.into_iter().map(|(h, _)| h).collect();
+        let hs: Vec<Handle> = handles.into_iter().map(|(h, n)| first_bytes(h, n)).collect();
         let fut = self.client.read_async(hs);
         PendingRead { fut: Box::pin(async move { fut.await.map_err(|e| format!("GPU read failed: {e:?}")) }), lens }
     }
@@ -1695,7 +1702,7 @@ impl Gpu {
     /// round's scratch (as [`Gpu::read_all`]). `want` is the byte count to keep from each.
     pub fn read_raw(&self, handles: Vec<(Handle, usize)>) -> Result<Vec<Vec<u8>>, String> {
         let lens: Vec<usize> = handles.iter().map(|(_, n)| *n).collect();
-        let hs: Vec<Handle> = handles.into_iter().map(|(h, _)| h).collect();
+        let hs: Vec<Handle> = handles.into_iter().map(|(h, n)| first_bytes(h, n)).collect();
         let bytes = self.client.read(hs).map_err(|e| format!("GPU read failed: {e:?}"))?;
         let out = bytes.iter().zip(lens).map(|(b, n)| b[..n].to_vec()).collect();
         self.recycle();

@@ -47,6 +47,10 @@ struct Args {
     /// drafts, right and wrong in turn, the wrong ones taken back; every position's logits are compared with the one-token passes'
     #[arg(long, default_value_t = 0)]
     drafts: usize,
+    /// time passes of 1 to this many tokens: one after the other, nothing overlapping, as an answer is written. `--tokens` is read 64 tokens in and
+    /// goes on from there; each length returns nothing, the last position, every position's word, and that with a state that can be taken back
+    #[arg(long, default_value_t = 0)]
+    passes: usize,
     /// only say what would go where on cards with this many MB free each, comma separated, in stage order: `--cap` and `--batch` (0: 256) count.
     /// No card is opened; `--tokens` and `--out` are not read
     #[arg(long, value_delimiter = ',')]
@@ -67,6 +71,51 @@ fn plan(m: &Model<'_>, a: &Args) -> Result<()> {
         l0 += n;
     }
     println!("split {split:?}, {}", if left >= 0 { "every expert on a card" } else { "not every expert fits" });
+    Ok(())
+}
+
+/// See `--passes`. The middle one of 16 passes; the first two of a kind compile and are left out. With `LB_Q4_BPROF` the sections too.
+fn passes(p: &mut lb_qwen4::pipe::Pipe<'_, '_>, a: &Args) -> Result<()> {
+    let b = std::fs::read(&a.tokens).context("tokens")?;
+    let seq: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    anyhow::ensure!(seq.len() >= 64 + 18 * a.passes, "--tokens: {} are too few", seq.len());
+    let start = seq.len().min(64);
+    for n in 0..=a.passes {
+        for want in [Want::None, Want::Last, Want::Argmax, Want::Check] {
+            // 0: the one-token path that writes an answer
+            if (n == 0 && want != Want::Last) || (n == 1 && want == Want::Check) || (want == Want::Check && n > p.check_most()) {
+                continue;
+            }
+            p.reset();
+            p.forward_batch(&seq[..start], 0, &seq[..start], Want::Last)?;
+            let (mut at, mut ms) = (start, Vec::new());
+            for i in 0..18 {
+                if i == 2 {
+                    p.stages.iter().for_each(|s| s.bprof.iter().for_each(|b| b.set(0.0)));
+                }
+                let e = at + n.max(1);
+                let t = Instant::now();
+                if n == 0 {
+                    p.forward_opt(seq[at], at, &seq[..e], true)?;
+                } else {
+                    p.forward_batch(&seq[at..e], at, &seq[..e], want)?;
+                }
+                if i >= 2 {
+                    ms.push(t.elapsed().as_secs_f64() * 1e3);
+                }
+                at = e;
+            }
+            let row = ms.iter().map(|t| format!("{t:.1}")).collect::<Vec<_>>().join(" ");
+            ms.sort_unstable_by(|a, b| a.total_cmp(b));
+            println!("pass of {} {}: {:.2} ms (fastest {:.2}, slowest {:.2}; in turn {row})", n.max(1), if n == 0 { "as written".into() } else { format!("{want:?}") }, ms[ms.len() / 2], ms[0], ms[ms.len() - 1]);
+            if n > 0 && std::env::var_os("LB_Q4_BPROF").is_some() {
+                let names = ["ple", "hc", "delta-net", "route+shared", "experts", "slot layers", "waits", "attention", "host input", "streams out"];
+                for (i, s) in p.stages.iter().enumerate() {
+                    println!("  card {i}, ms a pass: {}", names.iter().zip(&s.bprof).map(|(k, b)| format!("{k} {:.2}", b.get() * 1e3 / 16.0)).collect::<Vec<_>>().join(", "));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -246,6 +295,9 @@ fn main() -> Result<()> {
         eprintln!("pipe ready in {:.1}s ({} cards)", t0.elapsed().as_secs_f64(), p.stages.len());
         if a.drafts > 0 {
             return drafts_check(&mut p, &a);
+        }
+        if a.passes > 0 {
+            return passes(&mut p, &a);
         }
         return run_pipe(&mut p, &a);
     }

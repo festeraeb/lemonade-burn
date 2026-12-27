@@ -774,6 +774,22 @@ fn group_from() -> usize {
     *V.get_or_init(|| std::env::var("LB_Q4_GROUP_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(GROUP_FROM))
 }
 
+/// The longest pass that is one token's work a few times over: the token and its drafts.
+const SHORT: usize = 8;
+
+/// Whether a batched pass of `n` tokens queues all its layers without a read between them. The reads are there for cards whose driver ends a long
+/// chain of work, and to bound what a long batch keeps in flight. In a short pass a layer takes less than half a millisecond, and starting a read
+/// in each made the same pass take between 18 and 44 ms (T10 + P100, 2026-12-27). `asked`: the depth was set by hand, so it counts.
+fn short_runs_through(cuda: bool, n: usize, asked: bool) -> bool {
+    cuda && n <= SHORT && !asked
+}
+
+/// `LB_Q4_BATCH_PIPE` or `LB_Q4_PIPE` is set.
+fn waits_asked() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| ["LB_Q4_BATCH_PIPE", "LB_Q4_PIPE"].iter().any(|k| std::env::var_os(k).is_some()))
+}
+
 /// The portable delta-net kernels: where subgroups are neither 32 nor 64 wide, or with `LB_Q4_DN_SIMPLE=1`.
 fn simple_delta_net(gpu: &Gpu) -> bool {
     std::env::var("LB_Q4_DN_SIMPLE").is_ok_and(|v| v != "0") || !gpu.use_plane || !matches!(gpu.plane_size, (32, 32) | (64, 64))
@@ -3075,13 +3091,16 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         let ts = c.rope_base.powf(-2.0 / c.n_rot as f32);
         let pipe_depth = self.batch_pipe;
+        // a short pass on CUDA runs through without a read between the layers, as the one-token path does
+        let no_waits = short_runs_through(self.gpu.is_cuda(), n, waits_asked());
         let mut pend: std::collections::VecDeque<lb_q4_gpu::PendingRead<'_>> = std::collections::VecDeque::new();
         let (nh, nkv, hd) = (c.n_head, c.n_head_kv, c.head_dim);
         let ch = c.conv_channels();
         let mut tlap = std::time::Instant::now();
         let bp = &self.bprof;
         bp[8].set(bp[8].get() + (tlap - t_in).as_secs_f64());
-        let bsync = std::env::var_os("LB_Q4_BPROF").is_some();
+        // `LB_Q4_BPROF=1`: wait for the card after every section; `=host`: only the time the host needs to queue it
+        let bsync = std::env::var("LB_Q4_BPROF").is_ok_and(|v| v != "host");
         let early = self.prof.flush;
         let mut lap = |k: usize| {
             if bsync {
@@ -3592,7 +3611,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 g.q4_b_moe_combine(&wb.ey, nb * wb.s_ey, &wb.weights, nb * 64, &wb.sh_o, nb * ne, &wb.logits_r, nb * wb.s_rt, &wb.fo, ne, kk, n, 64, wb.s_ey, ne, wb.s_rt, c.n_expert);
                 g.q4_b_hc_combine(&wb.res, &wb.fo, nb * ne, &wb.lo, nb * wb.s_lo, ne, hc, n, c.hc_lr, wb.s_lo, ne);
                 lap(4);
-                if pipe_depth > 0 {
+                if no_waits {
+                } else if pipe_depth > 0 {
                     if pend.len() >= pipe_depth {
                         let p = pend.pop_front().unwrap();
                         let tw = std::time::Instant::now();
@@ -4231,6 +4251,14 @@ mod ckp_tests {
             from = to;
         }
         DevCheckpoint { len: cp.len, lin: cp.lin.clone(), ple: cp.ple.clone(), kv: before.unwrap(), idx: cp.idx.clone() }
+    }
+
+    #[test]
+    fn a_short_pass_on_cuda_runs_through_unless_a_depth_was_set() {
+        assert!(short_runs_through(true, 1, false) && short_runs_through(true, 8, false));
+        assert!(!short_runs_through(true, 9, false), "a long batch keeps its bound");
+        assert!(!short_runs_through(false, 2, false), "the other runtime needs its waits");
+        assert!(!short_runs_through(true, 2, true), "a depth set by hand counts");
     }
 
     #[test]
