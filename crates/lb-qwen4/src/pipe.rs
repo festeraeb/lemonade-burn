@@ -228,9 +228,14 @@ impl<'m, 'a> Pipe<'m, 'a> {
         }
     }
 
-    /// The MTP drafting block and the speculative step live on one card holding the whole model: on a split model there is none.
+    /// The model's own draft layer is loaded: on the last card, which has the streams it reads.
     pub fn has_mtp(&self) -> bool {
-        self.stages.len() == 1 && self.stages[0].has_mtp()
+        self.stages.last().is_some_and(|s| s.has_mtp())
+    }
+
+    /// [`DevModel::mtp_drafts`] on the last card.
+    pub fn mtp_drafts(&self, seq: &[u32], x: u32, most: usize, more: &mut dyn FnMut(&[f32]) -> bool) -> Result<(Vec<u32>, Vec<f32>)> {
+        self.stages.last().ok_or_else(|| anyhow!("no card"))?.mtp_drafts(seq, x, most.min(self.check_most().saturating_sub(1)), more)
     }
 
     /// The card of a one-card pipe (the speculative and MTP paths work on it directly).
@@ -238,20 +243,54 @@ impl<'m, 'a> Pipe<'m, 'a> {
         if self.stages.len() == 1 { self.stages.first_mut() } else { None }
     }
 
-    /// [`DevModel::mtp_catchup`] (one card only: see [`has_mtp`](Self::has_mtp)).
-    pub fn mtp_catchup(&self, toks: &[u32], pos0: usize) -> Result<()> {
-        match self.stages.as_slice() {
-            [s] => s.mtp_catchup(toks, pos0),
-            _ => bail!("the MTP block runs on a one-card model"),
+    /// One greedy step with the draft layer: at most `k` drafts after `x`, as long as the product of their probabilities stays at `floor` or
+    /// above, and one checking pass over `x` and the drafts. `seq` = the tokens the cards have processed; `x` and the accepted drafts are
+    /// appended. Returns the greedy token after each appended one.
+    pub fn spec_step(&mut self, seq: &mut Vec<u32>, x: u32, k: usize, floor: f32, st: &mut SpecStats) -> Result<Vec<u32>> {
+        if st.per_pos.len() < k {
+            st.per_pos.resize(k, (0, 0));
         }
+        let (p1, t) = (seq.len(), std::time::Instant::now());
+        let (mut drafts, said) = self.mtp_drafts(seq, x, k, &mut |said| said.iter().product::<f32>() >= floor)?;
+        // the last one may have brought the chain under the floor
+        if !drafts.is_empty() && said.iter().product::<f32>() < floor {
+            drafts.pop();
+            st.dropped += 1;
+        }
+        st.t_draft += t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        let mut g: Vec<u32> = self.check(seq, x, &drafts, true)?.iter().map(|v| v.to_bits()).collect();
+        st.t_verify += t.elapsed().as_secs_f64();
+        let a = drafts.iter().zip(&g).take_while(|(d, g)| d == g).count();
+        st.cycles += 1;
+        st.drafted += drafts.len();
+        st.accepted += a;
+        for j in 0..drafts.len() {
+            st.per_pos[j].1 += 1;
+            st.per_pos[j].0 += (j < a) as usize;
+        }
+        if a < drafts.len() {
+            let t = std::time::Instant::now();
+            self.take_back(p1 + a + 1);
+            seq.truncate(p1 + a + 1);
+            st.replays += 1;
+            st.t_replay += t.elapsed().as_secs_f64();
+        }
+        g.truncate(a + 1);
+        Ok(g)
     }
 
-    /// [`DevModel::spec_step`] (one card only).
-    pub fn spec_step(&mut self, seq: &mut Vec<u32>, x: u32, k: usize, floor: f32, st: &mut SpecStats) -> Result<Vec<u32>> {
-        match self.stages.as_mut_slice() {
-            [s] => s.spec_step(seq, x, k, floor, st),
-            _ => bail!("the speculative step runs on a one-card model"),
+    /// Greedy decoding with [`spec_step`](Self::spec_step). `seq` = the tokens the cards have processed, `last_logits` = the logits after it.
+    /// Appends `n_new` greedy tokens to `seq` (the last one is returned unprocessed: `seq` + that token = the full greedy continuation).
+    pub fn spec_decode(&mut self, seq: &mut Vec<u32>, last_logits: &[f32], n_new: usize, k: usize, floor: f32, st: &mut SpecStats) -> Result<u32> {
+        let len0 = seq.len();
+        let mut x = crate::argmax(last_logits) as u32;
+        // generated so far = (seq.len() - len0) processed + the pending x
+        while seq.len() - len0 + 1 < n_new {
+            let left = n_new - (seq.len() - len0 + 1);
+            x = *self.spec_step(seq, x, k.min(left), floor, st)?.last().unwrap();
         }
+        Ok(x)
     }
 
     /// [`DevModel::check_most`]: the fewest of any card.

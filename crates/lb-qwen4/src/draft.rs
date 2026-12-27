@@ -107,6 +107,8 @@ impl Copied {
 /// Passes after which a length's own price is old: the next measurement counts for half.
 const STALE: u64 = 64;
 const TRIES: u64 = 3;
+/// A pass counts as at most this many times its known price.
+const JUMP: f64 = 2.0;
 /// Passes after which a pass of one token is measured again.
 const PLAIN_OLD: u64 = 512;
 /// The longest wait between two tries of a length that does not pay, in passes.
@@ -215,6 +217,8 @@ impl Price {
             let r = ms / self.scale;
             self.base[t] = if self.passes[t] == 0 { r } else { self.base[t].min(r) };
         } else {
+            // one pass that waited for something else (the first after a long prompt: 250 ms) says little; a card that stays slow says it again
+            let ms = ms.min(JUMP * self.scale * self.base[t]);
             self.scale += 0.2 * (ms / self.base[t] - self.scale);
             let w = if late { 0.5 } else { 0.1 };
             self.base[t] += w * (ms / self.scale - self.base[t]);
@@ -242,6 +246,110 @@ impl Price {
         // those after the first wrong one were never tested
         self.right[c] = FADE * self.right[c] + right as f64;
         self.tested[c] = FADE * self.tested[c] + (right + (right < drafted) as usize) as f64;
+    }
+}
+
+/// Drafts of the model's own draft layer: how far its word can be trusted, and whether asking it pays. Costs come from [`Price`] (the checking
+/// passes) and from the drafts' own measured times.
+pub struct Guess {
+    /// tokens that were right, and what the layer had said they would be (faded)
+    right: f64,
+    said: f64,
+    /// ms of one draft
+    draft: f64,
+    /// tokens and ms of the steps that asked (faded)
+    tokens: f64,
+    ms: f64,
+    /// steps to go without asking, and how many the next time
+    rest: u32,
+    next_rest: u32,
+}
+
+/// Steps the first rest takes when asking does not pay; it doubles up to [`REST_MOST`].
+const REST: u32 = 16;
+const REST_MOST: u32 = 256;
+
+impl Default for Guess {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Guess {
+    pub fn new() -> Self {
+        Guess { right: 0.0, said: 0.0, draft: 0.0, tokens: 0.0, ms: 0.0, rest: 0, next_rest: REST }
+    }
+
+    /// What a probability the layer gives is worth, from what became of the ones before.
+    fn trust(&self) -> f64 {
+        ((self.right + 8.0) / (self.said + 8.0)).min(1.25)
+    }
+
+    /// Ask for a draft in this step? Not while the price of a plain pass is old: everything is weighed against it.
+    pub fn ask(&mut self, price: &Price) -> bool {
+        if price.round - price.seen[1] >= STALE {
+            return false;
+        }
+        if self.rest > 0 {
+            self.rest -= 1;
+            return false;
+        }
+        true
+    }
+
+    /// Tokens a millisecond with the first `k` of `said` checked, `drafts` having been made.
+    fn rate(&self, price: &Price, said: &[f32], k: usize, drafts: usize) -> f64 {
+        let t = self.trust();
+        let mut all = 1.0;
+        let e: f64 = 1.0 + said[..k].iter().map(|&p| { all *= (p as f64 * t).min(1.0); all }).sum::<f64>();
+        e / (price.ms(k + 1) + drafts as f64 * self.draft)
+    }
+
+    /// How many of the drafts to check: `said` is the probability the layer gave each, in order.
+    pub fn check(&self, price: &Price, said: &[f32]) -> usize {
+        (0..=said.len().min(MOST - 1)).map(|k| (k, self.rate(price, said, k, said.len()))).fold((0, 0.0), |b, r| if r.1 > b.1 { r } else { b }).0
+    }
+
+    /// Is one more draft worth its time? The next one is taken to be as likely as the last.
+    pub fn more(&self, price: &Price, said: &[f32]) -> bool {
+        let Some(&p) = said.last() else { return true };
+        let n = said.len();
+        if n + 1 >= MOST {
+            return false;
+        }
+        let next = [said, &[p]].concat();
+        self.rate(price, &next, n + 1, n + 1) > self.rate(price, said, self.check(price, said), n)
+    }
+
+    /// A step that asked: the drafts made took `draft_ms`, the first `checked` of `said` were checked and `right` of them were right; the
+    /// whole step took `ms`.
+    pub fn was(&mut self, price: &Price, said: &[f32], draft_ms: f64, checked: usize, right: usize, ms: f64) {
+        if !said.is_empty() {
+            let d = draft_ms / said.len() as f64;
+            self.draft = if self.draft == 0.0 { d } else { self.draft + 0.1 * (d - self.draft) };
+        }
+        // those after the first wrong one were never tested
+        let tested = checked.min(right + 1);
+        self.right = FADE * self.right + right as f64;
+        self.said = FADE * self.said + said[..tested].iter().map(|&p| p as f64).sum::<f64>();
+        self.tokens = FADE * self.tokens + 1.0 + right as f64;
+        self.ms = FADE * self.ms + ms;
+        // enough steps seen: does asking pay at all with this text?
+        if self.ms > 24.0 * price.ms(1) {
+            if self.tokens / self.ms < 1.0 / price.ms(1) {
+                self.rest = self.next_rest;
+                self.next_rest = (2 * self.next_rest).min(REST_MOST);
+                (self.tokens, self.ms) = (0.0, 0.0);
+            } else {
+                self.next_rest = REST;
+            }
+        }
+    }
+
+    /// A request is over: the next may be another kind of text.
+    pub fn next_request(&mut self) {
+        (self.right, self.said) = (0.5 * self.right, 0.5 * self.said);
+        (self.tokens, self.ms, self.rest, self.next_rest) = (0.0, 0.0, 0, REST);
     }
 }
 
@@ -305,5 +413,92 @@ mod tests {
             }
         }
         assert!(tries <= 10, "{tries} dear passes");
+    }
+
+    /// Passes of 1 to 4 tokens as measured on a T10 and a P100 (2026-12-27).
+    fn pair() -> Price {
+        let mut p = Price::new(0.35, 0.03);
+        for _ in 0..4 {
+            for (t, ms) in [(1, 17.8), (2, 23.3), (3, 28.3), (4, 35.0)] {
+                p.took(t, ms);
+            }
+        }
+        p
+    }
+
+    #[test]
+    fn a_likely_draft_is_checked_and_an_unlikely_one_is_not() {
+        let (p, mut g) = (pair(), Guess::new());
+        g.was(&p, &[0.9], 2.5, 1, 1, 25.8);
+        assert_eq!(g.check(&p, &[0.9]), 1);
+        assert_eq!(g.check(&p, &[0.1]), 0);
+        assert_eq!(g.check(&p, &[0.95, 0.95, 0.05]), 2);
+        assert!(g.more(&p, &[0.95]) && !g.more(&p, &[0.3]));
+    }
+
+    #[test]
+    fn a_layer_that_promises_too_much_is_believed_less() {
+        let (p, mut g) = (pair(), Guess::new());
+        assert_eq!(g.check(&p, &[0.5]), 1);
+        for _ in 0..60 {
+            g.was(&p, &[0.5], 2.5, 1, 0, 25.8);
+        }
+        assert_eq!(g.check(&p, &[0.5]), 0);
+    }
+
+    /// As on the pair, 2026-12-27: the pass after a prompt of 4,222 tokens waited for the prompt's work and took 250 ms. Three out of four requests
+    /// after it were written with passes thought to take 66 ms, and nothing was copied any more.
+    #[test]
+    fn one_slow_pass_does_not_spoil_the_price_of_the_rest() {
+        let ms = [0.0, 17.8, 23.3, 28.3, 35.0];
+        let (mut p, mut g) = (Price::new(0.35, 0.03), Guess::new());
+        for (t, ms) in [(1, 21.8), (2, 24.5), (3, 29.4), (4, 36.0)] {
+            p.took(t, ms);
+        }
+        (0..3).for_each(|_| p.took(1, ms[1]));
+        p.took(1, 250.0);
+        let mut plain = 0;
+        for _ in 0..150 {
+            let k = if g.ask(&p) {
+                let k = g.check(&p, &[0.8]);
+                g.was(&p, &[0.8], 2.9, k, k, ms[k + 1] + 2.9);
+                k
+            } else {
+                0
+            };
+            plain += (k == 0) as u32;
+            p.took(k + 1, ms[k + 1]);
+        }
+        assert!((p.ms(1) - 17.8).abs() < 2.0, "a pass of one: {}", p.ms(1));
+        assert!((p.ms(2) - 23.3).abs() < 2.0, "a pass of two: {}", p.ms(2));
+        assert!((1..15).contains(&plain), "{plain} plain passes");
+        assert!(p.drafts(3, 64, None) > 0, "copies are checked again");
+    }
+
+    /// A card that really got slower is believed, only not at once.
+    #[test]
+    fn a_card_that_stays_slow_is_believed() {
+        let mut p = pair();
+        (0..40).for_each(|_| p.took(1, 40.0));
+        assert!((p.ms(1) - 40.0).abs() < 4.0, "{}", p.ms(1));
+    }
+
+    #[test]
+    fn asking_rests_where_it_does_not_pay_and_comes_back() {
+        let (p, mut g) = (pair(), Guess::new());
+        let mut asked = 0;
+        for _ in 0..400 {
+            if g.ask(&p) {
+                asked += 1;
+                g.was(&p, &[0.1], 2.5, 0, 0, 20.3);
+            }
+        }
+        assert!((40..200).contains(&asked), "asked {asked} of 400");
+        // text it knows: asked every time
+        g.next_request();
+        for _ in 0..400 {
+            assert!(g.ask(&p));
+            g.was(&p, &[0.9], 2.5, 1, 1, 25.8);
+        }
     }
 }

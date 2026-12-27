@@ -2070,3 +2070,53 @@ the same five texts to the letter (hash 4e3db027). So a text hash compares build
 
 Card tests: `prefill_kernels_match_decode` fails on both cards by one unit in the last place (0.19770558 against 0.19770552). It fails the same way on ddf0adb, before this
 round; left open.
+
+## Round 30 (2026-12-27): the model's own draft layer over two cards, beside the copied drafts
+
+`LB_Q4_MTP=1` loads the file's draft layer (MTP) on the last card, for greedy and sampled requests, on one card or several. It takes about 0.75 GB there, so the
+planner gives that card less: on the T10 + P100 with 36,864 tokens of context 22 + 18 layers instead of 21 + 19 (a fixed `LB_Q4_SPLIT=21,19` is refused).
+Where the context has something to copy, the copied drafts go first (`LB_Q4_COPY`); else the draft layer is asked, one draft at a time, for as long as the next one is
+worth its time by the measured prices (`draft::Guess`). `LB_MTP_DEPTH` is the most in a pass (default 3). `LB_MTP_FLOOR` is gone.
+
+**What a draft costs:** 2.9 ms after a pass of one token, 3.2 ms after a pass of two; 1.4 ms of it is the output head. The head now scores only the first 131,072 words
+for a draft (`LB_Q4_MTP_WORDS`). One draft a pass, always checked, 300 tokens, `qwen4-gpu-check --spec` (tokens/s; without drafts 55; in brackets drafts that were right):
+
+| words | p1 | p2 | p3 | p4 |
+|---|---|---|---|---|
+| 248,320 (all) | 50.9 (54 %) | 69.1 (92 %) | 63.3 (74 %) | 71.9 (100 %) |
+| **131,072** | 52.7 (54 %) | 70.8 (92 %) | 64.6 (73 %) | 72.3 (95 %) |
+| 65,536 | 52.6 (53 %) | 71.4 (90 %) | 65.5 (73 %) | 67.6 (82 %) |
+| 32,768 | 52.3 (50 %) | 71.0 (88 %) | 64.6 (69 %) | 61.8 (66 %) |
+
+(The first prompt of each run includes compiling.) Every run wrote the same tokens as without drafts.
+
+**Server**, same texts as round 29, 300 tokens each, greedy:
+
+| | story | again | explanation | code | copy of a file | 4,222 tokens read |
+|---|---|---|---|---|---|---|
+| round 29, no draft layer (split 21,19) | 55.4 | 55.4 | 55.5 | 55.4 | 102.1 | |
+| draft layer, split 22,18 | 57.4 | 57.0 | 63.8 | 68.5 | 103.1 | 680 |
+| half read off, no draft layer | 55.9 | 56.0 | 55.9 | 56.1 | 97.7 | 345 |
+| half read off, draft layer | 54.3 | 57.7 | 61.9 | 68.1 | 97.6 | 354 |
+
+Other requests with the draft layer (without it, half read off, in brackets): a second turn 56.6 to 59.0 (50.6), a sampled story at temperature 0.7 54.1 (55.0),
+German 55.0 (55.4), Chinese 54.2 (55.1), two requests at once 65.6 and 61.9 (55.9 and 56.0). 4 of 4 answers right in every run. So the draft layer pays on code,
+explanations and lists, and neither helps nor hurts where its drafts are poor: there `Guess` stops asking.
+
+With `LB_Q4_HALF_READ=0` the five texts are the same to the letter with and without the draft layer (hash 4e3db027).
+
+**A fault found on the way: one slow pass spoiled the prices.** The first pass after a prompt of 4,222 tokens waited for the prompt's work and took about 250 ms. It moved
+the scale all prices share; the longer passes, still in their first tries, were then fitted to the wrong scale. A plain pass was thought to take 66 ms instead of 18, drafts always
+seemed to pay, so no plain pass ran to correct it, and nothing was copied any more (copying 98 -> 66 tokens/s). Now a pass counts as at most twice its known price, and a plain pass
+is measured again every 64. Test: `one_slow_pass_does_not_spoil_the_price_of_the_rest`.
+
+**Kernels built in the middle of an answer.** After a rest the draft layer caught up with a batch of 5 or 17 tokens through the whole block: tiles of 16 and 32 rows
+that nothing had used yet, 458 and 346 ms the first time. Now the tokens before the last one only write their cells (4.2 instead of 6.3 ms for 17), and the server builds the kernels
+of short batches at the start (`warm_short`, 3.4 s). The first read of 4,222 tokens went from 550 to 680 tokens/s with it.
+
+**RTX 2060 (c1, the T10's rule).** `qwen4-gemm-check --shapes`: all matrix kinds of the file, one token, 3,194 us with the old kernels, 2,284 with the shapes the T10 likes best,
+2,257 with its own best: 1 % apart, the rule stays. With 2 and 3 tokens the 12288 x 2048 Q8_0 matrix would gain from 4 rows a unit (163 -> 134 us and 185 -> 165 us); not changed.
+`several_tokens` 3 of 3 and `iq_matvec` 9 of 9 pass on the card.
+
+**Known limits.** A save point does not carry the draft layer's cells: after loading one the first drafts are worse, the text is not. Prices of the RTX 2060s and the AMD cards
+are not measured.

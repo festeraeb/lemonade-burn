@@ -108,6 +108,16 @@ fn passes(p: &mut lb_qwen4::pipe::Pipe<'_, '_>, a: &Args) -> Result<()> {
             let row = ms.iter().map(|t| format!("{t:.1}")).collect::<Vec<_>>().join(" ");
             ms.sort_unstable_by(|a, b| a.total_cmp(b));
             println!("pass of {} {}: {:.2} ms (fastest {:.2}, slowest {:.2}; in turn {row})", n.max(1), if n == 0 { "as written".into() } else { format!("{want:?}") }, ms[ms.len() / 2], ms[0], ms[ms.len() - 1]);
+            // `LB_Q4_LAUNCHES`: what every kernel of four such passes took on the cards, events around each launch
+            if std::env::var_os("LB_Q4_LAUNCHES").is_some() && matches!((n, want), (0, _) | (2.., Want::Check)) {
+                p.reset();
+                p.forward_batch(&seq[..start], 0, &seq[..start], Want::Last)?;
+                launches(p, 5, &mut |p, i| {
+                    let (at, e) = (start + i * n.max(1), start + (i + 1) * n.max(1));
+                    if n == 0 { p.forward_opt(seq[at], at, &seq[..e], true)? } else { p.forward_batch(&seq[at..e], at, &seq[..e], want)? };
+                    Ok(())
+                })?;
+            }
             if n > 0 && std::env::var_os("LB_Q4_BPROF").is_some() {
                 let names = ["ple", "hc", "delta-net", "route+shared", "experts", "slot layers", "waits", "attention", "host input", "streams out"];
                 for (i, s) in p.stages.iter().enumerate() {
@@ -115,6 +125,74 @@ fn passes(p: &mut lb_qwen4::pipe::Pipe<'_, '_>, a: &Args) -> Result<()> {
                 }
             }
         }
+    }
+    if p.has_mtp() {
+        draft_times(p, &seq, start, a.passes.max(1))?;
+    }
+    Ok(())
+}
+
+/// What every kernel of `times` - 1 calls of `f` took on the cards, a call (the first opens the event windows), with events around each launch.
+fn launches<'m, 'a>(p: &mut lb_qwen4::pipe::Pipe<'m, 'a>, times: usize, f: &mut dyn FnMut(&mut lb_qwen4::pipe::Pipe<'m, 'a>, usize) -> Result<()>) -> Result<()> {
+    let mut sums: std::collections::BTreeMap<(usize, &str, usize), (usize, f64)> = Default::default();
+    for i in 0..times {
+        p.stages.iter().for_each(|s| s.gpu().trace_start(true));
+        f(p, i)?;
+        for (k, s) in p.stages.iter().enumerate() {
+            for r in s.gpu().trace_take().into_iter().filter(|r| i > 0 && r.dev_us.is_finite()) {
+                let e = sums.entry((k, r.name, r.tag)).or_default();
+                *e = (e.0 + 1, e.1 + r.dev_us);
+            }
+        }
+    }
+    let calls = (times - 1) as f64;
+    for k in 0..p.stages.len() {
+        let mut v: Vec<_> = sums.iter().filter(|(q, _)| q.0 == k).collect();
+        v.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
+        println!("  card {k}: {:.0} launches a pass, {:.2} ms", v.iter().map(|x| x.1 .0).sum::<usize>() as f64 / calls, v.iter().map(|x| x.1 .1).sum::<f64>() / calls / 1e3);
+        v.iter().for_each(|((_, name, tag), (c, us))| println!("    {name:<16} {tag:>7} rows {:>5.1} a pass {:>7.1} us each {:>6.2} ms", *c as f64 / calls, us / *c as f64, us / calls / 1e3));
+    }
+    Ok(())
+}
+
+/// Part of `--passes` with the draft layer loaded: one draft after a pass of 1 to `most` tokens, which the layer catches up with in the same batch.
+fn draft_times(p: &mut lb_qwen4::pipe::Pipe<'_, '_>, seq: &[u32], start: usize, most: usize) -> Result<()> {
+    for n in 1..=most {
+        p.reset();
+        p.forward_batch(&seq[..start], 0, &seq[..start], Want::Last)?;
+        let mut ms = Vec::new();
+        let mut at = start;
+        for _ in 0..18 {
+            let e = at + n;
+            p.forward_batch(&seq[at..e], at, &seq[..e], if n > 1 { Want::Check } else { Want::Last })?;
+            let t = Instant::now();
+            p.mtp_drafts(&seq[..e], seq[e], 1, &mut |_| true)?;
+            ms.push(t.elapsed().as_secs_f64() * 1e3);
+            at = e;
+        }
+        ms.drain(..2);
+        ms.sort_unstable_by(|a, b| a.total_cmp(b));
+        println!("a draft after a pass of {n}: {:.2} ms (fastest {:.2}, slowest {:.2})", ms[ms.len() / 2], ms[0], ms[ms.len() - 1]);
+        if std::env::var_os("LB_Q4_LAUNCHES").is_some() && n <= 2 {
+            // the draft alone: asked again for the same place, it works one row
+            launches(p, 5, &mut |p, _| p.mtp_drafts(&seq[..at], seq[at], 1, &mut |_| true).map(|_| ()))?;
+        }
+    }
+    // the layer was not asked for a while: it catches up in the pass or with the draft (twice: the first may compile)
+    p.reset();
+    p.forward_batch(&seq[..start], 0, &seq[..start], Want::Last)?;
+    let mut at = start;
+    for rest in [5, 17, 34, 5, 17, 34] {
+        let mut slow = 0f64;
+        for _ in 0..rest {
+            let t = Instant::now();
+            p.forward_opt(seq[at], at, &seq[..at + 1], true)?;
+            slow = slow.max(t.elapsed().as_secs_f64() * 1e3);
+            at += 1;
+        }
+        let t = Instant::now();
+        p.mtp_drafts(&seq[..at], seq[at], 1, &mut |_| true)?;
+        println!("a draft after {rest} passes without one: {:.2} ms (the slowest of the passes {slow:.2})", t.elapsed().as_secs_f64() * 1e3);
     }
     Ok(())
 }
@@ -279,6 +357,80 @@ fn launches_report(dev: &mut DevModel, toks: &mut Vec<u32>, logits: &mut Vec<f32
     Ok(())
 }
 
+/// See `--spec`.
+fn spec_check(dev: &mut lb_qwen4::pipe::Pipe<'_, '_>, a: &Args) -> Result<()> {
+    anyhow::ensure!(dev.has_mtp(), "--spec: the model's draft layer is not loaded (LB_Q4_MTP=1)");
+    let mut cold = true;
+    for path in a.tokens.to_string_lossy().split(',') {
+    println!("prompt {path}");
+    let b = std::fs::read(path).context("tokens")?;
+    let prompt: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let nb = dev.batch_cap();
+    let prefill = |dev: &mut lb_qwen4::pipe::Pipe<'_, '_>| -> Result<Vec<f32>> {
+        let mut s0 = 0usize;
+        let mut last = Vec::new();
+        while s0 < prompt.len() {
+            let e = (s0 + nb).min(prompt.len());
+            let w = if e == prompt.len() { Want::Last } else { Want::None };
+            last = dev.forward_batch(&prompt[s0..e], s0, &prompt[..e], w)?;
+            s0 = e;
+        }
+        Ok(last)
+    };
+    vram("load");
+    if std::mem::take(&mut cold) {
+        // kernel compiles: every batch width and path once, not measured
+        let l = prefill(dev)?;
+        let mut seq = prompt.clone();
+        for &k in &a.spec {
+            for kk in 1..=k {
+                dev.spec_decode(&mut seq, &l, 8, kk, 0.0, &mut Default::default())?;
+                seq.truncate(prompt.len());
+                prefill(dev)?;
+            }
+        }
+        dev.forward(prompt[0], 0, &prompt[..1])?;
+    }
+    // spec OFF
+    let t = Instant::now();
+    let mut logits = prefill(dev)?;
+    let t_pre = t.elapsed().as_secs_f64();
+    vram("prefill (batched)");
+    let mut base = prompt.clone();
+    let t = Instant::now();
+    for _ in 0..a.gen {
+        let nx = argmax(&logits) as u32;
+        base.push(nx);
+        logits = dev.forward(nx, base.len() - 1, &base)?;
+    }
+    let t_base = t.elapsed().as_secs_f64();
+    vram("baseline decode");
+    println!("spec OFF: prompt {} tokens {:.2}s ({:.1} tok/s); {} greedy tokens in {:.2}s = {:.2} tok/s", prompt.len(), t_pre, prompt.len() as f64 / t_pre, a.gen, t_base, a.gen as f64 / t_base);
+    for (k, fl) in a.spec.iter().flat_map(|&k| a.floor.iter().map(move |&f| (k, f))) {
+        let t = Instant::now();
+        let logits = prefill(dev)?;
+        let t_pre2 = t.elapsed().as_secs_f64();
+        vram("prefill + MTP catch-up");
+        let mut seq = prompt.clone();
+        let mut st = lb_qwen4::dev::SpecStats::default();
+        let t = Instant::now();
+        let pending = dev.spec_decode(&mut seq, &logits, a.gen, k, fl, &mut st)?;
+        let t_spec = t.elapsed().as_secs_f64();
+        vram("speculative decode");
+        seq.push(pending);
+        let got = seq.len() - prompt.len();
+        seq.truncate(prompt.len() + a.gen);
+        let same = seq == base;
+        let first_diff = seq.iter().zip(&base).position(|(x, y)| x != y);
+        println!("spec ON k={} floor {fl}: prompt+MTP catch-up {:.2}s; {} greedy tokens in {:.2}s = {:.2} tok/s ({} generated, trimmed to {}); output identical to spec OFF: {} {}", k, t_pre2, a.gen, t_spec, a.gen as f64 / t_spec, got, a.gen, same, first_diff.map(|d| format!("(first difference at generated token {})", d - prompt.len())).unwrap_or_default());
+        let pp: Vec<String> = st.per_pos.iter().map(|(x, y)| format!("{:.2} ({x}/{y})", *x as f64 / (*y).max(1) as f64)).collect();
+        println!("  cycles {}, drafted {}, accepted {} ({:.1}%), tokens per verify step {:.2}, replays {}, dropped unchecked {}; draft j accepted given j-1: {}", st.cycles, st.drafted, st.accepted, 100.0 * st.accepted as f64 / st.drafted.max(1) as f64, (st.accepted + st.cycles) as f64 / st.cycles.max(1) as f64, st.replays, st.dropped, pp.join(" "));
+        println!("  time: draft {:.2}s, verify {:.2}s, take back {:.2}s", st.t_draft, st.t_verify, st.t_replay);
+    }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     if std::env::var_os("LB_Q4_KV_SELFTEST").is_some() {
         return kv_selftest();
@@ -298,6 +450,9 @@ fn main() -> Result<()> {
         }
         if a.passes > 0 {
             return passes(&mut p, &a);
+        }
+        if !a.spec.is_empty() {
+            return spec_check(&mut p, &a);
         }
         return run_pipe(&mut p, &a);
     }
@@ -320,79 +475,8 @@ fn main() -> Result<()> {
         dev.bench_launch();
         return Ok(());
     }
-    if !a.spec.is_empty() || std::env::var_os("LB_Q4_SPECBASE").is_some() {
-        let mut cold = true;
-        for path in a.tokens.to_string_lossy().split(',') {
-        println!("prompt {path}");
-        let b = std::fs::read(path).context("tokens")?;
-        let prompt: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        let nb = dev.batch_cap();
-        let prefill = |dev: &mut DevModel, mtp: bool| -> Result<Vec<f32>> {
-            let mut s0 = 0usize;
-            let mut last = Vec::new();
-            while s0 < prompt.len() {
-                let e = (s0 + nb).min(prompt.len());
-                let w = if e == prompt.len() { Want::Last } else { Want::None };
-                last = dev.forward_batch(&prompt[s0..e], s0, &prompt[..e], w)?;
-                if mtp {
-                    dev.mtp_catchup(&prompt[s0..e], s0)?;
-                }
-                s0 = e;
-            }
-            Ok(last)
-        };
-        vram("load");
-        if std::mem::take(&mut cold) {
-            // kernel compiles: every batch width and path once, not measured
-            let l = prefill(&mut dev, !a.spec.is_empty())?;
-            let mut seq = prompt.clone();
-            for &k in &a.spec {
-                for kk in 1..=k {
-                    dev.spec_decode(&mut seq, &l, 8, kk, 0.0, &mut Default::default())?;
-                    seq.truncate(prompt.len());
-                    prefill(&mut dev, true)?;
-                }
-            }
-            dev.forward(prompt[0], 0, &prompt[..1])?;
-        }
-        // spec OFF
-        let t = Instant::now();
-        let mut logits = prefill(&mut dev, false)?;
-        let t_pre = t.elapsed().as_secs_f64();
-        vram("prefill (batched)");
-        let mut base = prompt.clone();
-        let t = Instant::now();
-        for _ in 0..a.gen {
-            let nx = argmax(&logits) as u32;
-            base.push(nx);
-            logits = dev.forward(nx, base.len() - 1, &base)?;
-        }
-        let t_base = t.elapsed().as_secs_f64();
-        vram("baseline decode");
-        println!("spec OFF: prompt {} tokens {:.2}s ({:.1} tok/s); {} greedy tokens in {:.2}s = {:.2} tok/s", prompt.len(), t_pre, prompt.len() as f64 / t_pre, a.gen, t_base, a.gen as f64 / t_base);
-        for (k, fl) in a.spec.iter().flat_map(|&k| a.floor.iter().map(move |&f| (k, f))) {
-            let t = Instant::now();
-            let logits = prefill(&mut dev, true)?;
-            let t_pre2 = t.elapsed().as_secs_f64();
-            vram("prefill + MTP catch-up");
-            let mut seq = prompt.clone();
-            let mut st = lb_qwen4::dev::SpecStats::default();
-            let t = Instant::now();
-            let pending = dev.spec_decode(&mut seq, &logits, a.gen, k, fl, &mut st)?;
-            let t_spec = t.elapsed().as_secs_f64();
-            vram("speculative decode");
-            seq.push(pending);
-            let got = seq.len() - prompt.len();
-            seq.truncate(prompt.len() + a.gen);
-            let same = seq == base;
-            let first_diff = seq.iter().zip(&base).position(|(x, y)| x != y);
-            println!("spec ON k={} floor {fl}: prompt+MTP catch-up {:.2}s; {} greedy tokens in {:.2}s = {:.2} tok/s ({} generated, trimmed to {}); output identical to spec OFF: {} {}", k, t_pre2, a.gen, t_spec, a.gen as f64 / t_spec, got, a.gen, same, first_diff.map(|d| format!("(first difference at generated token {})", d - prompt.len())).unwrap_or_default());
-            let pp: Vec<String> = st.per_pos.iter().map(|(x, y)| format!("{:.2} ({x}/{y})", *x as f64 / (*y).max(1) as f64)).collect();
-            println!("  cycles {}, drafted {}, accepted {} ({:.1}%), tokens per verify step {:.2}, replays {}, dropped unchecked {}; draft j accepted given j-1: {}", st.cycles, st.drafted, st.accepted, 100.0 * st.accepted as f64 / st.drafted.max(1) as f64, (st.accepted + st.cycles) as f64 / st.cycles.max(1) as f64, st.replays, st.dropped, pp.join(" "));
-            println!("  time: draft {:.2}s, snapshot {:.2}s, verify {:.2}s, MTP catch-up {:.2}s, replay {:.2}s", st.t_draft, st.t_snap, st.t_verify, st.t_catchup, st.t_replay);
-        }
-        }
-        return Ok(());
+    if !a.spec.is_empty() {
+        return spec_check(&mut lb_qwen4::pipe::Pipe::single(dev), &a);
     }
     let tfs: Vec<String> = a.tokens.to_string_lossy().split(',').map(|x| x.to_string()).collect();
     let refs: Vec<String> = a.refs.as_deref().map(|r| r.split(',').map(|x| x.to_string()).collect()).unwrap_or_default();

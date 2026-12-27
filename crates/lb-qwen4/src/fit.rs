@@ -11,7 +11,7 @@ pub struct Need {
     pub dense: Vec<usize>,
     /// The experts of each trunk layer.
     pub experts: Vec<usize>,
-    /// What the last card holds besides its layers: the output mixer and head.
+    /// What the last card holds besides its layers: the output mixer and head, and the draft layer.
     pub tail: usize,
     /// Working memory every card needs: the buffers of a batch and what the kernels ask for while they run.
     pub work: usize,
@@ -25,9 +25,10 @@ fn hc(h: &Hc<'_>) -> usize {
 }
 
 impl Need {
-    pub fn of(m: &Model<'_>, cap: usize, kv_bytes: f64, work: usize) -> Self {
+    /// `drafts`: with the model's own draft layer, on the last card.
+    pub fn of(m: &Model<'_>, cap: usize, kv_bytes: f64, work: usize, drafts: bool) -> Self {
         let c = &m.cfg;
-        let dense = m.layers.iter().map(|l| {
+        let layer = |l: &crate::Layer<'_>| {
             let mixer = match &l.mixer {
                 Mixer::Attn(w) => q(&w.q) + q(&w.k) + q(&w.v) + q(&w.o) + w.idx.as_ref().map_or(0, |i| q(&i.q_proj) + q(&i.k_proj)) + (2.0 * (cap * c.n_head_kv * c.head_dim) as f64 * kv_bytes) as usize,
                 Mixer::Lin(w) => q(&w.qkv_z) + q(&w.beta_alpha) + q(&w.out) + (w.conv.len() + w.a.len()) * 4 + c.n_v_heads * c.head_k * c.head_k * 4,
@@ -35,12 +36,13 @@ impl Need {
             let ple = l.ple.as_ref().map_or(0, |p| q(&p.key) + q(&p.value));
             // the shared expert's gate and up are kept twice (alone, and as one matrix), the router too
             mixer + ple + hc(&l.hc_attn) + hc(&l.hc_ffn) + 2 * (q(&l.sh_gate) + q(&l.sh_up)) + q(&l.sh_down) + l.router.len() * 8
-        });
+        };
         let part = |m: &QuantMat<'_>| (m.row_bytes() * m.rows / c.n_expert).div_ceil(4) * 4 * c.n_expert;
+        let experts = |l: &crate::Layer<'_>| part(&l.gate_exps) + part(&l.up_exps) + part(&l.down_exps);
         Need {
-            dense: dense.collect(),
-            experts: m.layers.iter().map(|l| part(&l.gate_exps) + part(&l.up_exps) + part(&l.down_exps)).collect(),
-            tail: hc(&m.head) + q(&m.output),
+            dense: m.layers.iter().map(layer).collect(),
+            experts: m.layers.iter().map(experts).collect(),
+            tail: hc(&m.head) + q(&m.output) + m.mtp.as_ref().filter(|_| drafts).map_or(0, |d| layer(&d.layer) + experts(&d.layer) + q(&d.eh) + hc(&d.head)),
             work,
         }
     }

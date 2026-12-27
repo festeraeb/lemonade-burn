@@ -47,18 +47,18 @@
       ]
      ],
      "write": {
-      "text": 40.0,
-      "code": 40.2,
-      "copy": 59.3
+      "text": 57.4,
+      "code": 68.5,
+      "copy": 103.1
      }
     }
    ],
    "settings": [
-    "LB_Q4_CARDS=cuda:0,cuda:1 LB_Q4_SPLIT=21,19 LB_Q4_RES=40",
+    "LB_Q4_CARDS=cuda:0,cuda:1 LB_Q4_SPLIT=22,18 LB_Q4_RES=40 LB_Q4_MTP=1",
     "LB_Q4_HALF_READ=1 LB_Q4_BATCH=2048 LB_Q4_COPY=3",
     "--gpu --ctx 36864"
    ],
-   "source": "docs/QWEN4.md rounds 27 and 28, engine 9fea3b0, c1",
+   "source": "docs/QWEN4.md: writing from round 30 (kernels of round 29, the draft layer); reading and card memory from rounds 27 and 28, engine 9fea3b0, split 21,19; c1",
    "note": "layers 0-20 on the T10, the rest on the P100; reading measured warm, the first request after a start took about 28 s longer"
   },
   {

@@ -699,13 +699,15 @@ struct DevMtp {
     hn: Handle,
     inp: Handle,
     hsrc: Handle,
-    /// trunk stream state `h` of the last committed token (what the next draft pairs with)
-    hprev: Handle,
+    /// the trunk's streams `h` of the last [`SEEN`] tokens, the one at position p in row p % SEEN (a draft for p + 1 pairs with it)
+    seen: Handle,
+    /// the block's K/V cells hold the sequence up to here
+    have: std::cell::Cell<usize>,
     /// the MTP block's own output state of the last draft step (what the next chained draft pairs with)
     hout: Handle,
 }
 
-/// Counters of [`DevModel::spec_decode`].
+/// Counters of [`crate::pipe::Pipe::spec_decode`].
 #[derive(Default, Debug, Clone)]
 pub struct SpecStats {
     pub cycles: usize,
@@ -718,8 +720,6 @@ pub struct SpecStats {
     pub per_pos: Vec<(usize, usize)>,
     pub t_draft: f64,
     pub t_verify: f64,
-    pub t_catchup: f64,
-    pub t_snap: f64,
     pub t_replay: f64,
 }
 
@@ -732,6 +732,20 @@ struct SpecKeep {
     /// one per layer; `None` for an attention layer
     lin: Vec<Option<(Handle, Handle, Handle)>>,
     ple: Option<(Handle, Handle, usize)>,
+}
+
+/// Tokens whose streams the draft layer keeps; it is caught up at the latest when half of them wait. A multiple of nothing else.
+const SEEN: usize = 64;
+
+/// Words a draft is picked from: the first so many of the vocabulary (`LB_Q4_MTP_WORDS`).
+fn mtp_words() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("LB_Q4_MTP_WORDS").ok().and_then(|v| v.parse::<usize>().ok()).map_or(131_072, |n| n.max(1024).next_multiple_of(128)))
+}
+
+/// `LB_Q4_MTP=1`: load the model's draft layer.
+pub fn mtp_asked() -> bool {
+    std::env::var("LB_Q4_MTP").is_ok_and(|v| v != "0")
 }
 
 /// `LB_Q4_MTP_KV_ONLY=0` runs the whole MTP block in the catch-up, as before (for comparison).
@@ -811,7 +825,7 @@ fn spare_bytes(nb: usize) -> usize {
 /// What the layers of `m` take of a card with batches of `nb` tokens, for choosing what goes where before anything is loaded. The buffers of the passes:
 /// measured on a P100 (2026-12-26), 0.88 GB with batches of 256 tokens and 1.84 GB with 2,048.
 pub fn need(m: &Model<'_>, nb: usize, cap: usize) -> crate::fit::Need {
-    crate::fit::Need::of(m, cap, if kv_q8() { 34.0 / 32.0 } else { 4.0 }, spare_bytes(nb) + 750_000_000 + nb * 540_000)
+    crate::fit::Need::of(m, cap, if kv_q8() { 34.0 / 32.0 } else { 4.0 }, spare_bytes(nb) + 750_000_000 + nb * 540_000, mtp_asked())
 }
 
 /// Tokens a prompt batch: `LB_Q4_BATCH` (1 to 4096; the buffers of a batch take about 0.4 MB of the card a token), by default 256 where the whole-batch kernels run and 16 elsewhere.
@@ -1357,10 +1371,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
             _ => None,
         };
         let (ne, hcd) = (c.n_embd, c.hc_dim());
-        // the MTP block reads the head's output matrix: one model on one card only
+        // the MTP block reads the head's output matrix and the last layer's streams: it lives on the last card
         let nb0: usize = batch_tokens(&gpu);
         let mtp = match &m.mtp {
-            Some(mm) if l0 == 0 && last && std::env::var("LB_Q4_MTP").is_ok_and(|v| v != "0") => {
+            Some(mm) if last && mtp_asked() => {
                 let t0 = std::time::Instant::now();
                 let b0 = bytes;
                 let layer = build_dlayer(&gpu, c, &mm.layer, c.n_layer, cap, &mut bytes)?;
@@ -1369,7 +1383,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 let eh = up(&gpu, &mm.eh, &mut bytes)?;
                 let head = up_hc(&gpu, &mm.head, &mut bytes)?;
                 eprintln!("qwen4 device: MTP block loaded ({:.0} MB dense + {:.0} MB experts) in {:.1}s", (bytes - b0) as f64 / 1e6, (res.words + res_d.words) as f64 * 4.0 / 1e6, t0.elapsed().as_secs_f64());
-                Some(DevMtp { layer, res, res_d, eh, enorm: f32h(&gpu, &mm.enorm), hnorm: f32h(&gpu, &mm.hnorm), head, en: zeros(&gpu, nb0 * ne), hn: zeros(&gpu, nb0 * hcd), inp: zeros(&gpu, nb0 * c.hc * 2 * ne), hsrc: zeros(&gpu, nb0 * hcd), hprev: zeros(&gpu, hcd), hout: zeros(&gpu, hcd) })
+                Some(DevMtp { layer, res, res_d, eh, enorm: f32h(&gpu, &mm.enorm), hnorm: f32h(&gpu, &mm.hnorm), head, en: zeros(&gpu, nb0 * ne), hn: zeros(&gpu, nb0 * hcd), inp: zeros(&gpu, nb0 * c.hc * 2 * ne), hsrc: zeros(&gpu, nb0 * hcd), seen: zeros(&gpu, SEEN * hcd), have: Default::default(), hout: zeros(&gpu, hcd) })
             }
             _ => None,
         };
@@ -2285,7 +2299,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
     pub fn reset(&mut self) {
         let c = &self.m.cfg;
         if let Some(mt) = &self.mtp {
-            self.gpu.write_f32(&mt.hprev, &vec![0f32; c.hc_dim()]);
+            // the first token pairs with nothing: the row before position 0
+            self.gpu.write_f32(&mt.seen.clone().offset_start(((SEEN - 1) * c.hc_dim() * 4) as u64), &vec![0f32; c.hc_dim()]);
+            mt.have.set(0);
         }
         let ch = c.conv_channels();
         for l in &self.layers {
@@ -2798,6 +2814,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             return Ok(r);
         }
         if !want_logits {
+            self.mtp_saw(&self.ws.res, tokens, pos, 1)?;
             let _ = self.gpu.sync_recycle();
             self.job_mark(true);
             return Ok(Vec::new());
@@ -2806,6 +2823,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         self.prof.mark(&self.gpu, "head");
         let l = self.gpu.read_all(vec![(logits, c.vocab)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
         self.layer_s[3].set(self.layer_s[3].get() + tl.elapsed().as_secs_f64());
+        self.mtp_saw(&self.ws.res, tokens, pos, 1)?;
         self.job_mark(true);
         Ok(l)
     }
@@ -3690,6 +3708,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             return Ok(r);
         };
         if want == Want::None {
+            self.mtp_saw(&wb.res, tokens, pos0, n)?;
             let _ = self.gpu.sync_recycle();
             self.job_mark(true);
             return Ok(Vec::new());
@@ -3700,10 +3719,12 @@ impl<'m, 'a> DevModel<'m, 'a> {
         if matches!(want, Want::Argmax | Want::Check) {
             let ix = g.qw_argmax_rows(&wb.logits, n, c.vocab);
             let l = g.read_all(vec![(ix, n)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
+            self.mtp_saw(&wb.res, tokens, pos0, n)?;
             self.job_mark(true);
             return Ok(l);
         }
         let l = g.read_all(vec![(wb.logits.clone(), (n - t0) * c.vocab)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
+        self.mtp_saw(&wb.res, tokens, pos0, n)?;
         self.job_mark(true);
         Ok(l)
     }
@@ -3789,7 +3810,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             v.extend(l.ple.iter().map(|p| &p.hist));
         }
         if let Some(m) = &self.mtp {
-            v.extend([&m.en, &m.hn, &m.inp, &m.hsrc, &m.hprev, &m.hout]);
+            v.extend([&m.en, &m.hn, &m.inp, &m.hsrc, &m.seen, &m.hout]);
         }
         for i in 0..self.slots.handles.len() {
             if !self.slots.pinned[i] {
@@ -3870,14 +3891,11 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let (ne, hc, hcd, nb) = (c.n_embd, c.hc, c.hc_dim(), wb.cap);
         let (nh, nkv, hd, kk, ff) = (c.n_head, c.n_head_kv, c.head_dim, c.n_used, c.ff_exp);
         let vw = |h: &Handle, i: usize, st: usize| h.clone().offset_start((i * st * 4) as u64);
-        let mut emb = vec![0f32; nb * ne];
+        let mut emb = vec![0f32; n * ne];
         for (i, &t) in toks.iter().enumerate() {
             m.tok_embd.dequant_row(t as usize, &mut emb[i * ne..(i + 1) * ne]);
         }
-        g.write_f32(&wb.emb, &emb);
-        for i in 0..n {
-            g.qw_write_u32(&wb.pos[i], &[(pos0 + i) as u32]);
-        }
+        g.write_f32_owned(&wb.emb.clone().offset_end(((nb - n) * ne * 4) as u64), emb);
         g.q4_rms_rows_b(&wb.emb, &mt.enorm, &mt.en, n, ne, ne, 0, 1, c.eps);
         g.q4_rms_rows_b(&mt.hsrc, &mt.hnorm, &mt.hn, n * hc, ne, hcd, ne, hc, c.eps);
         g.q4_mtp_cat(&mt.en, &mt.hn, &mt.inp, ne, hc, n);
@@ -3887,19 +3905,33 @@ impl<'m, 'a> DevModel<'m, 'a> {
         self.hc_block_b(&dl.hc_attn, &wb.res, 0, n);
         match &dl.mixer {
             DMixer::Attn { q, k, v, o, qn, kn, kc, vc, ks, vs, idx: _ } => {
-                qmvn(g, tab, q, n, &wb.cur, nb * ne, 0, ne, &wb.qf, nb * wb.s_qf, 0, wb.s_qf);
                 qmvn(g, tab, k, n, &wb.cur, nb * ne, 0, ne, &wb.kraw, nb * wb.s_kv, 0, wb.s_kv);
                 qmvn(g, tab, v, n, &wb.cur, nb * ne, 0, ne, &wb.vraw, nb * wb.s_kv, 0, wb.s_kv);
-                for i in 0..n {
-                    let a = if let (Some(ks), Some(vs)) = (ks, vs) { g.qw_attention_q8(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, (kc, ks, vc, vs), &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) } else { g.qw_attention(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, kc, vc, &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) };
-                    g.q4_copy(&a, &wb.att, nh * hd, nb * wb.s_att, i * wb.s_att);
+                let rows = batch_kernels(g) && ks.is_none() && wb.s_qf == nh * hd * 2 && wb.s_kv == nkv * hd;
+                let geo = (nh, nkv, hd, c.n_rot / 2, self.cap);
+                let pp = g.upload_u32(vec![pos0 as u32]);
+                if rows && want == Want::None && mtp_kv_only() {
+                    // catch-up: only the K/V cells are read later (the query is not worked out: what is in its place is not looked at)
+                    g.qp_attn_prep_rows(&wb.qf, &wb.kraw, &wb.vraw, qn, kn, kc, vc, &pp, n, geo, c.eps, ts);
+                    return Ok(Vec::new());
                 }
-                qmvn(g, tab, o, n, &wb.att, nb * wb.s_att, 0, wb.s_att, &wb.aout, nb * ne, 0, ne);
+                qmvn(g, tab, q, n, &wb.cur, nb * ne, 0, ne, &wb.qf, nb * wb.s_qf, 0, wb.s_qf);
+                if rows {
+                    let a = g.qp_attention(&wb.qf, &wb.kraw, &wb.vraw, qn, kn, kc, vc, &pp, n, geo, c.eps, ts);
+                    qmvn(g, tab, o, n, &a, n * nh * hd, 0, nh * hd, &wb.aout, nb * ne, 0, ne);
+                } else {
+                    for i in 0..n {
+                        g.qw_write_u32(&wb.pos[i], &[(pos0 + i) as u32]);
+                        let a = if let (Some(ks), Some(vs)) = (ks, vs) { g.qw_attention_q8(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, (kc, ks, vc, vs), &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) } else { g.qw_attention(&vw(&wb.qf, i, wb.s_qf), &vw(&wb.kraw, i, wb.s_kv), &vw(&wb.vraw, i, wb.s_kv), qn, kn, kc, vc, &wb.pos[i], (nh, nkv, hd, c.n_rot / 2, self.cap), c.eps, ts) };
+                        g.q4_copy(&a, &wb.att, nh * hd, nb * wb.s_att, i * wb.s_att);
+                    }
+                    qmvn(g, tab, o, n, &wb.att, nb * wb.s_att, 0, wb.s_att, &wb.aout, nb * ne, 0, ne);
+                }
             }
             DMixer::Lin { .. } => unreachable!("the MTP block is an attention layer"),
         }
         if want == Want::None && mtp_kv_only() {
-            // catch-up: only the K/V cells written above are read later (a chain starts from `hprev`, not from `hout`)
+            // catch-up: only the K/V cells written above are read later (a chain starts from the kept streams, not from `hout`)
             let _ = g.sync_recycle();
             return Ok(Vec::new());
         }
@@ -3930,119 +3962,104 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         let t0 = if matches!(want, Want::Last | Want::Argmax) { n - 1 } else { 0 };
         self.hc_block_b(&mt.head, &wb.res, t0, n);
-        qmvn(g, tab, self.output.as_ref().unwrap(), n - t0, &wb.cur, nb * ne, t0 * ne, ne, &wb.logits, nb.min(logit_rows()) * c.vocab, 0, c.vocab);
+        let whole = self.output.as_ref().unwrap();
         if want == Want::Argmax {
-            let ix = g.qw_argmax_p(&wb.logits, c.vocab);
+            // a guess that is checked anyway: only the words with the lower numbers, which are the frequent ones
+            let rows = mtp_words().min(c.vocab);
+            qmv(g, tab, &IqMat { rows, ..whole.clone() }, &wb.cur, nb * ne, t0 * ne, &wb.logits, rows, 0);
+            let ix = g.qw_argmax_p(&wb.logits, rows);
             return g.read_all(vec![(ix, 2)]).map(|mut v| v.remove(0)).map_err(|e| anyhow::anyhow!(e));
         }
+        qmvn(g, tab, whole, n - t0, &wb.cur, nb * ne, t0 * ne, ne, &wb.logits, nb.min(logit_rows()) * c.vocab, 0, c.vocab);
         let l = g.read_all(vec![(wb.logits.clone(), (n - t0) * c.vocab)]).map_err(|e| anyhow::anyhow!(e))?.remove(0);
         Ok(l)
     }
 
-    /// After a trunk batch over `toks` at `pos0..` (its `wb.res` rows are the streams `h_k`): fill the MTP block's cells for those positions
-    /// (token k with `h_{k-1}`, the row before the batch from `hprev`) and keep the last row as the new `hprev`.
-    pub fn mtp_catchup(&self, toks: &[u32], pos0: usize) -> Result<()> {
-        let mt = self.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no MTP block loaded (LB_Q4_MTP=1)"))?;
-        let (g, wb) = (&self.gpu, &self.wb);
+    /// Rows `from ..= to` of the draft layer's input: the streams of the token before each.
+    fn mtp_pair(&self, mt: &DevMtp, from: usize, to: usize) {
         let hcd = self.m.cfg.hc_dim();
-        let n = toks.len();
-        let vw = |h: &Handle, i: usize| h.clone().offset_start((i * hcd * 4) as u64);
-        g.q4_copy(&mt.hprev, &mt.hsrc, hcd, wb.cap * hcd, 0);
-        for j in 1..n {
-            g.q4_copy(&vw(&wb.res, j - 1), &mt.hsrc, hcd, wb.cap * hcd, j * hcd);
+        let (mut p, mut row) = (from, 0);
+        while p <= to {
+            // (position 0 pairs with row SEEN - 1, zeros)
+            let at = (p + SEEN - 1) % SEEN;
+            let n = (to + 1 - p).min(SEEN - at);
+            self.gpu.q4_copy(&mt.seen.clone().offset_start((at * hcd * 4) as u64), &mt.hsrc, n * hcd, self.wb.cap * hcd, row * hcd);
+            (p, row) = (p + n, row + n);
         }
-        g.q4_copy(&vw(&wb.res, n - 1), &mt.hprev, hcd, hcd, 0);
-        self.mtp_batch(toks, pos0, Want::None)?;
+    }
+
+    /// After every pass of the trunk over the `n` tokens of `tokens` from `pos0` on, `res` = its streams: keep them for the draft layer, and let
+    /// it catch up where too many wait. Nothing without a draft layer.
+    fn mtp_saw(&self, res: &Handle, tokens: &[u32], pos0: usize, n: usize) -> Result<()> {
+        let Some(mt) = &self.mtp else { return Ok(()) };
+        let hcd = self.m.cfg.hc_dim();
+        // (a sequence taken back: its cells from there on are another text's)
+        mt.have.set(mt.have.get().min(pos0));
+        let long = n > SEEN / 2;
+        if long {
+            // the first of them pairs with the token before the pass, the others with each other. (Tokens of short passes that still wait
+            // here, at most SEEN / 2, keep what is in their cells: drafts only.)
+            self.mtp_pair(mt, pos0, pos0);
+            self.gpu.q4_copy(res, &mt.hsrc, (n - 1) * hcd, self.wb.cap * hcd, hcd);
+        }
+        let last = n.min(SEEN);
+        let mut i = n - last;
+        while i < n {
+            let at = (pos0 + i) % SEEN;
+            let k = (n - i).min(SEEN - at);
+            self.gpu.q4_copy(&res.clone().offset_start((i * hcd * 4) as u64), &mt.seen, k * hcd, SEEN * hcd, at * hcd);
+            i += k;
+        }
+        let end = pos0 + n;
+        if long {
+            self.mtp_batch(&tokens[pos0..end], pos0, Want::None)?;
+            mt.have.set(end);
+        } else if end - mt.have.get() > SEEN / 2 {
+            let from = mt.have.get();
+            self.mtp_pair(mt, from, end - 1);
+            self.mtp_batch(&tokens[from..end], from, Want::None)?;
+            mt.have.set(end);
+        }
         Ok(())
     }
 
-    /// One draft step: `tok` at `pos`, paired with `hprev` (`first`) or the previous draft step's output. Returns the MTP block's greedy token
-    /// and the probability it gives it.
-    pub fn mtp_draft(&self, tok: u32, pos: usize, first: bool) -> Result<(u32, f32)> {
+    /// Drafts for what follows `x`, the token after `seq` (which the trunk has processed): each with the probability the draft layer gives it.
+    /// `more` is asked before every draft, with the probabilities so far. The layer catches up on the way: one batch with the first draft.
+    pub fn mtp_drafts(&self, seq: &[u32], x: u32, most: usize, more: &mut dyn FnMut(&[f32]) -> bool) -> Result<(Vec<u32>, Vec<f32>)> {
         let mt = self.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no MTP block loaded (LB_Q4_MTP=1)"))?;
-        let hcd = self.m.cfg.hc_dim();
-        let src = if first { &mt.hprev } else { &mt.hout };
-        self.gpu.q4_copy(src, &mt.hsrc, hcd, self.wb.cap * hcd, 0);
-        let r = self.mtp_batch(&[tok], pos, Want::Argmax)?;
-        Ok((r[0].to_bits(), r[1]))
+        let (p, hcd) = (seq.len(), self.m.cfg.hc_dim());
+        let (mut drafts, mut said) = (Vec::new(), Vec::new());
+        while drafts.len() < most && p + drafts.len() + 1 < self.cap && more(&said) {
+            let r = if drafts.is_empty() {
+                let mut from = mt.have.get().min(p).max((p + 1).saturating_sub(SEEN));
+                if p - from > 3 && mtp_kv_only() {
+                    // after a rest: only the last one makes a draft, of the others the cells are enough. (The whole block over 5 or 17 rows
+                    // also compiled kernels of its own in the middle of an answer: 458 and 346 ms, T10 + P100, 2026-12-27.)
+                    self.mtp_pair(mt, from, p - 1);
+                    self.mtp_batch(&seq[from..p], from, Want::None)?;
+                    from = p;
+                }
+                self.mtp_pair(mt, from, p);
+                let toks: Vec<u32> = seq[from..].iter().copied().chain([x]).collect();
+                let r = self.mtp_batch(&toks, from, Want::Argmax)?;
+                mt.have.set(p + 1);
+                r
+            } else {
+                // a draft pairs with what the layer itself made of the one before; its cell is written again if the draft is right
+                self.gpu.q4_copy(&mt.hout, &mt.hsrc, hcd, self.wb.cap * hcd, 0);
+                self.mtp_batch(&[*drafts.last().unwrap()], p + drafts.len(), Want::Argmax)?
+            };
+            drafts.push(r[0].to_bits());
+            said.push(r[1]);
+        }
+        Ok((drafts, said))
     }
 
-    /// One greedy step with the MTP block: at most `k` drafts after `x` (as long as the product of their probabilities stays at `floor` or
-    /// above), one checking pass over `x` and the drafts. `seq` = the tokens the trunk has processed (their MTP cells filled by
-    /// [`mtp_catchup`](Self::mtp_catchup)); `x` and the accepted drafts are appended. Returns the greedy token after each appended one.
-    pub fn spec_step(&mut self, seq: &mut Vec<u32>, x: u32, k: usize, floor: f32, st: &mut SpecStats) -> Result<Vec<u32>> {
-        if st.per_pos.len() < k {
-            st.per_pos.resize(k, (0, 0));
-        }
-        let p1 = seq.len();
-        let k = k.min(self.check_most().saturating_sub(1));
-        let t = std::time::Instant::now();
-        let mut batch = vec![x];
-        let (mut tok, mut chain) = (x, 1.0f32);
-        for j in 0..k.min(self.cap - p1 - 1) {
-            let (d, p) = self.mtp_draft(tok, p1 + j, j == 0)?;
-            // a draft is checked only while the whole chain is likely enough to be right
-            chain *= p;
-            if chain < floor {
-                st.dropped += 1;
-                break;
-            }
-            batch.push(d);
-            tok = d;
-        }
-        st.t_draft += t.elapsed().as_secs_f64();
-        let t = std::time::Instant::now();
-        let kk = batch.len() - 1;
-        seq.extend_from_slice(&batch);
-        let mut g: Vec<u32> = self.forward_batch(&batch, p1, seq, Want::Check)?.iter().map(|v| v.to_bits()).collect();
-        self.last_pass = Some((p1, kk + 1));
-        st.t_verify += t.elapsed().as_secs_f64();
-        let mut a = 0;
-        while a < kk && batch[a + 1] == g[a] {
-            a += 1;
-        }
-        let t = std::time::Instant::now();
-        self.mtp_catchup(&batch[..=a], p1)?;
-        st.t_catchup += t.elapsed().as_secs_f64();
-        st.cycles += 1;
-        st.drafted += kk;
-        st.accepted += a;
-        for j in 0..kk {
-            st.per_pos[j].1 += 1;
-            st.per_pos[j].0 += (j < a) as usize;
-        }
-        if a < kk {
-            let t = std::time::Instant::now();
-            self.keep_first(p1, kk + 1, a + 1);
-            st.replays += 1;
-            st.t_replay += t.elapsed().as_secs_f64();
-        }
-        seq.truncate(p1 + a + 1);
-        g.truncate(a + 1);
-        Ok(g)
-    }
-
-    /// Take the last [`spec_step`](Self::spec_step) back to a sequence of `len` tokens (at least its first token stays). For a caller that
-    /// stops before the tokens accepted ahead. Only directly after that step. The next draft may be a poor guess, nothing else is affected.
+    /// Take the last [`check`](Self::check) back to a sequence of `len` tokens (at least its first token stays). Only directly after it.
     pub fn take_back(&mut self, len: usize) {
-        let (p1, n) = self.last_pass.expect("a spec_step came before");
+        let (p1, n) = self.last_pass.expect("a checking pass came before");
         assert!(len > p1 && len <= p1 + n);
         self.keep_first(p1, n, len - p1);
-    }
-
-    /// Greedy speculative decoding with the MTP block, at most `k` drafts per verify step, as long as the product of their
-    /// probabilities stays at `floor` or above (0 = always `k`). `seq` = the tokens the trunk has processed (their MTP cells
-    /// filled by [`mtp_catchup`](Self::mtp_catchup)), `last_logits` = the trunk's logits after `seq`. Appends `n_new` greedy tokens to `seq`
-    /// (the last one is returned unprocessed in the second slot of the result: `seq` + that token = the full greedy continuation).
-    pub fn spec_decode(&mut self, seq: &mut Vec<u32>, last_logits: &[f32], n_new: usize, k: usize, floor: f32, st: &mut SpecStats) -> Result<u32> {
-        let len0 = seq.len();
-        let mut x = crate::argmax(last_logits) as u32;
-        // generated so far = (seq.len() - len0) processed + the pending x
-        while seq.len() - len0 + 1 < n_new {
-            let left = n_new - (seq.len() - len0 + 1);
-            x = *self.spec_step(seq, x, k.min(left), floor, st)?.last().unwrap();
-        }
-        Ok(x)
     }
 }
 
