@@ -12,6 +12,10 @@ path = "src/main.rs"
 
 [features]
 default = []
+# Embedding models (gemma-embedding) on /v1/embeddings: CPU, or a card with embed-cuda (LB_CUDA_DEVICE) / embed-wgpu (LB_WGPU_DEVICE).
+embed = ["dep:lb-embed", "dep:lb-gguf"]
+embed-cuda = ["embed", "lb-embed/cuda"]
+embed-wgpu = ["embed", "lb-embed/wgpu"]
 # Resident LFM2 experts on the wgpu device named by LB_WGPU_DEVICE.
 gpu = ["lb-lfm2/gpu"]
 # Also build the cubecl-cuda runtime (LB_CUDA_DEVICE=N); see lb-q4-gpu.
@@ -37,6 +41,7 @@ deepseek4-gpu = ["deepseek4", "lb-deepseek4/gpu"]
 deepseek4-cuda = ["deepseek4-gpu", "lb-deepseek4/cuda"]
 
 [dependencies]
+lb-embed = { path = "../lb-embed", optional = true }
 lb-inkling2 = { path = "../lb-inkling2", optional = true }
 lb-deepseek4 = { path = "../lb-deepseek4", optional = true }
 lb-q4-gpu = { workspace = true, optional = true }
