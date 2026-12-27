@@ -1537,7 +1537,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
             let part = |q: &QuantMat<'a>| { let per = q.row_bytes() * q.rows / c.n_expert; QuantMat { ty: q.ty, rows: q.rows / c.n_expert, cols: q.cols, bytes: &q.bytes[e * per..(e + 1) * per] } };
             (part(&l.gate_exps), part(&l.up_exps), part(&l.down_exps))
         };
-        let locked = r_layers < nl && Self::lock_experts(&gpu, &mine[r_layers..]);
+        // one of several cards locks the experts of all layers: their ranges in the file overlap, and the driver locks a page once for all cards
+        let locked = r_layers < nl && Self::lock_experts(&gpu, if nl == c.n_layer { &mine[r_layers..] } else { &m.layers });
         if r_layers < nl && !locked {
             gpu.warm_pinned(slot_bytes / 4);
         }

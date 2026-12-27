@@ -742,9 +742,9 @@ impl Gpu {
     pub unsafe fn register_mapping(&self, map: &[u8]) -> Result<usize, String> {
         let dev = self.cuda_index.ok_or("register_mapping: not a CUDA device")?;
         // SAFETY: forwarded to the caller's contract.
-        let reg = unsafe { crate::registered::HostRegistration::new(dev, map)? };
+        let reg = unsafe { crate::registered::HostRegistration::shared(dev, map)? };
         let n = reg.len();
-        self.registered.lock().expect("registered").push(std::sync::Arc::new(reg));
+        self.registered.lock().expect("registered").push(reg);
         Ok(n)
     }
 

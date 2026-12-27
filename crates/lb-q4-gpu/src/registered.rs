@@ -16,7 +16,7 @@ use cubecl::bytes::{AccessError, AccessPolicy, AllocationController, AllocationP
 use cudarc::driver::{result, sys};
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 const PAGE: usize = 4096;
 
@@ -31,7 +31,27 @@ pub struct HostRegistration {
 unsafe impl Send for HostRegistration {}
 unsafe impl Sync for HostRegistration {}
 
+/// The ranges this process has locked. The driver refuses to lock a page twice, also for another card.
+static LOCKED: Mutex<Vec<Weak<HostRegistration>>> = Mutex::new(Vec::new());
+
 impl HostRegistration {
+    /// The lock on `map` for card `device`: one that any card of this process already holds over all of it, else a [`new`](Self::new) one. A lock
+    /// is made portable, so every card copies from it at the locked speed.
+    ///
+    /// # Safety
+    /// As [`new`](Self::new).
+    pub unsafe fn shared(device: usize, map: &[u8]) -> Result<Arc<Self>, String> {
+        let mut held = LOCKED.lock().expect("LOCKED");
+        held.retain(|w| w.strong_count() > 0);
+        if let Some(r) = held.iter().filter_map(Weak::upgrade).find(|r| r.contains(map)) {
+            return Ok(r);
+        }
+        // SAFETY: forwarded to the caller's contract.
+        let r = Arc::new(unsafe { Self::new(device, map)? });
+        held.push(Arc::downgrade(&r));
+        Ok(r)
+    }
+
     /// Page-lock the pages of `map` (rounded out to page boundaries, so `map` must be a
     /// mapping, not a slice of some larger heap object) on CUDA device `device`'s primary
     /// context, read-only.
@@ -47,7 +67,7 @@ impl HostRegistration {
             let dev = result::device::get(device as i32).map_err(|e| format!("cuDeviceGet({device}): {e}"))?;
             let ctx = result::primary_ctx::retain(dev).map_err(|e| format!("cuDevicePrimaryCtxRetain({device}): {e}"))?;
             result::ctx::set_current(ctx).map_err(|e| format!("cuCtxSetCurrent: {e}"))?;
-            let r = sys::cuMemHostRegister_v2(start as *mut c_void, end - start, sys::CU_MEMHOSTREGISTER_READ_ONLY);
+            let r = sys::cuMemHostRegister_v2(start as *mut c_void, end - start, sys::CU_MEMHOSTREGISTER_READ_ONLY | sys::CU_MEMHOSTREGISTER_PORTABLE);
             if r != sys::CUresult::CUDA_SUCCESS {
                 let _ = result::primary_ctx::release(dev);
                 return Err(format!("cuMemHostRegister({} MB, read-only): {r:?}", (end - start) >> 20));

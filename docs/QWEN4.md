@@ -1965,3 +1965,21 @@ price (1,097 ms; really 64), so drafting stopped after two tries; now each lengt
 - **Split.** The engine picks 22 + 18 layers here (`--plan` with this morning's numbers said 21 + 19). It evens out the free memory, not the work: 36,391 tokens read at 1,950 and 1,940 tok/s, against 2,019 with `LB_Q4_SPLIT=21,19` (one run). Same words. The c1 adapter therefore sets 21,19. Open: weigh the split by the time each card needs.
 - **Copied drafts.** Printing a file again with one name changed: 58.4 and 58.4 tok/s with drafts, 36.7 and 38.6 without. New text: 40.2 with, 40.3 without. Same words in all four cases.
 - **Not good yet.** The first request with a tool list after a start took 22.8 s before the first word (187 tokens), the first 4,000-token prompt 9.2 s. Cause not looked into.
+
+## Round 27 (2026-12-27): the most used experts on the cards, the rest in RAM; one engine over two cards against two engines on one RAM copy
+
+c1, Tesla T10 + Tesla P100, UD-Q4_K_XL, batch 2,048, context 36,864, `LB_Q4_RES=0 --gpu-budget-mb 8000`, `LB_Q4_COPY=3`. Greedy, up to 400 tokens written. Tokens/s.
+
+| | card memory T10 / P100 | read 4,063 (first long prompt) | read 14,942 | read 29,126 | write (4 texts) | copy a file | 6 answers |
+|---|---|---|---|---|---|---|---|
+| every expert on the cards, one engine | 13.9 / 14.9 GiB | 136 | 1,660 | 1,755 | 40.0-40.2 | 59.3 | right |
+| hot experts, one engine, profile of 12-21 | 11.4 / 11.8 GiB | 139 | 712 | 1,003 | 34.8-38.3 | 48.3 | right |
+| the same, lock shared by both cards, new profile | 11.4 / 11.8 GiB | 197 | 869 | 1,236 | 35.2-38.7 | 48.9 | right |
+| two engines at once: T10 | 14.4 GiB | 176 | 524 | 537 | 32.2-38.1 | 41.0 | right |
+| two engines at once: P100 | 14.5 GiB | 220 | 505 | 502 | 25.8-30.3 | 36.0 | right |
+
+- **Two engines** (one a card, 10 CPU threads each, `--cpunodebind=1` both): about 68 tok/s written together against 38 for one engine given two requests, which it answers one after the other (the second waited 11.0 s). Alone each writes as fast as with the other at work (T10 32.7-38.1, P100 26.6-30.8), so the CPU and RAM are not the limit at this load.
+- **RAM:** both map one file: 34.6 GB shared, 0.6 GB of its own each (`smaps_rollup`).
+- Each card holds 7.0 GB of experts in the two-engine form (3,368 and 3,393 of 10,240; 82.3 % of the recorded picks), 7.4 GB in the one-engine form (98 % of the picks of its layers).
+- **Fault fixed:** the second card of one process got `CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED` and went on without the page lock (a copied expert 0.82-1.08 ms instead of about 0.2). The first card now locks the experts of all layers, portable, and the others share it. The gain in the table (1,003 to 1,236) is lock and profile together; they were not measured apart.
+- **Profile:** `packing/qwen4-35b-a3b.lbq4prf` is now the written tokens of 12-24 and 12-25 (124,216). Replay on 12-25 with 37 % of the experts held: profile of 12-21 76.6 %, written tokens of 12-24 alone 84.8 %, best a fixed set could do 85.3 %. For prompts it is poor in every form (38 %; built on prompts 61 %), which is why reading loses more than writing.
