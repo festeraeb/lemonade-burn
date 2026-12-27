@@ -1902,8 +1902,6 @@ dependencies = [
 [[package]]
 name = "cubecl-llvm"
 version = "0.11.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "020c9587b0135d25050994baa988aed4bf0be8c1d6678bfa023af84de1d28709"
 dependencies = [
  "cc",
  "cubecl-core",
@@ -5430,8 +5428,6 @@ dependencies = [
 [[package]]
 name = "pliron-llvm"
 version = "0.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b04f59dc2ac2198d67f24775a5d5b37f7d4da1feedc893cd43f2cb7d8ff1d9a"
 dependencies = [
  "bitflags",
  "llvm-sys",

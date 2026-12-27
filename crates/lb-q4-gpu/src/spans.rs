@@ -511,28 +511,71 @@ pub fn can(m: &IqMat, j: &Job<'_>, s: Shape) -> bool {
         && j.experts.is_none_or(|e| e.bytes % 4 == 0)
 }
 
-/// The shape for this job, `None`: `iq::qmv_kernel` does it. One rule that is within a few percent of the best shape on an MI25 (planes of 64)
-/// and on an RX 6700 XT (32) for the matrices of Qwen 4 (2026-12-25, `qwen4-gemm-check --shapes`), except where that shape takes much longer to
-/// build: a kernel is built once a process and shape, 0.1 s with one row a unit, 0.17 with two, 0.35 with four, and three times that for Q6_K.
-/// A CUDA card is not measured yet and keeps the old kernel. `LB_Q4_SPANS=0`: the old one everywhere; `1`: this one on CUDA too.
+/// Units a row, rows a unit and [`Shape::direct`] for a matrix of format `kind` with `n` pieces a row; `None`: the old kernel is faster, or nobody
+/// measured the card. Measured one token at a time with the matrices of Qwen 4 (`qwen4-gemm-check --shapes`): MI25 (planes of 64) and RX 6700 XT
+/// (32) on 2026-12-25, Tesla P100 and T10 on 2026-12-27. A shape that takes much longer to build had to be clearly faster: a kernel is built once
+/// a process and shape, 0.1 s with one row a unit, 0.17 with two, 0.35 with four, and three times that for Q6_K.
+///
+/// The NVIDIA cards want the activations in shared memory at every length: straight from the buffer the same shape takes up to three times as long.
+fn rule(cuda: Option<(u32, u32)>, half_a_plane: usize, kind: u32, n: usize) -> Option<(usize, usize, bool)> {
+    if n < 4 {
+        return None;
+    }
+    let few = 1 << n.ilog2();
+    Some(match cuda {
+        // Volta and later (T10, RTX 2060): 32 KB or more of shared memory a cube, and conversions of a byte are cheap
+        Some((7.., _)) => match (kind, n) {
+            (K_Q6K, ..8) => (4, 1, false),
+            (K_Q6K, _) => (16, 2, false),
+            (K_F32, _) => (few.min(32), 1, false),
+            (K_Q8_0, ..8) => (4, 1, false),
+            (K_Q8_0, ..32) => (8, 4, true),
+            (K_Q8_0, ..128) => (16, 2, false),
+            (K_Q8_0, _) => (64, 4, false),
+            (_, ..32) => (8, 4, false),
+            _ => (16, 4, false),
+        },
+        // GP100
+        Some((6, 0)) => match (kind, n) {
+            (K_Q6K, ..8) => (4, 2, false),
+            (K_Q6K, _) => (16, 2, false),
+            (K_F32, _) => (few.min(32), 1, false),
+            (K_Q8_0, ..8) => (4, 1, false),
+            (K_Q8_0, ..32) => (8, 4, true),
+            (K_Q8_0, ..128) => (32, 1, false),
+            (K_Q8_0, _) => (32, 2, false),
+            (_, ..32) => (4, 4, false),
+            _ => (16, 4, false),
+        },
+        Some(_) => return None,
+        None => match (kind, n) {
+            (K_Q6K, _) => (4, 1, false),
+            (K_F32, 32..) => (32, 1, true),
+            (_, ..32) => (few, 2, false),
+            (K_Q8_0, ..64) => (half_a_plane, 2, false),
+            (_, ..64) => (16, 2, false),
+            (_, ..128) => (8, 2, false),
+            _ => (32, 2, true),
+        },
+    })
+}
+
+/// Is one launch of this path for several tokens through a dense matrix with `n` pieces a row faster than `iq`'s kernel that reads a weight once for
+/// up to four of them? On a CUDA card only where the rows are short.
+pub fn for_several(cuda: Option<(u32, u32)>, n: usize) -> bool {
+    cuda.is_none() || n <= 8
+}
+
+/// The shape for this job, `None`: `iq::qmv_kernel` does it. See [`rule`]. `LB_Q4_SPANS=0`: the old kernel everywhere.
 pub fn pick(gpu: &Gpu, m: &IqMat, j: &Job<'_>) -> Option<Shape> {
-    static SAID: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let said = *SAID.get_or_init(|| std::env::var("LB_Q4_SPANS").ok().map(|v| v.trim() != "0"));
-    if !said.unwrap_or(gpu.compute_capability.is_none()) || !fits(m) {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("LB_Q4_SPANS").is_ok_and(|v| v.trim() == "0")) || !fits(m) {
         return None;
     }
     let half_a_plane = if gpu.use_plane { (gpu.plane_size.1 as usize / 2).clamp(8, 32) } else { 16 };
-    let (lanes, rows, direct) = match (m.kind, spans(m)) {
-        (_, 0..4) => return None,
-        (K_Q6K, _) => (4, 1, false),
-        (K_F32, 32..) => (32, 1, true),
-        (_, n @ 4..32) => (1 << n.ilog2(), 2, false),
-        (K_Q8_0, 32..64) => (half_a_plane, 2, false),
-        (_, 32..64) => (16, 2, false),
-        (_, 64..128) => (8, 2, false),
-        _ => (32, 2, true),
-    };
-    [rows, 1].into_iter().map(|rows| Shape { lanes, rows, direct }).find(|&s| can(m, j, s))
+    let (lanes, rows, direct) = rule(gpu.compute_capability, half_a_plane, m.kind, spans(m))?;
+    // fewer rows a unit where the rows do not divide by them; then, for several products in one launch, more units a row
+    [(lanes, rows), (lanes, 1), (32, 1)].into_iter().map(|(lanes, rows)| Shape { lanes, rows, direct }).find(|&s| can(m, j, s))
 }
 
 /// One launch of `s` for `j` with the matrix `m` (the first of the experts).
@@ -580,4 +623,57 @@ pub fn launch(gpu: &Gpu, m: &IqMat, j: &Job<'_>, s: Shape) {
         );
     }
     gpu.tr(crate::iq::kind_name(m.kind), m.rows * j.nk);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const P100: Option<(u32, u32)> = Some((6, 0));
+    const T10: Option<(u32, u32)> = Some((7, 5));
+
+    /// Every shape below was within 10 % of the fastest of its matrix on that card (`qwen4-gemm-check --shapes`, Qwen 4 Q4_K_XL, 2026-12-27).
+    #[test]
+    fn a_measured_cuda_card_gets_its_own_shapes() {
+        // format, pieces a row, on a P100, on a T10
+        for (kind, n, p100, t10) in [
+            (K_Q8_0, 128, (32, 2, false), (64, 4, false)), // the way into a stream, 260 x 8192
+            (K_Q8_0, 4, (4, 1, false), (4, 1, false)),     // out of it, 8192 x 256
+            (K_Q8_0, 8, (8, 4, true), (8, 4, true)),       // shared expert, down
+            (K_Q8_0, 32, (32, 1, false), (16, 2, false)),  // the mixer's 12288 x 2048
+            (K_Q8_0, 64, (32, 1, false), (16, 2, false)),
+            (K_F32, 32, (32, 1, false), (32, 1, false)),
+            (K_Q4K, 32, (16, 4, false), (16, 4, false)),
+            (K_Q5K, 32, (16, 4, false), (16, 4, false)),
+            (K_Q5K, 8, (4, 4, false), (8, 4, false)),
+            (K_Q6K, 4, (4, 2, false), (4, 1, false)),
+            (K_Q6K, 16, (16, 2, false), (16, 2, false)),   // the output head
+        ] {
+            assert_eq!(rule(P100, 32, kind, n), Some(p100), "P100, format {kind}, {n} pieces");
+            assert_eq!(rule(T10, 32, kind, n), Some(t10), "T10, format {kind}, {n} pieces");
+        }
+    }
+
+    /// `qwen4-gemm-check --batch 2,3,4` on a P100 and a T10, 2026-12-27: 2 tokens through 12288 x 2048 take 140 us with every weight read once and 169
+    /// with it read for each token; through 8192 x 256 it is 64 against 21.
+    #[test]
+    fn several_tokens_take_this_path_on_cuda_only_through_short_rows() {
+        for cc in [P100, T10] {
+            assert!(for_several(cc, 4) && for_several(cc, 8));
+            assert!(!for_several(cc, 16) && !for_several(cc, 32) && !for_several(cc, 128));
+        }
+        assert!(for_several(None, 4) && for_several(None, 128));
+    }
+
+    #[test]
+    fn a_card_nobody_measured_keeps_the_old_kernel_and_other_makes_their_rule() {
+        assert_eq!(rule(Some((6, 1)), 32, K_Q8_0, 32), None);
+        assert_eq!(rule(None, 32, K_Q8_0, 32), Some((32, 2, false)));
+        assert_eq!(rule(None, 16, K_Q8_0, 32), Some((16, 2, false)));
+        assert_eq!(rule(None, 32, K_F32, 32), Some((32, 1, true)));
+        assert_eq!(rule(None, 32, K_Q8_0, 128), Some((32, 2, true)));
+        for cc in [P100, T10, None] {
+            assert_eq!(rule(cc, 32, K_Q8_0, 3), None, "a row of three pieces");
+        }
+    }
 }

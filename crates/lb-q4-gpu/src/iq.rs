@@ -1203,6 +1203,9 @@ pub fn qmvn_silu(gpu: &Gpu, tab: &Handle, m: &IqMat, n: usize, x: &Handle, x_len
 /// As [`qmvn`] (`act` 1: as [`qmvn_silu`]) with one launch of [`crate::spans`] for all tokens. `false`: not a job for it, nothing is done.
 #[allow(clippy::too_many_arguments)]
 pub fn qmvn_spans(gpu: &Gpu, m: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize, act: u32, xscale: f32) -> bool {
+    if n > 1 && !crate::spans::for_several(gpu.compute_capability, crate::spans::spans(m)) {
+        return false;
+    }
     let job = crate::spans::Job { x, x_len, x_off, x_stride, x_div: 1, out, out_len, o_off, o_stride, nk: n, act, xscale, experts: None };
     crate::spans::pick(gpu, m, &job).map(|s| crate::spans::launch(gpu, m, &job, s)).is_some()
 }
