@@ -18,6 +18,7 @@
 //! * head: one more read with `output_norm`, then `output.weight`.
 
 pub mod config;
+pub mod fast;
 pub mod math;
 pub mod model;
 pub mod tap;
