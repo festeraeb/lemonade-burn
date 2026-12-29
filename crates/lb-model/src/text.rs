@@ -24,9 +24,13 @@ pub enum ChatStyle {
     /// (assistant history `<think>reasoning</think>content`), generation prompt `<think>` (effort high) or `<think></think>` (off).
     Qwen4,
     /// Inkling 2 (`inkling2_loop`): `<|message_role|><|content_text|>text<|end_message|>`, an effort line before the first message that
-    /// is not a system one, no BOS and no generation prompt (the model opens its own turn). Its reasoning block is decoded as
-    /// `<think>..</think>` so the rest of the server needs no second rule.
+    /// is not a system one, no BOS and no generation prompt (the model opens its own turn). Its reasoning is decoded as `<think>..</think>` and
+    /// its tool calls as `<tool_call>..</tool_call>`, so the rest of the server needs no second rule.
     Inkling2,
+    /// Muse Glimmer (`muse-glimmer`): a turn is one message or several, `<|start|>assistant to=RECIPIENT<|message|>text`, ended by `<|eom|>`
+    /// (another message follows) or `<|eot|>` (end of turn). The prompt is written by the file's own template (lb-server `glimmer_chat.rs`),
+    /// and the markers stay in the decoded text: they say what is reasoning, answer and tool call.
+    Glimmer,
     /// Mistral's v15 format (`nemochonk`): the prompt is always written by the model file's own template (`lb-server`,
     /// `chat_template.rs`); the text codec only reads replies: the control tokens `[THINK]` and `[/THINK]` become `<think>` and
     /// `</think>`. The tokenizer does not add the BOS, the template writes it.
@@ -38,8 +42,11 @@ const MISTRAL_THINK: u32 = 34;
 const MISTRAL_END_THINK: u32 = 35;
 
 /// Marker tokens of [`ChatStyle::Inkling2`] that shape the decoded text.
+const INK_MODEL: u32 = 200001;
+const INK_TEXT: u32 = 200004;
 const INK_THINKING: u32 = 200008;
 const INK_END_MESSAGE: u32 = 200010;
+const INK_CALL: u32 = 200049;
 
 pub struct TextCodec {
     pub tok: tokenizers::Tokenizer,
@@ -162,6 +169,9 @@ impl TextCodec {
     /// `encode_chat` with `suffix` appended after the assistant header (e.g. an empty
     /// `<think></think>` to answer without reasoning).
     pub fn encode_chat_suffix(&self, messages: &[ChatMessage], suffix: &str) -> Result<Vec<u32>> {
+        if self.style == ChatStyle::Glimmer {
+            return Err(anyhow!("a Muse Glimmer prompt is written by the model file's own chat template"));
+        }
         if self.style == ChatStyle::Inkling2 {
             let text = match suffix {
                 "<think></think>" => Self::render_inkling2(messages, false),
@@ -197,10 +207,13 @@ impl TextCodec {
     }
 
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
-        if matches!(self.style, ChatStyle::Inkling2 | ChatStyle::MistralV15) {
-            // the text between a thinking marker and its end of message becomes a <think> block; every other marker is dropped
-            // (the tokenizer keeps those the reader of a reply needs, such as Mistral's `[TOOL_CALLS]`)
-            let (open, close) = if self.style == ChatStyle::Inkling2 { (INK_THINKING, INK_END_MESSAGE) } else { (MISTRAL_THINK, MISTRAL_END_THINK) };
+        if self.style == ChatStyle::Inkling2 {
+            return self.decode_inkling2(ids);
+        }
+        if self.style == ChatStyle::MistralV15 {
+            // the text between a thinking marker and its end becomes a <think> block; every other marker is dropped (the tokenizer keeps
+            // those the reader of a reply needs, such as Mistral's `[TOOL_CALLS]`)
+            let (open, close) = (MISTRAL_THINK, MISTRAL_END_THINK);
             let mut out = String::new();
             let (mut from, mut thinking) = (0usize, false);
             for (i, &id) in ids.iter().enumerate() {
@@ -217,7 +230,58 @@ impl TextCodec {
             out.push_str(&self.tok.decode(&ids[from..], true).map_err(|e| anyhow!("decode: {e}"))?);
             return Ok(out);
         }
-        self.tok.decode(ids, true).map_err(|e| anyhow!("decode: {e}"))
+        self.tok.decode(ids, self.style != ChatStyle::Glimmer).map_err(|e| anyhow!("decode: {e}"))
+    }
+
+    /// A reply of Inkling 2 is a row of messages, `<|message_model|>HEADER<|content_KIND|>BODY<|end_message|>`. Thinking comes out as
+    /// `<think>BODY</think>`, a tool call as `<tool_call>BODY</tool_call>` (its body is `{"name":..,"args":{..}}`), text as it is, so the rest
+    /// of the server needs no rule of its own. The header is the name of the called tool, which the body repeats: it is left out. What is
+    /// given out only ever grows with more tokens, so a stream can send it as it comes.
+    fn decode_inkling2(&self, ids: &[u32]) -> Result<String> {
+        #[derive(PartialEq)]
+        enum In {
+            Header,
+            Text,
+            Thinking,
+            Call,
+        }
+        let plain = |a: usize, b: usize| self.tok.decode(&ids[a..b], true).map_err(|e| anyhow!("decode: {e}"));
+        let mut out = String::new();
+        // a reply may go on inside a text the prompt opened
+        let (mut from, mut at) = (0usize, In::Text);
+        for (i, &id) in ids.iter().enumerate() {
+            if !matches!(id, INK_MODEL | INK_TEXT | INK_THINKING | INK_END_MESSAGE | INK_CALL) {
+                continue;
+            }
+            // a message that ends without saying what it is was text
+            if at != In::Header || id == INK_END_MESSAGE {
+                out.push_str(&plain(from, i)?);
+            }
+            from = i + 1;
+            if at == In::Thinking && id != INK_THINKING {
+                out.push_str("</think>");
+            } else if at == In::Call {
+                out.push_str("</tool_call>");
+            }
+            at = match id {
+                INK_MODEL => In::Header,
+                INK_THINKING => {
+                    if at != In::Thinking {
+                        out.push_str("<think>");
+                    }
+                    In::Thinking
+                }
+                INK_CALL => {
+                    out.push_str("<tool_call>");
+                    In::Call
+                }
+                _ => In::Text,
+            };
+        }
+        if at != In::Header {
+            out.push_str(&plain(from, ids.len())?);
+        }
+        Ok(out)
     }
 
     pub fn is_stop(&self, id: u32) -> bool {
@@ -265,5 +329,70 @@ mod qwen4_tests {
         let on = "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi  there\n<|im_end|>\n<|im_start|>assistant\n<think></think>Hello!<|im_end|>\n<|im_start|>user\nName a lake.<|im_end|>\n<|im_start|>assistant\n<think>";
         assert_eq!(TextCodec::render_qwen4(&msgs, false), off);
         assert_eq!(TextCodec::render_qwen4(&msgs, true), on);
+    }
+}
+
+#[cfg(test)]
+mod inkling2_tests {
+    use super::*;
+
+    /// A made-up vocabulary: the real marker tokens with their real ids, and a few pieces of text.
+    fn codec() -> TextCodec {
+        let marks = [(200001, "<|message_model|>"), (200004, "<|content_text|>"), (200006, "<|content_model_end_sampling|>"), (200008, "<|content_thinking|>"), (200010, "<|end_message|>"), (200049, "<|content_invoke_tool_json|>"), (200057, "<|content_invoke_tool_text|>")];
+        let words = ["Need the weather.", "I will check.", "get", "_weather", "{\"name\":\"get_weather\",", "\"args\":{\"city\":\"Oslo\"}}", "find_files", "{\"name\":\"find_files\",\"args\":{}}", " Done."];
+        let mut vocab: Vec<String> = words.iter().enumerate().map(|(i, w)| format!("{}:{i}", quoted(w))).collect();
+        vocab.extend(marks.iter().map(|(i, m)| format!("{}:{i}", quoted(m))));
+        let added: Vec<String> = marks.iter().map(|(i, m)| format!(r#"{{"id":{i},"content":{},"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}}"#, quoted(m))).collect();
+        let json = format!(
+            r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{}],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":{{"type":"Fuse"}},"model":{{"type":"WordLevel","vocab":{{{}}},"unk_token":"get"}}}}"#,
+            added.join(","), vocab.join(",")
+        );
+        TextCodec { tok: json.parse().unwrap(), bos: 200006, style: ChatStyle::Inkling2, stops: vec![200006] }
+    }
+    fn quoted(s: &str) -> String {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    }
+    const MODEL: u32 = 200001;
+    const TEXT: u32 = 200004;
+    const THINK: u32 = 200008;
+    const END: u32 = 200010;
+    const CALL: u32 = 200049;
+
+    /// The whole reply at once, and token by token: the stream must give the same text and never take back what it sent.
+    fn read(ids: &[u32]) -> String {
+        let c = codec();
+        let whole = c.decode(ids).unwrap();
+        let mut d = StreamDecoder::new();
+        let mut sent = String::new();
+        for &id in ids {
+            sent.push_str(&d.push(&c, id).unwrap());
+            assert!(whole.starts_with(&sent), "sent {sent:?} of {whole:?}");
+        }
+        assert_eq!(sent, whole);
+        whole
+    }
+
+    #[test]
+    fn thinking_and_answer_read_as_before() {
+        assert_eq!(read(&[MODEL, THINK, 0, END, MODEL, TEXT, 1, END]), "<think>Need the weather.</think>I will check.");
+        // thinking off: the prompt already opened the answer
+        assert_eq!(read(&[1, 8, END]), "I will check. Done.");
+    }
+
+    #[test]
+    fn a_call_becomes_a_tool_call_block() {
+        // the name before the marker is the header of the message, not content: it is in the JSON again
+        assert_eq!(read(&[MODEL, 2, 3, CALL, 4, 5, END]), r#"<tool_call>{"name":"get_weather","args":{"city":"Oslo"}}</tool_call>"#);
+        assert_eq!(
+            read(&[MODEL, THINK, 0, END, MODEL, TEXT, 1, END, MODEL, 2, 3, CALL, 4, 5, END, MODEL, 6, CALL, 7, END]),
+            concat!("<think>Need the weather.</think>I will check.", r#"<tool_call>{"name":"get_weather","args":{"city":"Oslo"}}</tool_call>"#, r#"<tool_call>{"name":"find_files","args":{}}</tool_call>"#)
+        );
+        // cut off inside the call: the block stays open, its reader decides
+        assert_eq!(read(&[MODEL, 2, 3, CALL, 4]), r#"<tool_call>{"name":"get_weather","#);
+    }
+
+    #[test]
+    fn a_message_without_a_content_marker_is_still_text() {
+        assert_eq!(read(&[MODEL, 1, END]), "I will check.");
     }
 }

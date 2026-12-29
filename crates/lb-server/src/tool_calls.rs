@@ -13,7 +13,7 @@
 //! with a text value written as it is and any other value as JSON. [`ToolSplit`] takes the calls out of the reply text and gives
 //! them as OpenAI function calls (`arguments` as the text of one JSON object); the rest stays content. A value is text when the
 //! tool's schema says its parameter is a string, else it is read as JSON when it parses as JSON and as text when it does not.
-//! A `<tool_call>` block holding one JSON object `{"name": .., "arguments": {..}}` (the older Qwen form) is read too.
+//! A `<tool_call>` block holding JSON objects `{"name": .., "arguments": {..}}` (the older Qwen form; Inkling 2 with `args`) is read too.
 //! A block that is not a call is given back as content, unchanged. Text arrives in chunks: nothing of a block, or of what may be
 //! the start of one, is sent as content before it is known what it is.
 //!
@@ -88,6 +88,19 @@ impl Braces {
     }
 }
 
+/// Function name -> its parameters that the schema declares as strings.
+pub fn text_params(tools: Option<&Json>) -> HashMap<String, HashSet<String>> {
+    let mut all = HashMap::new();
+    for t in tools.and_then(Json::as_array).into_iter().flatten() {
+        let f = t.get("function").filter(|f| f.is_object()).unwrap_or(t);
+        let Some(name) = f.get("name").and_then(Json::as_str) else { continue };
+        let props = f.pointer("/parameters/properties").and_then(Json::as_object);
+        let text: HashSet<String> = props.into_iter().flatten().filter(|(_, schema)| only_string(schema)).map(|(k, _)| k.clone()).collect();
+        all.insert(name.to_string(), text);
+    }
+    all
+}
+
 /// Length of the longest suffix of `s` that is a proper prefix of `tag`.
 pub fn tag_prefix_len(s: &str, tag: &str) -> usize {
     (1..tag.len()).rev().find(|&n| s.len() >= n && s.is_char_boundary(s.len() - n) && tag.starts_with(&s[s.len() - n..])).unwrap_or(0)
@@ -96,15 +109,7 @@ pub fn tag_prefix_len(s: &str, tag: &str) -> usize {
 impl ToolSplit {
     /// `tools`: the request's `tools` array (function tools, or bare function objects); only the parameter types are read.
     pub fn new(tools: Option<&Json>) -> Self {
-        let mut text_params = HashMap::new();
-        for t in tools.and_then(Json::as_array).into_iter().flatten() {
-            let f = t.get("function").filter(|f| f.is_object()).unwrap_or(t);
-            let Some(name) = f.get("name").and_then(Json::as_str) else { continue };
-            let props = f.pointer("/parameters/properties").and_then(Json::as_object);
-            let text: HashSet<String> = props.into_iter().flatten().filter(|(_, schema)| only_string(schema)).map(|(k, _)| k.clone()).collect();
-            text_params.insert(name.to_string(), text);
-        }
-        Self { text_params, buf: String::new(), in_block: false, searched: 0, gap: String::new(), after_call: false, mistral: false, json: Braces::default() }
+        Self { text_params: text_params(tools), buf: String::new(), in_block: false, searched: 0, gap: String::new(), after_call: false, mistral: false, json: Braces::default() }
     }
 
     /// The reader of `[TOOL_CALLS]NAME[ARGS]{..}`.
@@ -266,7 +271,7 @@ impl ToolSplit {
             rest = inner.trim_start();
         }
         if rest.starts_with('{') {
-            return json_call(rest).map(|c| vec![c]);
+            return json_calls(rest);
         }
         let mut calls = Vec::new();
         while !rest.is_empty() {
@@ -311,7 +316,11 @@ fn tag_name(s: &str) -> Option<&str> {
 /// it when that is JSON (Python's `True`, `False`, `None` are read as well), and becomes a JSON string when it is not.
 fn value_json(raw: &str, text: bool) -> String {
     let v = raw.strip_prefix('\n').unwrap_or(raw);
-    let v = v.strip_suffix('\n').unwrap_or(v);
+    plain_value(v.strip_suffix('\n').unwrap_or(v), text)
+}
+
+/// [`value_json`] for a format that puts nothing around the value.
+pub fn plain_value(v: &str, text: bool) -> String {
     if !text {
         let t = v.trim();
         if serde_json::from_str::<serde::de::IgnoredAny>(t).is_ok() {
@@ -328,7 +337,7 @@ fn value_json(raw: &str, text: bool) -> String {
 }
 
 /// Whether a parameter's schema allows nothing but a string.
-fn only_string(schema: &Json) -> bool {
+pub fn only_string(schema: &Json) -> bool {
     let all = |v: Option<&Json>, f: &dyn Fn(&Json) -> bool| v.and_then(Json::as_array).is_some_and(|a| !a.is_empty() && a.iter().all(f));
     match schema.get("type") {
         Some(Json::String(t)) => t == "string",
@@ -342,11 +351,27 @@ fn only_string(schema: &Json) -> bool {
     }
 }
 
-/// `{"name": .., "arguments": {..}}` in a block; `arguments` may also be a string holding the object, or be left out.
-fn json_call(body: &str) -> Option<ToolCall> {
-    let v: minijinja::Value = serde_json::from_str(body).ok()?;
+/// The calls of a block written as JSON: one object or several. A call the prompt opened has no closing tag of its own, so the next call's
+/// opening tag may stand between two of them. Anything else beside the objects: no call.
+fn json_calls(body: &str) -> Option<Vec<ToolCall>> {
+    let mut rest = body;
+    let mut calls = Vec::new();
+    while !rest.is_empty() {
+        let mut objects = serde_json::Deserializer::from_str(rest).into_iter::<minijinja::Value>();
+        calls.push(json_call(&objects.next()?.ok()?)?);
+        rest = rest[objects.byte_offset()..].trim_start();
+        rest = rest.strip_prefix(OPEN).unwrap_or(rest).trim_start();
+    }
+    Some(calls)
+}
+
+/// `{"name": .., "arguments": {..}}`; Inkling 2 writes `args`. They may also be a string holding the object, or be left out.
+fn json_call(v: &minijinja::Value) -> Option<ToolCall> {
     let name = v.get_attr("name").ok()?.as_str().filter(|n| !n.is_empty())?.to_string();
-    let args = v.get_attr("arguments").ok()?;
+    let args = match v.get_attr("arguments").ok()? {
+        a if a.is_undefined() => v.get_attr("args").ok()?,
+        a => a,
+    };
     let args = match args.as_str() {
         Some(s) => serde_json::from_str::<minijinja::Value>(s).ok()?,
         None => args,
@@ -402,6 +427,23 @@ mod tests {
     #[test]
     fn one_call() {
         assert_eq!(run(&[ONE]), (String::new(), vec![call("get_weather", r#"{"city": "Oslo", "day": "2026-12-24"}"#)]));
+    }
+
+    /// Inkling 2 names the arguments `args`; its calls reach this reader as blocks with one JSON object (`lb_model::text`).
+    #[test]
+    fn json_calls_with_args() {
+        let one = r#"<tool_call>{"name":"get_weather","args":{"day":"2026-12-24","city":"Oslo"}}</tool_call>"#;
+        assert_eq!(run(&[one]), (String::new(), vec![call("get_weather", r#"{"day": "2026-12-24", "city": "Oslo"}"#)]));
+        assert_eq!(run(&["I will check.<tool", r#"_call>{"name":"find_files","ar"#, r#"gs":{"limit":20,"deep":{"b":1.5,"a":[true,null]}}}</tool_"#, "call>"]), ("I will check.".into(), vec![call("find_files", r#"{"limit": 20, "deep": {"b": 1.5, "a": [true, null]}}"#)]));
+        // no arguments at all
+        assert_eq!(run(&[r#"<tool_call>{"name":"bare","args":{}}</tool_call><tool_call>{"name":"bare"}</tool_call>"#]), (String::new(), vec![call("bare", "{}"), call("bare", "{}")]));
+        // a call the prompt opened has no closing tag of its own: another one may follow it
+        assert_eq!(run(&[r#"<tool_call>{"name":"bare","args":"#, r#"{"text":"a"}}"#]), (String::new(), vec![call("bare", r#"{"text": "a"}"#)]));
+        assert_eq!(run(&[r#"<tool_call>{"name":"bare","args":"#, r#"{"text":"a"}}<tool_call>{"name":"get_weather","args":{"city":"Oslo"}}</tool_call>"#]), (String::new(), vec![call("bare", r#"{"text": "a"}"#), call("get_weather", r#"{"city": "Oslo"}"#)]));
+        // broken JSON, or something after the object that is no call: the text stays as it is
+        for bad in [r#"<tool_call>{"name":"bare","args":{"text":}}</tool_call>"#, r#"<tool_call>{"name":"bare","args":{}} and more</tool_call>"#, r#"<tool_call>{"args":{}}</tool_call>"#] {
+            assert_eq!(run(&[bad]), (bad.to_string(), vec![]));
+        }
     }
 
     #[test]
