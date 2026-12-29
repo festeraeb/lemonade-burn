@@ -67,9 +67,15 @@ fn read_i32(p: &Path) -> Result<Vec<i32>> {
     Ok(b.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
-/// `|a - b| / |b|` and the largest single difference.
+/// `|a - b| / |b|` and the largest single difference. A value that is not a number on either side makes the first NaN, so
+/// that it cannot pass a limit; the count of such values is printed once.
 fn diff(a: &[f32], b: &[f32]) -> (f64, f64) {
     let (mut d2, mut b2, mut mx) = (0f64, 0f64, 0f64);
+    let (bad_a, bad_b) = (a.iter().filter(|v| !v.is_finite()).count(), b.iter().filter(|v| !v.is_finite()).count());
+    if bad_a + bad_b > 0 {
+        let first = a.iter().zip(b).position(|(x, y)| !x.is_finite() || !y.is_finite()).unwrap_or(0);
+        println!("    not finite: ours {bad_a}, reference {bad_b} of {} values; first at index {first} (ours {}, reference {})", a.len(), a[first], b[first]);
+    }
     for (x, y) in a.iter().zip(b) {
         let d = (*x - *y) as f64;
         d2 += d * d;
