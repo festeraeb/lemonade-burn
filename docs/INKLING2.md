@@ -10,6 +10,14 @@ State on 2026-12-14, branch `fable/engine-inkling2-gpu-2026-12-14`. Model: Inkli
 `LB_INK_FAR` names a second card for the expert layers that do not fit (`--gpu-budget-mb`, default 15000). Without it those layers run on
 the CPU (that path is written but has not been run). Thinking is off unless the request asks for it.
 
+## Tools (2026-12-29)
+
+`tools`, `tool_choice` and tool results work as in OpenAI's API, blocking and streamed. The prompt is the model file's template in its Rust port
+(`lb_inkling2::chat::render`); `lb_model::text` hands a call in the reply on as `<tool_call>{"name":..,"args":{..}}</tool_call>`, which the
+server's reader knows. `reasoning_effort` (none, minimal, low, medium, high, max) reaches the prompt when thinking is on. A named function is
+opened by the prompt (thinking off); `"required"` works with one tool in the list and is refused with several: that needs constrained sampling,
+which the Muse Glimmer branch has (`glimmer_chat::Guide`).
+
 ## How it is laid out
 
 - Kernels: `lb-q4-gpu/src/inkling_ops.rs`, `q8mv.rs` (Q8_0), `fp4.rs` `nv_multi` (routed NVFP4). Driver: `lb-inkling2/src/dev.rs`.
@@ -36,7 +44,7 @@ The 7 disagreements are on prompt 1 (6) and prompt 3 (1). Two llama.cpp builds a
 
 - Not run on an AMD card or through Vulkan. `fp4::raw_level` needs f32 subnormals, so off CUDA the other decode is chosen.
 - A batch still reads the weights once per token. Sharing them between tokens is the next step for prompt speed.
-- The Q3_K_XL file is refused by the loader (mixed expert types). Tool calls are not parsed by lb-server. No pictures.
+- The Q3_K_XL file is refused by the loader (mixed expert types). No pictures.
 - Keys and values are stored as f32.
 
 Checks: `inkling2-gpu check | long | force | run` (see the top of `lb-inkling2/src/bin/inkling2-gpu.rs`), and
