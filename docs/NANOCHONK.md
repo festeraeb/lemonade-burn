@@ -167,6 +167,21 @@ file names in another folder. "Most picked" comes from a counts file (`layer exp
 `--count-out`; the server adds its own picks to the counts it started with and writes them every 512 tokens when `LB_NC_COUNT_OUT` names a
 file (written, not yet run in the server). Layers are shared out among the cards in runs, by the budgets or by `--split`.
 
+**Another machine's RAM** (`far.rs`; `LB_NC_FAR=rdma://10.0.10.61:7412`, `--far`): experts that are neither on a card nor in RAM are computed by
+a second machine out of its own memory, each expert's rows on the socket whose memory they lie in. 768 numbers go out, 768 come back.
+
+    # which experts: any run with the wanted --card-mb, --expert-mb, --ram-mb and counts writes the list
+    nanochonk-gpu ... --ram-mb 8000 --file-list hold.txt
+    # on the second machine, with the same weight file (needs memory for the list, 3.34 MB an expert)
+    lb-expert-host --model M-00001-of-00002.gguf --hold @hold.txt --name t440 --backend near --threads 16 \
+        --listen tcp://10.0.10.61:7411 --listen rdma://10.0.10.61:7412 --wait spin:500
+    # then the model again, with --far rdma://10.0.10.61:7412 (server: LB_NC_FAR=...)
+
+`rdma://` needs the feature `rdma` (`nanochonk-rdma` in the server), `tcp://` does not. The requests leave first, this machine's own experts are
+computed meanwhile. An answer later than `LB_NC_FAR_MS` (50) is dropped with its connection and the weight file is used; the connection is
+made again in the background after 5 s, doubling up to 5 minutes. The sums follow the router's order, so the source of an expert changes no
+answer. Product by product (`--trips`) uses the file only.
+
 ### Kernels (per card through `lb-card-profile`: environment > profile > default)
 
 | Knob | What | Measured |
@@ -238,6 +253,36 @@ Both cards, 200 tokens of unseen text + 32 written, counts of 600 other tokens, 
 
 A written token (quick way): 34 ms waiting for 42 trips, 3.4 queueing, 7.3 experts from RAM, 4 attention on the processor, 1.5 streams. After
 a long text the attention on the processor grows. Giving Lemonade precedence over the background jobs (CPUWeight) changed nothing.
+
+### The second machine's RAM against the Optane (29 December, f7b9f5e, seat stopped)
+
+cesarops4 with both MI25s (11,000 MB of experts each), t440 (2 sockets, 16 threads, nice -10, at load 20 to 40 from other work) over 25 Gbit/s.
+200 tokens read, 32 written; 6.9 % of the look-ups fall to the tier in question. All answers equal the processor yardstick (1.69e-6, 32 of 32).
+
+| the experts behind the cards | read, tok/s | written, tok/s |
+|---|---|---|
+| all in cesarops4's RAM | 23.1, 23.8 | 20.1, 19.3 |
+| 8,000 MB in RAM, the rest in t440's RAM, RDMA | 23.9, 24.9 | 19.1, 19.2 |
+| the same over TCP | 24.8 | 20.5 |
+| 8,000 MB in RAM, the rest on the Optane (`--direct`) | 17.0, 17.1 | 12.2, 11.6 |
+| the same from the mapped file while the page cache holds it: that is RAM again | 24.1 | 19.0 |
+
+One layer's visit (`lb-far-bench`, microseconds, median; RAM here: 200 visits, the others 60):
+
+| experts | 1 | 2 | 3 | 5 | 10 |
+|---|---|---|---|---|---|
+| RAM here | 139 | 231 | 316 | 507 | 1026 |
+| t440's RAM, computed there, RDMA | 134 | 265 | 363 | 520 | 963 |
+| the same over TCP | 174 | 291 | 405 | 607 | 5702 |
+| Optane, computed here | 1082 | 2031 | 2924 | 5084 | 9548 |
+| t440's weights fetched over RDMA, computed here | 2751 | 5430 | 8262 | 13715 | 27086 |
+
+* The far machine is as good as RAM here at the median. One visit in ten took 5 to 12 ms (RDMA) because t440 was busy with other work.
+* Fetching weights is worse than the Optane: the work has to go to the memory, not the memory to the work.
+* The far host stopped in the middle of a run: 16 experts came too late, the rest came from the file, the text stayed the same.
+* With 60 visits a value `lb-far-bench` gives 2.6 to 8 ms for 1 to 5 experts in RAM here, with 200 visits the values above. The first second
+  or so after its bank is filled is slow; why is not known. The engine does not show it (0.32 ms a visit of two experts).
+* cesarops4 has room for all of Nano Chonk's experts, so its seat does not need this. It is for a model larger than one machine's RAM.
 
 ### Open, in the order it would be done
 
