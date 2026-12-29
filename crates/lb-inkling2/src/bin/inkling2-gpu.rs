@@ -3,8 +3,6 @@
 //!   inkling2-gpu force --model F --ids ids.txt --line 1 --expect greedy.txt   feed the reference's own tokens, count equal top tokens
 //!   inkling2-gpu long  --model F --ids ids.txt --line 5          whole prompt on both, CPU in one batch; compares the last logits
 //!   inkling2-gpu run   --model F --ids ids.txt --line 1 -n 64    greedy tokens and their speed (`--expect FILE` = the tokens to match)
-//!                                                                (tokens are replayed from a recording; `LB_INK_GRAPH=0` or `--trace`: launched one by one)
-//!   inkling2-gpu replay --model F --ids ids.txt --line 5 -n 40   the last n prompt tokens one by one, launched and then replayed: the logits must be the same bits
 //!   inkling2-gpu read  --model F --ids ids.txt --line 5 --reps 3 the prompt again and again (the first time compiles the kernels); `--times N` = N copies of
 //!                                                                it in a row; `--trace`: where the time goes, on both cards
 //!   inkling2-gpu agree --model F --text FILE --batch 64          the same text read in full and in half precision: after every batch the difference of the
@@ -20,7 +18,7 @@ use std::time::Instant;
 
 #[derive(Parser)]
 struct Args {
-    /// check | long | force | run | replay | read | agree
+    /// check | long | force | run | read | agree
     mode: String,
     #[arg(long)]
     model: PathBuf,
@@ -197,55 +195,11 @@ fn main() -> Result<()> {
                 bail!("over the limit {:.0e}", a.tol);
             }
         }
-        "without" => {
-            let all = dm.without(&mut cache, "", 40).map_err(|e| anyhow!(e))?;
-            println!("a token: {all:.2} ms on the main card");
-            for n in ["mix", "control", "norm", "proj", "sink+taps", "kv", "q", "attend", "out", "conv", "router", "route", "experts", "head", ""] {
-                let ms = dm.without(&mut cache, n, 40).map_err(|e| anyhow!(e))?;
-                println!("  {:<10} {:6.2} ms", if n.is_empty() { "(again)" } else { n }, all - ms);
-            }
-        }
-        "replay" => {
-            let (head, tail) = prompt.split_at(prompt.len().checked_sub(a.n).ok_or_else(|| anyhow!("fewer than {} prompt tokens", a.n))?);
-            let mut said: Vec<Vec<Vec<f32>>> = Vec::new();
-            for replayed in [false, true] {
-                dm.reset(&mut cache);
-                if replayed {
-                    let t = Instant::now();
-                    if !dm.record(&mut cache).map_err(|e| anyhow!(e))? {
-                        bail!("this card cannot record");
-                    }
-                    println!("recorded in {:.2} s", t.elapsed().as_secs_f64());
-                }
-                if !head.is_empty() {
-                    dm.forward(head, &mut cache, false).map_err(|e| anyhow!(e))?;
-                }
-                let one = |id: &u32, cache: &mut _| dm.forward(&[*id], cache, true).map_err(|e| anyhow!(e))?.ok_or_else(|| anyhow!("no logits"));
-                // the first token compiles kernels
-                let mut all = vec![one(&tail[0], &mut cache)?];
-                let t = Instant::now();
-                for id in &tail[1..] {
-                    all.push(one(id, &mut cache)?);
-                }
-                println!("{}: {} tokens at {:.1} tok/s", if replayed { "replayed" } else { "launched" }, all.len() - 1, (all.len() - 1) as f64 / t.elapsed().as_secs_f64());
-                said.push(all);
-            }
-            let same = said[0].iter().zip(&said[1]).filter(|(x, y)| x == y).count();
-            let worst = said[0].iter().zip(&said[1]).map(|(x, y)| rel(y, x)).fold(0f64, f64::max);
-            println!("RESULT: {} tokens after {} read, logits the same bit for bit on {same}, largest relative difference {worst:.1e}", a.n, head.len());
-            if !(worst <= 1e-5) {
-                bail!("a replayed token differs from a launched one");
-            }
-        }
         "run" => {
-            if !a.trace && std::env::var("LB_INK_GRAPH").map_or(true, |v| v.trim() != "0") {
-                dm.record(&mut cache).map_err(|e| anyhow!(e))?;
-            }
             let t = Instant::now();
             let mut lg = dm.forward(&prompt, &mut cache, true).map_err(|e| anyhow!(e))?.ok_or_else(|| anyhow!("no logits"))?;
             let tp = t.elapsed().as_secs_f64();
             let mut out = vec![argmax(&lg)];
-            dm.clock.iter().for_each(|c| c.set(0.0));
             let t = Instant::now();
             while out.len() < a.n {
                 if a.trace && out.len() + 1 == a.n {
@@ -255,8 +209,6 @@ fn main() -> Result<()> {
                 out.push(argmax(&lg));
             }
             let td = t.elapsed().as_secs_f64();
-            let n1 = (out.len() - 1) as f64;
-            println!("ms a token: {:.2} in all, waiting for the main card before the trips {:.2}, on the second card {:.2}, waiting for the logits {:.2}, softcap {:.2}", 1e3 * td / n1, 1e3 * dm.clock[0].get() / n1, 1e3 * dm.clock[1].get() / n1, 1e3 * dm.clock[2].get() / n1, 1e3 * dm.clock[3].get() / n1);
             if a.trace {
                 print_trace(dm.gpu());
             }
@@ -324,7 +276,7 @@ fn main() -> Result<()> {
                 println!("RESULT, {name} in half: {n} places in {} tokens, same top token at {same}; KL divergence mean {mean:.1e}, median {:.1e}, largest {:.1e} (after {}); logits rel median {:.1e}, largest {:.1e}", prompt.len(), kls[n / 2].0, kls[n - 1].0, (kls[n - 1].1 + 1) * a.batch, rels[n / 2], rels[n - 1]);
             }
         }
-        o => bail!("mode {o}: check, long, force, run, replay, read or agree"),
+        o => bail!("mode {o}: check, long, force, run, read or agree"),
     }
     Ok(())
 }
