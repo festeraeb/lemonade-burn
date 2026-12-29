@@ -28,6 +28,8 @@ pub const BATCH: usize = 512;
 const DOWN: usize = 3;
 /// So many tokens go through the kernels for writing; a batch of more goes through those for reading a prompt.
 pub const FEW: usize = 4;
+/// The longest pass over drafts: the smallest tile of the products for a batch, so 5 tokens cost what 16 do.
+pub const LONG: usize = 16;
 /// Bytes a card keeps free beside what is counted: the CUDA context, compiled kernels, the pool's rounding.
 const SLACK: usize = 450 << 20;
 
@@ -42,7 +44,7 @@ pub enum Want {
     Last,
     /// the logits after every token
     All,
-    /// the greedy next token after each of at most [`FEW`] tokens
+    /// the greedy next token after each of at most [`LONG`] tokens
     Each,
 }
 
@@ -148,7 +150,7 @@ fn work_bytes(m: &Model<'_>, batch: usize, n_ctx: usize) -> usize {
 pub fn stage_bytes(m: &Model<'_>, range: Range<usize>, last: bool, batch: usize, n_ctx: usize) -> usize {
     let c = &m.cfg;
     let layers: usize = range.map(|il| layer_bytes(m, il) + 2 * list_bytes(c.n_head_kv, n_ctx)).sum();
-    layers + work_bytes(m, batch, n_ctx) + if last { m.output.bytes.len() + 4 * FEW * c.n_vocab } else { 0 } + SLACK
+    layers + work_bytes(m, batch, n_ctx) + if last { m.output.bytes.len() + 4 * LONG * c.n_vocab } else { 0 } + SLACK
 }
 
 impl<'m, 'a> Stage<'m, 'a> {
@@ -204,7 +206,7 @@ impl<'m, 'a> Stage<'m, 'a> {
             gu: z(batch * (2 * c.n_ff).max(DOWN * c.n_embd)),
             part: z(part_len(c.n_head_kv, n_ctx)),
             blocks: g.upload_u32((0..DOWN as u32).flat_map(|b| [b, 0]).collect()),
-            logits: z(if last { FEW * c.n_vocab } else { 1 }),
+            logits: z(if last { LONG * c.n_vocab } else { 1 }),
         };
         let head = if last { Some((g.upload_f32(&host.output_norm), stacked(g, &[&host.output])?)) } else { None };
         let s = Stage { tab: iq::tables(g), rope: g.upload_f32(&rope), range, layers, ws, head, n_ctx, batch, shrink: if g.half_read() || half_write { 1.0 / 16.0 } else { 1.0 }, half_write, host, gpu };
@@ -290,7 +292,13 @@ impl<'m, 'a> Stage<'m, 'a> {
         let (fd, ol) = (f / DOWN, m * DOWN * e);
         let block = l.down.rows * l.down.row_bytes;
         // the blocks in one sum, or each its own row for the norm to add up
-        let whole = nibbles::parts_at_once(g, m) && self.few(&l.down, DOWN, block, m, (&w.h, m * f, 0, f), (&w.gu, m * e, 0, e));
+        let all = |t: usize, n: usize| self.few(&l.down, DOWN, block, n, (&w.h, m * f, t * f, f), (&w.gu, m * e, t * e, e));
+        let whole = if m == 4 && nibbles::parts_at_once(g, 2) && !nibbles::parts_at_once(g, 3) {
+            // twice two tokens: on a Tesla P100 2 x 223 us, four tokens in three launches 575
+            all(0, 2) && all(2, 2)
+        } else {
+            nibbles::parts_at_once(g, m) && all(0, m)
+        };
         let parts = if whole { 1 } else { DOWN };
         if whole {
         } else if m == 1 && !self.half_write {
@@ -330,7 +338,7 @@ impl<'m, 'a> Stage<'m, 'a> {
         let Some((_, out)) = &self.head else { return Ok(g.read_all(vec![(w.x.clone(), m * e)])?.remove(0)) };
         let nv = c.n_vocab;
         self.see(tap, tap::RESULT_NORM, c.n_layer, &w.a, m, e, 0..e)?;
-        let rows = |t: usize, n: usize| self.mul(out, n, (&w.a, m * e, t * e, e), (&w.logits, FEW * nv, 0, nv));
+        let rows = |t: usize, n: usize| self.mul(out, n, (&w.a, m * e, t * e, e), (&w.logits, LONG * nv, 0, nv));
         let row = |t: usize| rows(t, 1);
         match want {
             Want::Nothing => {
@@ -345,7 +353,7 @@ impl<'m, 'a> Stage<'m, 'a> {
                 // the card hands the index over as the bits of an f32; as a number it is exact up to 2^24
                 g.read_all(vec![(b, 1)]).map(|v| vec![v[0][0].to_bits() as f32])
             }
-            Want::Each if m > FEW => Err(format!("the token after each of {m}: at most {FEW}")),
+            Want::Each if m > LONG => Err(format!("the token after each of {m}: at most {LONG}")),
             Want::Each => {
                 rows(0, m);
                 let b = g.qw_argmax_rows(&w.logits, m, nv);
@@ -357,8 +365,8 @@ impl<'m, 'a> Stage<'m, 'a> {
             }
             Want::All => {
                 let mut all = Vec::with_capacity(m * nv);
-                for t in (0..m).step_by(FEW) {
-                    let n = FEW.min(m - t);
+                for t in (0..m).step_by(LONG) {
+                    let n = LONG.min(m - t);
                     rows(t, n);
                     all.extend(self.finish(g.read_all(vec![(first_bytes(w.logits.clone(), 4 * n * nv), n * nv)])?.remove(0)));
                 }
@@ -474,8 +482,31 @@ impl<'m, 'a> Pipe<'m, 'a> {
         Ok(x)
     }
 
+    /// Tokens of a prompt of `n` that go through together. Several cards work at the same time only on different pieces, so a short prompt is cut
+    /// into small ones, though their products take longer a token. Measured with 28 layers on a Tesla P100 and 24 on an RTX 2060, seconds for so many
+    /// new tokens in pieces of 64, 128 and 512:
+    ///
+    /// | 74 | 139 | 261 | 510 | 1015 | 6011 |
+    /// |---|---|---|---|---|---|
+    /// | 0.52 0.62 0.62 | 0.70 0.83 1.06 | 1.11 1.19 1.72 | 1.84 1.85 2.71 | 3.52 3.35 4.12 | 20.0 18.1 17.5 |
+    fn piece(&self, n: usize) -> usize {
+        let best = match n {
+            _ if self.stages.len() == 1 => self.plan.batch,
+            0..=512 => 64,
+            513..=3000 => 128,
+            _ => self.plan.batch,
+        };
+        best.min(self.plan.batch)
+    }
+
     /// `ids` as the next tokens, in batches; what `want` asks for after the last of them. On an error the tokens before `ids` are still there.
     pub fn read(&mut self, ids: &[u32], want: Want) -> R<Vec<f32>> {
+        self.read_by(self.piece(ids.len()), ids, want)
+    }
+
+    /// [`read`](Self::read) in batches of `nb` tokens.
+    pub fn read_by(&mut self, nb: usize, ids: &[u32], want: Want) -> R<Vec<f32>> {
+        let nb = nb.clamp(1, self.plan.batch);
         if ids.is_empty() {
             return Err("no tokens".into());
         }
@@ -483,7 +514,7 @@ impl<'m, 'a> Pipe<'m, 'a> {
             return Err(format!("context of {} tokens is full ({} + {})", self.plan.n_ctx, self.len, ids.len()));
         }
         self.busy.iter_mut().for_each(|b| *b = 0.0);
-        let (nb, pos) = (self.plan.batch, self.len);
+        let pos = self.len;
         let cuts: Vec<Range<usize>> = (0..ids.len()).step_by(nb).map(|a| a..(a + nb).min(ids.len())).collect();
         let out = if cuts.len() == 1 || self.stages.len() == 1 || want == Want::All {
             let mut all = Vec::new();

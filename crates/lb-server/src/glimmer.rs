@@ -2,14 +2,14 @@
 //! and values of all its tokens, so the next request goes on from the very token where it parts from the last one ([`Decoder::cut`]).
 //!
 //! Cards: all that the process sees, in the order of `CUDA_VISIBLE_DEVICES`. How many layers each gets: `LB_GLIMMER_SPLIT=28,24`, or measured at
-//! the start (a prompt then takes each card the same time). `LB_GLIMMER_BATCH`: tokens of a prompt that go through together (default 512).
+//! the start (a prompt then takes each card the same time). `LB_GLIMMER_BATCH`: the most tokens of a prompt that go through together (default 512).
 //! `LB_GLIMMER_COPY=0`: no drafts copied from the context. `LB_GLIMMER_READ=full`, `LB_GLIMMER_WRITE=full`: read prompts, write tokens in single precision (default half where the card is faster with it).
 
 use crate::Decoder;
 use anyhow::{anyhow, bail, Result};
 use burn::tensor::{Device, Tensor, TensorData};
 use lb_gguf::GgufSet;
-use lb_glimmer::dev::{self, Pipe, Plan, Want, FEW};
+use lb_glimmer::dev::{self, Pipe, Plan, Want, LONG};
 use lb_glimmer::{text, Model};
 use lb_model::text::{ChatStyle, TextCodec};
 use lb_q4_gpu::Gpu;
@@ -39,9 +39,9 @@ struct On {
     copy: Option<Copy>,
 }
 
-/// Drafts copied from the context (`lb_qwen4::draft`), for greedy and sampled replies. A pass over the caller's token and up to three drafts costs
-/// little more than one over the token alone, and gives what follows each. The caller gets that one by one, for as long as the tokens it picks ARE
-/// the drafts: the text is the same as without them.
+/// Drafts copied from the context (`lb_qwen4::draft`), for greedy and sampled replies. A pass over the caller's token and some drafts costs less than
+/// a pass for each, and gives what follows each. The caller gets that one by one, for as long as the tokens it picks ARE the drafts: the text is
+/// the same as without them.
 struct Copy {
     text: Copied,
     price: Price,
@@ -100,7 +100,7 @@ impl On {
         self.seq.truncate(len);
         self.pipe.truncate(len);
         c.text.sync(&self.seq, Some(t));
-        let room = (FEW - 1).min(self.pipe.plan.n_ctx - len - 1);
+        let room = (LONG - 1).min(self.pipe.plan.n_ctx - len - 1);
         let (drafts, matched) = match c.text.find(room) {
             Some((f, m)) => (f[..c.price.drafts(f.len(), m, None)].to_vec(), m),
             None => (Vec::new(), 0),
@@ -200,10 +200,13 @@ pub fn load(path: &Path, ctx: usize) -> Result<(GlimDev, Arc<TextCodec>, usize, 
     // the kernels are built at first use: a prompt over more than one batch, short pieces, single tokens, each way of asking for the answer
     let t = Instant::now();
     let ids = vec![bos; (plan.batch + 40).min(n_ctx - 8)];
-    let mut run = |ids: &[u32], want: Want| pipe.read(ids, want).map(|_| ()).map_err(|e| anyhow!("first run: {e}"));
-    run(&ids, Want::Best)?;
-    for (n, want) in [(1, Want::Best), (2, Want::Each), (3, Want::Each), (4, Want::Each), (1, Want::Last)] {
-        run(&ids[..n], want)?;
+    let mut run = |nb: usize, ids: &[u32], want: Want| pipe.read_by(nb, ids, want).map(|_| ()).map_err(|e| anyhow!("first run: {e}"));
+    run(plan.batch, &ids, Want::Best)?;
+    for n in [128, 64, 28, 12] {
+        run(n, &ids[..n.min(ids.len())], Want::Nothing)?;
+    }
+    for (n, want) in [(1, Want::Best), (2, Want::Each), (3, Want::Each), (4, Want::Each), (LONG, Want::Each), (1, Want::Last)] {
+        run(n, &ids[..n], want)?;
     }
     pipe.truncate(0);
     let used: Vec<usize> = pipe.stages.iter().zip(&before).map(|(s, b)| (b - s.gpu().free_memory().map_or(0, |f| f.0).min(*b)) >> 20).collect();
@@ -211,19 +214,20 @@ pub fn load(path: &Path, ctx: usize) -> Result<(GlimDev, Arc<TextCodec>, usize, 
     let copy = if std::env::var("LB_GLIMMER_COPY").is_ok_and(|v| v == "0") || !plan.half_write {
         None
     } else {
-        // what a pass of one to four tokens takes, as a reply finds it: after a prompt of some length
-        let mut price = Price::new(0.2, 0.03);
+        // what a pass takes, as a reply finds it: after a prompt of some length
+        let mut price = Price::new(0.2, 0.03).up_to(LONG);
         let e = |e: String| anyhow!("first run: {e}");
         pipe.read(&ids, Want::Nothing).map_err(e)?;
         let len = pipe.len();
-        for n in (1..=FEW).flat_map(|n| [n; 3]) {
+        let sizes = [1, 2, 3, 4, 5, LONG];
+        for n in sizes.into_iter().flat_map(|n| [n; 3]) {
             pipe.truncate(len);
             let t = Instant::now();
             pipe.read(&ids[..n], if n == 1 { Want::Best } else { Want::Each }).map_err(e)?;
             price.took(n, t.elapsed().as_secs_f64() * 1e3);
         }
         pipe.truncate(0);
-        eprintln!("muse-glimmer: a pass of 1 to {FEW} tokens takes {:.1?} ms; tokens the reply repeats from the context are checked together", (1..=FEW).map(|n| price.ms(n)).collect::<Vec<_>>());
+        eprintln!("muse-glimmer: a pass of {sizes:?} tokens takes {:.1?} ms; tokens the reply repeats from the context are checked together", sizes.map(|n| price.ms(n)));
         Some(Copy { text: Copied::new(), price, next: VecDeque::new(), open: None, counts: [0; 4] })
     };
     Ok((GlimDev { on: RefCell::new(On { pipe, seq: Vec::new(), copy }), bos, vocab: model.cfg.n_vocab }, codec, n_ctx, template))
@@ -299,7 +303,7 @@ impl Decoder for GlimDev {
         c.price.next_request();
         let [passes, with, drafts, right] = std::mem::take(&mut c.counts);
         if with > 0 {
-            eprintln!("muse-glimmer: {} tokens in {passes} passes, {with} with drafts: {right} of {drafts} right; a pass of 1 / {FEW} tokens {:.1} / {:.1} ms", generated.len(), c.price.ms(1), c.price.ms(FEW));
+            eprintln!("muse-glimmer: {} tokens in {passes} passes, {with} with drafts: {right} of {drafts} right; a pass of 1 / 4 / {LONG} tokens {:.1} / {:.1} / {:.1} ms", generated.len(), c.price.ms(1), c.price.ms(4), c.price.ms(LONG));
         }
     }
 }
