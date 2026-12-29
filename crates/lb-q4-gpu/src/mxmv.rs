@@ -47,7 +47,7 @@ fn mx_kernel(qs: &[u32], ex: &[u32], x: &[f32], ids: &[u32], out: &mut [f32], ro
         lift = 1.152_921_5e18f32; // 2^60
     }
     if kc < nk as usize {
-        let xo = x_off as usize + kc / x_div as usize * x_stride as usize;
+        let xo = x_off as usize + (kc / x_div as usize + ids[id_off as usize + 2usize * kc + 1usize] as usize) * x_stride as usize;
         let mut i = u;
         while i < cols as usize {
             xl[i] = x[xo + i] * lift;
@@ -168,8 +168,9 @@ impl MxMat {
         self.go(g, x, x_len, (0, x_stride, x_div), out, np * self.rows, (0, self.rows), np, (ids, 2 * np, 0), lanes, sub);
     }
 
-    /// The general form: product `k < nk` is matrix `ids[ids_off + 2k]` of the stack times `x[x_off + (k / x_div) * x_stride ..]`, written
-    /// to `out[o_off + k * o_stride ..]`; `ids_len` is the length of the ids buffer.
+    /// The general form: product `k < nk` is matrix `ids[ids_off + 2k]` of the stack times `x[x_off + (k / x_div + ids[ids_off + 2k + 1]) *
+    /// x_stride ..]`, written to `out[o_off + k * o_stride ..]`; `ids_len` is the length of the ids buffer. With `x_div` = `nk` or more the
+    /// second word alone names the input: tokens that pick different numbers of experts share a launch.
     #[allow(clippy::too_many_arguments)]
     pub fn go(&self, g: &Gpu, x: &Handle, x_len: usize, (x_off, x_stride, x_div): (usize, usize, usize), out: &Handle, out_len: usize, (o_off, o_stride): (usize, usize), nk: usize, (ids, ids_len, ids_off): (&Handle, usize, usize), lanes: usize, sub: bool) {
         let per = 128 / lanes;

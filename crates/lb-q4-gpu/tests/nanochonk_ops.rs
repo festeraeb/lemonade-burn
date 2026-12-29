@@ -3,6 +3,9 @@
 use lb_q4_gpu::nanochonk_ops::{affine_norm, relu_sqr, wsum_norm, Terms};
 use lb_q4_gpu::Gpu;
 
+/// One test at a time on the card: two opened at once by two threads ended in a segmentation fault (Quadro P1000, Vulkan, 2026-12-29).
+static CARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn rnd(s: &mut u64) -> f32 {
     *s ^= *s << 13;
     *s ^= *s >> 7;
@@ -23,6 +26,7 @@ fn norm(v: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
 
 #[test]
 fn steps() {
+    let _one = CARD.lock().unwrap_or_else(|e| e.into_inner());
     let gpu = Gpu::open().expect("device");
     let mut s = 0x1357_9bdf_2468_ace1u64;
     let eps = 1e-6f32;
@@ -76,6 +80,7 @@ fn steps() {
 #[test]
 fn delta_net() {
     use lb_q4_gpu::nanochonk_ops::{DeltaNet, DeltaShape};
+    let _one = CARD.lock().unwrap_or_else(|e| e.into_inner());
     let gpu = Gpu::open().expect("device");
     let mut s = 0x0f1e_2d3c_4b5a_6978u64;
     for sh in [DeltaShape { heads: 3, d: 32, v: 16, r: 3, kd: 4, decay_min: -5.0, eps: 1e-6 }, DeltaShape { heads: 24, d: 128, v: 64, r: 3, kd: 4, decay_min: -5.0, eps: 1e-6 }] {
@@ -159,5 +164,85 @@ fn delta_net() {
         }
         println!("delta-net {h} heads x {v} x {d}: outputs of 6 tokens {worst:.1e}, state {ds:.1e}, window {dc:.1e}; a step in us by lanes{times}");
         assert!(worst < 2e-4 && ds < 2e-4 && dc < 1e-6);
+    }
+}
+
+/// Several tokens a launch against one after the other: the norms' rows and the delta-net's outputs, window and state.
+#[test]
+fn several_tokens_a_launch() {
+    use lb_q4_gpu::nanochonk_ops::{affine_norm_rows, wsum_norm_rows, DeltaNet, DeltaShape};
+    let _one = CARD.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = Gpu::open().expect("device");
+    let mut s = 0x2222_9bdf_2468_ace1u64;
+    let (n, eps, m) = (768usize, 1e-6f32, 5usize);
+    // the norms: every token has its own h and src, a stride apart
+    let (hs, ss) = (2 * n + 40, 3 * n + 11);
+    let h: Vec<f32> = (0..m * hs).map(|i| if i % hs >= 2 * n + 20 && (i / hs + i) % 3 == 0 { 0.0 } else { rnd(&mut s) * 3.0 }).collect();
+    let src: Vec<f32> = (0..m * ss).map(|_| rnd(&mut s) * 4.0).collect();
+    let (hb, sb) = (gpu.upload_f32(&h), gpu.upload_f32(&src));
+    let t = Terms { off: [3, 3 + n, 3 + 2 * n], coef: [0.7, -1.3, 0.2] };
+    let (all, one) = (gpu.upload_f32(&vec![0f32; m * n]), gpu.upload_f32(&vec![0f32; m * n]));
+    affine_norm_rows(&gpu, m, (&hb, h.len(), hs), (1, 1 + n), (&sb, src.len(), ss), &t, &all, m * n, 0, n, eps);
+    for k in 0..m {
+        let tk = Terms { off: t.off.map(|o| o + k * ss), coef: t.coef };
+        affine_norm(&gpu, &hb, h.len(), (k * hs + 1, k * hs + 1 + n), &sb, src.len(), &tk, &one, m * n, k * n, n, eps);
+    }
+    let v = gpu.read_all(vec![(all, m * n), (one, m * n)]).unwrap();
+    assert_eq!(v[0], v[1]);
+    // ten places a token; the places without a weight hold what must not be read
+    let kk = 10usize;
+    let ys: Vec<f32> = (0..m * kk * n).map(|i| if h[i / (kk * n) * hs + 2 * n + 20 + i / n % kk] == 0.0 { f32::NAN } else { rnd(&mut s) * 5.0 }).collect();
+    let out = gpu.upload_f32(&vec![0f32; m * n]);
+    wsum_norm_rows(&gpu, m, (&hb, h.len(), hs), (1, 1 + n, 2 * n + 20), &gpu.upload_f32(&ys), ys.len(), kk, &out, n, eps);
+    let got = gpu.read_all(vec![(out, m * n)]).unwrap().remove(0);
+    for k in 0..m {
+        let hk = &h[k * hs..];
+        let v: Vec<f32> = (0..n).map(|i| hk[1 + i] + (0..kk).filter(|p| hk[2 * n + 20 + p] != 0.0).map(|p| hk[2 * n + 20 + p] * ys[(k * kk + p) * n + i]).sum::<f32>()).collect();
+        let d = worst(&got[k * n..(k + 1) * n], &norm(&v, &hk[1 + n..1 + 2 * n], eps));
+        assert!(d < 2e-6, "wsum_norm_rows, token {k}: {d:.1e}");
+    }
+    // the delta-net: blocks of 1, 2, 3, 7 and 64 tokens, so that the window is moved by less and by more than its length
+    let sh = DeltaShape { heads: 24, d: 128, v: 64, r: 3, kd: 4, decay_min: -5.0, eps: 1e-6 };
+    let (hh, ch, gl) = (sh.heads, sh.channels(), sh.group_len());
+    let v = |n: usize, s: &mut u64, f: f32| -> Vec<f32> { (0..n).map(|_| rnd(s) * f).collect() };
+    let (taps, dt_b, a, w) = (v(sh.kd * ch, &mut s, 0.5), v(hh, &mut s, 1.0), v(hh, &mut s, 1.0).iter().map(|x| -x.abs()).collect::<Vec<_>>(), v(hh * sh.v, &mut s, 1.0));
+    let new = || DeltaNet::new(&gpu, sh, &taps, &dt_b, &a, &w).unwrap();
+    let (many, single) = (new(), new());
+    const M: usize = 64;
+    let stride = gl + 13;
+    let zeros = |n: usize| gpu.upload_f32(&vec![0f32; n]);
+    let (mx, y, mx1, y1) = (zeros(M * ch), zeros(M * hh * sh.v), zeros(ch), zeros(hh * sh.v));
+    for m in [1usize, 2, 3, 7, M] {
+        let grp = v(7 + m * stride, &mut s, 2.0);
+        let gh = gpu.upload_f32(&grp);
+        many.steps(&gpu, m, &gh, grp.len(), (7, stride), &mx, M * ch, &y, M * hh * sh.v);
+        let got = gpu.read_all(vec![(y.clone(), m * hh * sh.v)]).unwrap().remove(0);
+        let mut far = 0f32;
+        for t in 0..m {
+            single.step(&gpu, &gh, grp.len(), 7 + t * stride, &mx1, ch, &y1, hh * sh.v);
+            let want = gpu.read_all(vec![(y1.clone(), hh * sh.v)]).unwrap().remove(0);
+            far = far.max(worst(&got[t * hh * sh.v..][..hh * sh.v], &want));
+        }
+        let r = gpu.read_all(vec![(many.state.clone(), sh.state_len()), (single.state.clone(), sh.state_len()), (many.conv.clone(), sh.conv_len()), (single.conv.clone(), sh.conv_len())]).unwrap();
+        let ds = worst(&r[0], &r[1]);
+        println!("delta-net, {m} tokens a launch: outputs {far:.1e}, state {ds:.1e}");
+        assert!(far < 1e-6 && ds < 1e-6 && r[2] == r[3]);
+    }
+    // the time of a token's step alone and in a block, by the units a row
+    let grp = v(7 + M * stride, &mut s, 2.0);
+    let gh = gpu.upload_f32(&grp);
+    for lanes in [4usize, 8, 16, 32, 64] {
+        let mut net = new();
+        net.lanes = lanes;
+        let mut us = Vec::new();
+        for m in [1usize, 16, M] {
+            net.steps(&gpu, m, &gh, grp.len(), (7, stride), &mx, M * ch, &y, M * hh * sh.v);
+            gpu.sync().unwrap();
+            let t = std::time::Instant::now();
+            (0..10).for_each(|_| net.steps(&gpu, m, &gh, grp.len(), (7, stride), &mx, M * ch, &y, M * hh * sh.v));
+            gpu.sync().unwrap();
+            us.push(format!("{:.0}", t.elapsed().as_secs_f64() * 1e5 / m as f64));
+        }
+        println!("delta-net, {lanes} lanes: microseconds a token in blocks of 1, 16, {M}: {}", us.join(", "));
     }
 }

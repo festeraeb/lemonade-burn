@@ -33,6 +33,8 @@ fn mx() {
         let ids: Vec<u32> = (0..nk).flat_map(|_| [(rnd(&mut s) >> 9) as u32 % n as u32, 0]).collect();
         let x: Vec<f32> = (0..nk * cols).map(|_| ((rnd(&mut s) >> 40) as f32 / (1u64 << 24) as f32) * 6.0 - 3.0).collect();
         let (xh, ih) = (gpu.upload_f32(&x), gpu.upload_u32(ids.clone()));
+        // the same inputs named by the second word instead of by the product's number
+        let named = gpu.upload_u32(ids.iter().enumerate().map(|(i, v)| if i % 2 == 1 { (i / 2) as u32 } else { *v }).collect());
         let old = fp4::Fp4Mat::upload(&gpu, w.ty, w.rows, w.cols, w.bytes).unwrap();
         let old = fp4::Fp4Mat { rows, ..old };
         let mut ways = vec![(0usize, false)];
@@ -70,6 +72,11 @@ fn mx() {
                     }
                     worst = worst.max((got[k * rows + r] as f64 - want).abs() / mag);
                 }
+            }
+            if lanes > 0 {
+                let o2 = gpu.upload_f32(&vec![0f32; nk * rows]);
+                m.go(&gpu, &xh, x.len(), (0, cols, nk), &o2, nk * rows, (0, rows), nk, (&named, 2 * nk, 0), lanes, sub);
+                assert_eq!(gpu.read_all(vec![(o2, nk * rows)]).unwrap().remove(0), got, "inputs by name, lanes {lanes}");
             }
             let t = Instant::now();
             for _ in 0..100 {

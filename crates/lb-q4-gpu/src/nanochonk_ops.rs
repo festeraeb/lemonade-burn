@@ -19,24 +19,27 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 
 /// `out[o_off + i] = (h[base_off + i] + c1*src[a_off + i] + c2*src[b_off + i] + c3*src[c_off + i]) * r * h[w_off + i]`,
-/// `r = 1 / sqrt(mean of the squared sums + eps)`, `i < n`. A term with coefficient 0 is not read.
+/// `r = 1 / sqrt(mean of the squared sums + eps)`, `i < n`. A term with coefficient 0 is not read. A cube a token: token `t` reads `h` and `src`
+/// `t` strides further on and writes the `t`-th row of `out`.
 #[cube(launch)]
-fn affine_norm_kernel(h: &[f32], src: &[f32], out: &mut [f32], n: u32, base_off: u32, w_off: u32, a_off: u32, b_off: u32, c_off: u32, o_off: u32, c1: f32, c2: f32, c3: f32, eps: f32, #[comptime] xlen: usize) {
+fn affine_norm_kernel(h: &[f32], src: &[f32], out: &mut [f32], n: u32, base_off: u32, w_off: u32, a_off: u32, b_off: u32, c_off: u32, o_off: u32, c1: f32, c2: f32, c3: f32, eps: f32, h_stride: u32, s_stride: u32, #[comptime] xlen: usize) {
+    let t = CUBE_POS_X as usize;
+    let (hs, ss_) = (t * h_stride as usize, t * s_stride as usize);
     let mut vals = Shared::<[f32]>::new_slice(xlen);
     let mut sm = Shared::<[f32]>::new_slice(256usize);
     let n = n as usize;
     let mut ss = 0.0f32;
     let mut i = UNIT_POS as usize;
     while i < n {
-        let mut v = h[base_off as usize + i];
+        let mut v = h[hs + base_off as usize + i];
         if c1 != 0.0f32 {
-            v = fma(c1, src[a_off as usize + i], v);
+            v = fma(c1, src[ss_ + a_off as usize + i], v);
         }
         if c2 != 0.0f32 {
-            v = fma(c2, src[b_off as usize + i], v);
+            v = fma(c2, src[ss_ + b_off as usize + i], v);
         }
         if c3 != 0.0f32 {
-            v = fma(c3, src[c_off as usize + i], v);
+            v = fma(c3, src[ss_ + c_off as usize + i], v);
         }
         vals[i] = v;
         ss += v * v;
@@ -46,7 +49,7 @@ fn affine_norm_kernel(h: &[f32], src: &[f32], out: &mut [f32], n: u32, base_off:
     let r = 1.0f32 / Sqrt::sqrt(tot / (n as f32) + eps);
     let mut i = UNIT_POS as usize;
     while i < n {
-        out[o_off as usize + i] = vals[i] * r * h[w_off as usize + i];
+        out[o_off as usize + t * n + i] = vals[i] * r * h[hs + w_off as usize + i];
         i += CUBE_DIM_X as usize;
     }
 }
@@ -68,19 +71,24 @@ fn relu_sqr_kernel(x: &mut [f32], n: u32, off: u32, limit: f32) {
 }
 
 /// `v[i] = h[base_off + i] + sum over p < k of h[wt_off + p] * ys[p * n + i]`; `out[i] = v[i] * r * h[w_off + i]` as in
-/// [`affine_norm_kernel`].
+/// [`affine_norm_kernel`]. A cube a token, as there: `k` places in `ys` a token; an output with weight 0 is not read.
 #[cube(launch)]
-fn wsum_norm_kernel(h: &[f32], ys: &[f32], out: &mut [f32], n: u32, k: u32, base_off: u32, w_off: u32, wt_off: u32, eps: f32, #[comptime] xlen: usize) {
+fn wsum_norm_kernel(h: &[f32], ys: &[f32], out: &mut [f32], n: u32, k: u32, base_off: u32, w_off: u32, wt_off: u32, eps: f32, h_stride: u32, #[comptime] xlen: usize) {
+    let t = CUBE_POS_X as usize;
+    let hs = t * h_stride as usize;
     let mut vals = Shared::<[f32]>::new_slice(xlen);
     let mut sm = Shared::<[f32]>::new_slice(256usize);
     let n = n as usize;
     let mut ss = 0.0f32;
     let mut i = UNIT_POS as usize;
     while i < n {
-        let mut v = h[base_off as usize + i];
+        let mut v = h[hs + base_off as usize + i];
         let mut p = 0usize;
         while p < k as usize {
-            v = fma(h[wt_off as usize + p], ys[p * n + i], v);
+            let wt = h[hs + wt_off as usize + p];
+            if wt != 0.0f32 {
+                v = fma(wt, ys[(t * k as usize + p) * n + i], v);
+            }
             p += 1usize;
         }
         vals[i] = v;
@@ -91,7 +99,7 @@ fn wsum_norm_kernel(h: &[f32], ys: &[f32], out: &mut [f32], n: u32, k: u32, base
     let r = 1.0f32 / Sqrt::sqrt(tot / (n as f32) + eps);
     let mut i = UNIT_POS as usize;
     while i < n {
-        out[i] = vals[i] * r * h[w_off as usize + i];
+        out[t * n + i] = vals[i] * r * h[hs + w_off as usize + i];
         i += CUBE_DIM_X as usize;
     }
 }
@@ -105,13 +113,21 @@ pub struct Terms {
 
 /// See [`affine_norm_kernel`]. `h_len`, `src_len`, `out_len` are the buffers' lengths in floats.
 #[allow(clippy::too_many_arguments)]
-pub fn affine_norm(g: &Gpu, h: &Handle, h_len: usize, (base_off, w_off): (usize, usize), src: &Handle, src_len: usize, t: &Terms, out: &Handle, out_len: usize, o_off: usize, n: usize, eps: f32) {
-    assert!(base_off + n <= h_len && w_off + n <= h_len && o_off + n <= out_len);
-    assert!((0..3).all(|j| t.coef[j] == 0.0 || t.off[j] + n <= src_len));
+pub fn affine_norm(g: &Gpu, h: &Handle, h_len: usize, offs: (usize, usize), src: &Handle, src_len: usize, t: &Terms, out: &Handle, out_len: usize, o_off: usize, n: usize, eps: f32) {
+    affine_norm_rows(g, 1, (h, h_len, 0), offs, (src, src_len, 0), t, out, out_len, o_off, n, eps)
+}
+
+/// [`affine_norm`] for `m` tokens at the same place of the model: `(buffer, its length, floats from one token to the next)`; the outputs lie
+/// `n` apart from `o_off`.
+#[allow(clippy::too_many_arguments)]
+pub fn affine_norm_rows(g: &Gpu, m: usize, (h, h_len, h_stride): (&Handle, usize, usize), (base_off, w_off): (usize, usize), (src, src_len, s_stride): (&Handle, usize, usize), t: &Terms, out: &Handle, out_len: usize, o_off: usize, n: usize, eps: f32) {
+    let last = m - 1;
+    assert!(last * h_stride + base_off.max(w_off) + n <= h_len && o_off + m * n <= out_len);
+    assert!((0..3).all(|j| t.coef[j] == 0.0 || last * s_stride + t.off[j] + n <= src_len));
     unsafe {
         affine_norm_kernel::launch(
             &g.client,
-            CubeCount::Static(1, 1, 1),
+            CubeCount::Static(m as u32, 1, 1),
             CubeDim::new_1d(256),
             BufferArg::from_raw_parts(h.clone(), h_len),
             BufferArg::from_raw_parts(src.clone(), src_len),
@@ -127,10 +143,12 @@ pub fn affine_norm(g: &Gpu, h: &Handle, h_len: usize, (base_off, w_off): (usize,
             t.coef[1],
             t.coef[2],
             eps,
+            h_stride as u32,
+            s_stride as u32,
             n,
         );
     }
-    g.tr("nc_affine_norm", n);
+    g.tr("nc_affine_norm", m * n);
 }
 
 /// See [`relu_sqr_kernel`].
@@ -146,26 +164,34 @@ pub fn relu_sqr(g: &Gpu, x: &Handle, x_len: usize, off: usize, n: usize, limit: 
 
 /// See [`wsum_norm_kernel`]: `k` outputs of `n` floats at the start of `ys`, their weights at `h[wt_off ..]`.
 #[allow(clippy::too_many_arguments)]
-pub fn wsum_norm(g: &Gpu, h: &Handle, h_len: usize, (base_off, w_off, wt_off): (usize, usize, usize), ys: &Handle, ys_len: usize, k: usize, out: &Handle, n: usize, eps: f32) {
-    assert!(base_off + n <= h_len && w_off + n <= h_len && wt_off + k <= h_len && k * n <= ys_len);
+pub fn wsum_norm(g: &Gpu, h: &Handle, h_len: usize, offs: (usize, usize, usize), ys: &Handle, ys_len: usize, k: usize, out: &Handle, n: usize, eps: f32) {
+    wsum_norm_rows(g, 1, (h, h_len, 0), offs, ys, ys_len, k, out, n, eps)
+}
+
+/// [`wsum_norm`] for `m` tokens, `h` a stride a token: `k` places of `n` floats a token in `ys`, a row of `n` a token in `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn wsum_norm_rows(g: &Gpu, m: usize, (h, h_len, h_stride): (&Handle, usize, usize), (base_off, w_off, wt_off): (usize, usize, usize), ys: &Handle, ys_len: usize, k: usize, out: &Handle, n: usize, eps: f32) {
+    let last = (m - 1) * h_stride;
+    assert!(last + base_off.max(w_off) + n <= h_len && last + wt_off + k <= h_len && m * k * n <= ys_len);
     unsafe {
         wsum_norm_kernel::launch(
             &g.client,
-            CubeCount::Static(1, 1, 1),
+            CubeCount::Static(m as u32, 1, 1),
             CubeDim::new_1d(256),
             BufferArg::from_raw_parts(h.clone(), h_len),
             BufferArg::from_raw_parts(ys.clone(), ys_len),
-            BufferArg::from_raw_parts(out.clone(), n),
+            BufferArg::from_raw_parts(out.clone(), m * n),
             n as u32,
             k as u32,
             base_off as u32,
             w_off as u32,
             wt_off as u32,
             eps,
+            h_stride as u32,
             n,
         );
     }
-    g.tr("nc_wsum_norm", n);
+    g.tr("nc_wsum_norm", m * n);
 }
 
 /// The runs `s1 .. s1 + n1`, `s2 .. s2 + n2` and `s3 .. s3 + n3` of every part of `src` (a part every `stride` elements, a row of cubes
@@ -230,40 +256,66 @@ pub fn seal(g: &Gpu, mail: &crate::bar::Mail) {
 
 // ---- the gated delta-net ----
 
-/// `ggml_ssm_conv` for one new column, then SiLU, a unit a channel: `out[c] = silu(sum_t state[t][c] * taps[t][c] + x[c] * taps[kd-1][c])`;
-/// the window (`state`, the `kd - 1` columns before `x`, oldest first) moves on by one.
+/// `ggml_ssm_conv` for `m` new columns, then SiLU, a unit a channel and column: `out[t][c] = silu(sum_j col[t - (kd-1) + j][c] * taps[j][c])`, where
+/// the columns before the first new one are the window `state` (`kd - 1` columns, oldest first). New column `t` lies at `x_off + t * x_stride`.
 #[cube(launch)]
-fn conv_silu_kernel(x: &[f32], taps: &[f32], state: &mut [f32], out: &mut [f32], ch: u32, x_off: u32, #[comptime] kd: usize) {
-    let c = ABSOLUTE_POS as usize;
+fn conv_silu_kernel(x: &[f32], taps: &[f32], state: &[f32], out: &mut [f32], ch: u32, m: u32, x_off: u32, x_stride: u32, #[comptime] kd: usize) {
+    let i = ABSOLUTE_POS as usize;
     let n = ch as usize;
-    if c < n {
-        let xv = x[x_off as usize + c];
-        let mut sum = xv * taps[comptime!(kd - 1usize) * n + c];
+    if i < n * m as usize {
+        let t = i / n;
+        let c = i - t * n;
+        let at = x_off as usize + c;
+        let mut sum = x[at + t * x_stride as usize] * taps[comptime!(kd - 1usize) * n + c];
         #[unroll]
-        for t in 0..comptime!(kd - 1usize) {
-            sum = fma(state[t * n + c], taps[t * n + c], sum);
+        for j in 0..comptime!(kd - 1usize) {
+            // column t - (kd-1) + j: in the window while that is negative
+            let mut v = 0.0f32;
+            if t + j < comptime!(kd - 1usize) {
+                v = state[(t + j) * n + c];
+            } else {
+                v = x[at + (t + j - comptime!(kd - 1usize)) * x_stride as usize];
+            }
+            sum = fma(v, taps[j * n + c], sum);
         }
-        #[unroll]
-        for t in 0..comptime!(kd - 2usize) {
-            state[t * n + c] = state[(t + 1usize) * n + c];
-        }
-        state[comptime!(kd - 2usize) * n + c] = xv;
-        out[c] = sum / (1.0f32 + Exp::exp(0.0f32 - sum));
+        out[i] = sum / (1.0f32 + Exp::exp(0.0f32 - sum));
     }
 }
 
-/// `x[k*d ..][..d] /= sqrt(sum of its squares + eps)` for the chunks `k < chunks`, a cube a chunk.
+/// The window after those `m` columns: the last `kd - 1` of the old window and them.
 #[cube(launch)]
-fn l2_chunks_kernel(x: &mut [f32], chunks: u32, d: u32, eps: f32) {
+fn window_kernel(x: &[f32], state: &mut [f32], ch: u32, m: u32, x_off: u32, x_stride: u32, #[comptime] kd: usize) {
+    let c = ABSOLUTE_POS as usize;
+    let n = ch as usize;
+    let m = m as usize;
+    if c < n {
+        // upwards: a place is read before it is written
+        #[unroll]
+        for j in 0..comptime!(kd - 1usize) {
+            if j + m < comptime!(kd - 1usize) {
+                state[j * n + c] = state[(j + m) * n + c];
+            } else {
+                state[j * n + c] = x[x_off as usize + (j + m - comptime!(kd - 1usize)) * x_stride as usize + c];
+            }
+        }
+    }
+}
+
+/// `x[k*d ..][..d] /= sqrt(sum of its squares + eps)` for the first `per` chunks of every token (a token every `stride` floats), a cube a
+/// chunk, `chunks` in all.
+#[cube(launch)]
+fn l2_chunks_kernel(x: &mut [f32], chunks: u32, per: u32, stride: u32, d: u32, eps: f32) {
     let mut sm = Shared::<[f32]>::new_slice(256usize);
     let k = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
     let d = d as usize;
+    let tok = k / per as usize;
+    let at = tok * stride as usize + (k - tok * per as usize) * d;
     let ok = k < chunks as usize;
     let mut ss = 0.0f32;
     if ok {
         let mut i = UNIT_POS as usize;
         while i < d {
-            let v = x[k * d + i];
+            let v = x[at + i];
             ss += v * v;
             i += CUBE_DIM_X as usize;
         }
@@ -273,21 +325,22 @@ fn l2_chunks_kernel(x: &mut [f32], chunks: u32, d: u32, eps: f32) {
         let r = 1.0f32 / Sqrt::sqrt(tot + eps);
         let mut i = UNIT_POS as usize;
         while i < d {
-            x[k * d + i] = x[k * d + i] * r;
+            x[at + i] = x[at + i] * r;
             i += CUBE_DIM_X as usize;
         }
     }
 }
 
-/// `ggml_gated_delta_net` for one token and its read through the output gate. A row of a head's state (`d` values) is shared
-/// among `lanes` units, `128 / lanes` rows a cube: a product of the row with a key is each unit's part summed through shared
-/// memory, the row's change is each unit's own values.
+/// `ggml_gated_delta_net` for `m` tokens, one after the other, and their reads through the output gate. A row of a head's state (`d` values) is
+/// shared among `lanes` units, `128 / lanes` rows a cube: a product of the row with a key is each unit's part summed through shared
+/// memory, the row's change is each unit's own values. Rows never meet, so a cube takes its rows through all tokens.
 /// `mx`: q `[head][d]`, then k `[update][head][d]` (both of unit length), then the values `[update][head][v]`. `g`: the layer's
-/// products on its input; beta `[update][head]` at `beta_off`, alpha `[head]` at `alpha_off`, the gate `[head][v]` at `gate_off`.
+/// products on its input; beta `[update][head]` at `beta_off`, alpha `[head]` at `alpha_off`, the gate `[head][v]` at `gate_off`; a token
+/// every `mx_stride` and `g_stride` floats.
 /// `cst`: `dt_b [head]`, then `a [head]`. `state`: `[head][v][d]`. The decay (`exp(clamp(softplus(alpha + dt_b) * a, decay_min, 0))`)
-/// applies on the first update only; the read with q comes after the last. `out[head][v] = read / sqrt(d) * silu(gate)`.
+/// applies on the first update only; the read with q comes after the last. `out[token][head][v] = read / sqrt(d) * silu(gate)`.
 #[cube(launch)]
-fn delta_update_kernel(mx: &[f32], g: &[f32], cst: &[f32], state: &mut [f32], out: &mut [f32], heads: u32, d: u32, v: u32, beta_off: u32, alpha_off: u32, gate_off: u32, decay_min: f32, #[comptime] r: usize, #[comptime] lanes: usize) {
+fn delta_update_kernel(mx: &[f32], g: &[f32], cst: &[f32], state: &mut [f32], out: &mut [f32], heads: u32, d: u32, v: u32, beta_off: u32, alpha_off: u32, gate_off: u32, decay_min: f32, m: u32, mx_stride: u32, g_stride: u32, #[comptime] r: usize, #[comptime] lanes: usize) {
     let mut sm = Shared::<[f32]>::new_slice(128usize);
     let u = UNIT_POS as usize;
     let lane = u % lanes;
@@ -297,75 +350,79 @@ fn delta_update_kernel(mx: &[f32], g: &[f32], cst: &[f32], state: &mut [f32], ou
     let (h, d, v) = (heads as usize, d as usize, v as usize);
     let ok = p < h * v;
     let mut hh = 0usize;
-    let mut decay = 1.0f32;
     if ok {
         hh = p / v;
-        let al = g[alpha_off as usize + hh] + cst[hh];
-        let mut sp = al;
-        if al <= 20.0f32 {
-            sp = Log::ln(1.0f32 + Exp::exp(al));
-        }
-        let mut gg = sp * cst[h + hh];
-        if decay_min < 0.0f32 {
-            if gg < decay_min {
-                gg = decay_min;
-            }
-            if gg > 0.0f32 {
-                gg = 0.0f32;
-            }
-        }
-        decay = Exp::exp(gg);
     }
     let j = p - hh * v;
     let row = p * d;
     // the values lie behind q and the keys
     let vals = h * d * comptime!(1usize + r);
-    #[unroll]
-    for uu in 0..r {
-        let kb = (h + (uu * h + hh)) * d;
+    for t in 0..m as usize {
+        let (mt, gt) = (t * mx_stride as usize, t * g_stride as usize);
+        let mut decay = 1.0f32;
+        if ok {
+            let al = g[gt + alpha_off as usize + hh] + cst[hh];
+            let mut sp = al;
+            if al <= 20.0f32 {
+                sp = Log::ln(1.0f32 + Exp::exp(al));
+            }
+            let mut gg = sp * cst[h + hh];
+            if decay_min < 0.0f32 {
+                if gg < decay_min {
+                    gg = decay_min;
+                }
+                if gg > 0.0f32 {
+                    gg = 0.0f32;
+                }
+            }
+            decay = Exp::exp(gg);
+        }
+        #[unroll]
+        for uu in 0..r {
+            let kb = mt + (h + (uu * h + hh)) * d;
+            let mut part = 0.0f32;
+            if ok {
+                let mut i = lane;
+                while i < d {
+                    part = fma(state[row + i], mx[kb + i], part);
+                    i += lanes;
+                }
+            }
+            let dot = row_sum(&mut sm, part, u, lane, lanes);
+            if ok {
+                let b = 1.0f32 / (1.0f32 + Exp::exp(0.0f32 - g[gt + beta_off as usize + uu * h + hh]));
+                let mut dec = 1.0f32;
+                if uu == 0usize {
+                    dec = decay;
+                }
+                // (decay * row) . k = decay * (row . k)
+                let delta = (mx[mt + vals + (uu * h + hh) * v + j] - dec * dot) * b;
+                let mut i = lane;
+                while i < d {
+                    state[row + i] = fma(delta, mx[kb + i], dec * state[row + i]);
+                    i += lanes;
+                }
+            }
+        }
         let mut part = 0.0f32;
         if ok {
             let mut i = lane;
             while i < d {
-                part = fma(state[row + i], mx[kb + i], part);
+                part = fma(state[row + i], mx[mt + hh * d + i], part);
                 i += lanes;
             }
         }
-        sm[u] = part;
-        sync_cube();
-        let mut s = comptime!(lanes / 2usize).runtime();
-        while s > 0usize {
-            if lane < s {
-                sm[u] += sm[u + s];
-            }
-            sync_cube();
-            s = s / 2usize;
-        }
-        let dot = sm[u - lane];
-        sync_cube();
-        if ok {
-            let b = 1.0f32 / (1.0f32 + Exp::exp(0.0f32 - g[beta_off as usize + uu * h + hh]));
-            let mut dec = 1.0f32;
-            if uu == 0usize {
-                dec = decay;
-            }
-            // (decay * row) . k = decay * (row . k)
-            let delta = (mx[vals + (uu * h + hh) * v + j] - dec * dot) * b;
-            let mut i = lane;
-            while i < d {
-                state[row + i] = fma(delta, mx[kb + i], dec * state[row + i]);
-                i += lanes;
-            }
+        let read = row_sum(&mut sm, part, u, lane, lanes);
+        if ok && lane == 0usize {
+            let z = g[gt + gate_off as usize + p];
+            out[t * h * v + p] = read / Sqrt::sqrt(d as f32) * (z / (1.0f32 + Exp::exp(0.0f32 - z)));
         }
     }
-    let mut part = 0.0f32;
-    if ok {
-        let mut i = lane;
-        while i < d {
-            part = fma(state[row + i], mx[hh * d + i], part);
-            i += lanes;
-        }
-    }
+}
+
+/// The sum of `part` over the `lanes` units of a row, for each of them.
+#[cube]
+fn row_sum(sm: &mut Shared<[f32]>, part: f32, u: usize, lane: usize, #[comptime] lanes: usize) -> f32 {
     sm[u] = part;
     sync_cube();
     let mut s = comptime!(lanes / 2usize).runtime();
@@ -376,15 +433,15 @@ fn delta_update_kernel(mx: &[f32], g: &[f32], cst: &[f32], state: &mut [f32], ou
         sync_cube();
         s = s / 2usize;
     }
-    if ok && lane == 0usize {
-        let z = g[gate_off as usize + p];
-        out[p] = sm[u] / Sqrt::sqrt(d as f32) * (z / (1.0f32 + Exp::exp(0.0f32 - z)));
-    }
+    let sum = sm[u - lane];
+    sync_cube();
+    sum
 }
 
-/// `x[k*n ..][..n] *= w[w_off + k*n ..] / sqrt(mean of its squares + eps)` for the chunks `k < chunks`, a cube a chunk.
+/// `x[k*n ..][..n] *= w[w_off + k*n ..] / sqrt(mean of its squares + eps)` for the chunks `k < chunks`, a cube a chunk; the weights
+/// start again every `per` chunks.
 #[cube(launch)]
-fn chunk_norm_kernel(x: &mut [f32], w: &[f32], chunks: u32, n: u32, w_off: u32, eps: f32) {
+fn chunk_norm_kernel(x: &mut [f32], w: &[f32], chunks: u32, per: u32, n: u32, w_off: u32, eps: f32) {
     let mut sm = Shared::<[f32]>::new_slice(256usize);
     let k = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
     let n = n as usize;
@@ -403,7 +460,7 @@ fn chunk_norm_kernel(x: &mut [f32], w: &[f32], chunks: u32, n: u32, w_off: u32, 
         let r = 1.0f32 / Sqrt::sqrt(tot / (n as f32) + eps);
         let mut i = UNIT_POS as usize;
         while i < n {
-            x[k * n + i] = x[k * n + i] * r * w[w_off as usize + k * n + i];
+            x[k * n + i] = x[k * n + i] * r * w[w_off as usize + (k % per as usize) * n + i];
             i += CUBE_DIM_X as usize;
         }
     }
@@ -482,19 +539,29 @@ impl DeltaNet {
     /// floats. Moves the layer's state on by the token.
     #[allow(clippy::too_many_arguments)]
     pub fn step(&self, g: &Gpu, grp: &Handle, grp_len: usize, g_off: usize, mx: &Handle, mx_len: usize, y: &Handle, y_len: usize) {
+        self.steps(g, 1, grp, grp_len, (g_off, 0), mx, mx_len, y, y_len)
+    }
+
+    /// [`Self::step`] for `m` tokens of the sequence, one after the other: token `t` has its products at `g_off + t * g_stride`; `mx` and `y`
+    /// have room for `m` rows. The same launches whatever `m` is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn steps(&self, g: &Gpu, m: usize, grp: &Handle, grp_len: usize, (g_off, g_stride): (usize, usize), mx: &Handle, mx_len: usize, y: &Handle, y_len: usize) {
         let s = &self.shape;
         let ch = s.channels();
-        assert!(g_off + s.group_len() <= grp_len && ch <= mx_len && s.heads * s.v <= y_len);
+        assert!(m > 0 && g_off + (m - 1) * g_stride + s.group_len() <= grp_len && m * ch <= mx_len && m * s.heads * s.v <= y_len);
+        let grp_arg = || unsafe { BufferArg::from_raw_parts(grp.clone(), grp_len) };
+        let conv = || unsafe { BufferArg::from_raw_parts(self.conv.clone(), s.conv_len()) };
         unsafe {
-            conv_silu_kernel::launch(&g.client, grid(ch.div_ceil(256)), CubeDim::new_1d(256), BufferArg::from_raw_parts(grp.clone(), grp_len), BufferArg::from_raw_parts(self.taps.clone(), s.kd * ch), BufferArg::from_raw_parts(self.conv.clone(), s.conv_len()), BufferArg::from_raw_parts(mx.clone(), mx_len), ch as u32, g_off as u32, s.kd);
+            conv_silu_kernel::launch(&g.client, grid((m * ch).div_ceil(256)), CubeDim::new_1d(256), grp_arg(), BufferArg::from_raw_parts(self.taps.clone(), s.kd * ch), conv(), BufferArg::from_raw_parts(mx.clone(), mx_len), ch as u32, m as u32, g_off as u32, g_stride as u32, s.kd);
+            window_kernel::launch(&g.client, grid(ch.div_ceil(256)), CubeDim::new_1d(256), grp_arg(), conv(), ch as u32, m as u32, g_off as u32, g_stride as u32, s.kd);
         }
-        g.tr("nc_conv_silu", ch);
+        g.tr("nc_conv_silu", m * ch);
         // q and the keys: the first heads * (1 + r) chunks of d
-        let chunks = s.heads * (1 + s.r);
+        let per = s.heads * (1 + s.r);
         unsafe {
-            l2_chunks_kernel::launch(&g.client, grid(chunks), CubeDim::new_1d(256), BufferArg::from_raw_parts(mx.clone(), mx_len), chunks as u32, s.d as u32, 1e-6);
+            l2_chunks_kernel::launch(&g.client, grid(m * per), CubeDim::new_1d(256), BufferArg::from_raw_parts(mx.clone(), mx_len), (m * per) as u32, per as u32, ch as u32, s.d as u32, 1e-6);
         }
-        g.tr("nc_l2_chunks", chunks);
+        g.tr("nc_l2_chunks", m * per);
         let rows = s.heads * s.v;
         assert!(self.lanes.is_power_of_two() && self.lanes <= 128, "DeltaNet: {} lanes", self.lanes);
         let (beta_off, alpha_off) = (g_off + ch, g_off + ch + s.r * s.heads);
@@ -504,7 +571,7 @@ impl DeltaNet {
                 grid(rows.div_ceil(128 / self.lanes)),
                 CubeDim::new_1d(128),
                 BufferArg::from_raw_parts(mx.clone(), mx_len),
-                BufferArg::from_raw_parts(grp.clone(), grp_len),
+                grp_arg(),
                 BufferArg::from_raw_parts(self.cst.clone(), 2 * s.heads + rows),
                 BufferArg::from_raw_parts(self.state.clone(), s.state_len()),
                 BufferArg::from_raw_parts(y.clone(), y_len),
@@ -515,14 +582,17 @@ impl DeltaNet {
                 alpha_off as u32,
                 (alpha_off + s.heads) as u32,
                 s.decay_min,
+                m as u32,
+                ch as u32,
+                g_stride as u32,
                 s.r,
                 self.lanes,
             );
         }
-        g.tr("nc_delta_update", rows);
+        g.tr("nc_delta_update", m * rows);
         unsafe {
-            chunk_norm_kernel::launch(&g.client, grid(s.heads), CubeDim::new_1d(256), BufferArg::from_raw_parts(y.clone(), y_len), BufferArg::from_raw_parts(self.cst.clone(), 2 * s.heads + rows), s.heads as u32, s.v as u32, (2 * s.heads) as u32, s.eps);
+            chunk_norm_kernel::launch(&g.client, grid(m * s.heads), CubeDim::new_1d(256), BufferArg::from_raw_parts(y.clone(), y_len), BufferArg::from_raw_parts(self.cst.clone(), 2 * s.heads + rows), (m * s.heads) as u32, s.heads as u32, s.v as u32, (2 * s.heads) as u32, s.eps);
         }
-        g.tr("nc_chunk_norm", s.heads);
+        g.tr("nc_chunk_norm", m * s.heads);
     }
 }
