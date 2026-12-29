@@ -30,7 +30,7 @@ fn position_in_a_buffer_changes_nothing() {
     // name, ring, window, bias distances, first position, span of the launches
     for (name, cap, window, extent, first, span) in [
         ("window, start", 2048, 1024, 1024, 0usize, 1024),
-        ("window, span one short of the next", 2048, 1024, 1024, 1021, 1024),
+        ("window, up to the end of its span", 2048, 1024, 1024, 1020, 1024),
         ("window, ring wraps", 2048, 1024, 1024, 4094, 2048),
         ("short ring", 700, 1024, 1024, 698, 700),
         ("global, start", 4000, 4000, 1024, 0, 1024),
@@ -44,7 +44,7 @@ fn position_in_a_buffer_changes_nothing() {
         // [parameter, buffer]: keys, conv states, the residual stream, the depth states
         let two = |v: &[f32]| [up(v), up(v)];
         let (kv, st, cs, cur, blk) = (two(&kv0), two(&st0), two(&cs0), two(&cur0), two(&vec![0f32; 2 * e]));
-        let n_old = |pos: usize| (pos + 1).min(cap);
+        assert!((first + 4).min(cap) <= span, "{name}: the span is too short for its positions");
         let z = |n: usize| up(&vec![0f32; n]);
         let (lg, part, out) = (z(nh * cap), z(nh * ik_chunks(cap) * 128), [z(qd), z(qd)]);
         let at = gpu.upload_u32(vec![0]);
@@ -71,7 +71,6 @@ fn position_in_a_buffer_changes_nothing() {
                 assert!(d < 2e-6, "{name}, position {pos}, {what}: {d:.2e} apart");
                 worst = worst.max(d);
             }
-            assert!(n_old(pos) <= span || span == cap);
         }
         println!("{name}: four tokens from {first}, worst difference {worst:.1e}");
     }
