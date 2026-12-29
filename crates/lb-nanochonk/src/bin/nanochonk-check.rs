@@ -19,7 +19,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
 use lb_gguf::GgufSet;
-use lb_nanochonk::{deinterleave, interleave, math::argmax, tap, Feed, FfnKind, Model, Taps};
+use lb_nanochonk::{deinterleave, interleave, math::argmax, tap, Config, Feed, FfnKind, Model, Taps};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -76,6 +76,10 @@ struct Args {
     /// one JSON line a result
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Run with this many cells for the indexer instead of the file's (2048), against a reference made with the same number
+    /// (`scripts/nanochonk/make_ref_topk.sh`): short prompts then go through the indexer's choice of cells.
+    #[arg(long)]
+    idx_top_k: Option<usize>,
 }
 
 fn read_f32(p: &Path) -> Result<Vec<f32>> {
@@ -152,6 +156,10 @@ fn main() -> Result<()> {
     let g = GgufSet::open(&args.model).map_err(|e| anyhow!("{}: {e:?}", args.model.display()))?;
     let mut m = Model::load(&g)?;
     m.round = !args.no_round;
+    if let Some(k) = args.idx_top_k {
+        m.cfg.idx_top_k = k;
+        println!("the indexer limits a token to {k} cells (the file says {})", Config::from_gguf(&g)?.idx_top_k);
+    }
     let c = m.cfg.clone();
     println!("model: {} layers, hidden {}, {} experts ({} used), rounding like llama.cpp: {}", c.n_layer, c.n_embd, c.n_expert, c.n_expert_used[c.n_layer - 1], m.round);
     let ids_txt = std::fs::read_to_string(args.ref_dir.join("ids.txt")).context("ids.txt")?;

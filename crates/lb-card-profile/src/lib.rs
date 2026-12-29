@@ -57,6 +57,7 @@ pub const KNOBS: &[KnobDef] = &[
     KnobDef { name: "LB_MXMV_LANES_SHORT", default: "4", profile: true, about: "units a row in the MXFP4 matvec (mxmv) for rows of up to 1024 values" },
     KnobDef { name: "LB_MXMV_LANES_LONG", default: "4", profile: true, about: "units a row in the MXFP4 matvec (mxmv) for longer rows" },
     KnobDef { name: "LB_MXMV_SUB", default: "0", profile: true, about: "mxmv reads a code as a float's bits (needs f32 subnormals: CUDA only)" },
+    KnobDef { name: "LB_NC_DELTA_LANES", default: "32", profile: true, about: "units a row of a head's state in the delta-net update kernel (nanochonk_ops::DeltaNet); a power of two up to 128" },
     KnobDef { name: "LB_ROUTER_SPLIT_ANY", default: "on", profile: true, about: "E2 router split on plane-range (RDNA) cards; 0 off" },
     KnobDef { name: "LB_NO_PLANE", default: "off", profile: false, about: "do not use subgroup reductions" },
     KnobDef { name: "LB_Q4_XSHARED", default: "0", profile: false, about: "stage x in shared memory in the rows kernels" },

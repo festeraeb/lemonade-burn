@@ -84,13 +84,15 @@ fn delta_net() {
         let dt_b: Vec<f32> = (0..h).map(|_| rnd(&mut s)).collect();
         let a: Vec<f32> = (0..h).map(|_| -rnd(&mut s).abs()).collect();
         let norm: Vec<f32> = (0..h * v).map(|_| rnd(&mut s)).collect();
-        let net = DeltaNet::new(&gpu, sh, &taps, &dt_b, &a, &norm).unwrap();
+        let mut net = DeltaNet::new(&gpu, sh, &taps, &dt_b, &a, &norm).unwrap();
         let g_off = 5usize;
         let (mx, y) = (gpu.upload_f32(&vec![0f32; ch]), gpu.upload_f32(&vec![0f32; h * v]));
         // the reference's window and state
         let (mut win, mut st) = (vec![0f32; (kd - 1) * ch], vec![0f32; h * v * d]);
         let mut worst = 0f32;
-        for _tok in 0..6 {
+        for tok in 0..6 {
+            // another number of units a row every token: all of them have to carry the same state on
+            net.lanes = [8usize, 1, 4, 16, 64, 32][tok];
             let grp: Vec<f32> = (0..g_off + sh.group_len()).map(|_| rnd(&mut s) * 2.0).collect();
             let gh = gpu.upload_f32(&grp);
             net.step(&gpu, &gh, grp.len(), g_off, &mx, ch, &y, h * v);
@@ -139,7 +141,23 @@ fn delta_net() {
         // the state the card holds is the reference's
         let got_state = gpu.read_all(vec![(net.state.clone(), sh.state_len()), (net.conv.clone(), sh.conv_len())]).unwrap();
         let (ds, dc) = (self::worst(&got_state[0], &st), self::worst(&got_state[1], &win));
-        println!("delta-net {h} heads x {v} x {d}: outputs of 6 tokens {worst:.1e}, state {ds:.1e}, window {dc:.1e}");
+        // the time of a token's step, launches one after the other without a read in between, by the units a row
+        let grp: Vec<f32> = (0..g_off + sh.group_len()).map(|_| rnd(&mut s) * 2.0).collect();
+        let gh = gpu.upload_f32(&grp);
+        let mut times = String::new();
+        let mut net = net;
+        for lanes in [1usize, 2, 4, 8, 16, 32, 64] {
+            net.lanes = lanes;
+            net.step(&gpu, &gh, grp.len(), g_off, &mx, ch, &y, h * v);
+            gpu.sync().unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..100 {
+                net.step(&gpu, &gh, grp.len(), g_off, &mx, ch, &y, h * v);
+            }
+            gpu.sync().unwrap();
+            times += &format!(" {lanes}: {:.0}", t.elapsed().as_secs_f64() * 1e4);
+        }
+        println!("delta-net {h} heads x {v} x {d}: outputs of 6 tokens {worst:.1e}, state {ds:.1e}, window {dc:.1e}; a step in us by lanes{times}");
         assert!(worst < 2e-4 && ds < 2e-4 && dc < 1e-6);
     }
 }

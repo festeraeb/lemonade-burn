@@ -50,6 +50,8 @@ type R<T> = Result<T, String>;
 
 /// Most routed experts of one token on one card.
 const MAX_K: usize = 16;
+/// Tokens between two writes of the pick counts.
+const COUNT_EVERY: usize = 512;
 
 /// The knobs of a run.
 #[derive(Clone, Debug)]
@@ -143,6 +145,8 @@ pub struct Tune {
     pub mx_long: usize,
     /// `mxmv`'s form that reads a code as a float's bits (CUDA only)
     pub mx_sub: bool,
+    /// units a row of a head's state in the delta-net's update (`nanochonk_ops::DeltaNet`)
+    pub delta_lanes: usize,
 }
 
 impl Tune {
@@ -150,7 +154,7 @@ impl Tune {
         let n = |name: &str, d: usize| g.knob(name).and_then(|v| v.parse().ok()).unwrap_or(d);
         // not measured on a card of this kind: q8mv's own default on CUDA (found on a P100), the generic kernel elsewhere
         let q8 = n("LB_Q8MV_LANES", if g.is_cuda() { lb_q4_gpu::q8mv::LANES } else { 0 });
-        Tune { q8_lanes: q8, mx_short: n("LB_MXMV_LANES_SHORT", lb_q4_gpu::mxmv::LANES), mx_long: n("LB_MXMV_LANES_LONG", lb_q4_gpu::mxmv::LANES), mx_sub: g.is_cuda() && n("LB_MXMV_SUB", 0) != 0 }
+        Tune { q8_lanes: q8, mx_short: n("LB_MXMV_LANES_SHORT", lb_q4_gpu::mxmv::LANES), mx_long: n("LB_MXMV_LANES_LONG", lb_q4_gpu::mxmv::LANES), mx_sub: g.is_cuda() && n("LB_MXMV_SUB", 0) != 0, delta_lanes: n("LB_NC_DELTA_LANES", lb_q4_gpu::nanochonk_ops::DELTA_LANES).clamp(1, 128).next_power_of_two() }
     }
     fn mx(&self, m: &MxMat, nk: usize) -> usize {
         let want = if m.cols <= 1024 { self.mx_short } else { self.mx_long };
@@ -301,6 +305,16 @@ enum Stage {
     Layer(usize),
 }
 
+/// What a sequence has built up in ONE layer (`State`'s parts of that layer): tokens at different layers are worked on side by
+/// side, each with its layer's.
+struct LayerState<'s> {
+    conv: &'s mut Vec<f32>,
+    s: &'s mut Vec<f32>,
+    kc: &'s mut Vec<f32>,
+    vc: &'s mut Vec<f32>,
+    ik: &'s mut Vec<f32>,
+}
+
 /// A token on its way through the layers.
 struct Flight {
     /// the host's copy of the residual streams at the token's place
@@ -389,6 +403,10 @@ pub struct DevEngine {
     stash: Vec<(u64, Fetched)>,
     delta_on_card: bool,
     pipe: usize,
+    /// Where the picks of real use are written (`layer expert count`, the form `tiers::parse_counts` reads), and how many tokens
+    /// have run since the last write.
+    count_out: Option<PathBuf>,
+    since_write: usize,
     latent: usize,
     stats: Arc<Mutex<Stats>>,
 }
@@ -638,7 +656,8 @@ impl DevEngine {
                     return Err(format!("layer {il}: its products do not have the delta-net's sizes ({shape:?})"));
                 }
                 let card = &mut cards[layer_card[il]];
-                let net = DeltaNet::new(&card.gpu, shape, &taps[il], &d.dt_b, &d.a, &d.norm)?;
+                let mut net = DeltaNet::new(&card.gpu, shape, &taps[il], &d.dt_b, &d.a, &d.norm)?;
+                net.lanes = card.tune.delta_lanes.min(128);
                 card.nets.insert(il, net);
             }
         }
@@ -655,7 +674,7 @@ impl DevEngine {
         }
         let net_on_card: Vec<bool> = (0..nl).map(|il| cards[layer_card[il]].nets.contains_key(&il)).collect();
         let host = HostSide { simd: kern::simd(), plan, ram, shards, direct: k.direct, mapped: !k.direct && k.disk_dir.is_none(), layer_card, taps, stages, net_on_card };
-        Ok((DevEngine { cards, host, chain: loaded.chain, owner: 0, stamp: 0, owner_saved: false, stash: Vec::new(), delta_on_card, pipe: k.pipe.max(1), latent: lat, stats: stats.clone() }, loaded, stats))
+        Ok((DevEngine { cards, host, chain: loaded.chain, owner: 0, stamp: 0, owner_saved: false, stash: Vec::new(), delta_on_card, pipe: k.pipe.max(1), count_out: None, since_write: 0, latent: lat, stats: stats.clone() }, loaded, stats))
     }
 
     /// One expert on the processor from the bytes of its two matrices.
@@ -741,6 +760,21 @@ impl DevEngine {
         Ok(())
     }
 
+    /// Write the model's pick counts to `count_out` every [`COUNT_EVERY`] tokens (a new file moved over the old one).
+    fn note_counts(&mut self, m: &Model<'_>, tokens: usize) {
+        let (Some(path), Some(picks)) = (&self.count_out, &m.picks) else { return };
+        self.since_write += tokens;
+        if self.since_write < COUNT_EVERY {
+            return;
+        }
+        self.since_write = 0;
+        let text = tiers::format_counts(&picks.lock().unwrap());
+        let tmp = path.with_extension("tmp");
+        if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)) {
+            eprintln!("nanochonk: the pick counts could not be written to {}: {e}", path.display());
+        }
+    }
+
     /// The delta-net layers' state as the cards hold it now.
     fn fetch(&self) -> R<Fetched> {
         let mut out = Fetched::new();
@@ -809,14 +843,15 @@ impl DevEngine {
                 next += 1;
             }
             // ---- the processor's part of every token's stage
-            let works = self.host.prepare(m, st, &mut flights)?;
-            // ---- a trip a card: send, queue (oldest token first), let the card start
+            let works = self.host.prepare(m, st, &flights)?;
+            // ---- a trip a card: send and queue (oldest token first) and let the card start, one card after the other (queueing
+            //      from two threads at once took 2.3 times the processor time on c4: 37.9 against 16.1 ms a step); then read
             let t0 = Instant::now();
-            let tq = prof::span(prof::QUEUE);
             let mut on_card: Vec<Vec<usize>> = vec![Vec::new(); self.cards.len()];
             for (i, w) in works.iter().enumerate() {
                 on_card[self.host.layer_card[w.layer()]].push(i);
             }
+            let tq = prof::span(prof::QUEUE);
             for (ci, mine) in on_card.iter().enumerate() {
                 if mine.is_empty() {
                     continue;
@@ -844,10 +879,11 @@ impl DevEngine {
                 for (k, &i) in mine.iter().enumerate() {
                     self.queue_work(card, m, &works[i], k)?;
                 }
-                card.gpu.flush_queue();
+                if self.cards.len() > 1 {
+                    card.gpu.flush_queue();
+                }
             }
             drop(tq);
-            // ---- read every card's parts
             let tw = prof::span(prof::WAIT);
             let mut outs: Vec<Vec<f32>> = vec![Vec::new(); self.cards.len()];
             let mut trips = 0u64;
@@ -916,23 +952,23 @@ fn split_rows(flat: &[f32], ws: &[&QuantMat<'_>]) -> Vec<Vec<f32>> {
 impl HostSide {
     /// The mixer of layer `il` between its products on the layer's input (`g`, as `group_ws` orders them) and its output
     /// product: the delta-net's convolution and state, or attention over the cache.
-    fn mixer_mid(&self, m: &Model<'_>, il: usize, g: &[Vec<f32>], streams: &[f32], st: &mut State) -> Vec<f32> {
+    fn mixer_mid(&self, m: &Model<'_>, il: usize, g: &[Vec<f32>], streams: &[f32], st: LayerState<'_>) -> Vec<f32> {
         let (c, s) = (&m.cfg, self.simd);
         let l = &m.w.layers[il];
         match &l.mixer {
             MixerW::Delta(d) => {
                 let _t = prof::span(prof::DELTA);
                 let geo = DeltaGeom { heads: c.groups, d: c.d_state, v: c.d_value, r: c.updates };
-                host::delta_mid(s, &geo, c.d_conv, &self.taps[il], [&g[0], &g[1], &g[2], &g[3], &g[4], &g[5]], &d.dt_b, &d.a, c.decay_min, &d.norm, c.eps, &mut st.conv[il], &mut st.s[il])
+                host::delta_mid(s, &geo, c.d_conv, &self.taps[il], [&g[0], &g[1], &g[2], &g[3], &g[4], &g[5]], &d.dt_b, &d.a, c.decay_min, &d.norm, c.eps, st.conv, st.s)
             }
             MixerW::Attn(a) => {
                 let _t = prof::span(prof::ATTEND);
-                st.kc[il].extend_from_slice(&g[1]);
-                st.vc[il].extend_from_slice(&g[2]);
+                st.kc.extend_from_slice(&g[1]);
+                st.vc.extend_from_slice(&g[2]);
                 // the indexer reads the layer's input itself
                 let cur = host::read(s, streams, &l.attn_port.read, &l.attn_norm, c.eps);
-                let cells = m.indexer_with(&a.idx, &cur, &mut st.ik[il], false, &|w, x| host::mv(s, w, x));
-                math::attend(&g[0], &st.kc[il], &st.vc[il], c.n_head, 1, c.head_dim, cells.as_deref(), false)
+                let cells = m.indexer_with(&a.idx, &cur, st.ik, false, &|w, x| host::mv(s, w, x));
+                math::attend(&g[0], st.kc, st.vc, c.n_head, 1, c.head_dim, cells.as_deref(), false)
             }
         }
     }
@@ -1023,7 +1059,7 @@ impl HostSide {
     /// The processor's part of every token's next stage, before the trip: the routers' choices, then side by side the experts
     /// no card holds (all tokens' at once) and the mixers that run on the processor (attention; the delta-net when it is not on
     /// the cards), then what each trip is to send.
-    fn prepare(&self, m: &Model<'_>, st: &mut State, flights: &mut [Flight]) -> R<Vec<Work>> {
+    fn prepare(&self, m: &Model<'_>, st: &mut State, flights: &[Flight]) -> R<Vec<Work>> {
         let nl = m.cfg.n_layer;
         let stage = |f: &Flight| self.stages[f.pos];
         // 1. routers
@@ -1039,35 +1075,48 @@ impl HostSide {
                 _ => pres.push(None),
             }
         }
-        // 2. cold experts of all tokens | the mixers on the processor, one token after the other (each its own layer's state)
+        // 2. side by side: the cold experts of all tokens, and the mixers that run on the processor (each token is at another
+        //    layer, so each has that layer's state to itself)
         let narrows: Vec<&[f32]> = flights.iter().map(|f| f.carry.router.as_ref().map_or(&[][..], |r| r.1.as_slice())).collect();
-        let (cold, ys) = rayon::join(
+        let mut per_layer: Vec<Option<LayerState<'_>>> =
+            st.conv.iter_mut().zip(st.s.iter_mut()).zip(st.kc.iter_mut()).zip(st.vc.iter_mut()).zip(st.ik.iter_mut()).map(|((((conv, s), kc), vc), ik)| Some(LayerState { conv, s, kc, vc, ik })).collect();
+        let mut mixers: Vec<(usize, usize, LayerState<'_>)> = Vec::new();
+        for (i, f) in flights.iter().enumerate() {
+            if let Stage::Layer(il) = stage(f) {
+                if !f.carry.mixed {
+                    mixers.push((i, il, per_layer[il].take().ok_or_else(|| format!("two tokens at layer {il}"))?));
+                }
+            }
+        }
+        let flights = &*flights;
+        let (cold, mixed) = rayon::join(
             || self.cold_experts(m, &jobs, &narrows, &mut pres),
-            || {
-                flights
-                    .iter()
-                    .map(|f| match stage(f) {
-                        Stage::Layer(il) if !f.carry.mixed => Some(self.mixer_mid(m, il, &f.carry.group, &f.streams, st)),
-                        _ => None,
-                    })
-                    .collect::<Vec<Option<Vec<f32>>>>()
-            },
+            || mixers.into_par_iter().map(|(i, il, ls)| (i, self.mixer_mid(m, il, &flights[i].carry.group, &flights[i].streams, ls))).collect::<Vec<(usize, Vec<f32>)>>(),
         );
         cold?;
-        // 3. what to send
-        let _ta = prof::span(prof::ALGEBRA);
-        let mut works = Vec::with_capacity(flights.len());
-        for ((f, pre), y) in flights.iter().zip(pres).zip(ys) {
-            works.push(match stage(f) {
-                Stage::Entry(il) => self.entry_work(m, il, &f.streams),
-                Stage::Layer(il) => {
-                    let last = il + 1 == nl;
-                    let next_here = !last && self.layer_card[il + 1] == self.layer_card[il];
-                    let narrow = f.carry.router.as_ref().map(|r| r.1.as_slice());
-                    Work::Layer(Box::new(self.layer_work(m, il, y.as_deref(), &f.streams, pre, narrow, next_here, last && f.want_logits)?))
-                }
-            });
+        let mut ys: Vec<Option<Vec<f32>>> = vec![None; flights.len()];
+        for (i, y) in mixed {
+            ys[i] = Some(y);
         }
+        // 3. what to send, every token's side by side
+        let _ta = prof::span(prof::ALGEBRA);
+        let works: Vec<R<Work>> = flights
+            .par_iter()
+            .zip(pres.into_par_iter())
+            .zip(ys.into_par_iter())
+            .map(|((f, pre), y)| {
+                Ok(match stage(f) {
+                    Stage::Entry(il) => self.entry_work(m, il, &f.streams),
+                    Stage::Layer(il) => {
+                        let last = il + 1 == nl;
+                        let next_here = !last && self.layer_card[il + 1] == self.layer_card[il];
+                        let narrow = f.carry.router.as_ref().map(|r| r.1.as_slice());
+                        Work::Layer(Box::new(self.layer_work(m, il, y.as_deref(), &f.streams, pre, narrow, next_here, last && f.want_logits)?))
+                    }
+                })
+            })
+            .collect();
+        let works: Vec<Work> = works.into_iter().collect::<R<_>>()?;
         Ok(works)
     }
 
@@ -1243,6 +1292,8 @@ pub fn open_cards(spec: &str) -> R<Vec<Gpu>> {
 /// * `LB_NC_CARD_MB`: what each may hold in all, MB, one number a card (default: one number, 14000);
 /// * `LB_NC_RAM_MB`: the RAM tier, MB (default 8000);
 /// * `LB_NC_COUNTS`: a file of `layer expert count` lines: the most picked experts go on the cards (default: layer order);
+/// * `LB_NC_COUNT_OUT`: write the counts with the picks of this run added to this file, every 512 tokens; given as
+///   `LB_NC_COUNTS` at the next start, the experts are placed by real use;
 /// * `LB_NC_SPLIT`: the first layer of the second and every further card (default: by the cards' budgets);
 /// * `LB_NC_DISK_DIR`: read the file tier from the same file names in this folder; `LB_NC_DIRECT=1`: past the page cache;
 /// * `LB_NC_TRIPS=1`: product by product instead of a layer a trip;
@@ -1282,7 +1333,12 @@ pub fn attach_from_env(m: &mut Model<'_>, g: &GgufSet) -> R<Option<(Loaded, Arc<
         None => Counts::new(),
     };
     m.round = false;
-    let (eng, loaded, stats) = DevEngine::load(m, g, gpus, &k, &counts)?;
+    let (mut eng, loaded, stats) = DevEngine::load(m, g, gpus, &k, &counts)?;
+    // the picks of real use, on top of the counts the placement came from: the next start places by them
+    if let Some(f) = var("LB_NC_COUNT_OUT") {
+        m.picks = Some(Mutex::new(counts.clone()));
+        eng.count_out = Some(PathBuf::from(f));
+    }
     m.engine = Some(Mutex::new(Box::new(eng)));
     Ok(Some((loaded, stats)))
 }
@@ -1303,7 +1359,11 @@ impl Engine for DevEngine {
             return Some(Ok(None));
         }
         if !self.delta_on_card {
-            return Some(self.run(m, st, toks, want_logits));
+            let r = self.run(m, st, toks, want_logits);
+            if r.is_ok() {
+                self.note_counts(m, toks.len());
+            }
+            return Some(r);
         }
         // the delta-net layers' state lives on the cards: make them hold this sequence's, and mark the sequence afterwards
         let r = self.claim(st).and_then(|()| self.run(m, st, toks, want_logits));
@@ -1313,6 +1373,7 @@ impl Engine for DevEngine {
             self.owner_saved = false;
             st.card = self.stamp;
             st.host_fresh = false;
+            self.note_counts(m, toks.len());
         } else {
             self.owner = 0;
         }

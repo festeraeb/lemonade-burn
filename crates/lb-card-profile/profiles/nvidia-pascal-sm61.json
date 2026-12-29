@@ -32,6 +32,10 @@
     "LB_MXMV_SUB": {
       "value": 1,
       "source": "same run as LB_MXMV_LANES_SHORT: reading a code as a float's bits, 5 to 12 % at lanes 2; all results within 6.4e-8 of lb_gguf"
+    },
+    "LB_NC_DELTA_LANES": {
+      "value": 16,
+      "source": "crates/lb-q4-gpu/tests/nanochonk_ops.rs delta_net (2026-12-29, t440 Quadro P1000, CUDA): a delta-net step of 24 heads x 64 x 128 in us by lanes 1: 1472, 2: 750, 4: 397, 8: 398, 16: 295, 32: 368, 64: 579. On c4's MI25 and RX 6700 XT (Vulkan) 32 and 64 are the best (65 / 63 and 62 / 63 us; 1 lane 456 and 508), which is the code default"
     }
   },
   "notes": [

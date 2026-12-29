@@ -210,7 +210,10 @@ fn main() -> Result<()> {
     } else {
         None
     };
-    // the times by part are those of the written tokens: the prompt's first token also builds every kernel
+    // the times by part are given for the prompt and for the written tokens apart: the prompt's first token also builds every kernel
+    if lb_nanochonk::prof::on() {
+        print!("where the time went (prompt, a token):\n{}", lb_nanochonk::prof::report(ids.len()));
+    }
     lb_nanochonk::prof::reset();
     let trips_prompt = stats.as_ref().map(|s| *s.lock().unwrap());
     let t1 = Instant::now();

@@ -41,6 +41,7 @@ Branch `fable/engine-fleet-2026-11-21`. Crate `crates/lb-card-profile`, profiles
 | `LB_MXMV_LANES_SHORT`, `LB_MXMV_LANES_LONG` | Vega 10: 4, 8; RDNA2: 4, 4; Pascal sm_61: 2, 2 | default 4 | lb-nanochonk `dev.rs::Tune` (units a row in `lb_q4_gpu::mxmv`, rows of up to 1024 values / longer) | yes | `tests/mxmv.rs` 2026-12-29 on c4 MI25 da:00 and RX 6700 XT (Vulkan) and t440 Quadro P1000 (CUDA); numbers in `docs/NANOCHONK.md` |
 | `LB_MXMV_SUB` | Pascal sm_61 | 1 (default 0; CUDA only) | lb-nanochonk `dev.rs::Tune` | yes | same run on the P1000: 5 to 12 % at 2 lanes |
 | `LB_Q8MV_LANES` | none set | 4 on CUDA, 0 (generic `iq`) elsewhere | lb-nanochonk `dev.rs::Tune` | yes | P1000: `q8mv` 4 lanes twice `iq`; MI25 and RX 6700 XT: no clear winner (`docs/NANOCHONK.md`) |
+| `LB_NC_DELTA_LANES` | Pascal sm_61: 16 | default 32 | lb-nanochonk `dev.rs::Tune` (units a row of a head's state in `nanochonk_ops::DeltaNet`) | yes | `tests/nanochonk_ops.rs delta_net` 2026-12-29: P1000 (CUDA) best at 16, c4 MI25 and RX 6700 XT (Vulkan) at 32 to 64; numbers in `docs/NANOCHONK.md` |
 | `LB_DD_FAST` | Polaris (RX 570 / WX 5100) | on | lb-lfm2 `knobs.rs` | no | `ENGINE_VULKAN.md` 10.2: router split over 64 cubes 5.09 -> 5.36 tok/s |
 | `LB_NO_PINNED` | CUDA cards | off (pinned pool on) | lb-q4-gpu `Gpu::open` | no | 8.3 vs 10.8 s load, sha unchanged (fa2859e) |
 | `LB_NO_REGISTER` | P100 | off (register on) | lb-lfm2 `moe.rs` | no | `cuMemHostRegister` miss path 0.28 ms vs 1.1 ms, 1.40x (memory gpu-zero-copy-miss-path, eec4500) |

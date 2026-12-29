@@ -218,19 +218,27 @@ fn l2_chunks_kernel(x: &mut [f32], chunks: u32, d: u32, eps: f32) {
     }
 }
 
-/// `ggml_gated_delta_net` for one token and its read through the output gate, a unit a row of a head's state.
+/// `ggml_gated_delta_net` for one token and its read through the output gate. A row of a head's state (`d` values) is shared
+/// among `lanes` units, `128 / lanes` rows a cube: a product of the row with a key is each unit's part summed through shared
+/// memory, the row's change is each unit's own values.
 /// `mx`: q `[head][d]`, then k `[update][head][d]` (both of unit length), then the values `[update][head][v]`. `g`: the layer's
 /// products on its input; beta `[update][head]` at `beta_off`, alpha `[head]` at `alpha_off`, the gate `[head][v]` at `gate_off`.
 /// `cst`: `dt_b [head]`, then `a [head]`. `state`: `[head][v][d]`. The decay (`exp(clamp(softplus(alpha + dt_b) * a, decay_min, 0))`)
 /// applies on the first update only; the read with q comes after the last. `out[head][v] = read / sqrt(d) * silu(gate)`.
 #[cube(launch)]
-fn delta_update_kernel(mx: &[f32], g: &[f32], cst: &[f32], state: &mut [f32], out: &mut [f32], heads: u32, d: u32, v: u32, beta_off: u32, alpha_off: u32, gate_off: u32, decay_min: f32, #[comptime] r: usize) {
-    let p = ABSOLUTE_POS as usize;
+fn delta_update_kernel(mx: &[f32], g: &[f32], cst: &[f32], state: &mut [f32], out: &mut [f32], heads: u32, d: u32, v: u32, beta_off: u32, alpha_off: u32, gate_off: u32, decay_min: f32, #[comptime] r: usize, #[comptime] lanes: usize) {
+    let mut sm = Shared::<[f32]>::new_slice(128usize);
+    let u = UNIT_POS as usize;
+    let lane = u % lanes;
+    let per = comptime!(128usize / lanes);
+    let cube = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
+    let p = cube * per + u / lanes;
     let (h, d, v) = (heads as usize, d as usize, v as usize);
-    if p < h * v {
-        let hh = p / v;
-        let j = p - hh * v;
-        let row = p * d;
+    let ok = p < h * v;
+    let mut hh = 0usize;
+    let mut decay = 1.0f32;
+    if ok {
+        hh = p / v;
         let al = g[alpha_off as usize + hh] + cst[hh];
         let mut sp = al;
         if al <= 20.0f32 {
@@ -245,39 +253,71 @@ fn delta_update_kernel(mx: &[f32], g: &[f32], cst: &[f32], state: &mut [f32], ou
                 gg = 0.0f32;
             }
         }
-        let decay = Exp::exp(gg);
-        // the values lie behind q and the keys
-        let vals = h * d * comptime!(1usize + r);
-        #[unroll]
-        for u in 0..r {
-            let kb = (h + (u * h + hh)) * d;
-            let b = 1.0f32 / (1.0f32 + Exp::exp(0.0f32 - g[beta_off as usize + u * h + hh]));
+        decay = Exp::exp(gg);
+    }
+    let j = p - hh * v;
+    let row = p * d;
+    // the values lie behind q and the keys
+    let vals = h * d * comptime!(1usize + r);
+    #[unroll]
+    for uu in 0..r {
+        let kb = (h + (uu * h + hh)) * d;
+        let mut part = 0.0f32;
+        if ok {
+            let mut i = lane;
+            while i < d {
+                part = fma(state[row + i], mx[kb + i], part);
+                i += lanes;
+            }
+        }
+        sm[u] = part;
+        sync_cube();
+        let mut s = comptime!(lanes / 2usize).runtime();
+        while s > 0usize {
+            if lane < s {
+                sm[u] += sm[u + s];
+            }
+            sync_cube();
+            s = s / 2usize;
+        }
+        let dot = sm[u - lane];
+        sync_cube();
+        if ok {
+            let b = 1.0f32 / (1.0f32 + Exp::exp(0.0f32 - g[beta_off as usize + uu * h + hh]));
             let mut dec = 1.0f32;
-            if u == 0usize {
+            if uu == 0usize {
                 dec = decay;
             }
-            let mut dot = 0.0f32;
-            let mut i = 0usize;
-            while i < d {
-                dot = fma(state[row + i], mx[kb + i], dot);
-                i += 1usize;
-            }
             // (decay * row) . k = decay * (row . k)
-            let delta = (mx[vals + (u * h + hh) * v + j] - dec * dot) * b;
-            let mut i = 0usize;
+            let delta = (mx[vals + (uu * h + hh) * v + j] - dec * dot) * b;
+            let mut i = lane;
             while i < d {
                 state[row + i] = fma(delta, mx[kb + i], dec * state[row + i]);
-                i += 1usize;
+                i += lanes;
             }
         }
-        let mut o = 0.0f32;
-        let mut i = 0usize;
+    }
+    let mut part = 0.0f32;
+    if ok {
+        let mut i = lane;
         while i < d {
-            o = fma(state[row + i], mx[hh * d + i], o);
-            i += 1usize;
+            part = fma(state[row + i], mx[hh * d + i], part);
+            i += lanes;
         }
+    }
+    sm[u] = part;
+    sync_cube();
+    let mut s = comptime!(lanes / 2usize).runtime();
+    while s > 0usize {
+        if lane < s {
+            sm[u] += sm[u + s];
+        }
+        sync_cube();
+        s = s / 2usize;
+    }
+    if ok && lane == 0usize {
         let z = g[gate_off as usize + p];
-        out[p] = o / Sqrt::sqrt(d as f32) * (z / (1.0f32 + Exp::exp(0.0f32 - z)));
+        out[p] = sm[u] / Sqrt::sqrt(d as f32) * (z / (1.0f32 + Exp::exp(0.0f32 - z)));
     }
 }
 
@@ -356,7 +396,12 @@ pub struct DeltaNet {
     /// the convolution's window and the heads' states: what a sequence has built up in this layer
     pub conv: Handle,
     pub state: Handle,
+    /// units a row of a head's state is shared among in the state's update (a power of two up to 128; [`DELTA_LANES`] unless set)
+    pub lanes: usize,
 }
+
+/// Units a row of a head's state is shared among when the caller has no measurement for the card.
+pub const DELTA_LANES: usize = 32;
 
 impl DeltaNet {
     /// `taps`: `[tap][channel]`; `dt_b`, `a`: a value a head; `norm`: `[head][v]`. The state starts at zero.
@@ -368,7 +413,7 @@ impl DeltaNet {
         let mut cst = dt_b.to_vec();
         cst.extend_from_slice(a);
         cst.extend_from_slice(norm);
-        Ok(DeltaNet { shape, taps: g.upload_f32(taps), cst: g.upload_f32(&cst), conv: g.upload_f32(&vec![0f32; s.conv_len()]), state: g.upload_f32(&vec![0f32; s.state_len()]) })
+        Ok(DeltaNet { shape, taps: g.upload_f32(taps), cst: g.upload_f32(&cst), conv: g.upload_f32(&vec![0f32; s.conv_len()]), state: g.upload_f32(&vec![0f32; s.state_len()]), lanes: DELTA_LANES })
     }
 
     /// One token: from the layer's products on its input (`grp`, [`DeltaShape::group_len`] floats from `g_off`) to the input of
@@ -390,12 +435,13 @@ impl DeltaNet {
         }
         g.tr("nc_l2_chunks", chunks);
         let rows = s.heads * s.v;
+        assert!(self.lanes.is_power_of_two() && self.lanes <= 128, "DeltaNet: {} lanes", self.lanes);
         let (beta_off, alpha_off) = (g_off + ch, g_off + ch + s.r * s.heads);
         unsafe {
             delta_update_kernel::launch(
                 &g.client,
-                grid(rows.div_ceil(64)),
-                CubeDim::new_1d(64),
+                grid(rows.div_ceil(128 / self.lanes)),
+                CubeDim::new_1d(128),
                 BufferArg::from_raw_parts(mx.clone(), mx_len),
                 BufferArg::from_raw_parts(grp.clone(), grp_len),
                 BufferArg::from_raw_parts(self.cst.clone(), 2 * s.heads + rows),
@@ -409,6 +455,7 @@ impl DeltaNet {
                 (alpha_off + s.heads) as u32,
                 s.decay_min,
                 s.r,
+                self.lanes,
             );
         }
         g.tr("nc_delta_update", rows);
