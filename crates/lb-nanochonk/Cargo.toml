@@ -1,0 +1,23 @@
+[package]
+name = "lb-nanochonk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "nemochonk (NemoChonk-Nano-95B-A7B: 3 hyper-connection streams, gated delta-net with 3 Householder updates a token + multi-query attention hybrid, 512-expert MoE in a 768-wide latent) CPU reference decoder"
+
+[features]
+default = []
+
+[dependencies]
+lb-gguf.workspace = true
+lb-capture.workspace = true
+rayon.workspace = true
+half = "2"
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "nanochonk-check"
+path = "src/bin/nanochonk-check.rs"

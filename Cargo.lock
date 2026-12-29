@@ -4236,6 +4236,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "lb-nanochonk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "half",
+ "lb-capture",
+ "lb-gguf",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
 name = "lb-q4-gpu"
 version = "0.1.0"
 dependencies = [
