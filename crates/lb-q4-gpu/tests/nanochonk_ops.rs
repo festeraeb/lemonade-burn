@@ -177,7 +177,7 @@ fn several_tokens_a_launch() {
     let (n, eps, m) = (768usize, 1e-6f32, 5usize);
     // the norms: every token has its own h and src, a stride apart
     let (hs, ss) = (2 * n + 40, 3 * n + 11);
-    let h: Vec<f32> = (0..m * hs).map(|i| if i % hs >= 2 * n + 20 && (i / hs + i) % 3 == 0 { 0.0 } else { rnd(&mut s) * 3.0 }).collect();
+    let h: Vec<f32> = (0..m * hs).map(|_| rnd(&mut s) * 3.0).collect();
     let src: Vec<f32> = (0..m * ss).map(|_| rnd(&mut s) * 4.0).collect();
     let (hb, sb) = (gpu.upload_f32(&h), gpu.upload_f32(&src));
     let t = Terms { off: [3, 3 + n, 3 + 2 * n], coef: [0.7, -1.3, 0.2] };
@@ -189,15 +189,20 @@ fn several_tokens_a_launch() {
     }
     let v = gpu.read_all(vec![(all, m * n), (one, m * n)]).unwrap();
     assert_eq!(v[0], v[1]);
-    // ten places a token; the places without a weight hold what must not be read
-    let kk = 10usize;
-    let ys: Vec<f32> = (0..m * kk * n).map(|i| if h[i / (kk * n) * hs + 2 * n + 20 + i / n % kk] == 0.0 { f32::NAN } else { rnd(&mut s) * 5.0 }).collect();
+    // tokens with 0, 1, 3, 10 and 2 outputs, one token's behind the other's
+    let counts = [0usize, 1, 3, 10, 2];
+    let mut runs = vec![7u32, 7, 7];
+    counts.iter().fold(0, |at, &c| {
+        runs.extend([at as u32, c as u32]);
+        at + c
+    });
+    let ys: Vec<f32> = (0..16 * n).map(|_| rnd(&mut s) * 5.0).collect();
     let out = gpu.upload_f32(&vec![0f32; m * n]);
-    wsum_norm_rows(&gpu, m, (&hb, h.len(), hs), (1, 1 + n, 2 * n + 20), &gpu.upload_f32(&ys), ys.len(), kk, &out, n, eps);
+    wsum_norm_rows(&gpu, m, (&hb, h.len(), hs), (1, 1 + n, 2 * n + 20), &gpu.upload_f32(&ys), ys.len(), (&gpu.upload_u32(runs.clone()), runs.len(), 3), &out, n, eps);
     let got = gpu.read_all(vec![(out, m * n)]).unwrap().remove(0);
     for k in 0..m {
-        let hk = &h[k * hs..];
-        let v: Vec<f32> = (0..n).map(|i| hk[1 + i] + (0..kk).filter(|p| hk[2 * n + 20 + p] != 0.0).map(|p| hk[2 * n + 20 + p] * ys[(k * kk + p) * n + i]).sum::<f32>()).collect();
+        let (hk, first) = (&h[k * hs..], runs[3 + 2 * k] as usize);
+        let v: Vec<f32> = (0..n).map(|i| hk[1 + i] + (0..counts[k]).map(|p| hk[2 * n + 20 + p] * ys[(first + p) * n + i]).sum::<f32>()).collect();
         let d = worst(&got[k * n..(k + 1) * n], &norm(&v, &hk[1 + n..1 + 2 * n], eps));
         assert!(d < 2e-6, "wsum_norm_rows, token {k}: {d:.1e}");
     }

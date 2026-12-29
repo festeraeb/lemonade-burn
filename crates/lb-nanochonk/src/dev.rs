@@ -38,6 +38,7 @@ use lb_expert_host::bank::{Act, Bank as HostBank, Job, Mat, Shape};
 use lb_gguf::{GgufSet, QuantMat};
 use lb_q4_gpu::bar::{HostBuf, Mail};
 use lb_q4_gpu::iq::{self, IqMat};
+use lb_q4_gpu::iqgemm;
 use lb_q4_gpu::mxmv::MxMat;
 use lb_q4_gpu::nanochonk_ops::{self as ops, DeltaNet, DeltaShape, Terms};
 use lb_q4_gpu::q8mv::Q8Mat;
@@ -55,6 +56,10 @@ type R<T> = Result<T, String>;
 
 /// Most routed experts of one token on one card.
 const MAX_K: usize = 16;
+/// Words a token has in `Bufs::ids`: its experts for the way up and for the way down, a pair each, and its run among the block's outputs.
+const IDS: usize = 4 * MAX_K + 2;
+/// Fewest tokens that are read as a block.
+const BLOCK_MIN: usize = 4;
 /// Tokens between two writes of the pick counts.
 const COUNT_EVERY: usize = 512;
 
@@ -68,6 +73,9 @@ pub struct Knobs {
     pub expert_mb: Vec<usize>,
     /// Most tokens on their way through the layers at once when several are given (a prompt); 1: one after the other.
     pub pipe: usize,
+    /// Tokens of a prompt that go through a layer together, in the same launches (needs `delta_on_card`); 0 or 1: every token has launches
+    /// of its own, and up to `pipe` tokens are at different layers.
+    pub block: usize,
     /// What each card may hold in all (dense matrices and experts), MB. One entry a card.
     pub card_mb: Vec<usize>,
     /// What the RAM tier may hold, MB.
@@ -225,6 +233,8 @@ struct Bufs {
     mx_len: usize,
     y_len: usize,
     lb: HashMap<usize, LBufs>,
+    /// the working buffers of a block of tokens, a row a token (the experts' values: a row an expert); a card has one block in work
+    blk: Option<LBufs>,
     quick: Option<Quick>,
 }
 
@@ -293,6 +303,25 @@ impl Card {
             Dense::Q8(m) => m.go(&self.gpu, x, x_len, (x_off, 0, 1), out, out_len, (o_off, 0), 1, &self.zero, 2, self.tune.q8_lanes),
         }
         self.dense[&k].rows()
+    }
+    /// [`Self::mv_at`] for `m` tokens, a row every `x_stride` and `o_stride` floats: the weights are read and unpacked once for all of them.
+    #[allow(clippy::too_many_arguments)]
+    fn mm(&self, w: &Dense, m: usize, (x, x_len, x_off, x_stride): (&Handle, usize, usize, usize), (out, out_len, o_off, o_stride): (&Handle, usize, usize, usize)) -> usize {
+        match w {
+            Dense::Iq(w) => iqgemm::iq_gemm_full(&self.gpu, &self.tab, w, m, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride),
+            Dense::Q8(w) => {
+                let (mat, scales) = w.shared();
+                iqgemm::iq_gemm_full(&self.gpu, scales, &mat, m, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride)
+            }
+        }
+        w.rows()
+    }
+    /// [`Self::mv_many`] for `m` tokens.
+    fn mm_many(&self, il: usize, kind: u8, ws: &[&QuantMat<'_>], m: usize, x: (&Handle, usize, usize, usize), (out, out_len, o_off, o_stride): (&Handle, usize, usize, usize)) -> usize {
+        match self.stacks.get(&(il, kind)) {
+            Some(w) => self.mm(w, m, x, (out, out_len, o_off, o_stride)),
+            None => ws.iter().fold(0, |at, w| at + self.mm(&self.dense[&key(w)], m, x, (out, out_len, o_off + at, o_stride))),
+        }
     }
     /// One product of a matrix kept as the file has it: `spans` (64 weights at a time on whole words, docs/QWEN4.md round 23) where the
     /// `LB_NC_TIMES=2`: wait for the launch just queued and count it under this name.
@@ -420,7 +449,36 @@ struct LayerWork {
     pre: Option<MoePre>,
 }
 
+/// `Bufs::ids` for a block of tokens: (slot in the bank, token) of every picked expert on the card, one token's behind the other's; from
+/// `2 * MAX_K` a token on the same with 0 for the token (on the way down every expert has an input of its own); from `4 * MAX_K` a token on
+/// every token's first expert in that list and how many it has.
+fn block_ids(works: &[&Work]) -> Vec<u32> {
+    let t = works.len();
+    let mut ids = vec![0u32; t * IDS];
+    let mut at = 0;
+    for (k, w) in works.iter().enumerate() {
+        let Work::Layer(l) = w else { continue };
+        let hot = w.n_hot();
+        for j in 0..hot {
+            ids[2 * (at + j)] = l.ids[2 * j];
+            ids[2 * (at + j) + 1] = k as u32;
+            ids[2 * MAX_K * t + 2 * (at + j)] = l.ids[2 * j];
+        }
+        ids[4 * MAX_K * t + 2 * k] = at as u32;
+        ids[4 * MAX_K * t + 2 * k + 1] = hot as u32;
+        at += hot;
+    }
+    ids
+}
+
 impl Work {
+    /// Its picked experts on the card.
+    fn n_hot(&self) -> usize {
+        match self {
+            Work::Layer(w) => w.moe.map_or(0, |m| m.4),
+            _ => 0,
+        }
+    }
     fn layer(&self) -> usize {
         match self {
             Work::Entry { il, .. } => *il,
@@ -470,6 +528,7 @@ pub struct DevEngine {
     stash: Vec<(u64, Fetched)>,
     delta_on_card: bool,
     pipe: usize,
+    block: usize,
     /// Where the picks of real use are written (`layer expert count`, the form `tiers::parse_counts` reads), and how many tokens
     /// have run since the last write.
     count_out: Option<PathBuf>,
@@ -603,13 +662,16 @@ impl DevEngine {
                 let (tab, ids, zero) = (iq::tables(&gpu), gpu.upload_u32(vec![0u32; 2 * MAX_K]), gpu.upload_u32(vec![0u32; 2]));
                 let z = |len: usize| gpu.upload_f32(&vec![0f32; len]);
                 let mine: Vec<usize> = (0..nl).filter(|&il| layer_card[il] == ci).collect();
-                let parts = mine.len() + 1;
+                let block = if delta_on_card && k.block >= BLOCK_MIN { k.block } else { 0 };
+                let parts = (mine.len() + 1).max(block);
                 let (h_len, hx_len, ys_len, mx_len, y_len) = (max_ff, MAX_K * exp_ff, MAX_K * lat, shape.channels(), shape.heads * shape.v);
                 let lb = mine.iter().map(|&il| (il, LBufs { cur: z(n), h: z(h_len), hx: z(hx_len), ys: z(ys_len), lat: z(lat), nxt: z(n), rt: z(n), mx: z(mx_len), y: z(y_len) })).collect();
-                let quick = (k.chain && k.dense && quick_wanted()).then(|| Quick::new(&gpu, parts * hin_len, parts * 2 * MAX_K, parts * out_len + c.n_vocab)).flatten();
+                let zb = |len: usize| z(block * len);
+                let blk = (block > 0).then(|| LBufs { cur: zb(n), h: zb(h_len), hx: zb(hx_len), ys: zb(ys_len), lat: zb(lat), nxt: zb(n), rt: zb(n), mx: zb(mx_len), y: zb(y_len) });
+                let quick = (k.chain && k.dense && quick_wanted()).then(|| Quick::new(&gpu, parts * hin_len, parts * IDS, parts * out_len + c.n_vocab)).flatten();
                 loaded.quick.push(quick.is_some());
-                let (hin, sent) = quick.as_ref().map_or_else(|| (z(parts * hin_len), gpu.upload_u32(vec![0u32; parts * 2 * MAX_K])), |q| (q.hin.h.clone(), q.ids.h.clone()));
-                let bufs = Bufs { parts, quick, hin, hin_len, ids: sent, out: z(parts * out_len), out_len, r_at, nar_at, logits: z(c.n_vocab), h_len, hx_len, ys_len, mx_len, y_len, lb };
+                let (hin, sent) = quick.as_ref().map_or_else(|| (z(parts * hin_len), gpu.upload_u32(vec![0u32; parts * IDS])), |q| (q.hin.h.clone(), q.ids.h.clone()));
+                let bufs = Bufs { parts, quick, hin, hin_len, ids: sent, out: z(parts * out_len), out_len, r_at, nar_at, logits: z(c.n_vocab), h_len, hx_len, ys_len, mx_len, y_len, lb, blk };
                 Card { no: ci, tune: Tune::of(&gpu), gpu, tab, inputs: HashMap::new(), ids, zero, hbuf: HashMap::new(), dense: HashMap::new(), stacks: HashMap::new(), nets: HashMap::new(), banks: HashMap::new(), bufs }
             })
             .collect();
@@ -765,7 +827,7 @@ impl DevEngine {
         let far = k.far.clone().map(|f| Far::new(f, lb_expert_host::model::fingerprint_of(g), lat));
         loaded.far = far.as_ref().map_or(String::new(), |f| f.line());
         let host = HostSide { simd: kern::simd(), plan, bank, shards, far, direct: k.direct, mapped: !k.direct && k.disk_dir.is_none(), layer_card, taps, stages, net_on_card };
-        Ok((DevEngine { cards, host, chain: loaded.chain, owner: 0, stamp: 0, owner_saved: false, stash: Vec::new(), delta_on_card, pipe: k.pipe.max(1), count_out: None, since_write: 0, latent: lat, stats: stats.clone() }, loaded, stats))
+        Ok((DevEngine { cards, host, chain: loaded.chain, owner: 0, stamp: 0, owner_saved: false, stash: Vec::new(), delta_on_card, pipe: k.pipe.max(1), block: if delta_on_card && k.block >= BLOCK_MIN { k.block } else { 0 }, count_out: None, since_write: 0, latent: lat, stats: stats.clone() }, loaded, stats))
     }
 
     /// One expert on the processor from the bytes of its two matrices.
@@ -832,7 +894,7 @@ impl DevEngine {
         if let (Some((nar_at, cs_at, rn_at, wt_at, n_hot)), FfnW::Moe { moe, .. }) = (w.moe, &l.ffn) {
             if n_hot > 0 {
                 let bank = card.banks.get(&il).ok_or_else(|| format!("layer {il}: experts planned on a card that has no bank"))?;
-                let (ff, ids) = (moe.ff, (&b.ids, b.parts * 2 * MAX_K, ib));
+                let (ff, ids) = (moe.ff, (&b.ids, b.parts * IDS, ib));
                 bank.up.go(g, &b.hin, hin_all, (hb + nar_at, 0, 1), &lb.hx, b.hx_len, (0, ff), n_hot, ids, card.tune.mx(&bank.up, n_hot), card.tune.mx_sub && bank.up.sub_ok(g));
                 done("experts up");
                 ops::relu_sqr(g, &lb.hx, b.hx_len, 0, n_hot * ff, c.relu_clamp);
@@ -869,6 +931,114 @@ impl DevEngine {
             ops::affine_norm(g, &b.hin, hin_all, (hb + rb_at, hb + rnorm_at), &b.out, out_all, &here(rterms), &lb.rt, n, 0, n, eps);
             done("norm");
             card.mv_many(il + 1, ROUTER, &router_ws(&m.w.layers[il + 1]), &lb.rt, n, 0, &b.out, out_all, ob + b.r_at);
+            done("router");
+        }
+        Ok(())
+    }
+
+    /// The launches of a trip for a block of tokens at the same layer: those of `queue_work`, each for all tokens at once. Token `k`'s part of
+    /// `hin` and `out` is the `k`-th, as there; what differs a token (bases, weights, picked experts) lies there and in `ids`
+    /// ([`block_ids`]), what the layer sets (coefficients, norm weights) is the same for all.
+    fn queue_block(&self, card: &Card, m: &Model<'_>, works: &[&Work]) -> R<()> {
+        let c = &m.cfg;
+        let (n, lat, eps, t) = (c.n_embd, c.latent, c.eps, works.len());
+        let (g, b) = (&card.gpu, &card.bufs);
+        let (hin_all, out_all) = (b.parts * b.hin_len, b.parts * b.out_len);
+        let (f_at, wide_at, g_at) = (n, 2 * n, 3 * n);
+        let il = works[0].layer();
+        let l = &m.w.layers[il];
+        let k = b.blk.as_ref().ok_or("a block of tokens on a card without room for one")?;
+        if t > self.block || works.iter().any(|w| w.layer() != il) {
+            return Err(format!("layer {il}: a block of {t} tokens at one layer, room for {}", self.block));
+        }
+        let hin = |at: usize| (&b.hin, hin_all, at, b.hin_len);
+        let out = |at: usize| (&b.out, out_all, at, b.out_len);
+        let (hs, os) = ((&b.hin, hin_all, b.hin_len), (&b.out, out_all, b.out_len));
+        let done = |what: &'static str| card.tick(what);
+        if prof::deep() {
+            card.gpu.sync()?;
+            prof::tick(card.no, None);
+        }
+        let products = |il: usize, x: (&Handle, usize, usize, usize)| {
+            card.mm_many(il, GROUP, &group_ws(&m.w.layers[il]), t, x, out(g_at));
+            done(if card.nets.contains_key(&il) { "mixer's products (delta-net)" } else { "mixer's products (attention)" });
+            if let Some(net) = card.nets.get(&il) {
+                net.steps(g, t, &b.out, out_all, (g_at, b.out_len), &k.mx, self.block * b.mx_len, &k.y, self.block * b.y_len);
+                done("delta-net step");
+            }
+        };
+        let w = match works[0] {
+            Work::Entry { moe, .. } => {
+                products(il, hin(0));
+                if *moe {
+                    card.mm_many(il, ROUTER, &router_ws(l), t, hin(n), out(b.r_at));
+                }
+                return Ok(());
+            }
+            Work::Layer(w) => w,
+        };
+        let wo = &card.dense[&key(wo_of(l))];
+        match w.y_at {
+            Some(at) => card.mm(wo, t, hin(at), out(0)),
+            None => card.mm(wo, t, (&k.y, self.block * b.y_len, 0, b.y_len), out(0)),
+        };
+        done("mixer's output product");
+        if let Some((fb_at, fn_at, c_fu)) = w.ffn {
+            ops::affine_norm_rows(g, t, hs, (fb_at, fn_at), os, &Terms { off: [0; 3], coef: [c_fu, 0.0, 0.0] }, &k.cur, self.block * n, 0, n, eps);
+            done("norm");
+            let (up, down) = match &l.ffn {
+                FfnW::Dense { up, down, .. } => (up, down),
+                FfnW::Moe { moe, .. } => (&moe.up_shexp, &moe.down_shexp),
+                FfnW::None => return Err(format!("layer {il}: a feed-forward read without a feed-forward")),
+            };
+            let ff = up.rows;
+            card.mm(&card.dense[&key(up)], t, (&k.cur, self.block * n, 0, n), (&k.h, self.block * b.h_len, 0, ff));
+            done("feed-forward up");
+            ops::relu_sqr(g, &k.h, self.block * b.h_len, 0, t * ff, c.relu_clamp);
+            done("relu");
+            card.mm(&card.dense[&key(down)], t, (&k.h, self.block * b.h_len, 0, ff), out(f_at));
+            done("feed-forward down");
+        }
+        if let (Some((nar_at, cs_at, rn_at, wt_at, _)), FfnW::Moe { moe, .. }) = (w.moe, &l.ffn) {
+            let n_hot: usize = works.iter().map(|w| w.n_hot()).sum();
+            let ids_all = b.parts * IDS;
+            if n_hot > 0 {
+                let bank = card.banks.get(&il).ok_or_else(|| format!("layer {il}: experts planned on a card that has no bank"))?;
+                let ff = moe.ff;
+                let (hx, ys) = (self.block * b.hx_len, self.block * b.ys_len);
+                bank.up.go(g, &b.hin, hin_all, (nar_at, b.hin_len, n_hot), &k.hx, hx, (0, ff), n_hot, (&b.ids, ids_all, 0), card.tune.mx(&bank.up, n_hot), card.tune.mx_sub && bank.up.sub_ok(g));
+                done("experts up");
+                ops::relu_sqr(g, &k.hx, hx, 0, n_hot * ff, c.relu_clamp);
+                done("relu, experts");
+                bank.down.go(g, &k.hx, hx, (0, ff, 1), &k.ys, ys, (0, lat), n_hot, (&b.ids, ids_all, 2 * MAX_K * t), card.tune.mx(&bank.down, n_hot), card.tune.mx_sub && bank.down.sub_ok(g));
+                done("experts down");
+            }
+            ops::wsum_norm_rows(g, t, hs, (cs_at, rn_at, wt_at), &k.ys, self.block * b.ys_len, (&b.ids, ids_all, 4 * MAX_K * t), &k.lat, lat, eps);
+            done("experts' sum");
+            card.mm(&card.dense[&key(&moe.latent_up)], t, (&k.lat, self.block * lat, 0, lat), out(wide_at));
+            done("widening");
+        }
+        if w.next_here {
+            let (nb_at, nn_at, terms) = w.follow.as_ref().ok_or("a layer that goes on without the next one's read")?;
+            ops::affine_norm_rows(g, t, hs, (*nb_at, *nn_at), os, terms, &k.nxt, self.block * n, 0, n, eps);
+            done("norm");
+            products(il + 1, (&k.nxt, self.block * n, 0, n));
+        }
+        // the head: for the tokens whose logits somebody asked for (the prompt's last)
+        for (i, w) in works.iter().enumerate() {
+            if let Work::Layer(w) = w {
+                if let (true, Some((nb_at, nn_at, terms))) = (w.head, &w.follow) {
+                    let at = Terms { off: terms.off.map(|o| o + i * b.out_len), coef: terms.coef };
+                    ops::affine_norm(g, &b.hin, hin_all, (i * b.hin_len + nb_at, i * b.hin_len + nn_at), &b.out, out_all, &at, &k.nxt, self.block * n, 0, n, eps);
+                    card.mv_at(key(&m.w.output), &k.nxt, self.block * n, 0, &b.logits, c.n_vocab, 0);
+                    done("head");
+                }
+            }
+        }
+        if let Some((rb_at, rnorm_at, rterms)) = &w.router {
+            ops::affine_norm_rows(g, t, hs, (*rb_at, *rnorm_at), os, rterms, &k.rt, self.block * n, 0, n, eps);
+            done("norm");
+            card.mm_many(il + 1, ROUTER, &router_ws(&m.w.layers[il + 1]), t, (&k.rt, self.block * n, 0, n), out(b.r_at));
             done("router");
         }
         Ok(())
@@ -951,13 +1121,32 @@ impl DevEngine {
         let n = m.cfg.n_embd;
         let mut flights: Vec<Flight> = Vec::new();
         let (mut next, mut logits) = (0usize, None);
+        let block = if self.block > 0 && toks.len() >= BLOCK_MIN { self.block } else { 0 };
+        let card_of = |host: &HostSide, f: &Flight| match host.stages[f.pos] {
+            Stage::Entry(il) | Stage::Layer(il) => host.layer_card[il],
+        };
         while next < toks.len() || !flights.is_empty() {
-            if next < toks.len() && flights.len() < self.pipe {
+            if block > 0 {
+                // the next block enters as soon as the first card has no other
+                while next < toks.len() && flights.iter().all(|f| card_of(&self.host, f) != self.host.layer_card[0]) {
+                    let upto = (next + block).min(toks.len());
+                    let new: Vec<Flight> = (next..upto).into_par_iter().map(|i| Ok(Flight { streams: m.embed(toks[i]).map_err(|e| e.to_string())?, carry: Carry { group: Vec::new(), router: None, mixed: false }, pos: 0, at: st.pos + i, want_logits: want_logits && i + 1 == toks.len() })).collect::<R<_>>()?;
+                    flights.extend(new);
+                    next = upto;
+                }
+            } else if next < toks.len() && flights.len() < self.pipe {
                 flights.push(Flight { streams: m.embed(toks[next]).map_err(|e| e.to_string())?, carry: Carry { group: Vec::new(), router: None, mixed: false }, pos: 0, at: st.pos + next, want_logits: want_logits && next + 1 == toks.len() });
                 next += 1;
             }
             // ---- the processor's part of every token's stage
-            let works = self.host.prepare(m, st, &flights)?;
+            // who takes a step: every token, or on every card the oldest block that is there (blocks lie one after the other, oldest first)
+            let going: Vec<usize> = if block > 0 {
+                let mut on: Vec<Option<usize>> = vec![None; self.cards.len()];
+                (0..flights.len()).filter(|&i| *on[card_of(&self.host, &flights[i])].get_or_insert(flights[i].pos) == flights[i].pos).collect()
+            } else {
+                (0..flights.len()).collect()
+            };
+            let works = self.host.prepare(m, st, &going.iter().map(|&i| &flights[i]).collect::<Vec<_>>())?;
             // ---- a trip a card: send and queue (oldest token first) and let the card start, one card after the other (queueing
             //      from two threads at once took 2.3 times the processor time on c4: 37.9 against 16.1 ms a step); then read
             let t0 = Instant::now();
@@ -965,6 +1154,7 @@ impl DevEngine {
             for (i, w) in works.iter().enumerate() {
                 on_card[self.host.layer_card[w.layer()]].push(i);
             }
+            let of = |mine: &[usize]| mine.iter().map(|&i| &works[i]).collect::<Vec<&Work>>();
             let tq = prof::span(prof::QUEUE);
             for (ci, mine) in on_card.iter().enumerate() {
                 if mine.is_empty() {
@@ -984,19 +1174,23 @@ impl DevEngine {
                             // SAFETY: the card's trip before is over (its seal was seen), this one's launches are handed over below
                             unsafe {
                                 q.hin.write(k * b.hin_len, works[i].hin());
-                                if let Work::Layer(w) = &works[i] {
+                                if let (0, Work::Layer(w)) = (block, &works[i]) {
                                     q.ids.write(k * 2 * MAX_K, &w.ids);
                                 }
                             }
                         }
+                        if block > 0 {
+                            // SAFETY: as above
+                            unsafe { q.ids.write(0, &block_ids(&of(mine))) };
+                        }
                     }
                     None => {
                         let mut hin = vec![0f32; mine.len() * b.hin_len];
-                        let mut ids = vec![0u32; mine.len() * 2 * MAX_K];
+                        let mut ids = if block > 0 { block_ids(&of(mine)) } else { vec![0u32; mine.len() * 2 * MAX_K] };
                         for (k, &i) in mine.iter().enumerate() {
                             let part = works[i].hin();
                             hin[k * b.hin_len..k * b.hin_len + part.len()].copy_from_slice(part);
-                            if let Work::Layer(w) = &works[i] {
+                            if let (0, Work::Layer(w)) = (block, &works[i]) {
                                 ids[k * 2 * MAX_K..k * 2 * MAX_K + w.ids.len()].copy_from_slice(&w.ids);
                             }
                         }
@@ -1005,8 +1199,12 @@ impl DevEngine {
                         card.gpu.write_u32(&lb_q4_gpu::store::first_bytes(b.ids.clone(), ids.len() * 4), &ids);
                     }
                 }
-                for (k, &i) in mine.iter().enumerate() {
-                    self.queue_work(card, m, &works[i], k)?;
+                if block > 0 {
+                    self.queue_block(card, m, &of(mine))?;
+                } else {
+                    for (k, &i) in mine.iter().enumerate() {
+                        self.queue_work(card, m, &works[i], k)?;
+                    }
                 }
                 if let Some(q) = &b.quick {
                     // the updates, the router's result, and the next mixer's products where the host goes on with them
@@ -1074,9 +1272,11 @@ impl DevEngine {
             for mine in &on_card {
                 mine.iter().enumerate().for_each(|(k, &i)| k_of[i] = k);
             }
-            for (i, (work, f)) in works.into_iter().zip(flights.iter_mut()).enumerate() {
-                let b = &self.cards[self.host.layer_card[work.layer()]].bufs;
-                let part = &outs[self.host.layer_card[work.layer()]][k_of[i] * b.out_len..(k_of[i] + 1) * b.out_len];
+            let mut landed: Vec<Option<(Work, &[f32])>> = flights.iter().map(|_| None).collect();
+            for (i, (work, &fi)) in works.into_iter().zip(&going).enumerate() {
+                let ci = self.host.layer_card[work.layer()];
+                let b = &self.cards[ci].bufs;
+                let part = &outs[ci][k_of[i] * b.out_len..(k_of[i] + 1) * b.out_len];
                 if let Work::Layer(w) = &work {
                     if let Some(p) = &w.pre {
                         let mut s = self.stats.lock().unwrap();
@@ -1084,7 +1284,19 @@ impl DevEngine {
                         s.served.add(&p.served);
                     }
                 }
-                self.host.finish(m, work, part, (n, b.r_at, b.nar_at), f);
+                landed[fi] = Some((work, part));
+            }
+            let b = &self.cards[0].bufs;
+            let (host, at) = (&self.host, (n, b.r_at, b.nar_at));
+            let land = |(f, w): (&mut Flight, Option<(Work, &[f32])>)| {
+                if let Some((work, part)) = w {
+                    host.finish(m, work, part, at, f);
+                }
+            };
+            if block > 0 {
+                flights.par_iter_mut().zip(landed).for_each(land);
+            } else {
+                flights.iter_mut().zip(landed).for_each(land);
             }
             flights.retain(|f| f.pos < total);
         }
@@ -1113,25 +1325,46 @@ impl HostSide {
         next.filter(|&nx| !self.net_on_card[nx]).map_or(0, |nx| group_ws(&m.w.layers[nx]).iter().map(|w| w.rows).sum())
     }
 
-    /// The mixer of layer `il` between its products on the layer's input (`g`, as `group_ws` orders them) and its output
-    /// product: the delta-net's convolution and state, or attention over the cache.
-    fn mixer_mid(&self, m: &Model<'_>, il: usize, g: &[Vec<f32>], streams: &[f32], st: LayerState<'_>) -> Vec<f32> {
+    /// The mixer of layer `il` between its products on the layer's input (as `group_ws` orders them) and its output product: the
+    /// delta-net's convolution and state, or attention over the cache. `of`: (products, streams) of every token that is at the layer, in their
+    /// order; each sees what the ones before it left.
+    fn mixer_mid(&self, m: &Model<'_>, il: usize, of: &[(&[Vec<f32>], &[f32])], st: LayerState<'_>) -> Vec<Vec<f32>> {
         let (c, s) = (&m.cfg, self.simd);
         let l = &m.w.layers[il];
         match &l.mixer {
             MixerW::Delta(d) => {
                 let _t = prof::span(prof::DELTA);
                 let geo = DeltaGeom { heads: c.groups, d: c.d_state, v: c.d_value, r: c.updates };
-                host::delta_mid(s, &geo, c.d_conv, &self.taps[il], [&g[0], &g[1], &g[2], &g[3], &g[4], &g[5]], &d.dt_b, &d.a, c.decay_min, &d.norm, c.eps, st.conv, st.s)
+                of.iter().map(|(g, _)| host::delta_mid(s, &geo, c.d_conv, &self.taps[il], [&g[0], &g[1], &g[2], &g[3], &g[4], &g[5]], &d.dt_b, &d.a, c.decay_min, &d.norm, c.eps, st.conv, st.s)).collect()
             }
             MixerW::Attn(a) => {
                 let _t = prof::span(prof::ATTEND);
-                st.kc.extend_from_slice(&g[1]);
-                st.vc.extend_from_slice(&g[2]);
+                let mm = |w: &QuantMat<'_>, x: &[f32]| host::mv(s, w, x);
                 // the indexer reads the layer's input itself
-                let cur = host::read(s, streams, &l.attn_port.read, &l.attn_norm, c.eps);
-                let cells = m.indexer_with(&a.idx, &cur, st.ik, false, &|w, x| host::mv(s, w, x));
-                math::attend(&g[0], st.kc, st.vc, c.n_head, 1, c.head_dim, cells.as_deref(), false)
+                let first = |streams: &[f32]| {
+                    let cur = host::read(s, streams, &l.attn_port.read, &l.attn_norm, c.eps);
+                    let key = m.indexer_key(&a.idx, &cur, false, &mm);
+                    (cur, key)
+                };
+                let curs: Vec<(Vec<f32>, Vec<f32>)> = if of.len() > 1 { of.par_iter().map(|x| first(x.1)).collect() } else { of.iter().map(|x| first(x.1)).collect() };
+                let before = st.kc.len() / c.head_dim;
+                for ((g, _), (_, key)) in of.iter().zip(&curs) {
+                    st.kc.extend_from_slice(&g[1]);
+                    st.vc.extend_from_slice(&g[2]);
+                    st.ik.extend_from_slice(key);
+                }
+                // a token attends to the cells up to its own
+                let (kc, vc, ik) = (&*st.kc, &*st.vc, &*st.ik);
+                let one = |(t, ((g, _), (cur, _))): (usize, (&(&[Vec<f32>], &[f32]), &(Vec<f32>, Vec<f32>)))| {
+                    let n = before + t + 1;
+                    let cells = m.indexer_cells(&a.idx, cur, &ik[..n * c.idx_dim], &mm);
+                    math::attend(&g[0], &kc[..n * c.head_dim], &vc[..n * c.head_dim], c.n_head, 1, c.head_dim, cells.as_deref(), false)
+                };
+                if of.len() > 1 {
+                    of.par_iter().zip(&curs).enumerate().map(one).collect()
+                } else {
+                    of.iter().zip(&curs).enumerate().map(one).collect()
+                }
             }
         }
     }
@@ -1301,7 +1534,7 @@ impl HostSide {
     /// The processor's part of every token's next stage, before the trip: the routers' choices, then side by side the experts
     /// no card holds (all tokens' at once) and the mixers that run on the processor (attention; the delta-net when it is not on
     /// the cards), then what each trip is to send.
-    fn prepare(&self, m: &Model<'_>, st: &mut State, flights: &[Flight]) -> R<Vec<Work>> {
+    fn prepare(&self, m: &Model<'_>, st: &mut State, flights: &[&Flight]) -> R<Vec<Work>> {
         let nl = m.cfg.n_layer;
         let stage = |f: &Flight| self.stages[f.pos];
         // 1. routers
@@ -1322,30 +1555,36 @@ impl HostSide {
         let narrows: Vec<&[f32]> = flights.iter().map(|f| f.carry.router.as_ref().map_or(&[][..], |r| r.1.as_slice())).collect();
         let mut per_layer: Vec<Option<LayerState<'_>>> =
             st.conv.iter_mut().zip(st.s.iter_mut()).zip(st.kc.iter_mut()).zip(st.vc.iter_mut()).zip(st.ik.iter_mut()).map(|((((conv, s), kc), vc), ik)| Some(LayerState { conv, s, kc, vc, ik })).collect();
-        let mut mixers: Vec<(usize, usize, LayerState<'_>)> = Vec::new();
+        // a layer's tokens in their order (one, or a block), and the layer's state
+        let mut mixers: Vec<(usize, Vec<usize>, LayerState<'_>)> = Vec::new();
         for (i, f) in flights.iter().enumerate() {
             if let Stage::Layer(il) = stage(f) {
                 if !f.carry.mixed {
-                    mixers.push((i, il, per_layer[il].take().ok_or_else(|| format!("two tokens at layer {il}"))?));
+                    match mixers.iter_mut().find(|x| x.0 == il) {
+                        Some(x) => x.1.push(i),
+                        None => mixers.push((il, vec![i], per_layer[il].take().ok_or_else(|| format!("layer {il}: its state is in use"))?)),
+                    }
                 }
             }
         }
-        let flights = &*flights;
-        let mix = |(i, il, ls): (usize, usize, LayerState<'_>)| (i, self.mixer_mid(m, il, &flights[i].carry.group, &flights[i].streams, ls));
+        let mix = |(il, who, ls): (usize, Vec<usize>, LayerState<'_>)| -> Vec<(usize, Vec<f32>)> {
+            let of: Vec<(&[Vec<f32>], &[f32])> = who.iter().map(|&i| (flights[i].carry.group.as_slice(), flights[i].streams.as_slice())).collect();
+            who.into_iter().zip(self.mixer_mid(m, il, &of, ls)).collect()
+        };
         // a hand-over to another thread costs more than a small step: only when there is something for both sides
-        let (cold, mixed): (R<()>, Vec<(usize, Vec<f32>)>) = if jobs.is_empty() || mixers.is_empty() {
+        let (cold, mixed): (R<()>, Vec<Vec<(usize, Vec<f32>)>>) = if jobs.is_empty() || mixers.is_empty() {
             (self.cold_experts(m, &jobs, &narrows, &mut pres), if mixers.len() > 1 { mixers.into_par_iter().map(mix).collect() } else { mixers.into_iter().map(mix).collect() })
         } else {
             rayon::join(|| self.cold_experts(m, &jobs, &narrows, &mut pres), || mixers.into_par_iter().map(mix).collect())
         };
         cold?;
         let mut ys: Vec<Option<Vec<f32>>> = vec![None; flights.len()];
-        for (i, y) in mixed {
+        for (i, y) in mixed.into_iter().flatten() {
             ys[i] = Some(y);
         }
         // 3. what to send, every token's side by side
         let _ta = prof::span(prof::ALGEBRA);
-        let make = |((f, pre), y): ((&Flight, Option<MoePre>), Option<Vec<f32>>)| -> R<Work> {
+        let make = |((&f, pre), y): ((&&Flight, Option<MoePre>), Option<Vec<f32>>)| -> R<Work> {
             Ok(match stage(f) {
                 Stage::Entry(il) => self.entry_work(m, il, &f.streams),
                 Stage::Layer(il) => {
@@ -1563,7 +1802,8 @@ pub fn open_cards(spec: &str) -> R<Vec<Gpu>> {
 ///   `spin:<us>` (default `spin:500`), `busy` or `block`;
 /// * `LB_NC_TRIPS=1`: product by product instead of a layer a trip;
 /// * `LB_NC_DELTA_HOST=1`: the delta-net layers' step and state on the processor instead of on the cards;
-/// * `LB_NC_PIPE`: most tokens of a prompt on their way through the layers at once (default 64; 1: one after the other).
+/// * `LB_NC_BLOCK`: tokens of a prompt that go through a layer together (default 64; 0: each with launches of its own);
+/// * `LB_NC_PIPE`: without blocks, most tokens of a prompt on their way through the layers at once (default 64; 1: one after the other).
 pub fn attach_from_env(m: &mut Model<'_>, g: &GgufSet) -> R<Option<(Loaded, Arc<Mutex<Stats>>)>> {
     let Ok(cards) = std::env::var("LB_NC_CARDS") else { return Ok(None) };
     let var = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
@@ -1609,6 +1849,10 @@ pub fn attach_from_env(m: &mut Model<'_>, g: &GgufSet) -> R<Option<(Loaded, Arc<
         split: match var("LB_NC_SPLIT") {
             Some(v) => nums("LB_NC_SPLIT", &v)?,
             None => Vec::new(),
+        },
+        block: match var("LB_NC_BLOCK") {
+            Some(v) => v.parse().map_err(|_| format!("LB_NC_BLOCK={v:?}"))?,
+            None => 64,
         },
         far: match var("LB_NC_FAR") {
             Some(addr) => {

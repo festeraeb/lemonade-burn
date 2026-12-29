@@ -147,9 +147,18 @@ A layer is ONE trip to its card (`DevEngine::run`; 41 trips a token on one card,
    layers run their mixer on the processor (cache, indexer, softmax); picked experts that no card holds are done on the processor
    (`host::expert_one`, one a thread).
 
-A prompt is read with its tokens in flight: each token is one stage (a layer, or a card's entry) behind the one before it, and a step is one
-trip to each card with every token's work, oldest token first (`--pipe`, `LB_NC_PIPE`, default 64; 1 = one token after the other). A layer
-has working buffers of its own, the host-facing buffers are cut in parts a token.
+A prompt is read in blocks (`--block`, `LB_NC_BLOCK`, default 64): all tokens of a block go through a layer in the same trip, each launch
+does its work for all of them (`DevEngine::queue_block`), so a dense matrix is read and unpacked once for the block. The picked experts lie
+behind each other whatever their number a token. A card has one block in work, and the next block enters when the first card is free, so two
+cards work on two blocks. The delta-net's steps stay in order inside their launch; attention adds all keys first and lets every token see the
+cells up to its own. Fewer than 4 tokens, or a delta-net on the processor: as below.
+
+With `--block 0` the tokens are in flight one by one: each is one stage (a layer, or a card's entry) behind the one before it, and a step is
+one trip to each card with every token's work, oldest token first (`--pipe`, `LB_NC_PIPE`, default 64; 1 = one token after the other). A
+layer has working buffers of its own, the host-facing buffers are cut in parts a token.
+
+A card builds a kernel when it is first used: 2 s for those of a written token on two MI25s. `Model::warm_up` does that at the start (6 s,
+the server always, `nanochonk-gpu` unless `--cold-start`); its picks do not enter the counts.
 
 A kept state (the server's checkpoints) must hold the delta-net's state too: `Model::sync_state` fetches it from the cards (31 MB), and the
 engine keeps aside the state of a sequence that has to make room before anyone fetched it. `nanochonk-gpu --check-state` goes back to a
@@ -284,10 +293,31 @@ One layer's visit (`lb-far-bench`, microseconds, median; RAM here: 200 visits, t
   or so after its bank is filled is slow; why is not known. The engine does not show it (0.32 ms a visit of two experts).
 * cesarops4 has room for all of Nano Chonk's experts, so its seat does not need this. It is for a model larger than one machine's RAM.
 
+### Reading in blocks (29 December, night)
+
+Both MI25s of cesarops4, seat stopped, everything as in the tables above (200 tokens of unseen text + 32 written), after the warm-up:
+
+| Tokens a block | Read, tok/s | Wrote, tok/s | Logits against the processor yardstick |
+|---|---|---|---|
+| 0 (one by one, in flight) | 36.2, 35.1 | 19.5, 18.3 | 1.69e-6 |
+| 16 | 69.6 | 19.8 | 1.16e-6 |
+| 32 | 77.1 | 18.9 | 1.18e-6 |
+| 64 | 85.5, 84.4, 85.3 | 20.4, 20.0, 18.9 | 1.18e-6 |
+| 128 | 81.7 | 19.1 | 1.36e-6 |
+
+All wrote the yardstick's 32 tokens. (Without the warm-up the same prompt read at 22.6 to 23.9 and 51.4 to 54.0: the older tables hold the
+building of the kernels.) A text of 2,628 tokens: 86.9 against 33.3.
+
+Long texts: at 600 and 1,200 tokens blocks are as near to the old way (1e-6) as the old way with the delta-net on the processor is. From 2,000 tokens
+on the logits differ by 2e-3 to 5e-3 because a few expert picks fall the other way (11 of 617,120 at 2,200 tokens); there blocks and the
+delta-net on the processor made the same picks and gave the same difference, so it is a tie decided by rounding. The written tokens were equal.
+
+A token in a block of 64 (11.7 ms): 5.9 waiting for the cards, 4.3 experts from RAM, 0.5 each for attention, queueing and the streams.
+
 ### Open, in the order it would be done
 
-1. Reading: 22 to 33 tok/s against llama.cpp's 146 to 167. A step queues 574 launches for one token: several tokens a launch (matrix
-   products and the small steps for a batch of tokens at the same layer) is the next step; fewer, fused small kernels help too.
+1. Reading: 85 tok/s against llama.cpp's 146 to 167. The cards wait while the processor does the experts from RAM (4.3 of 11.7 ms): two
+   blocks a card, one on the card while the processor works for the other. Then an expert that several tokens picked read once for all.
 2. Writing: 18 to 20 tok/s against 19 to 21, less after a long text. Next: the experts no card holds overlapped with the card's work, the
    streams on the card so that layers without a decision for the host share a trip, the attention's cache on the card.
 3. The third card of cesarops4 (it runs the llama.cpp seat): with it 84 % of the experts would fit on cards.

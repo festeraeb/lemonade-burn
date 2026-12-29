@@ -71,24 +71,28 @@ fn relu_sqr_kernel(x: &mut [f32], n: u32, off: u32, limit: f32) {
 }
 
 /// `v[i] = h[base_off + i] + sum over p < k of h[wt_off + p] * ys[p * n + i]`; `out[i] = v[i] * r * h[w_off + i]` as in
-/// [`affine_norm_kernel`]. A cube a token, as there: `k` places in `ys` a token; an output with weight 0 is not read.
+/// [`affine_norm_kernel`]. A cube a token, as there; `listed`: token `t` has the `runs[r_off + 2t + 1]` outputs
+/// from the `runs[r_off + 2t]`-th on, else there is one token with the first `k`.
 #[cube(launch)]
-fn wsum_norm_kernel(h: &[f32], ys: &[f32], out: &mut [f32], n: u32, k: u32, base_off: u32, w_off: u32, wt_off: u32, eps: f32, h_stride: u32, #[comptime] xlen: usize) {
+fn wsum_norm_kernel(h: &[f32], ys: &[f32], runs: &[u32], out: &mut [f32], n: u32, k: u32, r_off: u32, base_off: u32, w_off: u32, wt_off: u32, eps: f32, h_stride: u32, #[comptime] listed: bool, #[comptime] xlen: usize) {
     let t = CUBE_POS_X as usize;
     let hs = t * h_stride as usize;
     let mut vals = Shared::<[f32]>::new_slice(xlen);
     let mut sm = Shared::<[f32]>::new_slice(256usize);
     let n = n as usize;
+    let mut first = 0usize;
+    let mut count = k as usize;
+    if comptime!(listed) {
+        first = runs[r_off as usize + 2usize * t] as usize;
+        count = runs[r_off as usize + 2usize * t + 1usize] as usize;
+    }
     let mut ss = 0.0f32;
     let mut i = UNIT_POS as usize;
     while i < n {
         let mut v = h[hs + base_off as usize + i];
         let mut p = 0usize;
-        while p < k as usize {
-            let wt = h[hs + wt_off as usize + p];
-            if wt != 0.0f32 {
-                v = fma(wt, ys[(t * k as usize + p) * n + i], v);
-            }
+        while p < count {
+            v = fma(h[hs + wt_off as usize + p], ys[(first + p) * n + i], v);
             p += 1usize;
         }
         vals[i] = v;
@@ -165,14 +169,22 @@ pub fn relu_sqr(g: &Gpu, x: &Handle, x_len: usize, off: usize, n: usize, limit: 
 /// See [`wsum_norm_kernel`]: `k` outputs of `n` floats at the start of `ys`, their weights at `h[wt_off ..]`.
 #[allow(clippy::too_many_arguments)]
 pub fn wsum_norm(g: &Gpu, h: &Handle, h_len: usize, offs: (usize, usize, usize), ys: &Handle, ys_len: usize, k: usize, out: &Handle, n: usize, eps: f32) {
-    wsum_norm_rows(g, 1, (h, h_len, 0), offs, ys, ys_len, k, out, n, eps)
+    assert!(offs.2 + k <= h_len && k * n <= ys_len);
+    wsum(g, 1, (h, h_len, 0), offs, ys, ys_len, k, None, out, n, eps)
 }
 
-/// [`wsum_norm`] for `m` tokens, `h` a stride a token: `k` places of `n` floats a token in `ys`, a row of `n` a token in `out`.
+/// [`wsum_norm`] for `m` tokens, `h` a stride a token, a row of `n` a token in `out`. `runs` (buffer, its length, where the list starts): a pair
+/// a token, its first output in `ys` and how many it has.
 #[allow(clippy::too_many_arguments)]
-pub fn wsum_norm_rows(g: &Gpu, m: usize, (h, h_len, h_stride): (&Handle, usize, usize), (base_off, w_off, wt_off): (usize, usize, usize), ys: &Handle, ys_len: usize, k: usize, out: &Handle, n: usize, eps: f32) {
-    let last = (m - 1) * h_stride;
-    assert!(last + base_off.max(w_off) + n <= h_len && last + wt_off + k <= h_len && m * k * n <= ys_len);
+pub fn wsum_norm_rows(g: &Gpu, m: usize, h: (&Handle, usize, usize), offs: (usize, usize, usize), ys: &Handle, ys_len: usize, runs: (&Handle, usize, usize), out: &Handle, n: usize, eps: f32) {
+    assert!(runs.2 + 2 * m <= runs.1);
+    wsum(g, m, h, offs, ys, ys_len, 0, Some(runs), out, n, eps)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wsum(g: &Gpu, m: usize, (h, h_len, h_stride): (&Handle, usize, usize), (base_off, w_off, wt_off): (usize, usize, usize), ys: &Handle, ys_len: usize, k: usize, runs: Option<(&Handle, usize, usize)>, out: &Handle, n: usize, eps: f32) {
+    assert!((m - 1) * h_stride + base_off.max(w_off) + n <= h_len);
+    let (r, r_len, r_off) = runs.unwrap_or((h, 1, 0));
     unsafe {
         wsum_norm_kernel::launch(
             &g.client,
@@ -180,14 +192,17 @@ pub fn wsum_norm_rows(g: &Gpu, m: usize, (h, h_len, h_stride): (&Handle, usize, 
             CubeDim::new_1d(256),
             BufferArg::from_raw_parts(h.clone(), h_len),
             BufferArg::from_raw_parts(ys.clone(), ys_len),
+            BufferArg::from_raw_parts(r.clone(), r_len),
             BufferArg::from_raw_parts(out.clone(), m * n),
             n as u32,
             k as u32,
+            r_off as u32,
             base_off as u32,
             w_off as u32,
             wt_off as u32,
             eps,
             h_stride as u32,
+            runs.is_some(),
             n,
         );
     }

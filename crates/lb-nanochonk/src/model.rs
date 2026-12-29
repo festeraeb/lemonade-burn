@@ -192,14 +192,24 @@ impl<'a> Model<'a> {
     }
 
     /// [`Model::indexer`] with the products done by `mm` (the card path does them in exact f32 with vector code).
-    pub(crate) fn indexer_with(&self, ix: &Indexer<'_>, x: &[f32], keys: &mut Vec<f32>, round: bool, mm: &dyn Fn(&QuantMat<'_>, &[f32]) -> Vec<f32>) -> Option<Vec<usize>> {
-        let c = &self.cfg;
-        let (dim, heads) = (c.idx_dim, c.idx_heads);
-        let mut k = math::layer_norm(&mm(&ix.attn_k, x), &ix.k_norm, &ix.k_norm_b, c.eps_ln);
+    pub(crate) fn indexer_with(&self, ix: &Indexer<'_>, x: &[f32], keys: &mut Vec<f32>, round: bool, mm: &(dyn Fn(&QuantMat<'_>, &[f32]) -> Vec<f32> + Sync)) -> Option<Vec<usize>> {
+        keys.extend(self.indexer_key(ix, x, round, mm));
+        self.indexer_cells(ix, x, keys, mm)
+    }
+
+    /// The key a token leaves in the indexer.
+    pub(crate) fn indexer_key(&self, ix: &Indexer<'_>, x: &[f32], round: bool, mm: &(dyn Fn(&QuantMat<'_>, &[f32]) -> Vec<f32> + Sync)) -> Vec<f32> {
+        let mut k = math::layer_norm(&mm(&ix.attn_k, x), &ix.k_norm, &ix.k_norm_b, self.cfg.eps_ln);
         if round {
             f16r(&mut k);
         }
-        keys.extend_from_slice(&k);
+        k
+    }
+
+    /// The cells the token with input `x` may attend to, from the keys of all tokens up to it; `None`: all of them.
+    pub(crate) fn indexer_cells(&self, ix: &Indexer<'_>, x: &[f32], keys: &[f32], mm: &(dyn Fn(&QuantMat<'_>, &[f32]) -> Vec<f32> + Sync)) -> Option<Vec<usize>> {
+        let c = &self.cfg;
+        let (dim, heads) = (c.idx_dim, c.idx_heads);
         let cells = keys.len() / dim;
         if cells <= c.idx_top_k {
             return None;
@@ -399,6 +409,34 @@ impl<'a> Model<'a> {
         if let Some(s) = &self.scraper {
             s.record(il, pos, &[lb_capture::scrape::Route { experts: ids.to_vec(), weights: w.to_vec(), logits: scores.to_vec(), near: near.to_vec() }]);
         }
+    }
+
+    /// Read blocks of every size class and write a few tokens in a sequence of its own, so that the cards have built every kernel before the
+    /// first request: they build one when it is first used (2 s for those of a written token on two MI25s). Neither the pick counts nor
+    /// the scraper see it. Nothing to do without an engine.
+    pub fn warm_up(&mut self) -> Result<()> {
+        if self.on_engine().is_none() {
+            return Ok(());
+        }
+        let (picks, scraper) = (self.picks.take(), self.scraper.take());
+        let run = || -> Result<()> {
+            let mut st = self.new_state();
+            let mut next = 0u32;
+            // a prime step through the vocabulary: other tokens pick other experts, also in other numbers
+            for n in [64usize, 24, 8, 1, 1, 1] {
+                let toks: Vec<u32> = (0..n)
+                    .map(|_| {
+                        next = (next + 7919) % self.cfg.n_vocab as u32;
+                        next
+                    })
+                    .collect();
+                self.forward_all(&mut st, &toks, true)?;
+            }
+            Ok(())
+        };
+        let done = run();
+        (self.picks, self.scraper) = (picks, scraper);
+        done
     }
 
     /// Make `st` hold everything of its sequence: an engine that keeps the delta-net layers' state on its cards hands it over.

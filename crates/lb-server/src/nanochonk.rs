@@ -74,7 +74,10 @@ pub fn load(path: &Path, ctx: usize) -> Result<Loaded> {
         if !l.far.is_empty() {
             eprintln!("nanochonk: far RAM {}", l.far);
         }
-        kernel = "nemochonk on cards, one token at a time; routed experts on cards, in RAM, in the file";
+        let t = std::time::Instant::now();
+        model.warm_up()?;
+        eprintln!("nanochonk: the cards' kernels built by a warm-up in {:.1} s", t.elapsed().as_secs_f64());
+        kernel = "nemochonk on cards; routed experts on cards, in RAM, in the file";
     }
     // every model with routed experts gets the routing scrape; the store knows this one under this name
     let scraper = Arc::new(lb_capture::scrape::Scraper::from_env(&std::env::var("NAUTIBURN_MODEL_ID").unwrap_or_else(|_| "nemochonk-nano-95b-a7b".to_string())));
