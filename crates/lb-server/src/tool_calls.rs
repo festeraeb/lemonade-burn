@@ -45,6 +45,19 @@ pub struct ToolSplit {
     after_call: bool,
 }
 
+/// Function name -> its parameters that the schema declares as strings.
+pub fn text_params(tools: Option<&Json>) -> HashMap<String, HashSet<String>> {
+    let mut all = HashMap::new();
+    for t in tools.and_then(Json::as_array).into_iter().flatten() {
+        let f = t.get("function").filter(|f| f.is_object()).unwrap_or(t);
+        let Some(name) = f.get("name").and_then(Json::as_str) else { continue };
+        let props = f.pointer("/parameters/properties").and_then(Json::as_object);
+        let text: HashSet<String> = props.into_iter().flatten().filter(|(_, schema)| only_string(schema)).map(|(k, _)| k.clone()).collect();
+        all.insert(name.to_string(), text);
+    }
+    all
+}
+
 /// Length of the longest suffix of `s` that is a proper prefix of `tag`.
 pub fn tag_prefix_len(s: &str, tag: &str) -> usize {
     (1..tag.len()).rev().find(|&n| s.len() >= n && s.is_char_boundary(s.len() - n) && tag.starts_with(&s[s.len() - n..])).unwrap_or(0)
@@ -53,15 +66,7 @@ pub fn tag_prefix_len(s: &str, tag: &str) -> usize {
 impl ToolSplit {
     /// `tools`: the request's `tools` array (function tools, or bare function objects); only the parameter types are read.
     pub fn new(tools: Option<&Json>) -> Self {
-        let mut text_params = HashMap::new();
-        for t in tools.and_then(Json::as_array).into_iter().flatten() {
-            let f = t.get("function").filter(|f| f.is_object()).unwrap_or(t);
-            let Some(name) = f.get("name").and_then(Json::as_str) else { continue };
-            let props = f.pointer("/parameters/properties").and_then(Json::as_object);
-            let text: HashSet<String> = props.into_iter().flatten().filter(|(_, schema)| only_string(schema)).map(|(k, _)| k.clone()).collect();
-            text_params.insert(name.to_string(), text);
-        }
-        Self { text_params, buf: String::new(), in_block: false, searched: 0, gap: String::new(), after_call: false }
+        Self { text_params: text_params(tools), buf: String::new(), in_block: false, searched: 0, gap: String::new(), after_call: false }
     }
 
     /// Feed reply text (reasoning already taken out); returns the content ready to send and the calls completed by it.
@@ -179,7 +184,11 @@ fn tag_name(s: &str) -> Option<&str> {
 /// it when that is JSON (Python's `True`, `False`, `None` are read as well), and becomes a JSON string when it is not.
 fn value_json(raw: &str, text: bool) -> String {
     let v = raw.strip_prefix('\n').unwrap_or(raw);
-    let v = v.strip_suffix('\n').unwrap_or(v);
+    plain_value(v.strip_suffix('\n').unwrap_or(v), text)
+}
+
+/// [`value_json`] for a format that puts nothing around the value.
+pub fn plain_value(v: &str, text: bool) -> String {
     if !text {
         let t = v.trim();
         if serde_json::from_str::<serde::de::IgnoredAny>(t).is_ok() {
@@ -196,7 +205,7 @@ fn value_json(raw: &str, text: bool) -> String {
 }
 
 /// Whether a parameter's schema allows nothing but a string.
-fn only_string(schema: &Json) -> bool {
+pub fn only_string(schema: &Json) -> bool {
     let all = |v: Option<&Json>, f: &dyn Fn(&Json) -> bool| v.and_then(Json::as_array).is_some_and(|a| !a.is_empty() && a.iter().all(f));
     match schema.get("type") {
         Some(Json::String(t)) => t == "string",

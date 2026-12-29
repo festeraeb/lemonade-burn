@@ -319,7 +319,8 @@ impl<'m, 'a> Stage<'m, 'a> {
             Want::Best => {
                 row(m - 1);
                 let b = g.qw_argmax(&w.logits, nv);
-                g.read_all(vec![(b, 1)]).map(|mut v| v.remove(0))
+                // the card hands the index over as the bits of an f32; as a number it is exact up to 2^24
+                g.read_all(vec![(b, 1)]).map(|v| vec![v[0][0].to_bits() as f32])
             }
             Want::Last => {
                 row(m - 1);
@@ -547,6 +548,33 @@ impl<'m, 'a> Pipe<'m, 'a> {
         self.len += ids.len();
         Ok(x)
     }
+}
+
+/// What a card does with one layer.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerSpeed {
+    /// tokens of a prompt a second
+    pub read: f64,
+    /// written tokens a second
+    pub write: f64,
+}
+
+/// Measured with the first two layers, whose memory is given back.
+pub fn layer_speed(host: &Model<'_>, gpu: Gpu, batch: usize) -> R<(Gpu, LayerSpeed)> {
+    let (n, e) = (2, host.cfg.n_embd);
+    let s = Stage::new(host, gpu, 0..n, false, 2 * batch, batch)?;
+    let x: Vec<f32> = (0..batch * e).map(|i| ((i * 7919) % 2003) as f32 / 1001.0 - 1.0).collect();
+    let time = |m: usize, times: usize| -> R<f64> {
+        // the kernels are built at first use
+        s.run(x[..m * e].to_vec(), 0, Want::Nothing, &mut None)?;
+        let t = Instant::now();
+        for i in 0..times {
+            s.run(x[..m * e].to_vec(), i.min(1) * batch.min(m), Want::Nothing, &mut None)?;
+        }
+        Ok((times * m * n) as f64 / t.elapsed().as_secs_f64())
+    };
+    let v = LayerSpeed { read: time(batch, 3)?, write: time(1, 20)? };
+    Ok((s.into_gpu(), v))
 }
 
 /// `LB_GLIMMER_BATCH`, or [`BATCH`].

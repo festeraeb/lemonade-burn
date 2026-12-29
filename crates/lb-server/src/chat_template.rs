@@ -3,7 +3,7 @@
 //! `json.dumps` behind `tojson` (key order as sent, `", "` and `": "`, no HTML escapes), `raise_exception`, Python methods on values
 //! (`dict.get`, `str.strip`, ...: minijinja-contrib), and the `{% generation %}` tag as a pass-through.
 //! `tests/data/qwen4_chat_cases.json` pins the output to jinja2 renders of the Qwen4 template (`scripts/qwen4/chat_cases.py`).
-//! Not provided: `strftime_now` (the Qwen4 template does not call it).
+//! `strftime_now` is C's `strftime` of the local time (the Muse Glimmer template writes the date with it, the Qwen4 template does not call it).
 
 use minijinja::syntax::SyntaxConfig;
 use minijinja::value::{Kwargs, ValueKind};
@@ -50,6 +50,7 @@ impl ChatTemplate {
         });
         env.add_function("raise_exception", |msg: String| -> Result<Value, Error> { Err(Error::new(ErrorKind::InvalidOperation, msg)) });
         env.add_filter("tojson", tojson);
+        env.add_function("strftime_now", |format: String| -> Result<String, Error> { local_time(&format).ok_or_else(|| Error::new(ErrorKind::InvalidOperation, format!("strftime_now: {format:?} cannot be written"))) });
         env.add_template_owned("chat", pass_generation_tags(source)).map_err(|e| format!("{e:#}"))?;
         Ok(Self { env })
     }
@@ -57,12 +58,17 @@ impl ChatTemplate {
     /// The template's text for `messages` (already in the form templates read, see [`template_messages`]) with the generation prompt.
     /// An error is the template's own refusal (`raise_exception`) or a value it cannot work with.
     pub fn render(&self, messages: &[Value], tools: Option<&Value>, think: bool) -> Result<String, String> {
+        self.render_with(messages, tools, context! { enable_thinking => think })
+    }
+
+    /// [`render`](Self::render) with whatever else this template reads (`reasoning_effort`, `bos_token`, ..).
+    pub fn render_with(&self, messages: &[Value], tools: Option<&Value>, more: Value) -> Result<String, String> {
         let tmpl = self.env.get_template("chat").map_err(|e| e.to_string())?;
         let ctx = context! {
             messages => Value::from(messages.to_vec()),
             tools => tools.cloned().unwrap_or_else(|| Value::from(())),
             add_generation_prompt => true,
-            enable_thinking => think,
+            ..more
         };
         tmpl.render(ctx).map_err(|e| e.detail().map(str::to_string).unwrap_or_else(|| e.to_string()))
     }
@@ -93,6 +99,23 @@ impl ChatTemplate {
         }
         Ok(Prompt { text, tools_on: listed, forced })
     }
+}
+
+/// The local time in a `strftime` format, as Python's `datetime.now().strftime(format)`.
+fn local_time(format: &str) -> Option<String> {
+    let format = std::ffi::CString::new(format).ok()?;
+    let mut out = vec![0u8; 256];
+    // SAFETY: `t` and `tm` are ours, `format` ends with a NUL, and strftime writes at most `out.len()` bytes
+    let n = unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return None;
+        }
+        libc::strftime(out.as_mut_ptr().cast(), out.len(), format.as_ptr(), &tm)
+    };
+    out.truncate(n);
+    (n > 0).then(|| String::from_utf8(out).ok()).flatten()
 }
 
 pub fn parse_tool_choice(v: Option<&Json>) -> Result<ToolChoice, String> {
@@ -507,5 +530,38 @@ mod tests {
         assert!(t.chat_prompt(&msgs(r#""{not json""#), None, None, false).unwrap_err().contains("is not JSON"));
         // a list sent directly reaches the template, which refuses it
         assert_eq!(t.chat_prompt(&msgs("[1, 2]"), None, None, false).unwrap_err(), "Unexpected argument types. Expected dict.");
+    }
+
+    /// Every case of `scripts/glimmer/chat_cases.py`, Muse Glimmer's template: byte for byte what jinja2 writes, and refused where it refuses.
+    #[test]
+    fn glimmer_prompts_match_the_jinja2_renders() {
+        #[derive(Deserialize)]
+        struct Req {
+            messages: Vec<Value>,
+            tools: Option<Value>,
+            effort: String,
+        }
+        #[derive(Deserialize)]
+        struct Case {
+            name: String,
+            request: Req,
+            expected: Option<String>,
+            error: Option<String>,
+        }
+        let t = ChatTemplate::new(include_str!("../tests/data/glimmer-chat-template.jinja")).unwrap();
+        let cases: Vec<Case> = serde_json::from_str(include_str!("../tests/data/glimmer_chat_cases.json")).unwrap();
+        assert!(cases.len() >= 15);
+        for c in &cases {
+            let more = context! { bos_token => "<|begin_of_text|>", reasoning_effort => c.request.effort.as_str(), current_date => "2026-12-29" };
+            let got = t.render_with(&template_messages(&c.request.messages).unwrap(), c.request.tools.as_ref(), more);
+            match (&c.expected, &c.error) {
+                (Some(want), _) => assert_eq!(got.as_deref(), Ok(want.as_str()), "case {}", c.name),
+                (None, why) => assert_eq!(got.as_ref().err(), why.as_ref(), "case {}", c.name),
+            }
+        }
+        // no date given: today's, by the clock
+        let got = t.render_with(&[context! { role => "user", content => "x" }], None, context! { bos_token => "" }).unwrap();
+        let day = got.split_once("Current date: ").unwrap().1.split_once('.').unwrap().0;
+        assert!(day.len() == 10 && day.starts_with("20") && day.as_bytes()[4] == b'-', "{day}");
     }
 }

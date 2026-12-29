@@ -241,7 +241,7 @@ fn greedy(m: &Model<'_>, c: &Cards, dir: &std::path::Path, n: usize, margin: f32
     let want: Vec<serde_json::Value> = std::fs::read_to_string(dir.join("greedy.jsonl"))?.lines().map(serde_json::from_str).collect::<std::result::Result<_, _>>()?;
     let list = |v: &serde_json::Value| -> Vec<u32> { v.as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect()).unwrap_or_default() };
     let mut p = pipe(m, c)?;
-    let (mut same, mut all, mut ties) = (0, 0, 0);
+    let (mut same, mut all, mut ties, mut other) = (0, 0, 0, 0);
     for w in &want {
         let (ids, gen) = (list(&w["ids"]), list(&w["gen"]));
         p.truncate(0);
@@ -259,11 +259,18 @@ fn greedy(m: &Model<'_>, c: &Cards, dir: &std::path::Path, n: usize, margin: f32
             }
             // go on with llama.cpp's token, so that every place is compared with the same text before it
             l = e(p.read(&[g], Want::Last))?;
+            // the same place once more, with the card picking the token itself: what the server asks for
+            p.truncate(p.len() - 1);
+            let b = e(p.read(&[g], Want::Best))?[0] as u32;
+            if b != argmax(&l) as u32 {
+                other += 1;
+                line.push(format!("after token {i}: the card itself picks {b}, its logits say {}", argmax(&l)));
+            }
         }
         println!("prompt {} ({} tokens): {}", w["prompt"], ids.len(), if line.is_empty() { "all the same".into() } else { line.join("; ") });
     }
-    println!("greedy: {same} of {all} tokens as llama.cpp, {ties} of the others are near ties (closer than {margin})");
-    Ok(same + ties == all)
+    println!("greedy: {same} of {all} tokens as llama.cpp, {ties} of the others are near ties (closer than {margin}); the card's own pick differs from its logits at {other} places");
+    Ok(same + ties == all && other == 0)
 }
 
 fn cpu_ref(m: &Model<'_>, ids: &[u32], out: &std::path::Path, keep: usize, n: usize, layers: Option<usize>) -> Result<()> {

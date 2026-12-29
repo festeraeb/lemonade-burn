@@ -35,6 +35,9 @@ inkling2 = ["dep:lb-inkling2", "dep:lb-gguf", "dep:lb-q4-gpu", "lb-inkling2/gpu"
 inkling2-cuda = ["inkling2", "lb-inkling2/cuda", "lb-q4-gpu/cuda"]
 inkling2-vulkan = ["inkling2", "lb-inkling2/vulkan", "lb-q4-gpu/vulkan"]
 
+# Muse Glimmer 1.5 (`muse-glimmer`) over one CUDA card or several (CUDA_VISIBLE_DEVICES lists them in stage order); docs/GLIMMER.md.
+glimmer-cuda = ["dep:lb-glimmer", "dep:lb-gguf", "dep:lb-q4-gpu", "lb-glimmer/cuda", "lb-q4-gpu/cuda"]
+
 # DeepSeek V4.1 Flash (`deepseek41`): CPU reference + multi-GPU CubeCL MoE/Engram runner.
 deepseek4 = ["dep:lb-deepseek4", "dep:lb-gguf"]
 deepseek4-gpu = ["deepseek4", "lb-deepseek4/gpu"]
@@ -43,6 +46,7 @@ deepseek4-cuda = ["deepseek4-gpu", "lb-deepseek4/cuda"]
 [dependencies]
 lb-embed = { path = "../lb-embed", optional = true }
 lb-inkling2 = { path = "../lb-inkling2", optional = true }
+lb-glimmer = { path = "../lb-glimmer", optional = true }
 lb-deepseek4 = { path = "../lb-deepseek4", optional = true }
 lb-q4-gpu = { workspace = true, optional = true }
 lb-qwen4 = { path = "../lb-qwen4", optional = true }
@@ -64,6 +68,8 @@ axum = "0.8"
 # the model file's own Jinja chat template, for requests with tools (chat_template.rs); `preserve_order` keeps JSON key order
 minijinja = { version = "3.1", default-features = false, features = ["builtins", "macros", "serde", "preserve_order", "loop_controls", "adjacent_loop_items"] }
 minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }
+# strftime_now of the chat templates
+libc = "=0.2.191"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal"] }
 futures-util = "0.3"
 

@@ -50,7 +50,10 @@ mod inkling2;
 mod qwen4;
 #[cfg(feature = "deepseek4")]
 mod deepseek4;
+#[cfg(feature = "glimmer-cuda")]
+mod glimmer;
 pub mod chat_template;
+pub mod glimmer_chat;
 pub mod kept;
 pub mod saved;
 pub mod tool_calls;
@@ -124,6 +127,8 @@ struct Job {
     stop: Vec<String>,
     /// A value capture to arm for this request (`lb_capture`).
     capture: Option<lb_capture::Spec>,
+    /// Which tokens may come next, where the chat format leaves only some (Muse Glimmer).
+    guide: Option<glimmer_chat::Guide>,
     tx: mpsc::UnboundedSender<Gen>,
     /// The request as it was received, for its request record (`None`: not an HTTP chat or completion request).
     asked: Option<Arc<Received>>,
@@ -256,6 +261,13 @@ pub trait Decoder: Send + 'static {
     fn checkpoint(&self, _cache: &mut Self::Cache, _base: Option<&Self::Checkpoint>) -> Option<Self::Checkpoint> {
         None
     }
+    /// Can this decoder forget the end of a sequence ([`Decoder::cut`])? Then the next request goes on from the very token where it parts from
+    /// the last one, and no checkpoints are kept.
+    fn cuts(&self) -> bool {
+        false
+    }
+    /// Forget everything after the first `n` tokens of the sequence in `cache`.
+    fn cut(&self, _cache: &mut Self::Cache, _n: usize) {}
     /// Rewind `cache` to `cp`. False: the cache can no longer be used.
     fn rewind(&self, _cache: &mut Self::Cache, _cp: &Self::Checkpoint) -> bool {
         false
@@ -581,6 +593,14 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, mut prev: Option
             eprintln!("lb-server: a kept conversation goes on: {at} of {} prompt tokens put back in {:.0} ms, {} more kept", job.prompt.len(), t.elapsed().as_secs_f64() * 1e3, shelf.len());
             reused = Some((cache, job.prompt[..at].to_vec(), cps));
         }
+    } else if let Some(mut s) = prev.take_if(|_| model.cuts()) {
+        // at least one token is left to run: its logits give the first word
+        let at = shared.min(job.prompt.len() - 1);
+        if at > 0 {
+            model.cut(&mut s.cache, at);
+            s.seq.truncate(at);
+            reused = Some((s.cache, s.seq, Vec::new()));
+        }
     } else if let Some(mut s) = prev {
         match here {
             Some((_, None)) => reused = Some((s.cache, s.seq, s.cps)),
@@ -634,7 +654,7 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, mut prev: Option
     // Where the read stops to keep a state. Without saved reads: once, `tail` tokens before the end (as before). With them, also
     // where this prompt parts from one read earlier (the conversation in memory, or a saved read): the next prompt will
     // probably part there too, and a state kept there is what it can start from. And resume points through a long read.
-    let cut = (cache_on && tail > 0 && rest > 2 * tail).then(|| job.prompt.len() - tail);
+    let cut = (cache_on && tail > 0 && rest > 2 * tail && !model.cuts()).then(|| job.prompt.len() - tail);
     let stops: Vec<(usize, bool)> = match store {
         Some(st) if cache_on => {
             if rest >= 2 * st.min_tokens {
@@ -674,15 +694,19 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, mut prev: Option
     }
     let done = seq.len();
     let greedy = job.params.temperature <= 0.0;
-    let first = if greedy { model.forward_argmax(&job.prompt[done..], &mut cache) } else { None };
-    let t_last = Instant::now();
-    let mut next = match first {
-        Some(t) => t,
-        None => {
-            let logits = model.forward_vec(&job.prompt[done..], &mut cache, false);
-            sampler.sample(&logits)
+    let mut guide = job.guide.clone();
+    // run `toks` and pick the token after them, among `among` where the chat format leaves only some
+    let mut pick = |toks: &[u32], cache: &mut D::Cache, among: Option<Vec<u32>>| -> u32 {
+        if let Some(ids) = among {
+            let logits = model.forward_vec(toks, cache, false);
+            let some: Vec<f32> = ids.iter().map(|&i| logits.get(i as usize).copied().unwrap_or(f32::NEG_INFINITY)).collect();
+            return ids[sampler.sample(&some) as usize];
         }
+        let first = if greedy { model.forward_argmax(toks, cache) } else { None };
+        first.unwrap_or_else(|| sampler.sample(&model.forward_vec(toks, cache, false)))
     };
+    let t_last = Instant::now();
+    let mut next = pick(&job.prompt[done..], &mut cache, guide.as_ref().and_then(|g| g.choices()));
     read_s += t_last.elapsed().as_secs_f64();
     seq.extend_from_slice(&job.prompt[done..]);
     let prefill_s = t0.elapsed().as_secs_f64();
@@ -708,8 +732,10 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, mut prev: Option
     let t1 = Instant::now();
     let mut finish = "length";
     let max_stop = job.stop.iter().map(|s| s.len()).max().unwrap_or(0);
+    // tokens of the reply the model has not seen yet: those the chat format fixes are written without a pass and run together with the next
+    let mut unseen: Vec<u32> = Vec::new();
     while n < job.max_tokens {
-        if codec.is_stop(next) {
+        if codec.is_stop(next) || guide.as_ref().is_some_and(|g| g.over()) {
             finish = "stop";
             break;
         }
@@ -751,12 +777,19 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, mut prev: Option
             // the state after the prompt, now that the first word is out
             keep(&mut cache, &seq, &mut cps);
         }
-        let g = if greedy { model.forward_argmax(&[next], &mut cache) } else { None };
-        seq.push(next);
-        next = match g {
-            Some(t) => t,
-            None => sampler.sample(&model.forward_vec(&[next], &mut cache, false)),
-        };
+        unseen.push(next);
+        if let Some(g) = guide.as_mut() {
+            g.took(next);
+            if g.over() {
+                continue;
+            }
+            if let Some(t) = g.fixed() {
+                next = t;
+                continue;
+            }
+        }
+        next = pick(&unseen, &mut cache, guide.as_ref().and_then(|g| g.choices()));
+        seq.append(&mut unseen);
     }
     if text.len() > sent {
         let _ = job.tx.send(Gen::Text(text[sent..].to_string()));
@@ -834,6 +867,9 @@ struct ChatReq {
     /// prompt opens the call; thinking must be off). See `ChatTemplate::chat_prompt`.
     #[serde(default)]
     tool_choice: Option<Value>,
+    /// false: at most one tool call in a reply (Muse Glimmer; default true, as OpenAI's).
+    #[serde(default)]
+    parallel_tool_calls: Option<bool>,
     #[serde(default)]
     prompt: Option<Value>,
     #[serde(default)]
@@ -965,7 +1001,7 @@ fn message_text(content: &Value) -> String {
 }
 
 impl AppState {
-    fn submit(&self, req: &ChatReq, prompt: Vec<u32>, asked: Option<Arc<Received>>) -> Result<(mpsc::UnboundedReceiver<Gen>, usize), Response> {
+    fn submit(&self, req: &ChatReq, prompt: Vec<u32>, guide: Option<glimmer_chat::Guide>, asked: Option<Arc<Received>>) -> Result<(mpsc::UnboundedReceiver<Gen>, usize), Response> {
         if prompt.len() >= self.ctx {
             return Err(err(StatusCode::BAD_REQUEST, format!("prompt has {} tokens; context is {}", prompt.len(), self.ctx)));
         }
@@ -992,7 +1028,7 @@ impl AppState {
         let (tx, rx) = mpsc::unbounded_channel();
         let n = prompt.len();
         self.jobs
-            .send(Job { prompt, max_tokens, params, stop, capture: req.capture.clone(), tx, asked, told: std::sync::Mutex::new(lb_capture::scrape::Told { finish: "unfinished".into(), ..Default::default() }) })
+            .send(Job { prompt, max_tokens, params, stop, capture: req.capture.clone(), guide, tx, asked, told: std::sync::Mutex::new(lb_capture::scrape::Told { finish: "unfinished".into(), ..Default::default() }) })
             .map_err(|_| err(StatusCode::SERVICE_UNAVAILABLE, "model worker stopped"))?;
         Ok((rx, n))
     }
@@ -1032,6 +1068,24 @@ async fn chat(State(st): State<Arc<AppState>>, received: Option<axum::Extension<
     if msgs.is_empty() {
         return err(StatusCode::BAD_REQUEST, "messages must not be empty");
     }
+    if st.codec.style == ChatStyle::Glimmer {
+        let Some(tmpl) = st.template.as_ref() else {
+            return err(StatusCode::NOT_IMPLEMENTED, "the model file has no chat template (tokenizer.chat_template) the server could compile, and this family has no other prompt");
+        };
+        let effort = req.chat_template_kwargs.as_ref().and_then(|k| k.get("reasoning_effort")).and_then(Value::as_str).or(req.reasoning_effort.as_deref());
+        let ask = glimmer_chat::Ask {
+            messages: &req.messages,
+            tools: req.tools.as_ref(),
+            tool_choice: req.tool_choice.as_ref(),
+            parallel: req.parallel_tool_calls != Some(false),
+            think: thinking_on(&req),
+            effort,
+        };
+        return match glimmer_chat::ready(tmpl, &st.codec, &ask) {
+            Ok(r) => respond(st, req, r.prompt, true, Split::Turns(r.reader), Some(r.guide), asked).await,
+            Err(e) => err(StatusCode::BAD_REQUEST, e),
+        };
+    }
     let qwen35 = matches!(st.codec.style, ChatStyle::Qwen35 | ChatStyle::Qwen4 | ChatStyle::Inkling2);
     // Qwen3.x: thinking is off unless the request (or LB_THINKING=on) turns it on, the prompt then ends `<think>\n\n</think>\n\n`; other families keep
     // the old rule (only an explicit enable_thinking=false closes the block).
@@ -1066,7 +1120,7 @@ async fn chat(State(st): State<Arc<AppState>>, received: Option<axum::Extension<
     };
     // Inkling 2 opens its reasoning block itself, so its reply starts outside one
     let opened = think.map(|t| t && st.codec.style != ChatStyle::Inkling2);
-    respond(st, req, prompt, true, opened, tools, asked).await
+    respond(st, req, prompt, true, Split::Tags { think: opened.map(ThinkSplit::new), tools }, None, asked).await
 }
 
 async fn completions(State(st): State<Arc<AppState>>, received: Option<axum::Extension<Arc<Received>>>, Json(req): Json<ChatReq>) -> Response {
@@ -1080,7 +1134,7 @@ async fn completions(State(st): State<Arc<AppState>>, received: Option<axum::Ext
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    respond(st, req, prompt, false, None, None, asked).await
+    respond(st, req, prompt, false, Split::Tags { think: None, tools: None }, None, asked).await
 }
 
 /// One tool call as OpenAI clients read it. `id` is the reply's id without its prefix plus the call's number: unique for this
@@ -1102,10 +1156,37 @@ fn finish_for(finish_reason: &'static str, n_calls: usize) -> &'static str {
     }
 }
 
-/// `think`: split reasoning from content, and whether the reply starts inside the reasoning block. `tools`: take tool calls out of
-/// the content (chat requests with tools).
-async fn respond(st: Arc<AppState>, req: ChatReq, prompt: Vec<u32>, chat: bool, think: Option<bool>, mut tools: Option<ToolSplit>, asked: Option<Arc<Received>>) -> Response {
-    let (mut rx, _n) = match st.submit(&req, prompt, asked) {
+/// How a reply is taken apart into reasoning, content and tool calls while it arrives.
+enum Split {
+    /// `<think>` blocks (`think`; the splitter knows whether the reply starts inside one), then `<tool_call>` blocks in the content (chat
+    /// requests with tools).
+    Tags { think: Option<ThinkSplit>, tools: Option<ToolSplit> },
+    /// Muse Glimmer's messages.
+    Turns(glimmer_chat::Reader),
+}
+
+impl Split {
+    /// Reply text to reasoning and content ready to send and the calls it completes; `last` gives out what is held back.
+    fn push(&mut self, t: &str, last: bool) -> (String, String, Vec<ToolCall>) {
+        match self {
+            Split::Turns(r) => r.push(t, last),
+            Split::Tags { think, tools } => {
+                let (reasoning, content) = match think.as_mut() {
+                    Some(sp) => sp.push(t, last),
+                    None => (String::new(), t.to_string()),
+                };
+                let (content, calls) = match tools.as_mut() {
+                    Some(ts) => ts.push(&content, last),
+                    None => (content, Vec::new()),
+                };
+                (reasoning, content, calls)
+            }
+        }
+    }
+}
+
+async fn respond(st: Arc<AppState>, req: ChatReq, prompt: Vec<u32>, chat: bool, mut split: Split, guide: Option<glimmer_chat::Guide>, asked: Option<Arc<Received>>) -> Response {
+    let (mut rx, _n) = match st.submit(&req, prompt, guide, asked) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1118,25 +1199,11 @@ async fn respond(st: Arc<AppState>, req: ChatReq, prompt: Vec<u32>, chat: bool, 
         let mut text = String::new();
         let mut reasoning = String::new();
         let mut calls: Vec<ToolCall> = Vec::new();
-        let mut split = think.map(ThinkSplit::new);
-        // reply text -> reasoning and content -> content and tool calls; `last` flushes what the splitters hold back
         let mut take = |t: &str, last: bool, text: &mut String, reasoning: &mut String, calls: &mut Vec<ToolCall>| {
-            let content = match split.as_mut() {
-                Some(sp) => {
-                    let (r, c) = sp.push(t, last);
-                    reasoning.push_str(&r);
-                    c
-                }
-                None => t.to_string(),
-            };
-            match tools.as_mut() {
-                Some(ts) => {
-                    let (c, mut k) = ts.push(&content, last);
-                    text.push_str(&c);
-                    calls.append(&mut k);
-                }
-                None => text.push_str(&content),
-            }
+            let (r, c, mut k) = split.push(t, last);
+            reasoning.push_str(&r);
+            text.push_str(&c);
+            calls.append(&mut k);
         };
         loop {
             match rx.recv().await {
@@ -1181,14 +1248,13 @@ async fn respond(st: Arc<AppState>, req: ChatReq, prompt: Vec<u32>, chat: bool, 
     } else {
         None
     };
-    let s = stream_events(rx, first, id, created, model, chat, think.map(ThinkSplit::new), tools);
+    let s = stream_events(rx, first, id, created, model, chat, split);
     Sse::new(s).keep_alive(KeepAlive::default()).into_response()
 }
 
-/// The splitters of a streamed reply and the number of tool calls sent so far.
+/// The splitter of a streamed reply and the number of tool calls sent so far.
 struct StreamSplit {
-    think: Option<ThinkSplit>,
-    tools: Option<ToolSplit>,
+    split: Split,
     n_calls: usize,
 }
 
@@ -1197,20 +1263,10 @@ impl StreamSplit {
     /// with its `index`, id, name and arguments in one chunk).
     fn deltas(&mut self, t: &str, last: bool, reply_id: &str) -> Vec<Value> {
         let mut out = Vec::new();
-        let content = match self.think.as_mut() {
-            Some(sp) => {
-                let (r, c) = sp.push(t, last);
-                if !r.is_empty() {
-                    out.push(json!({"reasoning_content": r}));
-                }
-                c
-            }
-            None => t.to_string(),
-        };
-        let (content, calls) = match self.tools.as_mut() {
-            Some(ts) => ts.push(&content, last),
-            None => (content, Vec::new()),
-        };
+        let (reasoning, content, calls) = self.split.push(t, last);
+        if !reasoning.is_empty() {
+            out.push(json!({"reasoning_content": reasoning}));
+        }
         if !content.is_empty() {
             out.push(json!({"content": content}));
         }
@@ -1222,7 +1278,6 @@ impl StreamSplit {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn stream_events(
     rx: mpsc::UnboundedReceiver<Gen>,
     first: Option<Value>,
@@ -1230,8 +1285,7 @@ fn stream_events(
     created: u64,
     model: String,
     chat: bool,
-    think: Option<ThinkSplit>,
-    tools: Option<ToolSplit>,
+    split: Split,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     let reply_id = id.clone();
     let chunk = move |delta: Value, finish: Value| -> Value {
@@ -1242,8 +1296,8 @@ fn stream_events(
         }
     };
     let queue: VecDeque<Event> = first.map(|f| Event::default().data(f.to_string())).into_iter().collect();
-    let split = StreamSplit { think, tools, n_calls: 0 };
-    // state: receiver (None once finished), queued events, chunk builder, the reply splitters
+    let split = StreamSplit { split, n_calls: 0 };
+    // state: receiver (None once finished), queued events, chunk builder, the reply splitter
     stream::unfold((Some(rx), queue, chunk, split, reply_id), |(mut rx, mut queue, chunk, mut split, reply_id)| async move {
         loop {
             if let Some(ev) = queue.pop_front() {
@@ -1317,7 +1371,7 @@ async fn capture(State(st): State<Arc<AppState>>, Json(req): Json<CaptureReq>) -
         return err(StatusCode::BAD_REQUEST, "capture: /v1/capture generates nothing, so scope \"generated\" would be empty; use \"prompt\" or \"all\"");
     }
     let creq = ChatReq { max_tokens: Some(0), capture: Some(req.capture), ..Default::default() };
-    let (mut rx, _) = match st.submit(&creq, prompt, None) {
+    let (mut rx, _) = match st.submit(&creq, prompt, None, None) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1506,7 +1560,35 @@ fn main() -> Result<()> {
     let is_deepseek4 = is_gguf && deepseek4::is_deepseek4(&args.model);
     #[cfg(not(feature = "deepseek4"))]
     let is_deepseek4 = false;
-    let (codec, ctx, model_id, kernel, placement, timings, live): Loaded = if is_inkling2 {
+    #[cfg(feature = "glimmer-cuda")]
+    let is_glimmer = is_gguf && glimmer::is_glimmer(&args.model);
+    #[cfg(not(feature = "glimmer-cuda"))]
+    let is_glimmer = false;
+    let (codec, ctx, model_id, kernel, placement, timings, live): Loaded = if is_glimmer {
+        #[cfg(feature = "glimmer-cuda")]
+        {
+            // loaded on the model thread: cubecl gives every OS thread its own stream
+            let (ltx, lrx) = std_mpsc::channel();
+            let (path, ctx_arg) = (args.model.clone(), args.ctx);
+            let (whub, wok) = (hub.clone(), capture_ok.clone());
+            std::thread::Builder::new().name("lb-model".into()).spawn(move || match glimmer::load(&path, ctx_arg) {
+                Ok((model, codec, ctx, chat_template)) => {
+                    let _ = ltx.send(Ok((codec.clone(), ctx, chat_template)));
+                    worker(model, codec, jrx, whub, wok)
+                }
+                Err(e) => {
+                    let _ = ltx.send(Err(e.to_string()));
+                }
+            })?;
+            let (codec, ctx, chat_template): (Arc<TextCodec>, usize, String) = lrx.recv()?.map_err(|e| anyhow::anyhow!("muse-glimmer load: {e}"))?;
+            template = Some(Arc::new(ChatTemplate::new(&chat_template).map_err(|e| anyhow::anyhow!("the file's chat template: {e}"))?));
+            let model_id = args.model_id.clone().unwrap_or_else(|| args.model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "muse-glimmer".into()));
+            let live = LiveTargets { knobs: None, scraper: None, capture: Some(hub.clone()), default_max_tokens: default_max_tokens.clone(), ctx };
+            (codec, ctx, model_id, glimmer::KERNEL, None, None, live)
+        }
+        #[cfg(not(feature = "glimmer-cuda"))]
+        unreachable!()
+    } else if is_inkling2 {
         #[cfg(feature = "inkling2")]
         {
             // loaded on the model thread: cubecl gives every OS thread its own stream
@@ -2015,7 +2097,7 @@ mod tests {
     /// One request, as `worker` runs it: (the answer, tokens of the prompt that did not have to run).
     fn ask(m: &Toy, c: &TextCodec, live: &mut Option<Session<Toy>>, shelf: &mut kept::Shelf<Vec<u32>>, prompt: &[u32], n: usize) -> (String, usize) {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let job = Job { prompt: prompt.to_vec(), max_tokens: n, params: SamplingParams::default(), stop: vec![], capture: None, tx, asked: None, told: Default::default() };
+        let job = Job { prompt: prompt.to_vec(), max_tokens: n, params: SamplingParams::default(), stop: vec![], capture: None, guide: None, tx, asked: None, told: Default::default() };
         let hub = lb_capture::Hub::new(None, 0, "toy", "toy");
         *live = run_job(m, c, &job, live.take(), shelf, &hub, None);
         let (mut text, mut kept) = (String::new(), 0);
@@ -2238,7 +2320,10 @@ mod tool_tests {
             "pre_tokenizer": byte_level, "decoder": byte_level,
             "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null, "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false, "ignore_merges": false, "vocab": vocab, "merges": []}
         });
-        let tok: tokenizers::Tokenizer = file.to_string().parse().unwrap();
+        let mut tok: tokenizers::Tokenizer = file.to_string().parse().unwrap();
+        if style == ChatStyle::Glimmer {
+            tok.add_special_tokens(["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"].map(|t| tokenizers::AddedToken::from(t, true))).unwrap();
+        }
         Arc::new(TextCodec { tok, bos: 0, style, stops: vec![] })
     }
 
@@ -2274,7 +2359,7 @@ mod tool_tests {
             ctx: 1 << 20,
             default_max_tokens: Arc::new(AtomicUsize::new(64)),
             codec,
-            template: template.then(|| Arc::new(ChatTemplate::new(TEMPLATE).unwrap())),
+            template: template.then(|| Arc::new(ChatTemplate::new(if style == ChatStyle::Glimmer { include_str!("../tests/data/glimmer-chat-template.jinja") } else { TEMPLATE }).unwrap())),
             jobs: jtx,
             started: 0,
             kernel: "none",
@@ -2591,7 +2676,7 @@ mod tool_tests {
     fn a_call_after_reasoning_at_every_split() {
         let reply = format!("Think <tool_call> twice. </think>\n\nOn it.\n{CALL}\n{CALL2}\n");
         let run = |chunks: &[&str]| {
-            let mut sp = StreamSplit { think: Some(ThinkSplit::new(true)), tools: Some(ToolSplit::new(Some(&tools()))), n_calls: 0 };
+            let mut sp = StreamSplit { split: Split::Tags { think: Some(ThinkSplit::new(true)), tools: Some(ToolSplit::new(Some(&tools()))) }, n_calls: 0 };
             let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
             for (i, ch) in chunks.iter().enumerate() {
                 for d in sp.deltas(ch, false, "chatcmpl-ab").into_iter().chain(if i + 1 == chunks.len() { sp.deltas("", true, "chatcmpl-ab") } else { vec![] }) {
@@ -2613,5 +2698,54 @@ mod tool_tests {
         for a in 1..reply.len() {
             assert_eq!(run(&[&reply[..a], &reply[a..]]), whole, "cut at {a}");
         }
+    }
+
+    const ATEM: &str = "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Oslo</atem:parameter>\n<atem:parameter name=\"day\">2026-12-24</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+
+    /// Muse Glimmer through the route: the file's template writes every prompt, the reply's messages become content, reasoning and calls.
+    #[tokio::test]
+    async fn glimmer_prompts_and_replies() {
+        let rig = rig(ChatStyle::Glimmer, true);
+        // no tools, thinking off (the default): after an empty note to itself the answer is opened in the prompt
+        rig.answer(&["Hel", "lo."]);
+        let (status, v) = rig.ask(json!({"messages": [{"role": "user", "content": "Hi"}]})).await;
+        assert_eq!(status, 200, "{v}");
+        let p = rig.last_prompt();
+        assert!(p.ends_with("<|start|>user<|message|>Hi<|eot|><|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>") && p.contains("Reasoning strength: 8."), "{p}");
+        assert_eq!((&v["choices"][0]["message"]["content"], &v["choices"][0]["finish_reason"]), (&json!("Hello."), &json!("stop")));
+        // thinking on: the model opens its reasoning itself
+        rig.answer(&["self<|message|>Hm.<|eom|><|start|>assistant to=user<|mess", "age|>Hello."]);
+        let (_, v) = rig.ask(json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "high"})).await;
+        let p = rig.last_prompt();
+        assert!(p.ends_with("<|start|>user<|message|>Hi<|eot|><|start|>assistant to=") && p.contains("Reasoning strength: 256."), "{p}");
+        assert_eq!(v["choices"][0]["message"], json!({"role": "assistant", "content": "Hello.", "reasoning_content": "Hm."}));
+        // a call, and the turn after it: the model reads its own words again, so the cards can go on from there
+        let said = format!("commentary<|message|>I look.<|eom|><|start|>assistant to=get_weather<|message|>{ATEM}");
+        rig.answer(&[&said]);
+        let (_, v) = rig.ask(body(json!({}))).await;
+        let first = rig.last_prompt();
+        let msg = &v["choices"][0]["message"];
+        assert_eq!((&msg["content"], &v["choices"][0]["finish_reason"]), (&json!("I look."), &json!("tool_calls")));
+        assert_eq!(msg["tool_calls"][0]["function"], json!({"name": "get_weather", "arguments": r#"{"city": "Oslo", "day": "2026-12-24"}"#}));
+        rig.answer(&["user<|message|>Snow."]);
+        let (_, v) = rig.ask(body(json!({"messages": [{"role": "user", "content": "Weather in Oslo on 2026-12-24?"}, msg, {"role": "tool", "tool_call_id": msg["tool_calls"][0]["id"], "content": "snow"}]}))).await;
+        let p = rig.last_prompt();
+        assert!(p.starts_with(&format!("{first}{said}<|eot|>")), "{p}");
+        assert!(p.ends_with("<|start|>tool get_weather<|message|><tool_output name=\"get_weather\">\nsnow\n</tool_output><|eot|><|start|>assistant to=self<|message|><|eom|><|start|>assistant to="), "{p}");
+        assert_eq!(v["choices"][0]["message"]["content"], "Snow.");
+        // streamed
+        rig.answer(&["get_weather<|message|>", &ATEM[..40], &ATEM[40..]]);
+        let out = rig.stream(body(json!({}))).await;
+        let calls: Vec<Value> = out.iter().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|c| c["choices"][0]["delta"].get("tool_calls").is_some()).collect();
+        assert_eq!(calls.len(), 1, "{out:?}");
+        assert_eq!(calls[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"], "get_weather");
+        assert!(out.iter().any(|l| l.contains("\"finish_reason\":\"tool_calls\"")) && out.last().unwrap() == "[DONE]");
+        // a named function is opened in the prompt; one that does not exist is refused; so is a word for the effort nobody knows
+        rig.answer(&[&ATEM[ATEM.find("<atem:parameter").unwrap()..]]);
+        let (_, v) = rig.ask(body(json!({"tool_choice": {"type": "function", "function": {"name": "get_weather"}}}))).await;
+        assert!(rig.last_prompt().ends_with("<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"));
+        assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "get_weather");
+        assert_eq!(rig.ask(body(json!({"tool_choice": {"type": "function", "function": {"name": "none"}}}))).await.0, 400);
+        assert_eq!(rig.ask(body(json!({"enable_thinking": true, "reasoning_effort": "lots"}))).await.0, 400);
     }
 }

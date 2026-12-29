@@ -157,7 +157,7 @@ fn shapes_check(a: &Args, set: &GgufSet, gpu: &lb_q4_gpu::Gpu) -> Result<i32> {
     let mut seen = std::collections::BTreeSet::new();
     let mut names: Vec<String> = Vec::new();
     for il in 0..40 {
-        for role in ["hc_attn_down_inject", "hc_attn_up", "attn_qkv_gate", "ssm_beta_alpha", "ssm_out", "attn_q", "attn_k", "attn_output", "ffn_gate_inp", "ffn_down_shexp", "ffn_gate_exps", "ffn_down_exps", "indexer.k_proj", "indexer.q_proj", "ple_key", "ple_value"] {
+        for role in ["hc_attn_down_inject", "hc_attn_up", "attn_qkv_gate", "ssm_beta_alpha", "ssm_out", "attn_q", "attn_k", "attn_output", "ffn_gate", "ffn_down", "ffn_gate_inp", "ffn_down_shexp", "ffn_gate_exps", "ffn_down_exps", "indexer.k_proj", "indexer.q_proj", "ple_key", "ple_value"] {
             names.push(format!("blk.{il}.{role}.weight"));
         }
     }

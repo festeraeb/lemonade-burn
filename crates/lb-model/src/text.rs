@@ -27,6 +27,10 @@ pub enum ChatStyle {
     /// is not a system one, no BOS and no generation prompt (the model opens its own turn). Its reasoning block is decoded as
     /// `<think>..</think>` so the rest of the server needs no second rule.
     Inkling2,
+    /// Muse Glimmer (`muse-glimmer`): a turn is one message or several, `<|start|>assistant to=RECIPIENT<|message|>text`, ended by `<|eom|>`
+    /// (another message follows) or `<|eot|>` (end of turn). The prompt is written by the file's own template (lb-server `glimmer_chat.rs`),
+    /// and the markers stay in the decoded text: they say what is reasoning, answer and tool call.
+    Glimmer,
 }
 
 /// Marker tokens of [`ChatStyle::Inkling2`] that shape the decoded text.
@@ -154,6 +158,9 @@ impl TextCodec {
     /// `encode_chat` with `suffix` appended after the assistant header (e.g. an empty
     /// `<think></think>` to answer without reasoning).
     pub fn encode_chat_suffix(&self, messages: &[ChatMessage], suffix: &str) -> Result<Vec<u32>> {
+        if self.style == ChatStyle::Glimmer {
+            return Err(anyhow!("a Muse Glimmer prompt is written by the model file's own chat template"));
+        }
         if self.style == ChatStyle::Inkling2 {
             let text = match suffix {
                 "<think></think>" => Self::render_inkling2(messages, false),
@@ -207,7 +214,7 @@ impl TextCodec {
             out.push_str(&self.tok.decode(&ids[from..], true).map_err(|e| anyhow!("decode: {e}"))?);
             return Ok(out);
         }
-        self.tok.decode(ids, true).map_err(|e| anyhow!("decode: {e}"))
+        self.tok.decode(ids, self.style != ChatStyle::Glimmer).map_err(|e| anyhow!("decode: {e}"))
     }
 
     pub fn is_stop(&self, id: u32) -> bool {
