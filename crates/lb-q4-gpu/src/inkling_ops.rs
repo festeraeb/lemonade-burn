@@ -11,13 +11,13 @@ use cubecl::server::Handle;
 /// Depth states one mix can take (blocks + the current one).
 pub const MIX_MAX: usize = 6;
 /// Keys one cube of the value sum walks.
-const VCHUNK: usize = 256;
+pub(crate) const VCHUNK: usize = 256;
 /// `push` of [`Gpu::ik_conv_add`] when nothing is pushed.
 pub const NO_PUSH: usize = u32::MAX as usize;
 
 /// Sum over the 256 units of a cube; every unit gets the total.
 #[cube]
-fn sum256(sm: &mut Shared<[f32]>, v: f32) -> f32 {
+pub(crate) fn sum256(sm: &mut Shared<[f32]>, v: f32) -> f32 {
     let t = UNIT_POS as usize;
     sm[t] = v;
     sync_cube();
@@ -36,7 +36,7 @@ fn sum256(sm: &mut Shared<[f32]>, v: f32) -> f32 {
 
 /// Sum over the 128 units of a cube; every unit gets the total.
 #[cube]
-fn sum128(sm: &mut Shared<[f32]>, v: f32) -> f32 {
+pub(crate) fn sum128(sm: &mut Shared<[f32]>, v: f32) -> f32 {
     let t = UNIT_POS as usize;
     sm[t] = v;
     sync_cube();
