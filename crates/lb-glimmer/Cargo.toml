@@ -1,0 +1,19 @@
+[package]
+name = "lb-glimmer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "muse-glimmer (Muse Glimmer 1.5 30B: 52 dense layers, gated attention with 2 key/value heads, 3 local layers to 1 global) CPU reference decoder"
+
+[dependencies]
+lb-gguf.workspace = true
+# shared with Inkling 2: the matmul with ggml's activation rounding, the row norms, and the tokenizer (`tokenizer.ggml.pre = inkling2`)
+lb-inkling2 = { path = "../lb-inkling2" }
+rayon.workspace = true
+half = "2"
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokenizers.workspace = true
