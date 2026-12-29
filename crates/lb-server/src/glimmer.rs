@@ -3,20 +3,22 @@
 //!
 //! Cards: all that the process sees, in the order of `CUDA_VISIBLE_DEVICES`. How many layers each gets: `LB_GLIMMER_SPLIT=28,24`, or measured at
 //! the start (a prompt then takes each card the same time). `LB_GLIMMER_BATCH`: the most tokens of a prompt that go through together (default 512).
-//! `LB_GLIMMER_COPY=0`: no drafts copied from the context. `LB_GLIMMER_READ=full`, `LB_GLIMMER_WRITE=full`: read prompts, write tokens in single precision (default half where the card is faster with it).
+//! `LB_GLIMMER_COPY=0`: no drafts at all. `LB_GLIMMER_DRAFT`: the file of the draft model (default: `dflash-*.gguf` beside the model), `0` for none;
+//! it goes on the last card. `LB_GLIMMER_WORDS`: how many words it proposes at a time (default 3). `LB_GLIMMER_READ=full`, `LB_GLIMMER_WRITE=full`: read prompts, write tokens in single precision (default half where the card is faster with it).
 
 use crate::Decoder;
 use anyhow::{anyhow, bail, Result};
 use burn::tensor::{Device, Tensor, TensorData};
 use lb_gguf::GgufSet;
 use lb_glimmer::dev::{self, Pipe, Plan, Want, LONG};
+use lb_glimmer::flash::Flash;
 use lb_glimmer::{text, Model};
 use lb_model::text::{ChatStyle, TextCodec};
 use lb_q4_gpu::Gpu;
-use lb_qwen4::draft::{Copied, Price};
+use lb_qwen4::draft::{Copied, Guess, Price};
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -39,18 +41,38 @@ struct On {
     copy: Option<Copy>,
 }
 
-/// Drafts copied from the context (`lb_qwen4::draft`), for greedy and sampled replies. A pass over the caller's token and some drafts costs less than
-/// a pass for each, and gives what follows each. The caller gets that one by one, for as long as the tokens it picks ARE the drafts: the text is
-/// the same as without them.
+/// Drafts for greedy and sampled replies (`lb_qwen4::draft`): copied from the context, or by the draft model where nothing repeats. A pass over the
+/// caller's token and some drafts costs less than a pass for each, and gives what follows each. The caller gets that one by one, for as long as the
+/// tokens it picks ARE the drafts: the text is the same as without them.
 struct Copy {
     text: Copied,
     price: Price,
+    /// how far the draft model is to be trusted, and whether asking it pays
+    guess: Guess,
+    /// words it proposes at a time; 0: there is none
+    words: usize,
     /// the checked drafts the caller has not reached yet, in order, each with what follows it
     next: VecDeque<(u32, After)>,
-    /// the pass `next` is from: the length of the match, its drafts, and those the caller reached
-    open: Option<(usize, usize, usize)>,
-    /// this request: passes, those with drafts, drafts, drafts reached
-    counts: [usize; 4],
+    /// the pass `next` is from: whose drafts they are, how many, and those the caller reached
+    open: Option<(By, usize, usize)>,
+    counts: Counts,
+}
+
+/// Of one request.
+#[derive(Default)]
+struct Counts {
+    passes: usize,
+    /// passes over copied drafts, the drafts, those that were right
+    copied: [usize; 3],
+    /// blocks of the draft model, its words that were checked, those that were right
+    drafted: [usize; 3],
+}
+
+enum By {
+    /// copied after a match of this length
+    Copied(usize),
+    /// the draft model: how sure it was of each word, its ms, and those of the whole step
+    Model { said: Vec<f32>, draft_ms: f64, ms: f64 },
 }
 
 enum After {
@@ -62,10 +84,19 @@ impl Copy {
     /// The pass `next` is from is over; `missed`: the caller went on with another token than the draft.
     fn close(&mut self, missed: bool) {
         self.next.clear();
-        if let Some((matched, drafts, right)) = self.open.take() {
+        if let Some((by, drafts, right)) = self.open.take() {
             // a reply that ended inside a draft says nothing about the rest of it
-            self.price.was(matched, if missed { drafts } else { right }, right);
-            self.counts[3] += right;
+            let tested = if missed { drafts } else { right };
+            match by {
+                By::Copied(matched) => {
+                    self.price.was(matched, tested, right);
+                    self.counts.copied[2] += right;
+                }
+                By::Model { said, draft_ms, ms } => {
+                    self.guess.was(&self.price, &said, draft_ms, tested, right, ms);
+                    self.counts.drafted[2] += right;
+                }
+            }
         }
     }
 }
@@ -101,11 +132,23 @@ impl On {
         self.pipe.truncate(len);
         c.text.sync(&self.seq, Some(t));
         let room = (LONG - 1).min(self.pipe.plan.n_ctx - len - 1);
-        let (drafts, matched) = match c.text.find(room) {
-            Some((f, m)) => (f[..c.price.drafts(f.len(), m, None)].to_vec(), m),
-            None => (Vec::new(), 0),
-        };
         let start = Instant::now();
+        let (mut drafts, mut by) = match c.text.find(room) {
+            Some((f, m)) => (f[..c.price.drafts(f.len(), m, None)].to_vec(), By::Copied(m)),
+            None => (Vec::new(), By::Copied(0)),
+        };
+        // nothing to copy: ask the draft model, while that pays
+        let words = c.words.min(room);
+        if drafts.is_empty() && words > 0 && c.guess.ask(&c.price) {
+            let d = self.pipe.draft(t, words).unwrap_or_else(|e| panic!("{e}"));
+            let said: Vec<f32> = d.iter().map(|w| w.1).collect();
+            let k = c.guess.check(&c.price, &said);
+            c.counts.drafted[0] += 1;
+            c.counts.drafted[1] += k;
+            drafts = d[..k].iter().map(|w| w.0).collect();
+            by = By::Model { said, draft_ms: start.elapsed().as_secs_f64() * 1e3, ms: 0.0 };
+        }
+        let pass = Instant::now();
         let all: Vec<u32> = [&[t], &drafts[..]].concat();
         let want = match (best, drafts.is_empty()) {
             (true, true) => Want::Best,
@@ -114,15 +157,22 @@ impl On {
             (false, false) => Want::All,
         };
         let v = self.pipe.read(&all, want).unwrap_or_else(|e| panic!("{e}"));
-        c.price.took(all.len(), start.elapsed().as_secs_f64() * 1e3);
+        c.price.took(all.len(), pass.elapsed().as_secs_f64() * 1e3);
         self.seq.push(t);
         let mut after: VecDeque<After> = if best { v.iter().map(|&b| After::Token(b as u32)).collect() } else { v.chunks_exact(v.len() / all.len()).map(|r| After::Logits(r.to_vec())).collect() };
         let first = after.pop_front()?;
-        c.counts[0] += 1;
-        if !drafts.is_empty() {
-            c.counts[1] += 1;
-            c.counts[2] += drafts.len();
-            c.open = Some((matched, drafts.len(), 0));
+        c.counts.passes += 1;
+        match &mut by {
+            By::Copied(_) if drafts.is_empty() => {}
+            By::Copied(_) => {
+                c.counts.copied[0] += 1;
+                c.counts.copied[1] += drafts.len();
+            }
+            By::Model { ms, .. } => *ms = start.elapsed().as_secs_f64() * 1e3,
+        }
+        // a block of which no word was worth checking is over at once: its cost counts
+        if !drafts.is_empty() || matches!(by, By::Model { .. }) {
+            c.open = Some((by, drafts.len(), 0));
             c.next = drafts.into_iter().zip(after).collect();
         }
         Some(first)
@@ -146,8 +196,20 @@ fn numbers(name: &str) -> Result<Option<Vec<usize>>> {
     v.split(',').map(|x| x.trim().parse::<usize>().map_err(|e| anyhow!("{name}={v}: {e}"))).collect::<Result<_>>().map(Some)
 }
 
-/// Layers a card: `LB_GLIMMER_SPLIT`, else so that all cards are done with a batch at the same time, by a measurement of one layer on each.
-fn layers(model: &Model<'_>, gpus: Vec<Gpu>, plan: &mut Plan) -> Result<Vec<Gpu>> {
+/// The draft model's file: `LB_GLIMMER_DRAFT`, else a `dflash-*.gguf` in the model's folder.
+fn draft_file(model: &Path) -> Option<PathBuf> {
+    if let Some(v) = std::env::var("LB_GLIMMER_DRAFT").ok().filter(|v| !v.trim().is_empty()) {
+        return (v != "0").then(|| PathBuf::from(v));
+    }
+    let dir = model.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut all: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("dflash-") && n.ends_with(".gguf"))).collect();
+    all.sort();
+    all.into_iter().next()
+}
+
+/// Layers a card: `LB_GLIMMER_SPLIT`, else so that all cards are done with a batch at the same time, by a measurement of one layer on each. The
+/// draft model is left out (`flash` becomes `None`) where the cards have no room for it.
+fn layers(model: &Model<'_>, gpus: Vec<Gpu>, plan: &mut Plan, flash: &mut Option<&'static Flash<'static>>) -> Result<Vec<Gpu>> {
     if let Some(s) = numbers("LB_GLIMMER_SPLIT")? {
         plan.split = s;
         return Ok(gpus);
@@ -160,8 +222,15 @@ fn layers(model: &Model<'_>, gpus: Vec<Gpu>, plan: &mut Plan) -> Result<Vec<Gpu>
         speed.push(s.read);
         back.push(g);
     }
-    plan.split = dev::split_by(model, &free, &speed, plan.n_ctx, plan.batch).ok_or_else(|| {
-        let need = dev::stage_bytes(model, 0..model.cfg.n_layer, true, plan.batch, plan.n_ctx);
+    if let Some(s) = flash.and_then(|f| dev::split_by(model, &free, &speed, plan.n_ctx, plan.batch, Some(f))) {
+        plan.split = s;
+        return Ok(back);
+    }
+    if flash.take().is_some() {
+        eprintln!("muse-glimmer: no room for the draft model beside a context of {}; free on the visible cards: {:?} MiB", plan.n_ctx, free.iter().map(|f| f >> 20).collect::<Vec<_>>());
+    }
+    plan.split = dev::split_by(model, &free, &speed, plan.n_ctx, plan.batch, None).ok_or_else(|| {
+        let need = dev::stage_bytes(model, 0..model.cfg.n_layer, true, plan.batch, plan.n_ctx, None);
         anyhow!("the model with a context of {} needs about {} MiB; free on the visible cards: {:?} MiB. A smaller --ctx or another card", plan.n_ctx, need >> 20, free.iter().map(|f| f >> 20).collect::<Vec<_>>())
     })?;
     Ok(back)
@@ -191,10 +260,23 @@ pub fn load(path: &Path, ctx: usize) -> Result<(GlimDev, Arc<TextCodec>, usize, 
     }
     let half_write = std::env::var("LB_GLIMMER_WRITE").map_or(true, |v| v != "full");
     let mut plan = Plan { n_ctx, batch: dev::batch_from_env(), split: Vec::new(), half, half_write };
-    let gpus = layers(model, gpus, &mut plan)?;
+    let copying = half_write && !std::env::var("LB_GLIMMER_COPY").is_ok_and(|v| v == "0");
+    let mut flash: Option<&'static Flash<'static>> = None;
+    if let Some(p) = draft_file(path).filter(|_| copying) {
+        // a draft model that cannot be used costs speed, not answers
+        let open = || -> Result<Flash<'static>> {
+            let g: &'static GgufSet = Box::leak(Box::new(GgufSet::open(&p).map_err(|e| anyhow!("{e}"))?));
+            Flash::load(g, &model.cfg)
+        };
+        match open() {
+            Ok(f) => flash = Some(Box::leak(Box::new(f))),
+            Err(e) => eprintln!("muse-glimmer: no drafts from {}: {e}", p.display()),
+        }
+    }
+    let gpus = layers(model, gpus, &mut plan, &mut flash)?;
     let before: Vec<usize> = gpus.iter().map(|g| g.free_memory().map_or(0, |f| f.0)).collect();
     let t = Instant::now();
-    let mut pipe = Pipe::new(model, gpus, plan.clone()).map_err(|e| anyhow!(e))?;
+    let mut pipe = Pipe::new(model, gpus, plan.clone(), flash).map_err(|e| anyhow!(e))?;
     eprintln!("muse-glimmer: layers {:?}, context {n_ctx}, batches of {}, prompts read in {} precision, tokens written in {}, loaded in {:.0} s", plan.split, plan.batch, if half { "half" } else { "single" }, if half_write { "half" } else { "single" }, t.elapsed().as_secs_f64());
 
     // the kernels are built at first use: a prompt over more than one batch, short pieces, single tokens, each way of asking for the answer
@@ -211,7 +293,8 @@ pub fn load(path: &Path, ctx: usize) -> Result<(GlimDev, Arc<TextCodec>, usize, 
     pipe.truncate(0);
     let used: Vec<usize> = pipe.stages.iter().zip(&before).map(|(s, b)| (b - s.gpu().free_memory().map_or(0, |f| f.0).min(*b)) >> 20).collect();
     eprintln!("muse-glimmer: first run {:.0} s; on the cards {used:?} MiB", t.elapsed().as_secs_f64());
-    let copy = if std::env::var("LB_GLIMMER_COPY").is_ok_and(|v| v == "0") || !plan.half_write {
+    let words = if pipe.drafts() { numbers("LB_GLIMMER_WORDS")?.and_then(|v| v.first().copied()).unwrap_or(dev::FEW - 1).min(LONG - 1) } else { 0 };
+    let copy = if !copying {
         None
     } else {
         // what a pass takes, as a reply finds it: after a prompt of some length
@@ -226,9 +309,19 @@ pub fn load(path: &Path, ctx: usize) -> Result<(GlimDev, Arc<TextCodec>, usize, 
             pipe.read(&ids[..n], if n == 1 { Want::Best } else { Want::Each }).map_err(e)?;
             price.took(n, t.elapsed().as_secs_f64() * 1e3);
         }
+        let mut draft_ms = 0.0;
+        for i in 0..if words > 0 { 6 } else { 0 } {
+            let t = Instant::now();
+            pipe.draft(bos, words).map_err(e)?;
+            // the first ones wait for the passes before and for the compiler
+            draft_ms = if i < 3 { f64::INFINITY } else { t.elapsed().as_secs_f64().mul_add(1e3, 0.0).min(draft_ms) };
+        }
         pipe.truncate(0);
         eprintln!("muse-glimmer: a pass of {sizes:?} tokens takes {:.1?} ms; tokens the reply repeats from the context are checked together", sizes.map(|n| price.ms(n)));
-        Some(Copy { text: Copied::new(), price, next: VecDeque::new(), open: None, counts: [0; 4] })
+        if words > 0 {
+            eprintln!("muse-glimmer: the draft model proposes {words} words in {draft_ms:.1} ms where nothing repeats");
+        }
+        Some(Copy { text: Copied::new(), price, guess: Guess::new(), words, next: VecDeque::new(), open: None, counts: Counts::default() })
     };
     Ok((GlimDev { on: RefCell::new(On { pipe, seq: Vec::new(), copy }), bos, vocab: model.cfg.n_vocab }, codec, n_ctx, template))
 }
@@ -301,9 +394,13 @@ impl Decoder for GlimDev {
         let Some(c) = on.copy.as_mut() else { return };
         c.close(false);
         c.price.next_request();
-        let [passes, with, drafts, right] = std::mem::take(&mut c.counts);
-        if with > 0 {
-            eprintln!("muse-glimmer: {} tokens in {passes} passes, {with} with drafts: {right} of {drafts} right; a pass of 1 / 4 / {LONG} tokens {:.1} / {:.1} / {:.1} ms", generated.len(), c.price.ms(1), c.price.ms(4), c.price.ms(LONG));
+        c.guess.next_request();
+        let Counts { passes, copied, drafted } = std::mem::take(&mut c.counts);
+        if copied[0] + drafted[0] > 0 {
+            eprintln!(
+                "muse-glimmer: {} tokens in {passes} passes; copied {} of {} right in {}, drafted {} of {} right in {}; a pass of 1 / 4 / {LONG} tokens {:.1} / {:.1} / {:.1} ms",
+                generated.len(), copied[2], copied[1], copied[0], drafted[2], drafted[1], drafted[0], c.price.ms(1), c.price.ms(4), c.price.ms(LONG)
+            );
         }
     }
 }

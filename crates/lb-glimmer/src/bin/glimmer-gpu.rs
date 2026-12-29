@@ -6,6 +6,7 @@
 //!   near tie only where our top two are closer than `--margin`.
 //! - `cpu-ref`: the CPU crate's whole pass over a prompt, kept in `--out`: every layer's rows and the logits of the last `--keep` tokens (slow).
 //! - `vs-ref`: the cards against that.
+//! - `flash`: the draft model's steps on the card against `flash.rs`, how many of its words are what the model writes, and what they cost.
 //! - `bench`: reading and writing speed at `--tokens`, memory of each card; `--trace`: time a kind of kernel.
 //!
 //! The CPU side runs without ggml's activation rounding (`LB_INK_ACT_EMU=0` is set here) and with f16 keys and values, as the cards have.
@@ -14,6 +15,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args as ClapArgs, Parser, Subcommand};
 use lb_gguf::GgufSet;
 use lb_glimmer::dev::{self, Pipe, Plan, Stage, Want};
+use lb_glimmer::flash::{self, Flash};
 use lb_glimmer::math::{sigmoid, silu};
 use lb_glimmer::model::argmax;
 use lb_glimmer::{tap, text, Cache, Model, Taps};
@@ -119,6 +121,26 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    Flash {
+        #[command(flatten)]
+        c: Cards,
+        #[command(flatten)]
+        p: Prompt,
+        /// the draft model's file
+        #[arg(long)]
+        draft: PathBuf,
+        /// prompts and what the model writes after them (`greedy.jsonl`)
+        #[arg(long)]
+        ref_dir: PathBuf,
+        /// words a block
+        #[arg(long, default_value_t = 3)]
+        n: usize,
+        #[arg(long, default_value_t = 2e-2)]
+        max: f64,
+        /// leave out the steps against the processor
+        #[arg(long)]
+        quick: bool,
+    },
     Bench {
         #[command(flatten)]
         c: Cards,
@@ -162,16 +184,20 @@ fn ids_of(g: &GgufSet, p: &Prompt) -> Result<Vec<u32>> {
 }
 
 fn pipe<'m, 'a>(m: &'m Model<'a>, c: &Cards) -> Result<Pipe<'m, 'a>> {
+    pipe_with(m, c, None)
+}
+
+fn pipe_with<'m, 'a>(m: &'m Model<'a>, c: &Cards, flash: Option<&'m Flash<'m>>) -> Result<Pipe<'m, 'a>> {
     let gpus = c.cards.iter().map(|&i| e(Gpu::open_cuda(i))).collect::<Result<Vec<_>>>()?;
     let free: Vec<usize> = gpus.iter().map(|g| g.free_memory().map_or(0, |f| f.0)).collect();
     let speed = if c.speed.len() == gpus.len() { c.speed.clone() } else { vec![1.0; gpus.len()] };
-    let split = if c.split.is_empty() { dev::split_by(m, &free, &speed, c.ctx, c.batch).ok_or_else(|| anyhow!("the model does not fit: {free:?} bytes free"))? } else { c.split.clone() };
+    let split = if c.split.is_empty() { dev::split_by(m, &free, &speed, c.ctx, c.batch, flash).ok_or_else(|| anyhow!("the model does not fit: {free:?} bytes free"))? } else { c.split.clone() };
     let t = Instant::now();
-    let p = e(Pipe::new(m, gpus, Plan { n_ctx: c.ctx, batch: c.batch, split: split.clone(), half: c.half, half_write: c.half_write }))?;
+    let p = e(Pipe::new(m, gpus, Plan { n_ctx: c.ctx, batch: c.batch, split: split.clone(), half: c.half, half_write: c.half_write }, flash))?;
     println!("loaded: layers {split:?}, context {}, batch {}, half read {} write {} in {:.1} s", c.ctx, c.batch, c.half, c.half_write, t.elapsed().as_secs_f64());
     for (i, s) in p.stages.iter().enumerate() {
         let (f, all) = s.gpu().free_memory().unwrap_or((0, 0));
-        println!("  card {i}: layers {:?}, {} MiB of {} used, {} MiB counted", s.range, (free[i].max(f) - f) >> 20, all >> 20, dev::stage_bytes(m, s.range.clone(), i + 1 == p.stages.len(), c.batch, c.ctx) >> 20);
+        println!("  card {i}: layers {:?}, {} MiB of {} used, {} MiB counted", s.range, (free[i].max(f) - f) >> 20, all >> 20, dev::stage_bytes(m, s.range.clone(), i + 1 == p.stages.len(), c.batch, c.ctx, flash) >> 20);
     }
     Ok(p)
 }
@@ -204,13 +230,13 @@ fn steps(m: &Model<'_>, ids: &[u32], card: usize, (first, last): (usize, usize),
         let y = m.layer(il, &x, &pos, &mut cache, &mut Some(&mut taps));
         let cpu = t.elapsed().as_secs_f64();
         if il >= first {
-            let s = e(Stage::new(m, gpu.take().expect("card"), il..il + 1, false, n.max(512), batch, half_write))?;
+            let s = e(Stage::new(m, gpu.take().expect("card"), il..il + 1, false, n.max(512), batch, half_write, None))?;
             let t = Instant::now();
             let mut got: BTreeMap<&'static str, Vec<f32>> = BTreeMap::new();
             for a in (0..n).step_by(batch) {
                 let b = (a + batch).min(n);
                 let mut f = |name: &'static str, _: usize, v: Vec<f32>| got.entry(name).or_default().extend(v);
-                e(s.run(x[a * ep..b * ep].to_vec(), a, Want::Nothing, &mut Some(&mut f)))?;
+                e(s.run((x[a * ep..b * ep].to_vec(), Vec::new()), a, Want::Nothing, &mut Some(&mut f)))?;
             }
             let dt = t.elapsed().as_secs_f64();
             let mut line = String::new();
@@ -243,9 +269,114 @@ fn steps(m: &Model<'_>, ids: &[u32], card: usize, (first, last): (usize, usize),
     Ok(ok)
 }
 
+fn list(v: &serde_json::Value) -> Vec<u32> {
+    v.as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect()).unwrap_or_default()
+}
+
+fn written(dir: &std::path::Path) -> Result<Vec<serde_json::Value>> {
+    Ok(std::fs::read_to_string(dir.join("greedy.jsonl"))?.lines().map(serde_json::from_str).collect::<std::result::Result<_, _>>()?)
+}
+
+/// `long`: the text the steps are compared after, its last token the known one of the block.
+fn drafts(m: &Model<'_>, c: &Cards, draft: &std::path::Path, dir: &std::path::Path, long: Option<&[u32]>, n: usize, max: f64) -> Result<bool> {
+    let g = GgufSet::open(draft).map_err(|e| anyhow!("{}: {e}", draft.display()))?;
+    let f = Flash::load(&g, &m.cfg)?;
+    let mut p = pipe_with(m, c, Some(&f))?;
+    let ep = m.cfg.n_embd;
+    let mut ok = true;
+    if let Some((known, before)) = long.and_then(|l| l.split_last()) {
+        let mut cache = flash::Cache::new(&f.cfg);
+        let mut worst = 0f64;
+        let t = Instant::now();
+        for b in before.chunks(c.batch) {
+            e(p.read_by(c.batch, b, Want::Nothing))?;
+            // both sides go on from what the cards' layers had as input
+            let (feats, got) = e(p.draft_input(b.len()))?;
+            let ctx = f.context(&feats, b.len());
+            worst = worst.max(rel(&got, &ctx));
+            f.inject(&ctx, &mut cache);
+        }
+        println!("the context's rows, {} tokens: {worst:.1e} apart ({:.0} s with the processor's side)", before.len(), t.elapsed().as_secs_f64());
+        ok &= worst <= max;
+        for n in [1, 3, 7, f.cfg.block.min(dev::LONG) - 1] {
+            let mut steps: Vec<(&'static str, usize, Vec<f32>)> = Vec::new();
+            let got = e(p.draft_seen(*known, n, Some(&mut |name, il, v| steps.push((name, il, v)))))?;
+            let mut i = 0;
+            let mut line = String::new();
+            let mut worst = 0f64;
+            let rows = f.block(f.block_rows(m, *known, n), &cache, &mut |name, il, v| {
+                let d = if (steps[i].0, steps[i].1) == (name, il) { rel(&steps[i].2, v) } else { f64::INFINITY };
+                worst = worst.max(d);
+                line += &format!(" {il}.{name} {d:.1e}");
+                i += 1;
+            });
+            let want = f.select(*known, &rows[ep..], &lb_inkling2::mm(m.output, &rows[ep..], n));
+            let words = |v: &[(u32, f32)]| v.iter().map(|w| format!("{} {:.3}", w.0, w.1)).collect::<Vec<_>>().join(", ");
+            let same = got.iter().zip(&want).filter(|(a, b)| a.0 == b.0).count();
+            println!("block of 1 + {n}: worst step {worst:.1e}, {same} of {n} words the same\n  card {}\n  CPU  {}\n  {line}", words(&got), words(&want));
+            ok &= worst <= max && same == n;
+        }
+    }
+    // the kernels are built at first use
+    p.truncate(0);
+    let want = written(dir)?;
+    let (mut all, mut places, mut said) = (0usize, 0usize, 0f64);
+    let mut by = vec![0usize; n + 1];
+    for w in &want {
+        let (ids, gen) = (list(&w["ids"]), list(&w["gen"]));
+        p.truncate(0);
+        e(p.read(&ids, Want::Nothing))?;
+        let mut line = Vec::new();
+        for i in 0..gen.len().saturating_sub(n) {
+            let d = e(p.draft(gen[i], n))?;
+            let right = d.iter().zip(&gen[i + 1..]).take_while(|(a, b)| a.0 == **b).count();
+            by[right] += 1;
+            (all, places, said) = (all + right, places + 1, said + d.iter().scan(1f64, |a, w| { *a *= w.1 as f64; Some(*a) }).sum::<f64>());
+            line.push(right.to_string());
+            e(p.read(&gen[i..i + 1], Want::Nothing))?;
+        }
+        println!("prompt {}: right in a row at each place: {}", w["prompt"], line.join(" "));
+    }
+    println!("{all} words right at {places} places, {n} drafted each: {:.2} tokens a pass; the model said {:.2}; places by words right {by:?}", 1.0 + all as f64 / places as f64, 1.0 + said / places as f64);
+    // what they cost, after a text of some length
+    let ids = vec![m.cfg.bos; 1000];
+    p.truncate(0);
+    e(p.read(&ids, Want::Nothing))?;
+    for n in [1usize, 2, 3, 4, 5, 7, 15] {
+        let mut ms = [0f64; 2];
+        for i in 0..12 {
+            let t = Instant::now();
+            e(p.draft(ids[0], n))?;
+            let d = t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            e(p.read(&ids[..n + 1], Want::Each))?;
+            let r = t.elapsed().as_secs_f64();
+            p.truncate(ids.len());
+            if i >= 2 {
+                ms[0] += d * 100.0;
+                ms[1] += r * 100.0;
+            }
+        }
+        println!("{n} words drafted in {:.1} ms, checked in {:.1} ms", ms[0], ms[1]);
+    }
+    // which kernels that is: a draft by itself, then a pass over its words with what the draft model takes down of it
+    for (what, pass) in [("draft of n words", false), ("pass over n + 1 tokens", true)] {
+        p.stages.iter().for_each(|s| s.gpu().trace_start(true));
+        for _ in 0..8 {
+            if pass {
+                e(p.read(&ids[..n + 1], Want::Each))?;
+                p.truncate(ids.len());
+            } else {
+                e(p.draft(ids[0], n))?;
+            }
+        }
+        show_trace(&p, 8, what);
+    }
+    Ok(ok)
+}
+
 fn greedy(m: &Model<'_>, c: &Cards, dir: &std::path::Path, n: usize, margin: f32) -> Result<bool> {
-    let want: Vec<serde_json::Value> = std::fs::read_to_string(dir.join("greedy.jsonl"))?.lines().map(serde_json::from_str).collect::<std::result::Result<_, _>>()?;
-    let list = |v: &serde_json::Value| -> Vec<u32> { v.as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect()).unwrap_or_default() };
+    let want = written(dir)?;
     let mut p = pipe(m, c)?;
     let (mut same, mut all, mut ties, mut other) = (0, 0, 0, 0);
     for w in &want {
@@ -365,6 +496,23 @@ fn vs_ref(m: &Model<'_>, c: &Cards, out: &std::path::Path) -> Result<bool> {
     Ok(ok)
 }
 
+/// Where the time of the last `times` of something went, a kind of kernel a line.
+fn show_trace(p: &Pipe<'_, '_>, times: usize, what: &str) {
+    for (i, s) in p.stages.iter().enumerate() {
+        let mut by: BTreeMap<(&'static str, usize), (usize, f64)> = BTreeMap::new();
+        for r in s.gpu().trace_take() {
+            let k = by.entry((r.name, if r.name.starts_with("gl_") { 0 } else { r.tag })).or_default();
+            k.0 += 1;
+            k.1 += r.dev_us;
+        }
+        let all: f64 = by.values().map(|v| v.1).sum();
+        println!("card {i}, time on the card a {what} (each launch waited for), {:.2} ms in all:", all / 1000.0 / times as f64);
+        for ((name, tag), (n, us)) in by {
+            println!("  {name:<12} {tag:>6} x {:>5.1}: {:>8.1} us each, {:>8.2} ms", n as f64 / times as f64, us / n as f64, us / 1000.0 / times as f64);
+        }
+    }
+}
+
 fn bench(m: &Model<'_>, c: &Cards, ids: &[u32], write: usize, trace: bool) -> Result<()> {
     let mut p = pipe(m, c)?;
     let mem = |p: &Pipe<'_, '_>| p.stages.iter().map(|s| s.gpu().free_memory().map_or(0, |(f, a)| (a - f) >> 20)).collect::<Vec<_>>();
@@ -395,18 +543,7 @@ fn bench(m: &Model<'_>, c: &Cards, ids: &[u32], write: usize, trace: bool) -> Re
         println!("wrote {write} tokens in {s:.2} s = {:.1} tokens/s; cards busy {:?} ms a token; memory {:?} MiB", write as f64 / s, busy.iter().map(|b| (b / write as f64 * 1e5).round() / 100.0).collect::<Vec<_>>(), mem(&p));
     }
     if trace {
-        for (i, s) in p.stages.iter().enumerate() {
-            let mut by: BTreeMap<(&'static str, usize), (usize, f64)> = BTreeMap::new();
-            for r in s.gpu().trace_take() {
-                let k = by.entry((r.name, if r.name.starts_with("gl_") { 0 } else { r.tag })).or_default();
-                k.0 += 1;
-                k.1 += r.dev_us;
-            }
-            println!("card {i}, {write} tokens written, time on the card (each launch waited for):");
-            for ((name, tag), (n, us)) in by {
-                println!("  {name:<12} {tag:>6} x {n:>6}: {:>8.1} us each, {:>8.2} ms a token", us / n as f64, us / 1000.0 / write as f64);
-            }
-        }
+        show_trace(&p, write, "token written");
     }
     Ok(())
 }
@@ -425,6 +562,10 @@ fn main() -> Result<()> {
             true
         }
         Cmd::VsRef { c, out } => vs_ref(&m, c, out)?,
+        Cmd::Flash { c, p, draft, ref_dir, n, max, quick } => {
+            let long = if *quick { None } else { Some(ids_of(&g, p)?) };
+            drafts(&m, c, draft, ref_dir, long.as_deref(), *n, *max)?
+        }
         Cmd::Bench { c, p, write, trace } => {
             bench(&m, c, &ids_of(&g, p)?, *write, *trace)?;
             true

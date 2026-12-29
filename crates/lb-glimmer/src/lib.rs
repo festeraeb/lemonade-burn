@@ -6,6 +6,9 @@
 pub mod config;
 #[cfg(feature = "cuda")]
 pub mod dev;
+pub mod flash;
+#[cfg(feature = "cuda")]
+pub mod flash_dev;
 pub mod math;
 pub mod model;
 pub mod tap;

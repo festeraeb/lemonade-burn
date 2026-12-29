@@ -8,6 +8,8 @@
 //! ([`Pipe::truncate`]), which costs nothing.
 
 use crate::config::POST_NORM_EPS;
+use crate::flash::Flash;
+use crate::flash_dev::{self, DevFlash};
 use crate::math::{rms_row, rope_table, softcap};
 use crate::{tap, Model};
 use lb_gguf::{GgmlType, QuantMat};
@@ -21,15 +23,19 @@ use std::ops::Range;
 use std::time::Instant;
 
 pub type R<T> = Result<T, String>;
+/// What goes from a card to the next: the hidden rows, and what the draft model needs of the layers so far.
+pub type Hidden = (Vec<f32>, Vec<f32>);
 
 /// Tokens of a prompt that go through a card together, unless `LB_GLIMMER_BATCH` says otherwise.
 pub const BATCH: usize = 512;
 /// Column blocks the down projection is stored in. One row of it has 19,968 weights; the fast one-token kernels take 8,192.
-const DOWN: usize = 3;
+pub(crate) const DOWN: usize = 3;
 /// So many tokens go through the kernels for writing; a batch of more goes through those for reading a prompt.
 pub const FEW: usize = 4;
 /// The longest pass over drafts: the smallest tile of the products for a batch, so 5 tokens cost what 16 do.
 pub const LONG: usize = 16;
+/// Tokens whose attention over the whole context has its work space at the same time.
+const PART_TOKENS: usize = 4;
 /// Bytes a card keeps free beside what is counted: the CUDA context, compiled kernels, the pool's rounding.
 const SLACK: usize = 450 << 20;
 
@@ -71,6 +77,72 @@ struct DevLayer {
     v: Handle,
 }
 
+/// The products of a card: `gpu` with the lookup tables `tab` of its kernels.
+pub(crate) struct Mul<'g> {
+    pub gpu: &'g Gpu,
+    pub tab: &'g Handle,
+    /// up to [`FEW`] tokens go through `lb_q4_gpu::nibbles`: half precision, twice as fast
+    pub half_write: bool,
+}
+
+/// Where the rows of a product lie: buffer, its length, the first row, from one row to the next, in floats.
+type Rows<'h> = (&'h Handle, usize, usize, usize);
+
+impl Mul<'_> {
+    /// `out[t] = w . x[t]` for `m` rows: the kernel for up to four tokens, or for a batch.
+    pub fn mul(&self, w: &IqMat, m: usize, x: Rows<'_>, out: Rows<'_>) {
+        let (g, tab) = (self.gpu, self.tab);
+        if self.few(w, 1, 0, m, x, out) {
+        } else if m <= FEW {
+            iq::qmvn(g, tab, w, m, x.0, x.1, x.2, x.3, out.0, out.1, out.2, out.3);
+        } else {
+            iq_gemm(g, tab, w, m, x.0, x.1, x.2, x.3, out.0, out.1, out.2, out.3, 0, 1.0);
+            g.tr("gemm", w.rows);
+        }
+    }
+
+    /// The same for a matrix in `parts` blocks of columns, `block` bytes from one to the next, by `lb_q4_gpu::nibbles`. `false`: not its job.
+    fn few(&self, w: &IqMat, parts: usize, block: usize, m: usize, (x, x_len, x_off, x_stride): Rows<'_>, (out, out_len, o_off, o_stride): Rows<'_>) -> bool {
+        if !self.half_write || m > FEW {
+            return false;
+        }
+        let j = nibbles::Job { x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, toks: m, parts, part_bytes: block };
+        nibbles::pick(self.gpu, w, &j).map(|s| nibbles::launch(self.gpu, w, &j, s)).is_some()
+    }
+
+    /// The feed-forward's way down, `w` the first of [`DOWN`] blocks of columns, from `h[m][f]` to `out`: the sum of the blocks in one row of `e` a
+    /// token (returns 1), or a row a block for the next step to add up (returns [`DOWN`]).
+    pub fn down(&self, w: &IqMat, m: usize, (h, f): (&Handle, usize), (out, e): (&Handle, usize)) -> usize {
+        let block = w.rows * w.row_bytes;
+        let all = |t: usize, n: usize| self.few(w, DOWN, block, n, (h, m * f, t * f, f), (out, m * e, t * e, e));
+        let whole = if m == 4 && nibbles::parts_at_once(self.gpu, 2) && !nibbles::parts_at_once(self.gpu, 3) {
+            // twice two tokens: on a Tesla P100 2 x 223 us, four tokens in three launches 575
+            all(0, 2) && all(2, 2)
+        } else {
+            nibbles::parts_at_once(self.gpu, m) && all(0, m)
+        };
+        if whole {
+            return 1;
+        }
+        for b in 0..DOWN {
+            let part = IqMat { w: w.w.clone(), w_words: w.w_words, kind: w.kind, rows: w.rows, cols: f / DOWN, row_bytes: w.row_bytes, w_off: b * block };
+            self.mul(&part, m, (h, m * f, b * (f / DOWN), f), (out, m * DOWN * e, b * e, DOWN * e));
+        }
+        DOWN
+    }
+}
+
+/// For the draft model: what some layers had as input, a row of `slots` pieces a token.
+struct Feats {
+    rows: Handle,
+    slots: usize,
+    /// the pieces of the cards before this one, and where they arrive
+    before: usize,
+    early: Handle,
+    /// `(layer of this card, piece)`
+    own: Vec<(usize, usize)>,
+}
+
 /// Work buffers for a batch.
 struct Ws {
     x: Handle,
@@ -103,12 +175,14 @@ pub struct Stage<'m, 'a> {
     batch: usize,
     /// The feed-forward values are multiplied by this before the down projection (the norm after it takes it out again): f16 ends at 65,504.
     shrink: f32,
-    /// up to [`FEW`] tokens go through `lb_q4_gpu::nibbles`: half precision, twice as fast
     half_write: bool,
+    feats: Option<Feats>,
+    /// on the last card
+    flash: Option<DevFlash<'m>>,
 }
 
 /// `w` cut into `n` blocks of columns, each written out as a matrix of its own.
-fn column_blocks(w: &QuantMat<'_>, n: usize) -> R<Vec<u8>> {
+pub(crate) fn column_blocks(w: &QuantMat<'_>, n: usize) -> R<Vec<u8>> {
     if w.cols % (n * 256) != 0 {
         return Err(format!("{} columns do not cut into {n} blocks", w.cols));
     }
@@ -122,7 +196,7 @@ fn column_blocks(w: &QuantMat<'_>, n: usize) -> R<Vec<u8>> {
     Ok(out)
 }
 
-fn stacked(g: &Gpu, parts: &[&QuantMat<'_>]) -> R<IqMat> {
+pub(crate) fn stacked(g: &Gpu, parts: &[&QuantMat<'_>]) -> R<IqMat> {
     let (ty, cols) = (parts[0].ty, parts[0].cols);
     if parts.iter().any(|w| w.ty != ty || w.cols != cols) {
         return Err("matrices of one launch differ in format or width".into());
@@ -143,19 +217,21 @@ fn work_bytes(m: &Model<'_>, batch: usize, n_ctx: usize) -> usize {
     let c = &m.cfg;
     let row = 2 * c.n_embd + 2 * (c.q_dim() + c.kv_dim()) + 3 * c.n_ff;
     // in half precision the activations of a product are copied once more as f16
-    4 * batch * row + 2 * batch * c.n_ff + 4 * part_len(c.n_head_kv, n_ctx) + 4 * n_ctx * HD
+    4 * batch * row + 2 * batch * c.n_ff + 4 * PART_TOKENS * part_len(c.n_head_kv, GROUP, n_ctx) + 4 * n_ctx * HD
 }
 
-/// Bytes card `last` or not needs for the layers `range`.
-pub fn stage_bytes(m: &Model<'_>, range: Range<usize>, last: bool, batch: usize, n_ctx: usize) -> usize {
+/// Bytes card `last` or not needs for the layers `range`, with the draft model `flash` or not.
+pub fn stage_bytes(m: &Model<'_>, range: Range<usize>, last: bool, batch: usize, n_ctx: usize, flash: Option<&Flash<'_>>) -> usize {
     let c = &m.cfg;
+    let flash = flash.map_or(0, |f| 8 * batch * f.cfg.width() + if last { flash_dev::bytes(f, batch, n_ctx) } else { 0 });
     let layers: usize = range.map(|il| layer_bytes(m, il) + 2 * list_bytes(c.n_head_kv, n_ctx)).sum();
-    layers + work_bytes(m, batch, n_ctx) + if last { m.output.bytes.len() + 4 * LONG * c.n_vocab } else { 0 } + SLACK
+    flash + layers + work_bytes(m, batch, n_ctx) + if last { m.output.bytes.len() + 4 * LONG * c.n_vocab } else { 0 } + SLACK
 }
 
 impl<'m, 'a> Stage<'m, 'a> {
-    /// Upload the layers `range`; with `last` the output head too.
-    pub fn new(host: &'m Model<'a>, gpu: Gpu, range: Range<usize>, last: bool, n_ctx: usize, batch: usize, half_write: bool) -> R<Self> {
+    /// Upload the layers `range`; with `last` the output head too, and the draft model `flash`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(host: &'m Model<'a>, gpu: Gpu, range: Range<usize>, last: bool, n_ctx: usize, batch: usize, half_write: bool, flash: Option<&'m Flash<'m>>) -> R<Self> {
         let c = &host.cfg;
         let g = &gpu;
         if c.head_dim != HD || c.n_head != c.n_head_kv * GROUP || c.n_embd % 512 != 0 || c.n_ff % (DOWN * 256) != 0 {
@@ -204,12 +280,22 @@ impl<'m, 'a> Stage<'m, 'a> {
             p: z(batch * 2 * (c.q_dim() + c.kv_dim())),
             h: z(batch * c.n_ff.max(c.q_dim())),
             gu: z(batch * (2 * c.n_ff).max(DOWN * c.n_embd)),
-            part: z(part_len(c.n_head_kv, n_ctx)),
+            part: z(PART_TOKENS * part_len(c.n_head_kv, GROUP, n_ctx)),
             blocks: g.upload_u32((0..DOWN as u32).flat_map(|b| [b, 0]).collect()),
             logits: z(if last { LONG * c.n_vocab } else { 1 }),
         };
         let head = if last { Some((g.upload_f32(&host.output_norm), stacked(g, &[&host.output])?)) } else { None };
-        let s = Stage { tab: iq::tables(g), rope: g.upload_f32(&rope), range, layers, ws, head, n_ctx, batch, shrink: if g.half_read() || half_write { 1.0 / 16.0 } else { 1.0 }, half_write, host, gpu };
+        let feats = flash.map(|f| {
+            let before = f.cfg.layers.iter().filter(|&&l| l < range.start).count();
+            let own: Vec<(usize, usize)> = f.cfg.layers.iter().enumerate().filter(|(_, l)| range.contains(l)).map(|(i, l)| (l - range.start, i)).collect();
+            let slots = before + own.len();
+            Feats { rows: z((batch * slots * c.n_embd).max(1)), slots, before, early: z((batch * before * c.n_embd).max(1)), own }
+        });
+        let dev_flash = match flash {
+            Some(f) if last => Some(DevFlash::new(f, g, n_ctx, batch)?),
+            _ => None,
+        };
+        let s = Stage { tab: iq::tables(g), rope: g.upload_f32(&rope), range, layers, ws, head, n_ctx, batch, shrink: if g.half_read() || half_write { 1.0 / 16.0 } else { 1.0 }, half_write, feats, flash: dev_flash, host, gpu };
         s.gpu.sync()?;
         Ok(s)
     }
@@ -220,38 +306,23 @@ impl<'m, 'a> Stage<'m, 'a> {
 
     /// The card again, for another stage; what this one held on it is given back.
     pub fn into_gpu(self) -> Gpu {
-        let Stage { gpu, tab, layers, rope, ws, head, .. } = self;
+        let Stage { gpu, tab, layers, rope, ws, head, feats, flash, .. } = self;
         // the pool gives back only what nobody holds any more
-        drop((tab, layers, rope, ws, head));
+        drop((tab, layers, rope, ws, head, feats, flash));
         gpu.free_spare();
         gpu
     }
 
     fn proj(&self) -> Proj {
-        Proj { nh: self.host.cfg.n_head, nkv: self.host.cfg.n_head_kv }
+        Proj { nh: self.host.cfg.n_head, nkv: self.host.cfg.n_head_kv, gated: true }
     }
 
-    /// `out[t] = w . x[t]` for `m` rows: the kernel for up to four tokens, or for a batch.
-    #[allow(clippy::too_many_arguments)]
-    fn mul(&self, w: &IqMat, m: usize, (x, x_len, x_off, x_stride): (&Handle, usize, usize, usize), (out, o_len, o_off, o_stride): (&Handle, usize, usize, usize)) {
-        let (g, tab) = (&self.gpu, &self.tab);
-        if self.few(w, 1, 0, m, (x, x_len, x_off, x_stride), (out, o_len, o_off, o_stride)) {
-        } else if m <= FEW {
-            iq::qmvn(g, tab, w, m, x, x_len, x_off, x_stride, out, o_len, o_off, o_stride);
-        } else {
-            iq_gemm(g, tab, w, m, x, x_len, x_off, x_stride, out, o_len, o_off, o_stride, 0, 1.0);
-            g.tr("gemm", w.rows);
-        }
+    fn by(&self) -> Mul<'_> {
+        Mul { gpu: &self.gpu, tab: &self.tab, half_write: self.half_write }
     }
 
-    /// The same for a matrix in `parts` blocks of columns, `block` bytes from one to the next, by `lb_q4_gpu::nibbles`. `false`: not its job.
-    #[allow(clippy::too_many_arguments)]
-    fn few(&self, w: &IqMat, parts: usize, block: usize, m: usize, (x, x_len, x_off, x_stride): (&Handle, usize, usize, usize), (out, out_len, o_off, o_stride): (&Handle, usize, usize, usize)) -> bool {
-        if !self.half_write || m > FEW {
-            return false;
-        }
-        let j = nibbles::Job { x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, toks: m, parts, part_bytes: block };
-        nibbles::pick(&self.gpu, w, &j).map(|s| nibbles::launch(&self.gpu, w, &j, s)).is_some()
+    fn mul(&self, w: &IqMat, m: usize, x: Rows<'_>, out: Rows<'_>) {
+        self.by().mul(w, m, x, out)
     }
 
     fn see(&self, tap: &mut Tap<'_>, name: &'static str, il: usize, h: &Handle, m: usize, width: usize, cols: Range<usize>) -> R<()> {
@@ -277,7 +348,7 @@ impl<'m, 'a> Stage<'m, 'a> {
         self.see(tap, tap::ATTN_GATE_PROJ, il, &w.p, m, pj.width(), pj.gate()..pj.k())?;
         g.gl_qk(&w.p, pj, &l.qk_norm, &self.rope, self.n_ctx, &l.k, &l.v, at, c.eps, l.local);
         self.see(tap, tap::QCUR_ROPE, il, &w.p, m, pj.width(), 0..pj.q())?;
-        g.gl_attend(&w.p, pj, &l.k, &l.v, &w.part, part_len(c.n_head_kv, self.n_ctx), &w.h, at, if l.local { c.n_swa } else { self.n_ctx + 1 });
+        g.gl_attend(&w.p, pj, &l.k, &l.v, &w.part, PART_TOKENS * part_len(c.n_head_kv, GROUP, self.n_ctx), &w.h, at, if l.local { c.n_swa } else { self.n_ctx + 1 });
         self.see(tap, tap::ATTN_GATED, il, &w.h, m, pj.q(), 0..pj.q())?;
         self.mul(&l.o, m, (&w.h, m * pj.q(), 0, pj.q()), (&w.gu, m * e, 0, e));
         self.see(tap, tap::ATTN_O_PROJ, il, &w.gu, m, e, 0..e)?;
@@ -289,26 +360,13 @@ impl<'m, 'a> Stage<'m, 'a> {
         self.see(tap, tap::FFN_UP, il, &w.gu, m, 2 * f, f..2 * f)?;
         g.gl_glu(&w.gu, &w.h, m, f, self.shrink);
         self.see(tap, tap::FFN_SWIGLU, il, &w.h, m, f, 0..f)?;
-        let (fd, ol) = (f / DOWN, m * DOWN * e);
-        let block = l.down.rows * l.down.row_bytes;
-        // the blocks in one sum, or each its own row for the norm to add up
-        let all = |t: usize, n: usize| self.few(&l.down, DOWN, block, n, (&w.h, m * f, t * f, f), (&w.gu, m * e, t * e, e));
-        let whole = if m == 4 && nibbles::parts_at_once(g, 2) && !nibbles::parts_at_once(g, 3) {
-            // twice two tokens: on a Tesla P100 2 x 223 us, four tokens in three launches 575
-            all(0, 2) && all(2, 2)
+        let parts = if m == 1 && !self.half_write {
+            let block = l.down.rows * l.down.row_bytes;
+            iq::qmv_pairs(g, &self.tab, &l.down, &w.h, f, 0, &w.gu, DOWN * e, 0, DOWN, block, f / DOWN, 1, &w.blocks, 2 * DOWN, DOWN, 0);
+            DOWN
         } else {
-            nibbles::parts_at_once(g, m) && all(0, m)
+            self.by().down(&l.down, m, (&w.h, f), (&w.gu, e))
         };
-        let parts = if whole { 1 } else { DOWN };
-        if whole {
-        } else if m == 1 && !self.half_write {
-            iq::qmv_pairs(g, &self.tab, &l.down, &w.h, f, 0, &w.gu, ol, 0, DOWN, block, fd, 1, &w.blocks, 2 * DOWN, DOWN, 0);
-        } else {
-            for b in 0..DOWN {
-                let part = IqMat { w: l.down.w.clone(), w_words: l.down.w_words, kind: l.down.kind, rows: l.down.rows, cols: fd, row_bytes: l.down.row_bytes, w_off: b * block };
-                self.mul(&part, m, (&w.h, m * f, b * fd, f), (&w.gu, ol, b * e, DOWN * e));
-            }
-        }
         if tap.is_some() {
             let d = g.read_all(vec![(w.gu.clone(), m * parts * e)])?.remove(0);
             let sum: Vec<f32> = d.chunks_exact(parts * e).flat_map(|r| (0..e).map(|i| (0..parts).map(|b| r[b * e + i]).sum::<f32>() / self.shrink)).collect();
@@ -320,9 +378,9 @@ impl<'m, 'a> Stage<'m, 'a> {
         self.see(tap, tap::L_OUT, il, &w.x, m, e, 0..e)
     }
 
-    /// `m` rows `x` through this card's layers at the positions from `pos` on. A card that is not the last returns the rows for the next one, the
-    /// last one what `want` says.
-    pub fn run(&self, x: Vec<f32>, pos: usize, want: Want, tap: &mut Tap<'_>) -> R<Vec<f32>> {
+    /// `m` rows `x` through this card's layers at the positions from `pos` on; `early`: what the cards before took down for the draft model. A card
+    /// that is not the last returns both for the next one, the last one what `want` says (and nothing).
+    pub fn run(&self, (x, early): Hidden, pos: usize, want: Want, tap: &mut Tap<'_>) -> R<Hidden> {
         let c = &self.host.cfg;
         let (g, w, e) = (&self.gpu, &self.ws, c.n_embd);
         let m = x.len() / e;
@@ -330,22 +388,44 @@ impl<'m, 'a> Stage<'m, 'a> {
             return Err(format!("{m} tokens at position {pos}: a batch has at most {}, the context {}", self.batch, self.n_ctx));
         }
         g.write_f32_owned(&w.x, x);
+        if let Some(f) = self.feats.as_ref().filter(|f| f.before > 0) {
+            if early.len() != m * f.before * e {
+                return Err(format!("{} values for the draft model from the cards before, {} expected", early.len(), m * f.before * e));
+            }
+            g.write_f32_owned(&f.early, early);
+            g.gl_put(&f.early, f.before * e, &f.rows, f.slots * e, 0, m);
+        }
         g.q4_rms_rows_b(&w.x, &self.layers[0].attn_norm, &w.a, m, e, e, e, 1, c.eps);
         for i in 0..self.layers.len() {
+            if let Some((f, own)) = self.feats.as_ref().and_then(|f| f.own.iter().find(|o| o.0 == i).map(|o| (f, o.1))) {
+                g.gl_put(&w.x, e, &f.rows, f.slots * e, own * e, m);
+            }
             let next = self.layers.get(i + 1).map(|l| &l.attn_norm).or(self.head.as_ref().map(|h| &h.0));
             self.layer(i, pos, m, next, tap)?;
         }
-        let Some((_, out)) = &self.head else { return Ok(g.read_all(vec![(w.x.clone(), m * e)])?.remove(0)) };
+        let Some((_, out)) = &self.head else {
+            let mut v = vec![(w.x.clone(), m * e)];
+            v.extend(self.feats.as_ref().filter(|f| f.slots > 0).map(|f| (f.rows.clone(), m * f.slots * e)));
+            let mut v = g.read_all(v)?;
+            let early = if v.len() > 1 { v.remove(1) } else { Vec::new() };
+            return Ok((v.remove(0), early));
+        };
         let nv = c.n_vocab;
         self.see(tap, tap::RESULT_NORM, c.n_layer, &w.a, m, e, 0..e)?;
         let rows = |t: usize, n: usize| self.mul(out, n, (&w.a, m * e, t * e, e), (&w.logits, LONG * nv, 0, nv));
         let row = |t: usize| rows(t, 1);
-        match want {
+        let draft = || {
+            if let (Some(d), Some(f)) = (&self.flash, &self.feats) {
+                d.inject(&self.by(), &f.rows, pos, m);
+            }
+        };
+        let r = match want {
             Want::Nothing => {
+                draft();
                 // the queue does not grow past a batch, and its scratch buffers come back
                 g.sync()?;
                 g.recycle();
-                Ok(Vec::new())
+                return Ok((Vec::new(), Vec::new()));
             }
             Want::Best => {
                 row(m - 1);
@@ -372,7 +452,23 @@ impl<'m, 'a> Stage<'m, 'a> {
                 }
                 Ok(all)
             }
-        }
+        };
+        // the answer first: this can run while the caller and the first card are at the next token
+        draft();
+        r.map(|v| (v, Vec::new()))
+    }
+
+    /// See [`Pipe::draft`].
+    fn draft(&self, known: u32, pos: usize, n: usize, see: Option<flash_dev::See<'_>>) -> R<Vec<(u32, f32)>> {
+        let (Some(d), Some((_, out))) = (&self.flash, &self.head) else { return Err("no draft model on this card".into()) };
+        d.draft(&self.by(), self.host, out, &self.ws.logits, known, pos, n, see)
+    }
+
+    /// See [`Pipe::draft_input`].
+    fn draft_input(&self, m: usize) -> R<(Vec<f32>, Vec<f32>)> {
+        let (Some(d), Some(f)) = (&self.flash, &self.feats) else { return Err("no draft model on this card".into()) };
+        let rows = self.gpu.read_all(vec![(f.rows.clone(), m * f.slots * self.host.cfg.n_embd)])?.remove(0);
+        Ok((rows, d.context(&self.gpu, m)?))
     }
 
     /// The model's scale and soft cap on raw logits.
@@ -403,10 +499,10 @@ pub struct Plan {
 
 /// The layers a card so that a prompt goes through all of them in the same time: `speed[i]` = layers a second of card `i`, never more than fit
 /// into `free[i]` bytes. `None`: they do not fit.
-pub fn split_by(m: &Model<'_>, free: &[usize], speed: &[f64], n_ctx: usize, batch: usize) -> Option<Vec<usize>> {
+pub fn split_by(m: &Model<'_>, free: &[usize], speed: &[f64], n_ctx: usize, batch: usize, flash: Option<&Flash<'_>>) -> Option<Vec<usize>> {
     let n = m.cfg.n_layer;
     let k = free.len();
-    let most: Vec<usize> = (0..k).map(|i| (0..=n).rev().find(|&c| stage_bytes(m, 0..c, i + 1 == k, batch, n_ctx) <= free[i]).unwrap_or(0)).collect();
+    let most: Vec<usize> = (0..k).map(|i| (0..=n).rev().find(|&c| stage_bytes(m, 0..c, i + 1 == k, batch, n_ctx, flash) <= free[i]).unwrap_or(0)).collect();
     if k == 0 || most.iter().sum::<usize>() < n || most.contains(&0) {
         return None;
     }
@@ -433,7 +529,8 @@ pub struct Pipe<'m, 'a> {
 }
 
 impl<'m, 'a> Pipe<'m, 'a> {
-    pub fn new(host: &'m Model<'a>, gpus: Vec<Gpu>, plan: Plan) -> R<Self> {
+    /// `flash`: the draft model, on the last card.
+    pub fn new(host: &'m Model<'a>, gpus: Vec<Gpu>, plan: Plan, flash: Option<&'m Flash<'m>>) -> R<Self> {
         let n = host.cfg.n_layer;
         if gpus.is_empty() || gpus.len() != plan.split.len() || plan.split.iter().sum::<usize>() > n || plan.split.contains(&0) {
             return Err(format!("{} cards and layers {:?}: they must pair up and cover at most {n} layers", gpus.len(), plan.split));
@@ -445,7 +542,7 @@ impl<'m, 'a> Pipe<'m, 'a> {
                 return Err("this card's half precision is slower than its single precision: read prompts in f32".into());
             }
             let last = first + k == n;
-            stages.push(Stage::new(host, gpu, first..first + k, last, plan.n_ctx, plan.batch, plan.half_write)?);
+            stages.push(Stage::new(host, gpu, first..first + k, last, plan.n_ctx, plan.batch, plan.half_write, flash)?);
             first += k;
         }
         Ok(Pipe { host, busy: vec![0.0; stages.len()], stages, plan, len: 0 })
@@ -520,16 +617,16 @@ impl<'m, 'a> Pipe<'m, 'a> {
             let mut all = Vec::new();
             for (i, r) in cuts.iter().enumerate() {
                 let w = if i + 1 == cuts.len() || want == Want::All { want } else { Want::Nothing };
-                let mut x = self.rows(&ids[r.clone()])?;
+                let mut x = (self.rows(&ids[r.clone()])?, Vec::new());
                 for (s, busy) in self.stages.iter().zip(self.busy.iter_mut()) {
                     let t = Instant::now();
                     x = s.run(x, pos + r.start, w, &mut None)?;
                     *busy += t.elapsed().as_secs_f64();
                 }
                 if want == Want::All {
-                    all.extend(x);
+                    all.extend(x.0);
                 } else {
-                    all = x;
+                    all = x.0;
                 }
             }
             all
@@ -548,10 +645,10 @@ impl<'m, 'a> Pipe<'m, 'a> {
         let mut busy = std::mem::take(&mut self.busy);
         let (this, stages) = (&*self, &self.stages);
         let r = std::thread::scope(|sc| {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<R<Vec<f32>>>(1);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<R<Hidden>>(1);
             sc.spawn(move || {
                 for r in cuts {
-                    if tx.send(this.rows(&ids[r.clone()])).is_err() {
+                    if tx.send(this.rows(&ids[r.clone()]).map(|x| (x, Vec::new()))).is_err() {
                         return;
                     }
                 }
@@ -560,7 +657,7 @@ impl<'m, 'a> Pipe<'m, 'a> {
             let mut jobs = Vec::new();
             for (s, busy) in stages.iter().zip(busy.iter_mut()) {
                 // one batch may wait between two cards
-                let (tx, rx) = std::sync::mpsc::sync_channel::<R<Vec<f32>>>(1);
+                let (tx, rx) = std::sync::mpsc::sync_channel::<R<Hidden>>(1);
                 let input = std::mem::replace(&mut from, rx);
                 jobs.push(sc.spawn(move || {
                     queue.run(|| {
@@ -581,7 +678,7 @@ impl<'m, 'a> Pipe<'m, 'a> {
             let mut last = Err("the cards returned nothing".to_string());
             for v in from {
                 let stop = v.is_err();
-                last = v;
+                last = v.map(|v| v.0);
                 if stop {
                     break;
                 }
@@ -604,12 +701,33 @@ impl<'m, 'a> Pipe<'m, 'a> {
 
     /// `ids` (at most a batch) as the next tokens with every step shown to `tap`, and the logits of all of them. For checks.
     pub fn read_tapped(&mut self, ids: &[u32], tap: &mut Tap<'_>) -> R<Vec<f32>> {
-        let mut x = self.rows(ids)?;
+        let mut x = (self.rows(ids)?, Vec::new());
         for s in &self.stages {
             x = s.run(x, self.len, Want::All, tap)?;
         }
         self.len += ids.len();
-        Ok(x)
+        Ok(x.0)
+    }
+
+    /// Is a draft model on the last card?
+    pub fn drafts(&self) -> bool {
+        self.stages.last().is_some_and(|s| s.flash.is_some())
+    }
+
+    /// What the draft model got of the last batch, whose size was `m`: `[m][layers it reads][n_embd]`, and the rows it made of them. For checks.
+    pub fn draft_input(&self, m: usize) -> R<(Vec<f32>, Vec<f32>)> {
+        self.stages.last().ok_or("no cards")?.draft_input(m)
+    }
+
+    /// The draft model's words for the `n` places after the token `known`, which is the next one after those on the cards, and how sure it is of
+    /// each. Nothing on the cards changes.
+    pub fn draft(&self, known: u32, n: usize) -> R<Vec<(u32, f32)>> {
+        self.draft_seen(known, n, None)
+    }
+
+    /// [`draft`](Self::draft) with its steps shown to `see`.
+    pub fn draft_seen(&self, known: u32, n: usize, see: Option<flash_dev::See<'_>>) -> R<Vec<(u32, f32)>> {
+        self.stages.last().ok_or("no cards")?.draft(known, self.len, n, see)
     }
 }
 
@@ -625,14 +743,14 @@ pub struct LayerSpeed {
 /// Measured with the first two layers, whose memory is given back.
 pub fn layer_speed(host: &Model<'_>, gpu: Gpu, batch: usize, half_write: bool) -> R<(Gpu, LayerSpeed)> {
     let (n, e) = (2, host.cfg.n_embd);
-    let s = Stage::new(host, gpu, 0..n, false, 2 * batch, batch, half_write)?;
+    let s = Stage::new(host, gpu, 0..n, false, 2 * batch, batch, half_write, None)?;
     let x: Vec<f32> = (0..batch * e).map(|i| ((i * 7919) % 2003) as f32 / 1001.0 - 1.0).collect();
     let time = |m: usize, times: usize| -> R<f64> {
         // the kernels are built at first use
-        s.run(x[..m * e].to_vec(), 0, Want::Nothing, &mut None)?;
+        s.run((x[..m * e].to_vec(), Vec::new()), 0, Want::Nothing, &mut None)?;
         let t = Instant::now();
         for i in 0..times {
-            s.run(x[..m * e].to_vec(), i.min(1) * batch.min(m), Want::Nothing, &mut None)?;
+            s.run((x[..m * e].to_vec(), Vec::new()), i.min(1) * batch.min(m), Want::Nothing, &mut None)?;
         }
         Ok((times * m * n) as f64 / t.elapsed().as_secs_f64())
     };
