@@ -32,6 +32,14 @@ subnormals, worst 1.4e-2); it fails the same way at 1fdca14 with and without the
 Ten work copies had changed or new files. Seven are equal to an earlier snapshot. /data/builds/lb-inkling2-wt (detached, 11-30) holds
 files that are equal to master's. The other two got the snapshots of 12-29 above. Nothing was changed in any work copy.
 
-## New after this consolidation
+## Added the same day: two model families
 
-`cesarops/glimmer-2026-12-29` (crate `lb-glimmer`) and `cesarops/nanochonk-2026-12-29` (crate `lb-nanochonk`) start from this master.
+Merged into master after the record above: `cesarops/glimmer-2026-12-29` (crate `lb-glimmer`, Muse Glimmer, docs/GLIMMER.md) and
+`cesarops/nanochonk-2026-12-29` (crate `lb-nanochonk`, NemoChonk Nano 95B-A7B, docs/NANOCHONK.md). One conflict: the workspace
+member list, both kept. Both are processor reference decoders with a check tool against llama.cpp; neither has a card path or a
+server feature yet. The second branch also fixes a NaN in `lb-gguf/src/act.rs` (a block of activations too small for a
+half-precision scale).
+
+Tests with both crates in, `cargo test --offline --no-fail-fast`, default members: 482 passed, 1 failed, 1 ignored.
+The failure is again `lb-gguf types::kquant_tests::e8m0_half_scale`. `cargo check -p lb-server --features qwen4-gpu,inkling2`
+and `cargo check --workspace --all-targets` finish.
