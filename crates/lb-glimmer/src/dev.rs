@@ -14,7 +14,8 @@ use lb_gguf::{GgmlType, QuantMat};
 use lb_q4_gpu::glimmer_ops::{list_bytes, part_len, score_bound, Proj, GROUP, HD, MAX_BOUND};
 use lb_q4_gpu::iq::{self, IqMat};
 use lb_q4_gpu::iqgemm::iq_gemm;
-use lb_q4_gpu::{Gpu, Handle, SideStream};
+use lb_q4_gpu::store::first_bytes;
+use lb_q4_gpu::{nibbles, Gpu, Handle, SideStream};
 use rayon::prelude::*;
 use std::ops::Range;
 use std::time::Instant;
@@ -25,6 +26,8 @@ pub type R<T> = Result<T, String>;
 pub const BATCH: usize = 512;
 /// Column blocks the down projection is stored in. One row of it has 19,968 weights; the fast one-token kernels take 8,192.
 const DOWN: usize = 3;
+/// So many tokens go through the kernels for writing; a batch of more goes through those for reading a prompt.
+pub const FEW: usize = 4;
 /// Bytes a card keeps free beside what is counted: the CUDA context, compiled kernels, the pool's rounding.
 const SLACK: usize = 450 << 20;
 
@@ -39,6 +42,8 @@ pub enum Want {
     Last,
     /// the logits after every token
     All,
+    /// the greedy next token after each of at most [`FEW`] tokens
+    Each,
 }
 
 /// Sees every step of a pass: llama.cpp's name, the layer, the rows. For checks only: each call reads the card back.
@@ -96,6 +101,8 @@ pub struct Stage<'m, 'a> {
     batch: usize,
     /// The feed-forward values are multiplied by this before the down projection (the norm after it takes it out again): f16 ends at 65,504.
     shrink: f32,
+    /// up to [`FEW`] tokens go through `lb_q4_gpu::nibbles`: half precision, twice as fast
+    half_write: bool,
 }
 
 /// `w` cut into `n` blocks of columns, each written out as a matrix of its own.
@@ -141,12 +148,12 @@ fn work_bytes(m: &Model<'_>, batch: usize, n_ctx: usize) -> usize {
 pub fn stage_bytes(m: &Model<'_>, range: Range<usize>, last: bool, batch: usize, n_ctx: usize) -> usize {
     let c = &m.cfg;
     let layers: usize = range.map(|il| layer_bytes(m, il) + 2 * list_bytes(c.n_head_kv, n_ctx)).sum();
-    layers + work_bytes(m, batch, n_ctx) + if last { m.output.bytes.len() + 4 * c.n_vocab } else { 0 } + SLACK
+    layers + work_bytes(m, batch, n_ctx) + if last { m.output.bytes.len() + 4 * FEW * c.n_vocab } else { 0 } + SLACK
 }
 
 impl<'m, 'a> Stage<'m, 'a> {
     /// Upload the layers `range`; with `last` the output head too.
-    pub fn new(host: &'m Model<'a>, gpu: Gpu, range: Range<usize>, last: bool, n_ctx: usize, batch: usize) -> R<Self> {
+    pub fn new(host: &'m Model<'a>, gpu: Gpu, range: Range<usize>, last: bool, n_ctx: usize, batch: usize, half_write: bool) -> R<Self> {
         let c = &host.cfg;
         let g = &gpu;
         if c.head_dim != HD || c.n_head != c.n_head_kv * GROUP || c.n_embd % 512 != 0 || c.n_ff % (DOWN * 256) != 0 {
@@ -197,10 +204,10 @@ impl<'m, 'a> Stage<'m, 'a> {
             gu: z(batch * (2 * c.n_ff).max(DOWN * c.n_embd)),
             part: z(part_len(c.n_head_kv, n_ctx)),
             blocks: g.upload_u32((0..DOWN as u32).flat_map(|b| [b, 0]).collect()),
-            logits: z(if last { c.n_vocab } else { 1 }),
+            logits: z(if last { FEW * c.n_vocab } else { 1 }),
         };
         let head = if last { Some((g.upload_f32(&host.output_norm), stacked(g, &[&host.output])?)) } else { None };
-        let s = Stage { tab: iq::tables(g), rope: g.upload_f32(&rope), range, layers, ws, head, n_ctx, batch, shrink: if g.half_read() { 1.0 / 16.0 } else { 1.0 }, host, gpu };
+        let s = Stage { tab: iq::tables(g), rope: g.upload_f32(&rope), range, layers, ws, head, n_ctx, batch, shrink: if g.half_read() || half_write { 1.0 / 16.0 } else { 1.0 }, half_write, host, gpu };
         s.gpu.sync()?;
         Ok(s)
     }
@@ -222,16 +229,27 @@ impl<'m, 'a> Stage<'m, 'a> {
         Proj { nh: self.host.cfg.n_head, nkv: self.host.cfg.n_head_kv }
     }
 
-    /// `out[t] = w . x[t]` for `m` rows: the kernel for one token, for up to four, or for a batch.
+    /// `out[t] = w . x[t]` for `m` rows: the kernel for up to four tokens, or for a batch.
     #[allow(clippy::too_many_arguments)]
     fn mul(&self, w: &IqMat, m: usize, (x, x_len, x_off, x_stride): (&Handle, usize, usize, usize), (out, o_len, o_off, o_stride): (&Handle, usize, usize, usize)) {
         let (g, tab) = (&self.gpu, &self.tab);
-        if m <= 4 {
+        if self.few(w, 1, 0, m, (x, x_len, x_off, x_stride), (out, o_len, o_off, o_stride)) {
+        } else if m <= FEW {
             iq::qmvn(g, tab, w, m, x, x_len, x_off, x_stride, out, o_len, o_off, o_stride);
         } else {
             iq_gemm(g, tab, w, m, x, x_len, x_off, x_stride, out, o_len, o_off, o_stride, 0, 1.0);
             g.tr("gemm", w.rows);
         }
+    }
+
+    /// The same for a matrix in `parts` blocks of columns, `block` bytes from one to the next, by `lb_q4_gpu::nibbles`. `false`: not its job.
+    #[allow(clippy::too_many_arguments)]
+    fn few(&self, w: &IqMat, parts: usize, block: usize, m: usize, (x, x_len, x_off, x_stride): (&Handle, usize, usize, usize), (out, out_len, o_off, o_stride): (&Handle, usize, usize, usize)) -> bool {
+        if !self.half_write || m > FEW {
+            return false;
+        }
+        let j = nibbles::Job { x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, toks: m, parts, part_bytes: block };
+        nibbles::pick(&self.gpu, w, &j).map(|s| nibbles::launch(&self.gpu, w, &j, s)).is_some()
     }
 
     fn see(&self, tap: &mut Tap<'_>, name: &'static str, il: usize, h: &Handle, m: usize, width: usize, cols: Range<usize>) -> R<()> {
@@ -271,7 +289,11 @@ impl<'m, 'a> Stage<'m, 'a> {
         self.see(tap, tap::FFN_SWIGLU, il, &w.h, m, f, 0..f)?;
         let (fd, ol) = (f / DOWN, m * DOWN * e);
         let block = l.down.rows * l.down.row_bytes;
-        if m == 1 {
+        // the blocks in one sum, or each its own row for the norm to add up
+        let whole = nibbles::parts_at_once(g, m) && self.few(&l.down, DOWN, block, m, (&w.h, m * f, 0, f), (&w.gu, m * e, 0, e));
+        let parts = if whole { 1 } else { DOWN };
+        if whole {
+        } else if m == 1 && !self.half_write {
             iq::qmv_pairs(g, &self.tab, &l.down, &w.h, f, 0, &w.gu, ol, 0, DOWN, block, fd, 1, &w.blocks, 2 * DOWN, DOWN, 0);
         } else {
             for b in 0..DOWN {
@@ -280,13 +302,13 @@ impl<'m, 'a> Stage<'m, 'a> {
             }
         }
         if tap.is_some() {
-            let d = g.read_all(vec![(w.gu.clone(), ol)])?.remove(0);
-            let sum: Vec<f32> = d.chunks_exact(DOWN * e).flat_map(|r| (0..e).map(|i| (0..DOWN).map(|b| r[b * e + i]).sum::<f32>() / self.shrink)).collect();
+            let d = g.read_all(vec![(w.gu.clone(), m * parts * e)])?.remove(0);
+            let sum: Vec<f32> = d.chunks_exact(parts * e).flat_map(|r| (0..e).map(|i| (0..parts).map(|b| r[b * e + i]).sum::<f32>() / self.shrink)).collect();
             if let Some(t) = tap.as_mut() {
                 t(tap::FFN_OUT, il, sum);
             }
         }
-        g.gl_post(&w.x, &w.gu, DOWN, &l.ffn_post, next.map(|n| (n, &w.a)), m, e, (POST_NORM_EPS * self.shrink * self.shrink, c.eps));
+        g.gl_post(&w.x, &w.gu, parts, &l.ffn_post, next.map(|n| (n, &w.a)), m, e, (POST_NORM_EPS * self.shrink * self.shrink, c.eps));
         self.see(tap, tap::L_OUT, il, &w.x, m, e, 0..e)
     }
 
@@ -308,7 +330,8 @@ impl<'m, 'a> Stage<'m, 'a> {
         let Some((_, out)) = &self.head else { return Ok(g.read_all(vec![(w.x.clone(), m * e)])?.remove(0)) };
         let nv = c.n_vocab;
         self.see(tap, tap::RESULT_NORM, c.n_layer, &w.a, m, e, 0..e)?;
-        let row = |t: usize| iq::qmv(g, &self.tab, out, &w.a, m * e, t * e, &w.logits, nv, 0);
+        let rows = |t: usize, n: usize| self.mul(out, n, (&w.a, m * e, t * e, e), (&w.logits, FEW * nv, 0, nv));
+        let row = |t: usize| rows(t, 1);
         match want {
             Want::Nothing => {
                 // the queue does not grow past a batch, and its scratch buffers come back
@@ -322,15 +345,22 @@ impl<'m, 'a> Stage<'m, 'a> {
                 // the card hands the index over as the bits of an f32; as a number it is exact up to 2^24
                 g.read_all(vec![(b, 1)]).map(|v| vec![v[0][0].to_bits() as f32])
             }
+            Want::Each if m > FEW => Err(format!("the token after each of {m}: at most {FEW}")),
+            Want::Each => {
+                rows(0, m);
+                let b = g.qw_argmax_rows(&w.logits, m, nv);
+                g.read_all(vec![(b, m)]).map(|v| v[0].iter().map(|x| x.to_bits() as f32).collect())
+            }
             Want::Last => {
                 row(m - 1);
-                g.read_all(vec![(w.logits.clone(), nv)]).map(|mut v| self.finish(v.remove(0)))
+                g.read_all(vec![(first_bytes(w.logits.clone(), 4 * nv), nv)]).map(|mut v| self.finish(v.remove(0)))
             }
             Want::All => {
                 let mut all = Vec::with_capacity(m * nv);
-                for t in 0..m {
-                    row(t);
-                    all.extend(self.finish(g.read_all(vec![(w.logits.clone(), nv)])?.remove(0)));
+                for t in (0..m).step_by(FEW) {
+                    let n = FEW.min(m - t);
+                    rows(t, n);
+                    all.extend(self.finish(g.read_all(vec![(first_bytes(w.logits.clone(), 4 * n * nv), n * nv)])?.remove(0)));
                 }
                 Ok(all)
             }
@@ -359,6 +389,8 @@ pub struct Plan {
     pub split: Vec<usize>,
     /// read prompts with half-precision products
     pub half: bool,
+    /// the same for one to [`FEW`] tokens at a time: writing
+    pub half_write: bool,
 }
 
 /// The layers a card so that a prompt goes through all of them in the same time: `speed[i]` = layers a second of card `i`, never more than fit
@@ -405,7 +437,7 @@ impl<'m, 'a> Pipe<'m, 'a> {
                 return Err("this card's half precision is slower than its single precision: read prompts in f32".into());
             }
             let last = first + k == n;
-            stages.push(Stage::new(host, gpu, first..first + k, last, plan.n_ctx, plan.batch)?);
+            stages.push(Stage::new(host, gpu, first..first + k, last, plan.n_ctx, plan.batch, plan.half_write)?);
             first += k;
         }
         Ok(Pipe { host, busy: vec![0.0; stages.len()], stages, plan, len: 0 })
@@ -560,9 +592,9 @@ pub struct LayerSpeed {
 }
 
 /// Measured with the first two layers, whose memory is given back.
-pub fn layer_speed(host: &Model<'_>, gpu: Gpu, batch: usize) -> R<(Gpu, LayerSpeed)> {
+pub fn layer_speed(host: &Model<'_>, gpu: Gpu, batch: usize, half_write: bool) -> R<(Gpu, LayerSpeed)> {
     let (n, e) = (2, host.cfg.n_embd);
-    let s = Stage::new(host, gpu, 0..n, false, 2 * batch, batch)?;
+    let s = Stage::new(host, gpu, 0..n, false, 2 * batch, batch, half_write)?;
     let x: Vec<f32> = (0..batch * e).map(|i| ((i * 7919) % 2003) as f32 / 1001.0 - 1.0).collect();
     let time = |m: usize, times: usize| -> R<f64> {
         // the kernels are built at first use

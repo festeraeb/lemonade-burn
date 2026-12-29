@@ -329,7 +329,7 @@ fn wgpu_card(spec: &str) -> (lb_card_profile::CardKey, Option<lb_ternary_gpu::ca
 }
 
 /// f16 products at twice the f32 rate: sm_60 (P100), sm_62, and sm_70 up. The other Pascal cards (sm_61) run them at 1/64.
-fn fast_half(cc: Option<(u32, u32)>) -> bool {
+pub(crate) fn fast_half(cc: Option<(u32, u32)>) -> bool {
     cc.is_some_and(|c| c >= (6, 0) && c != (6, 1))
 }
 

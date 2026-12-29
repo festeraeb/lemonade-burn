@@ -49,6 +49,9 @@ struct Cards {
     /// read prompts with half-precision products
     #[arg(long)]
     half: bool,
+    /// the same for one to four tokens at a time
+    #[arg(long)]
+    half_write: bool,
 }
 
 #[derive(ClapArgs, Clone)]
@@ -80,6 +83,9 @@ enum Cmd {
         max: f64,
         #[arg(long)]
         half: bool,
+        /// the products for one to four tokens (`--take 4`) in half precision
+        #[arg(long)]
+        half_write: bool,
         #[arg(long, default_value_t = dev::BATCH)]
         batch: usize,
     },
@@ -161,8 +167,8 @@ fn pipe<'m, 'a>(m: &'m Model<'a>, c: &Cards) -> Result<Pipe<'m, 'a>> {
     let speed = if c.speed.len() == gpus.len() { c.speed.clone() } else { vec![1.0; gpus.len()] };
     let split = if c.split.is_empty() { dev::split_by(m, &free, &speed, c.ctx, c.batch).ok_or_else(|| anyhow!("the model does not fit: {free:?} bytes free"))? } else { c.split.clone() };
     let t = Instant::now();
-    let p = e(Pipe::new(m, gpus, Plan { n_ctx: c.ctx, batch: c.batch, split: split.clone(), half: c.half }))?;
-    println!("loaded: layers {split:?}, context {}, batch {}, half {} in {:.1} s", c.ctx, c.batch, c.half, t.elapsed().as_secs_f64());
+    let p = e(Pipe::new(m, gpus, Plan { n_ctx: c.ctx, batch: c.batch, split: split.clone(), half: c.half, half_write: c.half_write }))?;
+    println!("loaded: layers {split:?}, context {}, batch {}, half read {} write {} in {:.1} s", c.ctx, c.batch, c.half, c.half_write, t.elapsed().as_secs_f64());
     for (i, s) in p.stages.iter().enumerate() {
         let (f, all) = s.gpu().free_memory().unwrap_or((0, 0));
         println!("  card {i}: layers {:?}, {} MiB of {} used, {} MiB counted", s.range, (free[i].max(f) - f) >> 20, all >> 20, dev::stage_bytes(m, s.range.clone(), i + 1 == p.stages.len(), c.batch, c.ctx) >> 20);
@@ -179,7 +185,7 @@ fn put(p: PathBuf, v: &[f32]) -> Result<()> {
 }
 
 /// `gated` and `swiglu` have no tap of their own size on both sides; everything the card shows is looked up by llama.cpp's name.
-fn steps(m: &Model<'_>, ids: &[u32], card: usize, (first, last): (usize, usize), max: f64, half: bool, batch: usize) -> Result<bool> {
+fn steps(m: &Model<'_>, ids: &[u32], card: usize, (first, last): (usize, usize), max: f64, half: bool, half_write: bool, batch: usize) -> Result<bool> {
     let gpu = e(Gpu::open_cuda(card))?;
     let half = gpu.set_half_read(half);
     let mut gpu = Some(gpu);
@@ -198,7 +204,7 @@ fn steps(m: &Model<'_>, ids: &[u32], card: usize, (first, last): (usize, usize),
         let y = m.layer(il, &x, &pos, &mut cache, &mut Some(&mut taps));
         let cpu = t.elapsed().as_secs_f64();
         if il >= first {
-            let s = e(Stage::new(m, gpu.take().expect("card"), il..il + 1, false, n.max(512), batch))?;
+            let s = e(Stage::new(m, gpu.take().expect("card"), il..il + 1, false, n.max(512), batch, half_write))?;
             let t = Instant::now();
             let mut got: BTreeMap<&'static str, Vec<f32>> = BTreeMap::new();
             for a in (0..n).step_by(batch) {
@@ -412,7 +418,7 @@ fn main() -> Result<()> {
     let g = GgufSet::open(std::path::Path::new(&a.model)).map_err(|e| anyhow!("{}: {e}", a.model))?;
     let m = Model::load(&g)?;
     let ok = match &a.cmd {
-        Cmd::Steps { p, card, layers, max, half, batch } => steps(&m, &ids_of(&g, p)?, *card, (layers[0], layers[1].min(m.cfg.n_layer - 1)), *max, *half, *batch)?,
+        Cmd::Steps { p, card, layers, max, half, half_write, batch } => steps(&m, &ids_of(&g, p)?, *card, (layers[0], layers[1].min(m.cfg.n_layer - 1)), *max, *half, *half_write, *batch)?,
         Cmd::Greedy { c, ref_dir, n, margin } => greedy(&m, c, ref_dir, *n, *margin)?,
         Cmd::CpuRef { p, out, keep, n, layers } => {
             cpu_ref(&m, &ids_of(&g, p)?, out, *keep, *n, *layers)?;

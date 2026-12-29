@@ -30,6 +30,9 @@ struct Args {
     /// one token: the matrices of `lb_q4_gpu::spans` in every shape
     #[arg(long)]
     shapes: bool,
+    /// 1 to 4 tokens: the Q4_K matrices through `lb_q4_gpu::nibbles` in every shape, rows of more than 8192 columns in blocks of a third
+    #[arg(long)]
+    nibbles: bool,
     /// `--shapes`: this many tokens at once (2 to 4) through `lb_q4_gpu::several`, against `iq::qmvn`
     #[arg(long, default_value_t = 1)]
     several: usize,
@@ -242,6 +245,75 @@ fn shapes_check(a: &Args, set: &GgufSet, gpu: &lb_q4_gpu::Gpu) -> Result<i32> {
     Ok(bad)
 }
 
+/// `--nibbles`: see the arguments. Against exact products of the first 64 rows.
+fn nibbles_check(a: &Args, set: &GgufSet, gpu: &lb_q4_gpu::Gpu) -> Result<i32> {
+    use lb_q4_gpu::nibbles::{can, fits, launch, Job, Shape};
+    let e = |s: String| anyhow::anyhow!(s);
+    let mut bad = 0;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut names: Vec<String> = (0..60).flat_map(|il| ["attn_q", "attn_output", "ffn_gate", "ffn_down", "attn_qkv_gate"].map(|r| format!("blk.{il}.{r}.weight"))).collect();
+    names.push("output.weight".into());
+    for name in names {
+        let Ok(q) = lb_qwen4::matrix(set, &name) else { continue };
+        if !name.contains(&a.only) || q.ty != lb_gguf::GgmlType::Q4K || !seen.insert((q.rows, q.cols)) {
+            continue;
+        }
+        let (rows, parts) = (q.rows, if q.cols > 8192 { 3 } else { 1 });
+        let (cols, rb) = (q.cols / parts, q.row_bytes() / parts);
+        let mut bytes = Vec::with_capacity(q.bytes.len());
+        for p in 0..parts {
+            (0..rows).for_each(|r| bytes.extend_from_slice(&q.bytes[r * q.row_bytes() + p * rb..][..rb]));
+        }
+        let mut m = IqMat::upload(gpu, q.ty, rows * parts, cols, &bytes).map_err(e)?;
+        m.rows = rows;
+        if !fits(gpu, &m) {
+            println!("{name} {rows} x {}: not for this kernel or card", q.cols);
+            continue;
+        }
+        let mut buf = vec![0f32; q.cols];
+        for toks in [1usize, 2, 3, 4] {
+            let x = rnd(q.cols * toks, 4242);
+            let xh = gpu.upload_f32(&x);
+            let out = gpu.upload_f32(&vec![0f32; rows * toks]);
+            let want: Vec<f32> = (0..64.min(rows)).map(|r| {
+                q.dequant_row(r, &mut buf);
+                buf.iter().zip(&x).map(|(w, x)| *w as f64 * *x as f64).sum::<f64>() as f32
+            }).collect();
+            let reps = if rows > 100_000 { (a.reps / 10).max(2) } else { a.reps };
+            let mut runs = Vec::new();
+            for rr in [4, 8, 16, 32] {
+                for groups in [1, 2, 4] {
+                    for ahead in [false, true] {
+                        let s = Shape { rows: rr, groups, ahead };
+                        let j = Job { x: &xh, x_len: x.len(), x_off: 0, x_stride: q.cols, out: &out, out_len: rows * toks, o_off: 0, o_stride: rows, toks, parts, part_bytes: rows * rb };
+                        if !can(gpu, &m, &j, s) {
+                            continue;
+                        }
+                        let t = Instant::now();
+                        launch(gpu, &m, &j, s);
+                        gpu.sync_recycle().map_err(e)?;
+                        let built = t.elapsed().as_secs_f64() * 1e3;
+                        let t = Instant::now();
+                        (0..reps).for_each(|_| launch(gpu, &m, &j, s));
+                        gpu.sync_recycle().map_err(e)?;
+                        let us = t.elapsed().as_secs_f64() * 1e6 / reps as f64;
+                        let got = gpu.read_all(vec![(out.clone(), rows * toks)]).map_err(e)?.remove(0);
+                        let d = diff(&want, &got[..want.len()]);
+                        bad += (d > a.bound) as i32;
+                        runs.push((us, s, d, built));
+                    }
+                }
+            }
+            runs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            println!("{name} Q4_K {rows} x {} in {parts} parts, {toks} tokens", q.cols);
+            for (us, s, d, built) in runs.iter().take(if a.only.is_empty() { 4 } else { 99 }) {
+                println!("  {us:>7.1} us {:>4.0} GB/s  {:>2} rows a unit, {} groups{}  {d:.1e}  built in {built:.0} ms{}", bytes.len() as f64 / us / 1e3, s.rows, s.groups, if s.ahead { ", ahead" } else { "" }, if *d <= a.bound { "" } else { "  <-- FAIL" });
+            }
+        }
+    }
+    Ok(bad)
+}
+
 /// `--shapes --several N`: the dense Q8_0, Q6_K, F32 and BF16 matrices, N tokens at once, in every shape of `lb_q4_gpu::several`.
 fn several_check(a: &Args, set: &GgufSet, gpu: &lb_q4_gpu::Gpu) -> Result<i32> {
     use lb_q4_gpu::spans::{spans, Job, Shape};
@@ -323,6 +395,11 @@ fn main() -> Result<()> {
         let bad = native_check(&a, &set, &gpu)?;
         println!("{}", if bad == 0 { "all within the bound".into() } else { format!("{bad} FAILED") });
         std::process::exit((bad > 0) as i32)
+    }
+    if a.nibbles {
+        let bad = nibbles_check(&a, &set, &gpu)?;
+        println!("{}", if bad == 0 { "PASS" } else { "FAIL" });
+        std::process::exit((bad > 0) as i32);
     }
     if a.shapes {
         // the other side of the comparison is the kernel for every format
