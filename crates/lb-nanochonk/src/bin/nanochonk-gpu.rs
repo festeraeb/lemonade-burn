@@ -72,6 +72,9 @@ struct Args {
     /// The delta-net layers' step and state on the processor instead of on the cards.
     #[arg(long)]
     delta_host: bool,
+    /// Most tokens of the prompt on their way through the layers at once (1: one after the other).
+    #[arg(long, default_value_t = 64)]
+    pipe: usize,
     /// After the prompt: keep a copy of the state, write the tokens, go back to the copy and write them again. They must be the
     /// same (a kept state must hold everything, also what lives on the cards).
     #[arg(long)]
@@ -125,7 +128,7 @@ fn main() -> Result<()> {
             Some(t) => t.split(',').map(|s| s.trim().parse().map_err(|_| anyhow!("--split {s:?}"))).collect::<Result<_>>()?,
             None => Vec::new(),
         };
-        let k = Knobs { card_mb, ram_mb: a.ram_mb, dense: !a.no_dense, disk_dir: a.disk_dir.clone(), direct: a.direct, chain: !a.trips && !a.self_check, split, delta_on_card: !a.delta_host };
+        let k = Knobs { card_mb, ram_mb: a.ram_mb, dense: !a.no_dense, disk_dir: a.disk_dir.clone(), direct: a.direct, chain: !a.trips && !a.self_check, split, delta_on_card: !a.delta_host, pipe: a.pipe };
         let (e, l, s) = DevEngine::load(&m, &g, gpus, &k, &counts).map_err(|e| anyhow!(e))?;
         println!("loaded in {:.1} s; counts from {}", l.load_s, a.counts.as_ref().map_or("nowhere (layer order)".to_string(), |f| format!("{} ({} experts counted)", f.display(), counts.len())));
         for ci in 0..l.dense_bytes.len() {
@@ -198,12 +201,7 @@ fn main() -> Result<()> {
     }
     let mut st = m.new_state();
     let t0 = Instant::now();
-    let mut logits = Vec::new();
-    for (i, &id) in ids.iter().enumerate() {
-        if let Some(l) = m.forward(&mut st, id, i + 1 == ids.len(), None)? {
-            logits = l;
-        }
-    }
+    let mut logits = m.forward_all(&mut st, &ids, true)?.ok_or_else(|| anyhow!("no logits after the prompt"))?;
     let read_s = t0.elapsed().as_secs_f64();
     let after_prompt = logits.clone();
     let kept = if a.check_state {

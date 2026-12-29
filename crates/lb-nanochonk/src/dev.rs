@@ -5,12 +5,14 @@
 //! host, and so does the state of a sequence.
 //!
 //! Two ways of running, the same numbers:
-//! * a layer in ONE trip to its card (`Engine::token`, the default): the card chains the mixer's output product, the read of the
+//! * a layer in ONE trip to its card (`Engine::token` and `Engine::tokens`, the default): the card chains the mixer's output product, the read of the
 //!   streams after that write (`nanochonk_ops::affine_norm`: the read is linear in the updates the card has just made), the
 //!   feed-forward with its activation, the routed experts with their weighted sum, and the products of the NEXT layer's mixer
 //!   on its input; the host gets back the two updates and those products. Between trips the processor does, side by side, the
 //!   mixer's own step (delta-net state or attention, `fast::host`) and the router with the experts no card holds. A layer and
-//!   its experts live on one card (`tiers::plan_at`); a token is one trip a layer plus one a card;
+//!   its experts live on one card (`tiers::plan_at`); a token is one trip a layer plus one a card. When several tokens are
+//!   known (a prompt), they follow each other through the layers one step apart and share the trips (`DevEngine::run`): a
+//!   step is one trip a card with a layer's work for every token in flight, so a prompt costs about one trip a token;
 //! * product by product (`Engine::group` and `Engine::moe`, `Knobs::chain` off): the pass of `model.rs` with only the products
 //!   on the cards, about 145 trips a token. Kept as the plain form to compare with.
 //!
@@ -52,6 +54,8 @@ const MAX_K: usize = 16;
 /// The knobs of a run.
 #[derive(Clone, Debug)]
 pub struct Knobs {
+    /// Most tokens on their way through the layers at once when several are given (a prompt); 1: one after the other.
+    pub pipe: usize,
     /// What each card may hold in all (dense matrices and experts), MB. One entry a card.
     pub card_mb: Vec<usize>,
     /// What the RAM tier may hold, MB.
@@ -175,39 +179,47 @@ struct Card {
     bufs: Bufs,
 }
 
-/// A card's own buffers for the layers it runs in one trip. `out` is what the host reads: the mixer's update at 0, the
-/// feed-forward's (shared expert or plain) at `n`, the widened routed experts at `2n`, the next mixer's products from `3n`,
-/// the next layer's router scores at `r_at` and its narrow input at `nar_at` (the card reads that one itself a trip later).
+/// A card's buffers for the tokens it has in work. What the host sends (`hin`, `ids`) and reads (`out`) is cut in parts, one a
+/// token that is at one of this card's layers in the step; a part of `out` holds the mixer's update at 0, the feed-forward's
+/// (shared expert or plain) at `n`, the widened routed experts at `2n`, the next layer's mixer products from `3n`, its router
+/// scores at `r_at` and its narrow input at `nar_at`. Every layer has working buffers of its own (`lb`): tokens at different
+/// layers are in work in the same trip.
 struct Bufs {
-    r_at: usize,
-    nar_at: usize,
-    /// a delta-net layer's convolved q, k and v, and its output before the output product
-    mx: Handle,
-    mx_len: usize,
-    y: Handle,
-    y_len: usize,
-    /// the next layer's router input
-    rt: Handle,
-    /// what the host sends with a trip
+    /// most tokens in a step: the card's layers and one that enters
+    parts: usize,
     hin: Handle,
     hin_len: usize,
+    ids: Handle,
     out: Handle,
     out_len: usize,
-    /// the feed-forward's input
-    cur: Handle,
-    /// the feed-forward's hidden values
-    h: Handle,
+    r_at: usize,
+    nar_at: usize,
+    logits: Handle,
     h_len: usize,
+    hx_len: usize,
+    ys_len: usize,
+    mx_len: usize,
+    y_len: usize,
+    lb: HashMap<usize, LBufs>,
+}
+
+/// A layer's working buffers on its card.
+struct LBufs {
+    /// the feed-forward's input and hidden values
+    cur: Handle,
+    h: Handle,
     /// the routed experts' hidden values and outputs, `MAX_K` of each
     hx: Handle,
-    hx_len: usize,
     ys: Handle,
-    ys_len: usize,
     /// the routed experts' normed sum in the latent
     lat: Handle,
-    /// the next layer's input (or the head's)
+    /// the next layer's input (or the head's), and its router's
     nxt: Handle,
-    logits: Handle,
+    rt: Handle,
+    /// when this layer's delta-net runs on the card: its convolved q, k and v, and its output before the output product (made
+    /// by the layer before, a step earlier)
+    mx: Handle,
+    y: Handle,
 }
 
 impl Card {
@@ -275,6 +287,71 @@ struct HostSide {
     layer_card: Vec<usize>,
     /// per delta layer: the convolution's weights a tap (`host::conv_taps`)
     taps: Vec<Vec<f32>>,
+    /// What a token goes through, in order: before the first layer of a card its entry there, then each layer.
+    stages: Vec<Stage>,
+    /// per layer: its delta-net runs on its card (the host never sees the layer's products on its input)
+    net_on_card: Vec<bool>,
+}
+
+/// A step of a token's way: the first products of a run of layers on a card (the host makes the layer's input from its
+/// streams), or a layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stage {
+    Entry(usize),
+    Layer(usize),
+}
+
+/// A token on its way through the layers.
+struct Flight {
+    /// the host's copy of the residual streams at the token's place
+    streams: Vec<f32>,
+    carry: Carry,
+    /// its next stage, an index into `HostSide::stages`
+    pos: usize,
+    want_logits: bool,
+}
+
+/// What the host worked out of a token's stage before the trip: what to send, where it lies in the token's part, and what the
+/// card is to launch.
+enum Work {
+    Entry { il: usize, hin: Vec<f32>, moe: bool },
+    Layer(Box<LayerWork>),
+}
+
+struct LayerWork {
+    il: usize,
+    hin: Vec<f32>,
+    ids: Vec<u32>,
+    /// the mixer's output in `hin`; `None`: the card made it itself
+    y_at: Option<usize>,
+    /// the feed-forward's read: base, norm weight, and what the mixer's update weighs
+    ffn: Option<(usize, usize, f32)>,
+    /// the routed experts: the narrow input, the processor's sum, the norm weight and the weights in `hin`; how many the card does
+    moe: Option<(usize, usize, usize, usize, usize)>,
+    /// the read after the layer (the next layer's mixer input, or the head's): base, norm weight, the updates' weights
+    follow: Option<(usize, usize, Terms)>,
+    /// the next layer's router input, the same way
+    router: Option<(usize, usize, Terms)>,
+    next_here: bool,
+    head: bool,
+    /// the streams after the mixer's write, less the update
+    ms: Vec<f32>,
+    pre: Option<MoePre>,
+}
+
+impl Work {
+    fn layer(&self) -> usize {
+        match self {
+            Work::Entry { il, .. } => *il,
+            Work::Layer(w) => w.il,
+        }
+    }
+    fn hin(&self) -> &[f32] {
+        match self {
+            Work::Entry { hin, .. } => hin,
+            Work::Layer(w) => &w.hin,
+        }
+    }
 }
 
 /// What a trip brings back for the next layer: its mixer's products on its input and, for an expert layer, the router's scores
@@ -311,6 +388,7 @@ pub struct DevEngine {
     owner_saved: bool,
     stash: Vec<(u64, Fetched)>,
     delta_on_card: bool,
+    pipe: usize,
     latent: usize,
     stats: Arc<Mutex<Stats>>,
 }
@@ -414,21 +492,12 @@ impl DevEngine {
         let (r_at, nar_at) = (3 * n + max_g, 3 * n + max_g + c.n_expert);
         let shape = DeltaShape { heads: c.groups, d: c.d_state, v: c.d_value, r: c.updates, kd: c.d_conv, decay_min: c.decay_min, eps: c.eps };
         let delta_on_card = k.delta_on_card && k.chain && k.dense;
-        let (hin_len, out_len) = (max_y.max(2 * n) + 6 * n + 2 * lat + MAX_K, nar_at + lat);
-        let mut cards: Vec<Card> = gpus
-            .into_iter()
-            .map(|gpu| {
-                let (tab, ids, zero) = (iq::tables(&gpu), gpu.upload_u32(vec![0u32; 2 * MAX_K]), gpu.upload_u32(vec![0u32; 2]));
-                let z = |len: usize| gpu.upload_f32(&vec![0f32; len]);
-                let bufs = Bufs { r_at, nar_at, mx: z(shape.channels()), mx_len: shape.channels(), y: z(shape.heads * shape.v), y_len: shape.heads * shape.v, rt: z(n), hin: z(hin_len), hin_len, out: z(out_len), out_len, cur: z(n), h: z(max_ff), h_len: max_ff, hx: z(MAX_K * exp_ff), hx_len: MAX_K * exp_ff, ys: z(MAX_K * lat), ys_len: MAX_K * lat, lat: z(lat), nxt: z(n), logits: z(c.n_vocab) };
-                Card { tune: Tune::of(&gpu), gpu, tab, inputs: HashMap::new(), ids, zero, hbuf: HashMap::new(), dense: HashMap::new(), stacks: HashMap::new(), nets: HashMap::new(), banks: HashMap::new(), bufs }
-            })
-            .collect();
+        let (hin_len, out_len) = (max_y.max(2 * n) + 6 * n + 3 * lat + MAX_K, nar_at + lat);
         let budget: Vec<usize> = k.card_mb.iter().map(|mb| mb << 20).collect();
         // 0. which card runs which layer: runs of layers, by `split` or in proportion to the budgets
         let mut first = vec![0usize];
         if !k.split.is_empty() {
-            if k.split.len() + 1 != cards.len() || k.split.windows(2).any(|w| w[0] >= w[1]) || k.split.iter().any(|&f| f == 0 || f >= nl) {
+            if k.split.len() + 1 != gpus.len() || k.split.windows(2).any(|w| w[0] >= w[1]) || k.split.iter().any(|&f| f == 0 || f >= nl) {
                 return Err(format!("split {:?}: one rising first layer (1 to {}) for each card after the first", k.split, nl - 1));
             }
             first.extend(&k.split);
@@ -442,6 +511,20 @@ impl DevEngine {
         }
         let layer_card: Vec<usize> = (0..nl).map(|il| first.iter().rposition(|&f| f <= il).unwrap()).collect();
         loaded.first_layer = first;
+        let mut cards: Vec<Card> = gpus
+            .into_iter()
+            .enumerate()
+            .map(|(ci, gpu)| {
+                let (tab, ids, zero) = (iq::tables(&gpu), gpu.upload_u32(vec![0u32; 2 * MAX_K]), gpu.upload_u32(vec![0u32; 2]));
+                let z = |len: usize| gpu.upload_f32(&vec![0f32; len]);
+                let mine: Vec<usize> = (0..nl).filter(|&il| layer_card[il] == ci).collect();
+                let parts = mine.len() + 1;
+                let (h_len, hx_len, ys_len, mx_len, y_len) = (max_ff, MAX_K * exp_ff, MAX_K * lat, shape.channels(), shape.heads * shape.v);
+                let lb = mine.iter().map(|&il| (il, LBufs { cur: z(n), h: z(h_len), hx: z(hx_len), ys: z(ys_len), lat: z(lat), nxt: z(n), rt: z(n), mx: z(mx_len), y: z(y_len) })).collect();
+                let bufs = Bufs { parts, hin: z(parts * hin_len), hin_len, ids: gpu.upload_u32(vec![0u32; parts * 2 * MAX_K]), out: z(parts * out_len), out_len, r_at, nar_at, logits: z(c.n_vocab), h_len, hx_len, ys_len, mx_len, y_len, lb };
+                Card { tune: Tune::of(&gpu), gpu, tab, inputs: HashMap::new(), ids, zero, hbuf: HashMap::new(), dense: HashMap::new(), stacks: HashMap::new(), nets: HashMap::new(), banks: HashMap::new(), bufs }
+            })
+            .collect();
         // 1. the dense matrices: a layer's on the layer's card, the head on the last layer's
         if k.dense {
             for (il, l) in m.w.layers.iter().enumerate() {
@@ -563,8 +646,16 @@ impl DevEngine {
         loaded.chain = k.chain && k.dense;
         loaded.delta_on_card = delta_on_card;
         let stats = Arc::new(Mutex::new(Stats::default()));
-        let host = HostSide { simd: kern::simd(), plan, ram, shards, direct: k.direct, mapped: !k.direct && k.disk_dir.is_none(), layer_card, taps };
-        Ok((DevEngine { cards, host, chain: loaded.chain, owner: 0, stamp: 0, owner_saved: false, stash: Vec::new(), delta_on_card, latent: lat, stats: stats.clone() }, loaded, stats))
+        let mut stages = Vec::new();
+        for il in 0..nl {
+            if il == 0 || layer_card[il] != layer_card[il - 1] {
+                stages.push(Stage::Entry(il));
+            }
+            stages.push(Stage::Layer(il));
+        }
+        let net_on_card: Vec<bool> = (0..nl).map(|il| cards[layer_card[il]].nets.contains_key(&il)).collect();
+        let host = HostSide { simd: kern::simd(), plan, ram, shards, direct: k.direct, mapped: !k.direct && k.disk_dir.is_none(), layer_card, taps, stages, net_on_card };
+        Ok((DevEngine { cards, host, chain: loaded.chain, owner: 0, stamp: 0, owner_saved: false, stash: Vec::new(), delta_on_card, pipe: k.pipe.max(1), latent: lat, stats: stats.clone() }, loaded, stats))
     }
 
     /// One expert on the processor from the bytes of its two matrices.
@@ -574,215 +665,80 @@ impl DevEngine {
         cpu_mv(&QuantMat::new(m.down_exps.ty, latent, m.ff, down), &h)
     }
 
-    /// The first products of a run of layers on one card: the host makes layer `il`'s input (and its router's) from its streams
-    /// and gets the products back.
-    fn group_trip(&mut self, m: &Model<'_>, il: usize, streams: &[f32]) -> R<Carry> {
-        let (c, s) = (&m.cfg, self.host.simd);
-        let l = &m.w.layers[il];
-        let card = &self.cards[self.host.layer_card[il]];
-        let (b, n) = (&card.bufs, c.n_embd);
-        let ta = prof::span(prof::ALGEBRA);
-        let mut hin = host::read(s, streams, &l.attn_port.read, &l.attn_norm, c.eps);
-        let moe = if let FfnW::Moe { moe, .. } = &l.ffn { Some(moe) } else { None };
-        if let Some(moe) = moe {
-            hin.extend(host::read(s, streams, &moe.read, &moe.pre_exp_norm, c.eps));
-        }
-        hin.resize(b.hin_len, 0.0);
-        drop(ta);
-        let t0 = Instant::now();
-        let tq = prof::span(prof::QUEUE);
-        card.gpu.write_f32(&b.hin, &hin);
-        let ws = group_ws(l);
-        let mut read_len = 3 * n + card.mv_many(il, GROUP, &ws, &b.hin, b.hin_len, 0, &b.out, b.out_len, 3 * n);
-        let net = card.nets.get(&il);
-        if let Some(net) = net {
-            net.step(&card.gpu, &b.out, b.out_len, 3 * n, &b.mx, b.mx_len, &b.y, b.y_len);
-        }
-        if moe.is_some() {
-            card.mv_many(il, ROUTER, &router_ws(l), &b.hin, b.hin_len, n, &b.out, b.out_len, b.r_at);
-            read_len = b.out_len;
-        }
-        drop(tq);
-        let tw = prof::span(prof::WAIT);
-        let out = card.gpu.read_all(vec![(b.out.clone(), read_len)])?.remove(0);
-        drop(tw);
-        let mut st = self.stats.lock().unwrap();
-        st.trips += 1;
-        st.trip_s += t0.elapsed().as_secs_f64();
-        Ok(Carry { group: if net.is_some() { Vec::new() } else { split_rows(&out[3 * n..], &ws) }, router: moe.map(|_| (out[b.r_at..b.nar_at].to_vec(), out[b.nar_at..].to_vec())), mixed: net.is_some() })
-    }
-
-    /// Layer `il` in one trip to its card, after the processor made `y` (the mixer's output before its product; `None`: the card
-    /// made it itself and holds it) and `pre` (the routed experts' preparation): moves `streams` on to the layer's end. With `next_here` the card goes on to the next
-    /// layer's products on its input and they come back; with `head` it goes on to the logits.
-    #[allow(clippy::too_many_arguments)]
-    fn layer_trip(&mut self, m: &Model<'_>, il: usize, y: Option<&[f32]>, streams: &mut Vec<f32>, pre: Option<&MoePre>, next_here: bool, head: bool) -> R<(Carry, Option<Vec<f32>>)> {
+    /// Queue on `card` what `work` asks for; the token's part is number `k` of this step's parts on the card. Parts are queued
+    /// oldest token first: a layer's work reads what the layer before made for THIS token a step ago (the delta-net's output)
+    /// before the layer before overwrites it for the next token.
+    fn queue_work(&self, card: &Card, m: &Model<'_>, work: &Work, k: usize) -> R<()> {
         let c = &m.cfg;
-        let (s, n, ns, lat, eps) = (self.host.simd, c.n_embd, c.n_stream, c.latent, c.eps);
-        let l = &m.w.layers[il];
-        let card = &self.cards[self.host.layer_card[il]];
+        let (n, lat, eps) = (c.n_embd, c.latent, c.eps);
         let (g, b) = (&card.gpu, &card.bufs);
-        let (u_at, f_at, wide_at, g_at) = (0usize, n, 2 * n, 3 * n);
-        let ta = prof::span(prof::ALGEBRA);
-        // ---- what the host sends: every read below is `base + coefficients * updates`, the bases from the streams it has
-        let pa = &l.attn_port;
-        let ms = host::mixed(s, streams, &pa.mix, ns); // the streams after the mixer's write, less the update
-        let dot = |a: &[f32], bb: &[f32]| a.iter().zip(bb).map(|(x, y)| x * y).sum::<f32>();
-        let mut hin: Vec<f32> = Vec::with_capacity(b.hin_len);
-        let mut push = |v: &[f32]| {
-            let o = hin.len();
-            hin.extend_from_slice(v);
-            o
-        };
-        let y_at = y.map(&mut push);
-        let ffn = ffn_port(l);
-        // the feed-forward's read
-        let (mut fb_at, mut fn_at, mut c_fu) = (0, 0, 0f32);
-        if let Some((pf, norm)) = ffn {
-            fb_at = push(&host::combo(s, &ms, &pf.read));
-            fn_at = push(norm);
-            c_fu = dot(&pf.read, &pa.write);
-        }
-        // the routed experts
-        let moe = if let FfnW::Moe { moe, .. } = &l.ffn { Some(moe) } else { None };
-        let (mut cs_at, mut rn_at, mut wt_at, mut n_hot) = (0, 0, 0, 0);
-        if let Some(moe) = moe {
-            let p = pre.ok_or("an expert layer without its preparation")?;
-            n_hot = p.slots.len();
-            cs_at = push(&p.cold_sum);
-            rn_at = push(&moe.routed_norm);
-            let mut wt = p.w_hot.clone();
-            wt.resize(MAX_K, 0.0);
-            wt_at = push(&wt);
-        }
-        // a read after this layer (weights `rn` a stream): its base, and what the mixer's and the feed-forward's updates weigh
-        let after = |rn: &[f32]| -> (Vec<f32>, Terms) {
-            let (base, c_u, c_f) = match ffn {
-                None => (host::combo(s, &ms, rn), dot(rn, &pa.write), 0f32),
-                Some((pf, _)) => {
-                    // through the feed-forward's write: stream t of `ms` weighs sum_i rn[i] * mix[i][t]
-                    let beta: Vec<f32> = (0..ns).map(|t| (0..ns).map(|i| rn[i] * pf.mix[i * ns + t]).sum()).collect();
-                    (host::combo(s, &ms, &beta), dot(&beta, &pa.write), dot(rn, &pf.write))
+        let (hin_all, out_all) = (b.parts * b.hin_len, b.parts * b.out_len);
+        let (hb, ob, ib) = (k * b.hin_len, k * b.out_len, k * 2 * MAX_K);
+        let (u_at, f_at, wide_at, g_at) = (ob, ob + n, ob + 2 * n, ob + 3 * n);
+        let il = work.layer();
+        let l = &m.w.layers[il];
+        let lb = b.lb.get(&il).ok_or_else(|| format!("layer {il} is not on this card"))?;
+        let w = match work {
+            Work::Entry { moe, .. } => {
+                // the host sent the layer's input at 0 and its router's at n
+                card.mv_many(il, GROUP, &group_ws(l), &b.hin, hin_all, hb, &b.out, out_all, g_at);
+                if let Some(net) = card.nets.get(&il) {
+                    net.step(g, &b.out, out_all, g_at, &lb.mx, b.mx_len, &lb.y, b.y_len);
                 }
-            };
-            (base, Terms { off: [u_at, f_at, wide_at], coef: [c_u, c_f, if moe.is_some() { c_f } else { 0.0 }] })
+                if *moe {
+                    card.mv_many(il, ROUTER, &router_ws(l), &b.hin, hin_all, hb + n, &b.out, out_all, ob + b.r_at);
+                }
+                return Ok(());
+            }
+            Work::Layer(w) => w,
         };
-        // the next layer's mixer input, or the head's; and the next layer's router input
-        let next = next_here.then(|| &m.w.layers[il + 1]);
-        let follow: Option<(&[f32], &[f32])> = match next {
-            Some(nx) => Some((&nx.attn_port.read, &nx.attn_norm)),
-            None if head => Some((&m.w.head_read, &m.w.output_norm)),
-            None => None,
+        match w.y_at {
+            Some(at) => card.mv_at(key(wo_of(l)), &b.hin, hin_all, hb + at, &b.out, out_all, u_at),
+            None => card.mv_at(key(wo_of(l)), &lb.y, b.y_len, 0, &b.out, out_all, u_at),
         };
-        let next_moe = next.and_then(|nx| if let FfnW::Moe { moe, .. } = &nx.ffn { Some(moe) } else { None });
-        let (mut nb_at, mut nn_at, mut terms) = (0, 0, Terms::default());
-        if let Some((rn, norm)) = follow {
-            let (base, t) = after(rn);
-            nb_at = push(&base);
-            nn_at = push(norm);
-            terms = t;
-        }
-        let (mut rb_at, mut rnorm_at, mut rterms) = (0, 0, Terms::default());
-        if let Some(nm) = next_moe {
-            let (base, t) = after(&nm.read);
-            rb_at = push(&base);
-            rnorm_at = push(&nm.pre_exp_norm);
-            rterms = t;
-        }
-        if hin.len() > b.hin_len {
-            return Err(format!("layer {il}: {} floats to send, the buffer holds {}", hin.len(), b.hin_len));
-        }
-        hin.resize(b.hin_len, 0.0);
-        drop(ta);
-        // ---- the trip
-        let t0 = Instant::now();
-        let tq = prof::span(prof::QUEUE);
-        g.write_f32(&b.hin, &hin);
-        match y_at {
-            Some(at) => card.mv_at(key(wo_of(l)), &b.hin, b.hin_len, at, &b.out, b.out_len, u_at),
-            None => card.mv_at(key(wo_of(l)), &b.y, b.y_len, 0, &b.out, b.out_len, u_at),
-        };
-        if ffn.is_some() {
-            ops::affine_norm(g, &b.hin, b.hin_len, (fb_at, fn_at), &b.out, b.out_len, &Terms { off: [u_at, 0, 0], coef: [c_fu, 0.0, 0.0] }, &b.cur, n, 0, n, eps);
+        if let Some((fb_at, fn_at, c_fu)) = w.ffn {
+            ops::affine_norm(g, &b.hin, hin_all, (hb + fb_at, hb + fn_at), &b.out, out_all, &Terms { off: [u_at, 0, 0], coef: [c_fu, 0.0, 0.0] }, &lb.cur, n, 0, n, eps);
             let (up, down) = match &l.ffn {
                 FfnW::Dense { up, down, .. } => (up, down),
                 FfnW::Moe { moe, .. } => (&moe.up_shexp, &moe.down_shexp),
-                FfnW::None => unreachable!(),
+                FfnW::None => return Err(format!("layer {il}: a feed-forward read without a feed-forward")),
             };
-            let ff = card.mv_at(key(up), &b.cur, n, 0, &b.h, b.h_len, 0);
-            ops::relu_sqr(g, &b.h, b.h_len, 0, ff, c.relu_clamp);
-            card.mv_at(key(down), &b.h, b.h_len, 0, &b.out, b.out_len, f_at);
+            let ff = card.mv_at(key(up), &lb.cur, n, 0, &lb.h, b.h_len, 0);
+            ops::relu_sqr(g, &lb.h, b.h_len, 0, ff, c.relu_clamp);
+            card.mv_at(key(down), &lb.h, b.h_len, 0, &b.out, out_all, f_at);
         }
-        if let Some(moe) = moe {
+        if let (Some((nar_at, cs_at, rn_at, wt_at, n_hot)), FfnW::Moe { moe, .. }) = (w.moe, &l.ffn) {
             if n_hot > 0 {
-                let p = pre.unwrap();
-                let mut idw = vec![0u32; 2 * MAX_K];
-                p.slots.iter().enumerate().for_each(|(j, &sl)| idw[2 * j] = sl);
-                g.write_u32(&card.ids, &idw);
                 let bank = card.banks.get(&il).ok_or_else(|| format!("layer {il}: experts planned on a card that has no bank"))?;
-                let ff = moe.ff;
-                // the narrow input lies in `out` since the trip before
-                bank.up.go(g, &b.out, b.out_len, (b.nar_at, 0, 1), &b.hx, b.hx_len, (0, ff), n_hot, &card.ids, 2 * MAX_K, card.tune.mx(&bank.up, n_hot), card.tune.mx_sub && bank.up.sub_ok(g));
-                ops::relu_sqr(g, &b.hx, b.hx_len, 0, n_hot * ff, c.relu_clamp);
-                bank.down.go(g, &b.hx, b.hx_len, (0, ff, 1), &b.ys, b.ys_len, (0, lat), n_hot, &card.ids, 2 * MAX_K, card.tune.mx(&bank.down, n_hot), card.tune.mx_sub && bank.down.sub_ok(g));
+                let (ff, ids) = (moe.ff, (&b.ids, b.parts * 2 * MAX_K, ib));
+                bank.up.go(g, &b.hin, hin_all, (hb + nar_at, 0, 1), &lb.hx, b.hx_len, (0, ff), n_hot, ids, card.tune.mx(&bank.up, n_hot), card.tune.mx_sub && bank.up.sub_ok(g));
+                ops::relu_sqr(g, &lb.hx, b.hx_len, 0, n_hot * ff, c.relu_clamp);
+                bank.down.go(g, &lb.hx, b.hx_len, (0, ff, 1), &lb.ys, b.ys_len, (0, lat), n_hot, ids, card.tune.mx(&bank.down, n_hot), card.tune.mx_sub && bank.down.sub_ok(g));
             }
-            ops::wsum_norm(g, &b.hin, b.hin_len, (cs_at, rn_at, wt_at), &b.ys, b.ys_len, n_hot, &b.lat, lat, eps);
-            card.mv_at(key(&moe.latent_up), &b.lat, lat, 0, &b.out, b.out_len, wide_at);
+            ops::wsum_norm(g, &b.hin, hin_all, (hb + cs_at, hb + rn_at, hb + wt_at), &lb.ys, b.ys_len, n_hot, &lb.lat, lat, eps);
+            card.mv_at(key(&moe.latent_up), &lb.lat, lat, 0, &b.out, out_all, wide_at);
         }
-        let mut read_len = g_at;
-        let next_ws = next.map(group_ws).unwrap_or_default();
-        let next_net = if next.is_some() { card.nets.get(&(il + 1)) } else { None };
-        if follow.is_some() {
-            ops::affine_norm(g, &b.hin, b.hin_len, (nb_at, nn_at), &b.out, b.out_len, &terms, &b.nxt, n, 0, n, eps);
-            if next.is_some() {
-                read_len += card.mv_many(il + 1, GROUP, &next_ws, &b.nxt, n, 0, &b.out, b.out_len, g_at);
+        // the updates lie in this token's part of `out`
+        let here = |t: &Terms| Terms { off: [t.off[0] + ob, t.off[1] + ob, t.off[2] + ob], coef: t.coef };
+        if let Some((nb_at, nn_at, terms)) = &w.follow {
+            ops::affine_norm(g, &b.hin, hin_all, (hb + nb_at, hb + nn_at), &b.out, out_all, &here(terms), &lb.nxt, n, 0, n, eps);
+            if w.next_here {
+                let nx = &m.w.layers[il + 1];
+                card.mv_many(il + 1, GROUP, &group_ws(nx), &lb.nxt, n, 0, &b.out, out_all, g_at);
+                if let Some(net) = card.nets.get(&(il + 1)) {
+                    let lbn = b.lb.get(&(il + 1)).ok_or_else(|| format!("layer {} is not on this card", il + 1))?;
+                    net.step(g, &b.out, out_all, g_at, &lbn.mx, b.mx_len, &lbn.y, b.y_len);
+                }
             }
-            if let Some(net) = &next_net {
-                net.step(g, &b.out, b.out_len, g_at, &b.mx, b.mx_len, &b.y, b.y_len);
-                // the host has no use for these products
-                read_len = g_at;
-            }
-            if head {
-                card.mv_at(key(&m.w.output), &b.nxt, n, 0, &b.logits, c.n_vocab, 0);
+            if w.head {
+                card.mv_at(key(&m.w.output), &lb.nxt, n, 0, &b.logits, c.n_vocab, 0);
             }
         }
-        if next_moe.is_some() {
-            ops::affine_norm(g, &b.hin, b.hin_len, (rb_at, rnorm_at), &b.out, b.out_len, &rterms, &b.rt, n, 0, n, eps);
-            card.mv_many(il + 1, ROUTER, &router_ws(next.unwrap()), &b.rt, n, 0, &b.out, b.out_len, b.r_at);
-            read_len = b.out_len;
+        if let Some((rb_at, rnorm_at, rterms)) = &w.router {
+            ops::affine_norm(g, &b.hin, hin_all, (hb + rb_at, hb + rnorm_at), &b.out, out_all, &here(rterms), &lb.rt, n, 0, n, eps);
+            card.mv_many(il + 1, ROUTER, &router_ws(&m.w.layers[il + 1]), &lb.rt, n, 0, &b.out, out_all, ob + b.r_at);
         }
-        let mut want = vec![(b.out.clone(), read_len)];
-        if head {
-            want.push((b.logits.clone(), c.n_vocab));
-        }
-        drop(tq);
-        let tw = prof::span(prof::WAIT);
-        let mut vals = g.read_all(want)?.into_iter();
-        drop(tw);
-        let out = vals.next().unwrap();
-        let logits = vals.next();
-        {
-            let mut st = self.stats.lock().unwrap();
-            st.trips += 1;
-            st.trip_s += t0.elapsed().as_secs_f64();
-        }
-        // ---- the streams at the end of the layer, as the host keeps them
-        let _ta = prof::span(prof::ALGEBRA);
-        let mut s1 = ms;
-        for t in 0..ns {
-            kern::axpy(s, pa.write[t], &out[u_at..u_at + n], &mut s1[t * n..(t + 1) * n]);
-        }
-        if let Some((pf, _)) = ffn {
-            let mut f = out[f_at..f_at + n].to_vec();
-            if moe.is_some() {
-                kern::axpy(s, 1.0, &out[wide_at..wide_at + n], &mut f);
-            }
-            host::write(s, &mut s1, &pf.mix, &pf.write, &f);
-        }
-        *streams = s1;
-        let group = if next_net.is_some() { Vec::new() } else { split_rows(&out[g_at..], &next_ws) };
-        let carry = Carry { group, router: next_moe.map(|_| (out[b.r_at..b.nar_at].to_vec(), out[b.nar_at..].to_vec())), mixed: next_net.is_some() };
-        Ok((carry, logits))
+        Ok(())
     }
 
     /// The delta-net layers' state as the cards hold it now.
@@ -839,53 +795,108 @@ impl DevEngine {
         }
     }
 
-    /// One token, a layer a trip.
-    fn pass(&mut self, m: &Model<'_>, st: &mut State, tok: u32, want_logits: bool) -> R<Option<Vec<f32>>> {
-        let nl = m.cfg.n_layer;
-        let mut streams = m.embed(tok).map_err(|e| e.to_string())?;
-        let mut carry = self.group_trip(m, 0, &streams)?;
-        let mut logits = None;
-        for il in 0..nl {
-            let host = &self.host;
-            // the router's choice; then, side by side when there is something for the second: the mixer between its products,
-            // and the picked experts no card holds
-            let (mut pre, cold) = match &carry.router {
-                Some((scores, _)) => {
-                    let (p, cold) = host.moe_route(m, il, scores)?;
-                    (Some(p), cold)
+    /// The tokens `toks` of the sequence `st`, in order; the logits after the last one when asked for. Every token goes through
+    /// the stages (`HostSide::stages`) one a step; with several tokens, up to `pipe` are on their way at once, each a stage
+    /// behind the one before it, and a step is one trip to each card that has a token: the cards work at the same time.
+    fn run(&mut self, m: &Model<'_>, st: &mut State, toks: &[u32], want_logits: bool) -> R<Option<Vec<f32>>> {
+        let total = self.host.stages.len();
+        let n = m.cfg.n_embd;
+        let mut flights: Vec<Flight> = Vec::new();
+        let (mut next, mut logits) = (0usize, None);
+        while next < toks.len() || !flights.is_empty() {
+            if next < toks.len() && flights.len() < self.pipe {
+                flights.push(Flight { streams: m.embed(toks[next]).map_err(|e| e.to_string())?, carry: Carry { group: Vec::new(), router: None, mixed: false }, pos: 0, want_logits: want_logits && next + 1 == toks.len() });
+                next += 1;
+            }
+            // ---- the processor's part of every token's stage
+            let works = self.host.prepare(m, st, &mut flights)?;
+            // ---- a trip a card: send, queue (oldest token first), let the card start
+            let t0 = Instant::now();
+            let tq = prof::span(prof::QUEUE);
+            let mut on_card: Vec<Vec<usize>> = vec![Vec::new(); self.cards.len()];
+            for (i, w) in works.iter().enumerate() {
+                on_card[self.host.layer_card[w.layer()]].push(i);
+            }
+            for (ci, mine) in on_card.iter().enumerate() {
+                if mine.is_empty() {
+                    continue;
                 }
-                None => (None, Vec::new()),
-            };
-            let y = if cold.is_empty() {
-                (!carry.mixed).then(|| host.mixer_mid(m, il, &carry.group, &streams, st))
-            } else {
-                let narrow = &carry.router.as_ref().unwrap().1;
-                let p = pre.as_mut().unwrap();
-                if carry.mixed {
-                    host.moe_cold(m, il, narrow, &cold, p)?;
-                    None
-                } else {
-                    let (y, r) = rayon::join(|| host.mixer_mid(m, il, &carry.group, &streams, st), || host.moe_cold(m, il, narrow, &cold, p));
-                    r?;
-                    Some(y)
+                let card = &self.cards[ci];
+                let b = &card.bufs;
+                if mine.len() > b.parts {
+                    return Err(format!("card {ci}: {} tokens in a step, room for {}", mine.len(), b.parts));
                 }
-            };
-            let last = il + 1 == nl;
-            let next_here = !last && host.layer_card[il + 1] == host.layer_card[il];
-            let (next, lg) = self.layer_trip(m, il, y.as_deref(), &mut streams, pre.as_ref(), next_here, last && want_logits)?;
-            if let Some(p) = &pre {
+                let mut hin = vec![0f32; mine.len() * b.hin_len];
+                let mut ids = vec![0u32; mine.len() * 2 * MAX_K];
+                for (k, &i) in mine.iter().enumerate() {
+                    let part = works[i].hin();
+                    if part.len() > b.hin_len {
+                        return Err(format!("layer {}: {} floats to send, a part holds {}", works[i].layer(), part.len(), b.hin_len));
+                    }
+                    hin[k * b.hin_len..k * b.hin_len + part.len()].copy_from_slice(part);
+                    if let Work::Layer(w) = &works[i] {
+                        ids[k * 2 * MAX_K..k * 2 * MAX_K + w.ids.len()].copy_from_slice(&w.ids);
+                    }
+                }
+                // only the parts in use: handles cut to what is sent
+                card.gpu.write_f32(&lb_q4_gpu::store::first_bytes(b.hin.clone(), hin.len() * 4), &hin);
+                card.gpu.write_u32(&lb_q4_gpu::store::first_bytes(b.ids.clone(), ids.len() * 4), &ids);
+                for (k, &i) in mine.iter().enumerate() {
+                    self.queue_work(card, m, &works[i], k)?;
+                }
+                card.gpu.flush_queue();
+            }
+            drop(tq);
+            // ---- read every card's parts
+            let tw = prof::span(prof::WAIT);
+            let mut outs: Vec<Vec<f32>> = vec![Vec::new(); self.cards.len()];
+            let mut trips = 0u64;
+            for (ci, mine) in on_card.iter().enumerate() {
+                if mine.is_empty() {
+                    continue;
+                }
+                let card = &self.cards[ci];
+                let mut want = vec![(card.bufs.out.clone(), mine.len() * card.bufs.out_len)];
+                let head = mine.iter().any(|&i| matches!(&works[i], Work::Layer(w) if w.head));
+                if head {
+                    want.push((card.bufs.logits.clone(), m.cfg.n_vocab));
+                }
+                let mut vals = card.gpu.read_all(want)?.into_iter();
+                outs[ci] = vals.next().unwrap();
+                if head {
+                    logits = vals.next();
+                }
+                trips += 1;
+            }
+            drop(tw);
+            {
                 let mut s = self.stats.lock().unwrap();
-                s.cpu_expert_s += p.cpu_s;
-                s.served.card += p.served.card;
-                s.served.ram += p.served.ram;
-                s.served.disk += p.served.disk;
-                s.served.disk_bytes += p.served.disk_bytes;
-                s.served.disk_s += p.served.disk_s;
+                s.trips += trips;
+                s.trip_s += t0.elapsed().as_secs_f64();
             }
-            logits = lg;
-            if !last {
-                carry = if next_here { next } else { self.group_trip(m, il + 1, &streams)? };
+            // ---- every token moves on by its stage
+            let _ta = prof::span(prof::ALGEBRA);
+            let mut k_of = vec![0usize; works.len()];
+            for mine in &on_card {
+                mine.iter().enumerate().for_each(|(k, &i)| k_of[i] = k);
             }
+            for (i, (work, f)) in works.into_iter().zip(flights.iter_mut()).enumerate() {
+                let b = &self.cards[self.host.layer_card[work.layer()]].bufs;
+                let part = &outs[self.host.layer_card[work.layer()]][k_of[i] * b.out_len..(k_of[i] + 1) * b.out_len];
+                if let Work::Layer(w) = &work {
+                    if let Some(p) = &w.pre {
+                        let mut s = self.stats.lock().unwrap();
+                        s.cpu_expert_s += p.cpu_s;
+                        s.served.card += p.served.card;
+                        s.served.ram += p.served.ram;
+                        s.served.disk += p.served.disk;
+                        s.served.disk_bytes += p.served.disk_bytes;
+                        s.served.disk_s += p.served.disk_s;
+                    }
+                }
+                self.host.finish(m, work, part, (n, b.r_at, b.nar_at), f);
+            }
+            flights.retain(|f| f.pos < total);
         }
         Ok(logits)
     }
@@ -959,19 +970,24 @@ impl HostSide {
         Ok((pre, cold))
     }
 
-    /// The picked experts of layer `il` that no card holds, on the processor (from RAM, or read from the file first), weighed
-    /// and summed into `pre`.
-    fn moe_cold(&self, m: &Model<'_>, il: usize, narrow: &[f32], cold: &[(usize, f32, bool)], pre: &mut MoePre) -> R<()> {
-        let FfnW::Moe { moe, .. } = &m.w.layers[il].ffn else { return Err(format!("layer {il} has no experts")) };
+    /// The picked experts that no card holds, for every token of a step at once: each on a thread of its own (from RAM, from
+    /// the mapped file, or read from the file first), weighed and summed into its token's `pre`. A job: (token's index in
+    /// `pres`, layer, expert, weight, whether it comes from the file).
+    fn cold_experts(&self, m: &Model<'_>, jobs: &[(usize, usize, usize, f32, bool)], narrows: &[&[f32]], pres: &mut [Option<MoePre>]) -> R<()> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
         let (c, s) = (&m.cfg, self.simd);
-        let (ff, lat) = (moe.ff, c.latent);
+        let lat = c.latent;
         let t0 = Instant::now();
         let _t = prof::span(prof::COLD);
-        // an expert a thread when there are several; one alone has its rows shared among the threads
-        let run = |up: &QuantMat<'_>, down: &QuantMat<'_>| if cold.len() > 1 { host::expert_one(s, up, down, narrow, c.relu_clamp) } else { host::expert(s, up, down, narrow, c.relu_clamp) };
-        let done: Vec<R<(Vec<f32>, u64, f64)>> = cold
+        let done: Vec<R<(Vec<f32>, u64, f64)>> = jobs
             .par_iter()
-            .map(|&(e, _, disk)| {
+            .map(|&(i, il, e, _, disk)| {
+                let FfnW::Moe { moe, .. } = &m.w.layers[il].ffn else { return Err(format!("layer {il} has no experts")) };
+                let (ff, narrow) = (moe.ff, narrows[i]);
+                // an expert a thread when there are several; one alone has its rows shared among the threads
+                let run = |up: &QuantMat<'_>, down: &QuantMat<'_>| if jobs.len() > 1 { host::expert_one(s, up, down, narrow, c.relu_clamp) } else { host::expert(s, up, down, narrow, c.relu_clamp) };
                 let (vu, vd) = (sub(&moe.up_exps, e * ff, ff), sub(&moe.down_exps, e * lat, lat));
                 if !disk {
                     let (up, down) = &self.ram[&(il, e)];
@@ -986,8 +1002,10 @@ impl HostSide {
                 }
             })
             .collect();
-        for (r, &(_, we, disk)) in done.into_iter().zip(cold) {
+        let cpu_s = t0.elapsed().as_secs_f64();
+        for (r, &(i, _, _, we, disk)) in done.into_iter().zip(jobs) {
             let (y, bytes, ds) = r?;
+            let pre = pres[i].as_mut().ok_or("an expert for a token without experts")?;
             kern::axpy(s, we, &y, &mut pre.cold_sum);
             if disk {
                 pre.served.disk += 1;
@@ -996,9 +1014,180 @@ impl HostSide {
             } else {
                 pre.served.ram += 1;
             }
+            // the step's time on these experts, shared out by expert
+            pre.cpu_s += cpu_s / jobs.len() as f64;
         }
-        pre.cpu_s = t0.elapsed().as_secs_f64();
         Ok(())
+    }
+
+    /// The processor's part of every token's next stage, before the trip: the routers' choices, then side by side the experts
+    /// no card holds (all tokens' at once) and the mixers that run on the processor (attention; the delta-net when it is not on
+    /// the cards), then what each trip is to send.
+    fn prepare(&self, m: &Model<'_>, st: &mut State, flights: &mut [Flight]) -> R<Vec<Work>> {
+        let nl = m.cfg.n_layer;
+        let stage = |f: &Flight| self.stages[f.pos];
+        // 1. routers
+        let mut pres: Vec<Option<MoePre>> = Vec::with_capacity(flights.len());
+        let mut jobs: Vec<(usize, usize, usize, f32, bool)> = Vec::new();
+        for (i, f) in flights.iter().enumerate() {
+            match (stage(f), &f.carry.router) {
+                (Stage::Layer(il), Some((scores, _))) => {
+                    let (p, cold) = self.moe_route(m, il, scores)?;
+                    jobs.extend(cold.into_iter().map(|(e, we, disk)| (i, il, e, we, disk)));
+                    pres.push(Some(p));
+                }
+                _ => pres.push(None),
+            }
+        }
+        // 2. cold experts of all tokens | the mixers on the processor, one token after the other (each its own layer's state)
+        let narrows: Vec<&[f32]> = flights.iter().map(|f| f.carry.router.as_ref().map_or(&[][..], |r| r.1.as_slice())).collect();
+        let (cold, ys) = rayon::join(
+            || self.cold_experts(m, &jobs, &narrows, &mut pres),
+            || {
+                flights
+                    .iter()
+                    .map(|f| match stage(f) {
+                        Stage::Layer(il) if !f.carry.mixed => Some(self.mixer_mid(m, il, &f.carry.group, &f.streams, st)),
+                        _ => None,
+                    })
+                    .collect::<Vec<Option<Vec<f32>>>>()
+            },
+        );
+        cold?;
+        // 3. what to send
+        let _ta = prof::span(prof::ALGEBRA);
+        let mut works = Vec::with_capacity(flights.len());
+        for ((f, pre), y) in flights.iter().zip(pres).zip(ys) {
+            works.push(match stage(f) {
+                Stage::Entry(il) => self.entry_work(m, il, &f.streams),
+                Stage::Layer(il) => {
+                    let last = il + 1 == nl;
+                    let next_here = !last && self.layer_card[il + 1] == self.layer_card[il];
+                    let narrow = f.carry.router.as_ref().map(|r| r.1.as_slice());
+                    Work::Layer(Box::new(self.layer_work(m, il, y.as_deref(), &f.streams, pre, narrow, next_here, last && f.want_logits)?))
+                }
+            });
+        }
+        Ok(works)
+    }
+
+    /// The first products of a run of layers on one card: the host makes layer `il`'s input (and its router's) from its
+    /// streams.
+    fn entry_work(&self, m: &Model<'_>, il: usize, streams: &[f32]) -> Work {
+        let (c, s) = (&m.cfg, self.simd);
+        let l = &m.w.layers[il];
+        let mut hin = host::read(s, streams, &l.attn_port.read, &l.attn_norm, c.eps);
+        let moe = if let FfnW::Moe { moe, .. } = &l.ffn { Some(moe) } else { None };
+        if let Some(moe) = moe {
+            hin.extend(host::read(s, streams, &moe.read, &moe.pre_exp_norm, c.eps));
+        }
+        Work::Entry { il, hin, moe: moe.is_some() }
+    }
+
+    /// Layer `il` of a token, after the processor made `y` (the mixer's output before its product; `None`: the card made it
+    /// itself and holds it) and `pre` (the routed experts' preparation). Every read the card is to make is
+    /// `base + coefficients * updates`: the bases come from the streams the host has, the updates are made in the trip.
+    #[allow(clippy::too_many_arguments)]
+    fn layer_work(&self, m: &Model<'_>, il: usize, y: Option<&[f32]>, streams: &[f32], pre: Option<MoePre>, narrow: Option<&[f32]>, next_here: bool, head: bool) -> R<LayerWork> {
+        let c = &m.cfg;
+        let (s, n, ns) = (self.simd, c.n_embd, c.n_stream);
+        let l = &m.w.layers[il];
+        // the offsets of the updates inside a token's part of `out`
+        let (u_at, f_at, wide_at) = (0usize, n, 2 * n);
+        let pa = &l.attn_port;
+        let ms = host::mixed(s, streams, &pa.mix, ns); // the streams after the mixer's write, less the update
+        let dot = |a: &[f32], bb: &[f32]| a.iter().zip(bb).map(|(x, y)| x * y).sum::<f32>();
+        let mut hin: Vec<f32> = Vec::new();
+        let mut push = |v: &[f32]| {
+            let o = hin.len();
+            hin.extend_from_slice(v);
+            o
+        };
+        let y_at = y.map(&mut push);
+        let ffn_p = ffn_port(l);
+        // the feed-forward's read
+        let ffn = ffn_p.map(|(pf, norm)| (push(&host::combo(s, &ms, &pf.read)), push(norm), dot(&pf.read, &pa.write)));
+        // the routed experts
+        let moe_w = if let FfnW::Moe { moe, .. } = &l.ffn { Some(moe) } else { None };
+        let (mut moe, mut ids) = (None, Vec::new());
+        if let Some(mw) = moe_w {
+            let p = pre.as_ref().ok_or("an expert layer without its preparation")?;
+            let narrow = narrow.ok_or("an expert layer without its narrow input")?;
+            let mut wt = p.w_hot.clone();
+            wt.resize(MAX_K, 0.0);
+            moe = Some((push(narrow), push(&p.cold_sum), push(&mw.routed_norm), push(&wt), p.slots.len()));
+            ids = vec![0u32; 2 * MAX_K];
+            p.slots.iter().enumerate().for_each(|(j, &sl)| ids[2 * j] = sl);
+        }
+        // a read after this layer (weights `rn` a stream): its base, and what the mixer's and the feed-forward's updates weigh
+        let after = |rn: &[f32]| -> (Vec<f32>, Terms) {
+            let (base, c_u, c_f) = match ffn_p {
+                None => (host::combo(s, &ms, rn), dot(rn, &pa.write), 0f32),
+                Some((pf, _)) => {
+                    // through the feed-forward's write: stream t of `ms` weighs sum_i rn[i] * mix[i][t]
+                    let beta: Vec<f32> = (0..ns).map(|t| (0..ns).map(|i| rn[i] * pf.mix[i * ns + t]).sum()).collect();
+                    (host::combo(s, &ms, &beta), dot(&beta, &pa.write), dot(rn, &pf.write))
+                }
+            };
+            (base, Terms { off: [u_at, f_at, wide_at], coef: [c_u, c_f, if moe_w.is_some() { c_f } else { 0.0 }] })
+        };
+        // the next layer's mixer input, or the head's; and the next layer's router input
+        let next = next_here.then(|| &m.w.layers[il + 1]);
+        let follow_of: Option<(&[f32], &[f32])> = match next {
+            Some(nx) => Some((&nx.attn_port.read, &nx.attn_norm)),
+            None if head => Some((&m.w.head_read, &m.w.output_norm)),
+            None => None,
+        };
+        let follow = follow_of.map(|(rn, norm)| {
+            let (base, t) = after(rn);
+            (push(&base), push(norm), t)
+        });
+        let router = next.and_then(|nx| if let FfnW::Moe { moe, .. } = &nx.ffn { Some(moe) } else { None }).map(|nm| {
+            let (base, t) = after(&nm.read);
+            (push(&base), push(&nm.pre_exp_norm), t)
+        });
+        Ok(LayerWork { il, hin, ids, y_at, ffn, moe, follow, router, next_here, head, ms, pre })
+    }
+
+    /// After the trip: the token's streams at the end of its stage, and what the trip brought for its next one. `part` is the
+    /// token's part of what the card wrote; `(n, r_at, nar_at)` say where things lie in it.
+    fn finish(&self, m: &Model<'_>, work: Work, part: &[f32], (n, r_at, nar_at): (usize, usize, usize), f: &mut Flight) {
+        let s = self.simd;
+        let g_at = 3 * n;
+        // the next stage's layer: the one the card went on to
+        let (il, next) = match &work {
+            Work::Entry { il, .. } => (*il, Some(*il)),
+            Work::Layer(w) => (w.il, w.next_here.then_some(w.il + 1)),
+        };
+        if let Work::Layer(w) = work {
+            let l = &m.w.layers[il];
+            let ns = m.cfg.n_stream;
+            let mut s1 = w.ms;
+            for t in 0..ns {
+                kern::axpy(s, l.attn_port.write[t], &part[..n], &mut s1[t * n..(t + 1) * n]);
+            }
+            if let Some((pf, _)) = ffn_port(l) {
+                let mut fu = part[n..2 * n].to_vec();
+                if matches!(l.ffn, FfnW::Moe { .. }) {
+                    kern::axpy(s, 1.0, &part[2 * n..3 * n], &mut fu);
+                }
+                host::write(s, &mut s1, &pf.mix, &pf.write, &fu);
+            }
+            f.streams = s1;
+        }
+        f.carry = match next {
+            Some(nx) => {
+                let l = &m.w.layers[nx];
+                let mixed = self.net_on_card[nx];
+                Carry {
+                    group: if mixed { Vec::new() } else { split_rows(&part[g_at..], &group_ws(l)) },
+                    router: matches!(l.ffn, FfnW::Moe { .. }).then(|| (part[r_at..nar_at].to_vec(), part[nar_at..].to_vec())),
+                    mixed,
+                }
+            }
+            None => Carry { group: Vec::new(), router: None, mixed: false },
+        };
+        f.pos += 1;
     }
 
     /// The bytes of `view` (a slice of the mapped model) read from the file tier.
@@ -1057,7 +1246,8 @@ pub fn open_cards(spec: &str) -> R<Vec<Gpu>> {
 /// * `LB_NC_SPLIT`: the first layer of the second and every further card (default: by the cards' budgets);
 /// * `LB_NC_DISK_DIR`: read the file tier from the same file names in this folder; `LB_NC_DIRECT=1`: past the page cache;
 /// * `LB_NC_TRIPS=1`: product by product instead of a layer a trip;
-/// * `LB_NC_DELTA_HOST=1`: the delta-net layers' step and state on the processor instead of on the cards.
+/// * `LB_NC_DELTA_HOST=1`: the delta-net layers' step and state on the processor instead of on the cards;
+/// * `LB_NC_PIPE`: most tokens of a prompt on their way through the layers at once (default 64; 1: one after the other).
 pub fn attach_from_env(m: &mut Model<'_>, g: &GgufSet) -> R<Option<(Loaded, Arc<Mutex<Stats>>)>> {
     let Ok(cards) = std::env::var("LB_NC_CARDS") else { return Ok(None) };
     let var = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
@@ -1078,6 +1268,10 @@ pub fn attach_from_env(m: &mut Model<'_>, g: &GgufSet) -> R<Option<(Loaded, Arc<
         direct: var("LB_NC_DIRECT").is_some_and(|v| v != "0"),
         chain: !var("LB_NC_TRIPS").is_some_and(|v| v != "0"),
         delta_on_card: !var("LB_NC_DELTA_HOST").is_some_and(|v| v != "0"),
+        pipe: match var("LB_NC_PIPE") {
+            Some(v) => v.parse().map_err(|_| format!("LB_NC_PIPE={v:?}"))?,
+            None => 64,
+        },
         split: match var("LB_NC_SPLIT") {
             Some(v) => nums("LB_NC_SPLIT", &v)?,
             None => Vec::new(),
@@ -1098,11 +1292,21 @@ impl Engine for DevEngine {
         if !self.chain {
             return None;
         }
+        self.tokens(m, st, &[tok], want_logits)
+    }
+
+    fn tokens(&mut self, m: &Model<'_>, st: &mut State, toks: &[u32], want_logits: bool) -> Option<R<Option<Vec<f32>>>> {
+        if !self.chain {
+            return None;
+        }
+        if toks.is_empty() {
+            return Some(Ok(None));
+        }
         if !self.delta_on_card {
-            return Some(self.pass(m, st, tok, want_logits));
+            return Some(self.run(m, st, toks, want_logits));
         }
         // the delta-net layers' state lives on the cards: make them hold this sequence's, and mark the sequence afterwards
-        let r = self.claim(st).and_then(|()| self.pass(m, st, tok, want_logits));
+        let r = self.claim(st).and_then(|()| self.run(m, st, toks, want_logits));
         if r.is_ok() {
             self.stamp += 1;
             self.owner = self.stamp;

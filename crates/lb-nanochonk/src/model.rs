@@ -371,6 +371,23 @@ impl<'a> Model<'a> {
         self.mm1(&self.w.output, h)
     }
 
+    /// The tokens `toks` in order; the logits after the last one when asked for. An engine that runs whole layers takes them
+    /// together (they follow each other through the layers and share the trips to the cards); otherwise one after the other.
+    pub fn forward_all(&self, st: &mut State, toks: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>> {
+        if let Some(e) = self.on_engine() {
+            if let Some(r) = e.lock().unwrap().tokens(self, st, toks, want_logits) {
+                let out = r.map_err(|e| anyhow!("the engine failed in {} tokens: {e}", toks.len()))?;
+                st.pos += toks.len();
+                return Ok(out);
+            }
+        }
+        let mut last = None;
+        for (i, &t) in toks.iter().enumerate() {
+            last = self.forward(st, t, want_logits && i + 1 == toks.len(), None)?;
+        }
+        Ok(last)
+    }
+
     /// Make `st` hold everything of its sequence: an engine that keeps the delta-net layers' state on its cards hands it over.
     /// To be called before a state is copied (a checkpoint); cheap when nothing is out.
     pub fn sync_state(&self, st: &mut State) -> Result<()> {
@@ -388,8 +405,9 @@ impl<'a> Model<'a> {
         // an engine that runs whole layers takes the token (nothing can be tapped inside it)
         if let (Some(e), true) = (self.on_engine(), taps.is_none()) {
             if let Some(r) = e.lock().unwrap().token(self, st, tok, want_logits) {
+                let out = r.map_err(|e| anyhow!("the engine failed in a token: {e}"))?;
                 st.pos += 1;
-                return r.map_err(|e| anyhow!("the engine failed in a token: {e}"));
+                return Ok(out);
             }
         }
         // this pass moves the state held here on: fetch it first if an engine has the newest, and the engine's copy is then old

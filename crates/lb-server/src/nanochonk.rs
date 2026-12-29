@@ -114,11 +114,7 @@ impl Decoder for Chonk {
     fn forward_vec(&self, tokens: &[u32], cache: &mut ChonkCache, all_logits: bool) -> Vec<f32> {
         assert!(!all_logits, "the nemochonk decoder returns the last position's logits only");
         assert!(cache.st.pos + tokens.len() <= self.cap, "{} tokens do not fit the context of {}", cache.st.pos + tokens.len(), self.cap);
-        let mut last = None;
-        for (i, &t) in tokens.iter().enumerate() {
-            last = self.model.forward(&mut cache.st, t, i + 1 == tokens.len(), None).expect("forward");
-        }
-        last.expect("at least one token")
+        self.model.forward_all(&mut cache.st, tokens, true).expect("forward").expect("at least one token")
     }
     fn max_context(&self) -> usize {
         self.cap

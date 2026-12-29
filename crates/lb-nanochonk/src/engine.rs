@@ -23,6 +23,12 @@ pub trait Engine: Send {
         None
     }
 
+    /// Several tokens of one sequence in order (a prompt), the logits after the last one when asked for: an engine that runs
+    /// whole layers may have them on their way at the same time. `None` as for [`Engine::token`].
+    fn tokens(&mut self, _m: &Model<'_>, _st: &mut State, _toks: &[u32], _want_logits: bool) -> Option<Result<Option<Vec<f32>>, String>> {
+        None
+    }
+
     /// Copy into `st` what the engine holds of its sequence beyond `st` itself (the delta-net layers' state when it lives on
     /// the cards), so that `st` can be copied and used again later.
     fn save_state(&mut self, _st: &mut State) -> Result<(), String> {

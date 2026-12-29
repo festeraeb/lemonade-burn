@@ -32,7 +32,7 @@ fn scale(e: u32, #[comptime] sub: bool) -> f32 {
 }
 
 #[cube(launch)]
-fn mx_kernel(qs: &[u32], ex: &[u32], x: &[f32], ids: &[u32], out: &mut [f32], rows: u32, cols: u32, x_off: u32, x_stride: u32, x_div: u32, o_off: u32, o_stride: u32, nk: u32, #[comptime] xlen: usize, #[comptime] lanes: usize, #[comptime] sub: bool) {
+fn mx_kernel(qs: &[u32], ex: &[u32], x: &[f32], ids: &[u32], out: &mut [f32], rows: u32, cols: u32, x_off: u32, x_stride: u32, x_div: u32, o_off: u32, o_stride: u32, nk: u32, id_off: u32, #[comptime] xlen: usize, #[comptime] lanes: usize, #[comptime] sub: bool) {
     let mut xl = Shared::<[f32]>::new_slice(xlen);
     let mut sm = Shared::<[f32]>::new_slice(128usize);
     let u = UNIT_POS as usize;
@@ -60,7 +60,7 @@ fn mx_kernel(qs: &[u32], ex: &[u32], x: &[f32], ids: &[u32], out: &mut [f32], ro
     let ok = gr < r_n * nk as usize;
     let mut acc = 0.0f32;
     if ok {
-        let b0 = (ids[2usize * kc] as usize * r_n + (gr - kc * r_n)) * nb;
+        let b0 = (ids[id_off as usize + 2usize * kc] as usize * r_n + (gr - kc * r_n)) * nb;
         let mut b = lane;
         while b < nb {
             let blk = b0 + b;
@@ -159,17 +159,19 @@ impl MxMat {
     #[allow(clippy::too_many_arguments)]
     pub fn mv(&self, g: &Gpu, x: &Handle, x_len: usize, (x_off, x_stride): (usize, usize), out: &Handle, out_len: usize, (o_off, o_stride): (usize, usize), m: usize, lanes: usize, sub: bool) {
         assert!(m <= MAX_M && self.n == 1);
-        self.go(g, x, x_len, (x_off, x_stride, 1), out, out_len, (o_off, o_stride), m, &self.zero, 2 * MAX_M, lanes, sub);
+        self.go(g, x, x_len, (x_off, x_stride, 1), out, out_len, (o_off, o_stride), m, (&self.zero, 2 * MAX_M, 0), lanes, sub);
     }
 
     /// Routed pairs: `out[p*rows ..] = W[ids[2p]] . x[(p / x_div) * x_stride ..]`, `p < np`.
     #[allow(clippy::too_many_arguments)]
     pub fn multi(&self, g: &Gpu, x: &Handle, x_len: usize, x_stride: usize, x_div: usize, out: &Handle, np: usize, ids: &Handle, lanes: usize, sub: bool) {
-        self.go(g, x, x_len, (0, x_stride, x_div), out, np * self.rows, (0, self.rows), np, ids, 2 * np, lanes, sub);
+        self.go(g, x, x_len, (0, x_stride, x_div), out, np * self.rows, (0, self.rows), np, (ids, 2 * np, 0), lanes, sub);
     }
 
+    /// The general form: product `k < nk` is matrix `ids[ids_off + 2k]` of the stack times `x[x_off + (k / x_div) * x_stride ..]`, written
+    /// to `out[o_off + k * o_stride ..]`; `ids_len` is the length of the ids buffer.
     #[allow(clippy::too_many_arguments)]
-    pub fn go(&self, g: &Gpu, x: &Handle, x_len: usize, (x_off, x_stride, x_div): (usize, usize, usize), out: &Handle, out_len: usize, (o_off, o_stride): (usize, usize), nk: usize, ids: &Handle, ids_len: usize, lanes: usize, sub: bool) {
+    pub fn go(&self, g: &Gpu, x: &Handle, x_len: usize, (x_off, x_stride, x_div): (usize, usize, usize), out: &Handle, out_len: usize, (o_off, o_stride): (usize, usize), nk: usize, (ids, ids_len, ids_off): (&Handle, usize, usize), lanes: usize, sub: bool) {
         let per = 128 / lanes;
         assert!(self.lanes_ok(lanes, nk), "mxmv: {} rows do not fill cubes of {per} (lanes {lanes})", self.rows);
         assert!(!sub || self.max_e <= SUB_MAX_E, "mxmv: exponent byte {} is too large for the sub form", self.max_e);
@@ -195,6 +197,7 @@ impl MxMat {
                 o_off as u32,
                 o_stride as u32,
                 nk as u32,
+                ids_off as u32,
                 self.cols,
                 lanes,
                 sub,

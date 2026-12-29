@@ -54,7 +54,7 @@ fn mx() {
                         fp4::qmv(&gpu, &old, &xh, x.len(), 0, &out, rows, 0)
                     }
                 } else {
-                    m.go(&gpu, &xh, x.len(), (0, cols, 1), &out, nk * rows, (0, rows), nk, &ih, 2 * nk, lanes, sub)
+                    m.go(&gpu, &xh, x.len(), (0, cols, 1), &out, nk * rows, (0, rows), nk, (&ih, 2 * nk, 0), lanes, sub)
                 }
             };
             go();
