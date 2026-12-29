@@ -79,6 +79,11 @@ impl Rows {
         // SAFETY: inside the run
         unsafe { self.ptr.add(r * self.rb) }
     }
+    /// One row for the plain reader. Row by row, because rows may lie further apart than their own bytes (a piece out of longer rows).
+    fn view(&self, r: usize) -> QuantMat<'_> {
+        // SAFETY: the bytes of row `r`, inside the run
+        QuantMat::new(self.ty, 1, self.cols, unsafe { std::slice::from_raw_parts(self.row(r), row_bytes(self.ty, self.cols)) })
+    }
 }
 
 /// `out[r] = row r . x`.
@@ -112,10 +117,9 @@ pub unsafe fn rows_dot(s: Simd, m: &Rows, x: *const f32, out: *mut f32) {
             _ => {}
         }
     }
-    let q = QuantMat::new(m.ty, m.rows, m.cols, std::slice::from_raw_parts(m.ptr, m.rows * m.rb));
     let x = std::slice::from_raw_parts(x, m.cols);
     for r in 0..m.rows {
-        *out.add(r) = q.dot(r, x);
+        *out.add(r) = m.view(r).dot(0, x);
     }
 }
 
@@ -132,8 +136,7 @@ unsafe fn unpack(s: Simd, m: &Rows, r: usize, out: *mut f32) {
             _ => {}
         }
     }
-    let q = QuantMat::new(m.ty, m.rows, m.cols, std::slice::from_raw_parts(m.ptr, m.rows * m.rb));
-    q.dequant_row(r, std::slice::from_raw_parts_mut(out, m.cols));
+    m.view(r).dequant_row(0, std::slice::from_raw_parts_mut(out, m.cols));
 }
 
 /// Values unpacked at a time: a group of rows over this many columns stays in the first cache while it meets the tokens.
@@ -791,6 +794,40 @@ mod tests {
                             assert!((got - want).abs() < 2e-6 * size, "{ty:?} {s:?} n {n} token {t} row {r}: {got} against {want}");
                         }
                         assert!(out[t * (rows + 3) + rows..][..3].iter().all(|v| *v == 0.0), "written past the rows");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Some blocks out of each of many longer rows, as a piece of an expert's way down takes them, on every instruction set and without any.
+    #[test]
+    fn rows_that_lie_apart_are_those_of_the_row_reader() {
+        for ty in [GgmlType::Q8_0, GgmlType::MXFP4] {
+            let (rows, long, cols) = (23, 512, 96);
+            let bytes = matrix(ty, rows, long, 11);
+            let q = QuantMat::new(ty, rows, long, &bytes);
+            let mut r = rng(13);
+            for first in [0usize, 64, long - cols] {
+                for n in [1usize, 2, 5] {
+                    let x: Vec<f32> = (0..n * cols).map(|_| (r() % 2001) as f32 / 1000.0 - 1.0).collect();
+                    let want: Vec<f64> = (0..n * rows)
+                        .map(|i| {
+                            let mut row = vec![0f32; long];
+                            q.dequant_row(i % rows, &mut row);
+                            row[first..first + cols].iter().zip(&x[i / rows * cols..]).map(|(a, b)| *a as f64 * *b as f64).sum()
+                        })
+                        .collect();
+                    let size = want.iter().fold(0f64, |m, v| m.max(v.abs()));
+                    for s in levels() {
+                        // SAFETY: the piece begins inside the first row, `cols` values fit behind `first`
+                        let m = Rows { ptr: unsafe { bytes.as_ptr().add(row_bytes(ty, first)) }, cols, ..Rows::of(&q) };
+                        let mut out = vec![0f32; n * rows];
+                        // SAFETY: sized above
+                        unsafe { rows_mul(s, &m, x.as_ptr(), cols, n, out.as_mut_ptr(), rows) };
+                        for (i, (got, want)) in out.iter().zip(&want).enumerate() {
+                            assert!((*got as f64 - want).abs() < 2e-6 * size, "{ty:?} {s:?} from {first}, n {n}, value {i}: {got} against {want}");
+                        }
                     }
                 }
             }

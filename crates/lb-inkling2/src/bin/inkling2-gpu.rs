@@ -3,24 +3,31 @@
 //!   inkling2-gpu force --model F --ids ids.txt --line 1 --expect greedy.txt   feed the reference's own tokens, count equal top tokens
 //!   inkling2-gpu long  --model F --ids ids.txt --line 5          whole prompt on both, CPU in one batch; compares the last logits
 //!   inkling2-gpu run   --model F --ids ids.txt --line 1 -n 64    greedy tokens and their speed (`--expect FILE` = the tokens to match)
+//!   inkling2-gpu read  --model F --ids ids.txt --line 5 --reps 3 the prompt again and again (the first time compiles the kernels); `--times N` = N copies of
+//!                                                                it in a row; `--trace`: where the time goes, on both cards
+//!   inkling2-gpu agree --model F --text FILE --batch 64          the same text read in full and in half precision: after every batch the difference of the
+//!                                                                two predictions (`--text` works in every mode, in place of `--ids`)
 use anyhow::{anyhow, bail, Result};
 use clap::Parser;
 use lb_gguf::GgufSet;
 use lb_inkling2::dev::{bank_bytes, plan, trunk_bytes, DevModel, Place};
-use lb_inkling2::{Cache, Model, Taps};
+use lb_inkling2::{tokenizer, Cache, Model, Taps};
 use lb_q4_gpu::Gpu;
 use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Parser)]
 struct Args {
-    /// check | long | force | run
+    /// check | long | force | run | read | agree
     mode: String,
     #[arg(long)]
     model: PathBuf,
     /// One prompt per line, token ids separated by blanks.
+    #[arg(long, required_unless_present = "text")]
+    ids: Option<PathBuf>,
+    /// A text file as the prompt.
     #[arg(long)]
-    ids: PathBuf,
+    text: Option<PathBuf>,
     #[arg(long, default_value_t = 1)]
     line: usize,
     /// Use only the first N prompt tokens.
@@ -46,9 +53,29 @@ struct Args {
     /// Tokens `check` sends through together.
     #[arg(long, default_value_t = 1)]
     batch: usize,
-    /// Print where the card's time goes for the last token.
+    /// Print where the card's time goes, for the last token (`run`) or the last time (`read`).
     #[arg(long)]
     trace: bool,
+    /// Times `read` reads the prompt.
+    #[arg(long, default_value_t = 3)]
+    reps: usize,
+    /// Copies of the prompt in a row, for a longer one.
+    #[arg(long, default_value_t = 1)]
+    times: usize,
+}
+
+/// Device time by kernel.
+fn print_trace(gpu: &Gpu) {
+    let mut by: std::collections::BTreeMap<&str, (usize, f64)> = Default::default();
+    for r in gpu.trace_take() {
+        let e = by.entry(r.name).or_default();
+        e.0 += 1;
+        e.1 += r.dev_us;
+    }
+    for (n, (c, s)) in &by {
+        println!("  {n:<16} {c:>5} launches {:>9.2} ms", s / 1e3);
+    }
+    println!("  together {:>28.2} ms", by.values().map(|v| v.1).sum::<f64>() / 1e3);
 }
 
 fn open(i: usize) -> Result<Gpu> {
@@ -86,7 +113,12 @@ fn main() -> Result<()> {
     let a = Args::parse();
     let g = GgufSet::open(&a.model).map_err(|e| anyhow!("{e}"))?;
     let m = Model::load(&g)?;
-    let mut prompt = ids(&a.ids)?.get(a.line - 1).cloned().ok_or_else(|| anyhow!("no line {}", a.line))?;
+    let mut prompt = match (&a.text, &a.ids) {
+        (Some(t), _) => tokenizer::encode(&tokenizer::from_gguf(&g)?, &std::fs::read_to_string(t)?)?,
+        (None, Some(p)) => ids(p)?.get(a.line - 1).cloned().ok_or_else(|| anyhow!("no line {}", a.line))?,
+        (None, None) => bail!("--ids or --text"),
+    };
+    prompt = prompt.repeat(a.times.max(1));
     if let Some(n) = a.first {
         prompt.truncate(n);
     }
@@ -178,15 +210,7 @@ fn main() -> Result<()> {
             }
             let td = t.elapsed().as_secs_f64();
             if a.trace {
-                let mut by: std::collections::BTreeMap<&str, (usize, f64)> = Default::default();
-                for r in dm.gpu().trace_take() {
-                    let e = by.entry(r.name).or_default();
-                    e.0 += 1;
-                    e.1 += r.dev_us;
-                }
-                for (n, (c, s)) in by {
-                    println!("  {n:<14} {c:>5} launches {:>8.2} ms", s / 1e3);
-                }
+                print_trace(dm.gpu());
             }
             println!("{}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "));
             println!("prompt {} tokens at {:.1} tok/s, {} new tokens at {:.1} tok/s", prompt.len(), prompt.len() as f64 / tp, out.len() - 1, (out.len() - 1) as f64 / td);
@@ -197,7 +221,62 @@ fn main() -> Result<()> {
                 println!("first {same} of {n} compared tokens match the reference");
             }
         }
-        o => bail!("mode {o}: check, long, force or run"),
+        "read" => {
+            for r in 0..a.reps {
+                let last = a.trace && r + 1 == a.reps;
+                dm.reset(&mut cache);
+                dm.sync().map_err(|e| anyhow!(e))?;
+                if last {
+                    dm.cards().iter().for_each(|g| g.trace_start(true));
+                }
+                let t = Instant::now();
+                let lg = dm.forward(&prompt, &mut cache, true).map_err(|e| anyhow!(e))?.ok_or_else(|| anyhow!("no logits"))?;
+                let s = t.elapsed().as_secs_f64();
+                println!("time {}: {} tokens in {s:.2} s, {:.1} tok/s, next token {}", r + 1, prompt.len(), prompt.len() as f64 / s, argmax(&lg));
+                if last {
+                    for (i, g) in dm.cards().iter().enumerate() {
+                        println!("card {i}:");
+                        print_trace(g);
+                    }
+                }
+            }
+        }
+        "agree" => {
+            let one = |part: &[u32], cache: &mut _| dm.forward(part, cache, true).map_err(|e| anyhow!(e))?.ok_or_else(|| anyhow!("no logits"));
+            let mut read = |attention: bool, experts: bool| -> Result<Vec<Vec<f32>>> {
+                if !dm.read_in_half(attention, experts) {
+                    bail!("a card here has no fast half precision");
+                }
+                dm.reset(&mut cache);
+                prompt.chunks(a.batch).map(|p| one(p, &mut cache)).collect()
+            };
+            let logp = |v: &[f32]| -> Vec<f64> {
+                let m = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                let z = v.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln();
+                v.iter().map(|&x| x as f64 - m - z).collect()
+            };
+            let full = read(false, false)?;
+            for (name, attention, experts) in [("attention and experts", true, true), ("attention", true, false), ("experts", false, true)] {
+                let half = read(attention, experts)?;
+                let (mut same, mut kls, mut rels) = (0usize, Vec::new(), Vec::new());
+                for (i, (f, h)) in full.iter().zip(&half).enumerate() {
+                    let (p, q) = (logp(f), logp(h));
+                    let (x, y) = (argmax(f) as usize, argmax(h) as usize);
+                    kls.push((p.iter().zip(&q).map(|(a, b)| a.exp() * (a - b)).sum::<f64>(), i));
+                    rels.push(rel(h, f));
+                    same += (x == y) as usize;
+                    if a.trace || x != y {
+                        println!("  after {:>5} tokens: KL {:.1e}, logits rel {:.1e}; full takes {x} ({:.3}, the other's {:.3}), half takes {y} ({:.3}, {:.3})", ((i + 1) * a.batch).min(prompt.len()), kls[i].0, rels[i], p[x].exp(), p[y].exp(), q[y].exp(), q[x].exp());
+                    }
+                }
+                kls.sort_by(|a, b| a.0.total_cmp(&b.0));
+                rels.sort_by(f64::total_cmp);
+                let n = kls.len();
+                let mean = kls.iter().map(|k| k.0).sum::<f64>() / n as f64;
+                println!("RESULT, {name} in half: {n} places in {} tokens, same top token at {same}; KL divergence mean {mean:.1e}, median {:.1e}, largest {:.1e} (after {}); logits rel median {:.1e}, largest {:.1e}", prompt.len(), kls[n / 2].0, kls[n - 1].0, (kls[n - 1].1 + 1) * a.batch, rels[n / 2], rels[n - 1]);
+            }
+        }
+        o => bail!("mode {o}: check, long, force, run, read or agree"),
     }
     Ok(())
 }

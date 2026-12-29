@@ -7,6 +7,7 @@
 //! memory as 16-byte words whose place turns with the row so that a quarter of a warp meets different banks, sums folded to f32 once a step.
 
 use crate::iq::{b16, b8, dec_sub, ld32u, x_act, IqMat};
+use crate::fp4::ue4m3_half;
 use crate::iqgemm::Groups;
 use crate::store::Gpu;
 use crate::f16_to_f32;
@@ -58,7 +59,27 @@ fn bytes4(v: u32, off: V2H, a: V2H, b: V2H, wv: &mut Array<u32>, at: usize, #[co
     }
 }
 
-/// The 32 values of sub-block `sb` as 16 f16 pairs. Q8_0 and the K-quants straight from their bytes, every other format through [`dec_sub`].
+/// What an NVFP4 weight is divided by in half precision: the file's numbers go up to 12 * 240 (a scale a matrix follows, in f32), too large to add
+/// 32 products of them in f16.
+const NV_DOWN: f32 = 2048.0;
+
+/// Word `t` of the four that hold 32 NVFP4 values, scale byte `sc & 255`: a code is the top bits of a half already (two of exponent, one of mantissa,
+/// and the sign), `LEVELS[code] * 2^-15`, so it takes a mask and a shift, no table. Scaled to `value / NV_DOWN`, exact.
+#[cube]
+fn nv_codes(q: u32, sc: u32, wv: &mut Array<u32>, #[comptime] t: usize) {
+    let d = splat_h(ue4m3_half(sc & 255u32) * 16.0f32);
+    let at = comptime!((t / 2usize) * 8usize + (t % 2usize) * 2usize);
+    #[unroll]
+    for i in 0..2usize {
+        let v = q >> (16u32 * i as u32);
+        let two = (v & 255u32) | ((v & 65280u32) << 8u32);
+        let hi = two >> 4u32;
+        wv[comptime!(at + i)] = u32::reinterpret(V2H::reinterpret(((two & 0x0007_0007u32) << 9u32) | ((two & 0x0008_0008u32) << 12u32)) * d);
+        wv[comptime!(at + i + 4usize)] = u32::reinterpret(V2H::reinterpret(((hi & 0x0007_0007u32) << 9u32) | ((hi & 0x0008_0008u32) << 12u32)) * d);
+    }
+}
+
+/// The 32 values of sub-block `sb` as 16 f16 pairs. Q8_0, NVFP4 and the K-quants straight from their bytes, every other format through [`dec_sub`].
 #[cube]
 fn dec_half(w: &[u32], tab: &[u32], base: usize, sb: usize, wv: &mut Array<u32>, #[comptime] kind: u32) {
     let zero = V2H::new(half::f16::new(0.0f32));
@@ -128,6 +149,22 @@ fn dec_half(w: &[u32], tab: &[u32], base: usize, sb: usize, wv: &mut Array<u32>,
                 bytes4(q, off, a1, zero, wv, 2usize * k, false);
             }
         }
+    } else if kind == 22u32 {
+        let b = (base >> 5usize) + sb;
+        let d = splat_h(f32::reinterpret(tab[b]));
+        let off = V2H::new(half::f16::new(1152.0f32));
+        #[unroll]
+        for k in 0..8usize {
+            bytes4(w[b * 8usize + k] ^ 0x8080_8080u32, off, d, zero, wv, 2usize * k, false);
+        }
+    } else if kind == 23u32 {
+        let blk = (base >> 2usize) + (sb / 2usize) * 9usize;
+        let h = sb % 2usize;
+        let sc = w[blk] >> (16u32 * h as u32);
+        #[unroll]
+        for t in 0..4usize {
+            nv_codes(w[blk + 1usize + 4usize * h + t], sc >> (8u32 * (t / 2usize) as u32), wv, t);
+        }
     } else {
         let mut f = Array::<f32>::new(32usize);
         dec_sub(w, tab, base, sb, &mut f, kind);
@@ -175,9 +212,10 @@ fn four(v: V4U, raw: &mut Array<u32>, at: usize) {
 }
 
 /// The bytes of sub-block `sb` (32 weights) into registers, nothing else: the loads of the next step are under way while this one multiplies.
-/// Q8_0 (9 words, the first half word is the scale), Q4_K and Q5_K (blocks on 16 bytes: header, low bits, high bits), Q6_K (low bits, high bits, scales).
+/// Q8_0 (9 words, the first half word is the scale; or 8 and the scale from `tab`), Q4_K and Q5_K (blocks on 16 bytes: header, low bits, high bits),
+/// Q6_K (low bits, high bits, scales), NVFP4 (4 words of codes, then the scales).
 #[cube]
-fn load_raw(w: &[u32], wa: &[V4U], base: usize, sb: usize, raw: &mut Array<u32>, #[comptime] at: usize, #[comptime] kind: u32) {
+fn load_raw(w: &[u32], wa: &[V4U], tab: &[u32], base: usize, sb: usize, raw: &mut Array<u32>, #[comptime] at: usize, #[comptime] kind: u32) {
     if kind == 1u32 {
         let blk = base + sb * 34usize;
         load9(w, blk + 2usize, raw, comptime!(at + 0usize));
@@ -192,6 +230,19 @@ fn load_raw(w: &[u32], wa: &[V4U], base: usize, sb: usize, raw: &mut Array<u32>,
         load9(w, blk + 128usize + 32usize * h, raw, comptime!(at + 9usize));
         raw[comptime!(at + 18usize)] = half_at(w, blk + 192usize + 8usize * h + 2usize * g) | (((blk & 2usize) as u32) << 30u32);
         raw[comptime!(at + 19usize)] = half_at(w, blk + 208usize);
+    } else if kind == 22u32 {
+        let b = (base >> 5usize) + sb;
+        four(wa[b * 2usize], raw, comptime!(at + 0usize));
+        four(wa[b * 2usize + 1usize], raw, comptime!(at + 4usize));
+        raw[comptime!(at + 8usize)] = tab[b];
+    } else if kind == 23u32 {
+        let blk = (base >> 2usize) + (sb / 2usize) * 9usize;
+        let h = sb % 2usize;
+        raw[comptime!(at + 4usize)] = w[blk] >> (16u32 * h as u32);
+        #[unroll]
+        for t in 0..4usize {
+            raw[comptime!(at + t)] = w[blk + 1usize + 4usize * h + t];
+        }
     } else {
         let n = if kind == 2u32 { 9usize } else { 11usize };
         let blk = (base >> 4usize) + (sb / 8usize) * n;
@@ -234,6 +285,18 @@ fn dec_raw(raw: &Array<u32>, #[comptime] at: usize, sb: usize, wv: &mut Array<u3
             let q = ((take9(raw, comptime!(at + 0usize), k, odd) >> lo) & 0x0f0f_0f0fu32) | (((take9(raw, comptime!(at + 9usize), k, odd) >> (2u32 * g)) & 0x0303_0303u32) << 4u32);
             let a = if comptime!(k < 4usize) { a0 } else { a1 };
             bytes4(q, off, a, zero, wv, 2usize * k, false);
+        }
+    } else if kind == 22u32 {
+        let d = splat_h(f32::reinterpret(raw[comptime!(at + 8usize)]));
+        let off = V2H::new(half::f16::new(1152.0f32));
+        #[unroll]
+        for k in 0..8usize {
+            bytes4(raw[comptime!(at + k)] ^ 0x8080_8080u32, off, d, zero, wv, 2usize * k, false);
+        }
+    } else if kind == 23u32 {
+        #[unroll]
+        for t in 0..4usize {
+            nv_codes(raw[comptime!(at + t)], raw[comptime!(at + 4usize)] >> (8u32 * (t / 2usize) as u32), wv, t);
         }
     } else {
         let s = (sb % 8usize) as u32;
@@ -342,7 +405,7 @@ fn half_gemm_kernel(
         #[unroll]
         for j in 0..wu {
             if there[j] {
-                load_raw(w, wa, wb[j], us, &mut raw, comptime!(j * RAW), kind);
+                load_raw(w, wa, tab, wb[j], us, &mut raw, comptime!(j * RAW), kind);
             }
         }
     }
@@ -392,7 +455,7 @@ fn half_gemm_kernel(
                 #[unroll]
                 for j in 0..wu {
                     if there[j] {
-                        load_raw(w, wa, wb[j], next + us, &mut raw, comptime!(j * RAW), kind);
+                        load_raw(w, wa, tab, wb[j], next + us, &mut raw, comptime!(j * RAW), kind);
                     }
                 }
             }
@@ -438,6 +501,12 @@ fn half_gemm_kernel(
         }
         sync_cube();
         kb = next;
+    }
+    if comptime!(kind == 23u32) {
+        #[unroll]
+        for j in 0..comptime!(8usize * tl) {
+            sum[j] = sum[j] * NV_DOWN;
+        }
     }
     #[unroll]
     for i in 0..tl {
@@ -505,7 +574,8 @@ pub(crate) fn launch(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: Rows<'_>
     let on16 = [mat.w_off, mat.row_bytes, e_stride, mat.w.offset_start.unwrap_or(0) as usize].iter().all(|v| v % 16 == 0);
     let ahead = match mat.kind {
         crate::iq::K_Q8_0 | crate::iq::K_Q6K => mat.w_off % 2 == 0 && e_stride % 2 == 0,
-        crate::iq::K_Q4K | crate::iq::K_Q5K => on16,
+        crate::iq::K_Q4K | crate::iq::K_Q5K | crate::iq::K_Q8S => on16,
+        crate::iq::K_NVFP4 => mat.w_off % 4 == 0 && e_stride % 4 == 0,
         _ => false,
     };
     // the kernel clamps no index: everything it can reach must be there
@@ -535,7 +605,7 @@ pub(crate) fn launch(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: Rows<'_>
             CubeDim::new_1d((rg * tt / tl) as u32),
             BufferArg::from_raw_parts(mat.w.clone(), mat.w_words),
             BufferArg::from_raw_parts(mat.w.clone(), mat.w_words / 4),
-            BufferArg::from_raw_parts(tab.clone(), crate::iq::TAB_WORDS),
+            BufferArg::from_raw_parts(tab.clone(), crate::iqgemm::tab_words(mat)),
             BufferArg::from_raw_parts(xh, words),
             BufferArg::from_raw_parts(p, pl),
             BufferArg::from_raw_parts(t, tl),

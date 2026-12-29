@@ -1,4 +1,5 @@
-//! Tiled GEMM over raw GGUF rows of any format of [`crate::iq`] (Q8_0, K-quants, IQ2_XS / IQ2_S / IQ3_XXS, f32 / f16 / bf16):
+//! Tiled GEMM over raw GGUF rows of any format of [`crate::iq`] (Q8_0, K-quants, IQ2_XS / IQ2_S / IQ3_XXS, f32 / f16 / bf16), NVFP4, MXFP4, and
+//! Q8_0 with its scales apart (then `tab` is the scales: [`crate::q8mv::Q8Mat::shared`]):
 //! `out[t, r] = sum_c W[r, c] act(x[t, c])` for many token rows, the weights of a tile decoded once for up to 64 tokens. [`crate::iq::qmvn`]
 //! shares a decode among 4 tokens at most. The tile is that of [`crate::qgemm`]: a cube owns `tt` token rows x 64 weight rows, a unit 4 x 4
 //! of them; a step stages one 32-column slab of both in shared memory.
@@ -142,6 +143,11 @@ fn iq_gemm_kernel(
     }
 }
 
+/// Words of the table buffer that goes with `mat`: the i-quants' tables, or a scale a block.
+pub(crate) fn tab_words(mat: &IqMat) -> usize {
+    if mat.kind == crate::iq::K_Q8S { mat.w_words / 8 } else { crate::iq::TAB_WORDS }
+}
+
 /// Tokens a tile for a batch of `n`: the smallest of 16 / 32 / 64 that holds it, 64 beyond.
 fn tile_tokens(n: usize) -> usize {
     if n <= 16 {
@@ -159,6 +165,20 @@ pub fn iq_gemm(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: &Handle, x_len
     assert!(mat.cols % 32 == 0 && n > 0);
     let tt = tile_tokens(n);
     launch(gpu, tab, mat, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, act, scale, tt, (0, n.div_ceil(tt), None), 0, 1);
+}
+
+/// Tokens a tile for a matrix of few rows: small tiles where large ones would leave most of the card without a cube.
+fn tile_for(n: usize, rows: usize) -> usize {
+    let tt = tile_tokens(n);
+    if n.div_ceil(tt) * rows.div_ceil(64) < 48 { 16 } else { tt }
+}
+
+/// [`iq_gemm`], in f32 whatever [`Gpu::half_read`] says: for products that a decision hangs on (a router).
+#[allow(clippy::too_many_arguments)]
+pub fn iq_gemm_full(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize) {
+    assert!(mat.cols % 32 == 0 && n > 0);
+    let tt = tile_for(n, mat.rows);
+    launch_full(gpu, tab, mat, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, 0, 1.0, tt, (0, n.div_ceil(tt), None), 0, 1);
 }
 
 /// Whether [`iq_gemm`] runs `mat` in half precision on this card now, so that [`iq_gemm_ready`] can take rows that are half precision already.
@@ -256,6 +276,13 @@ impl Groups {
         Groups { slots: perm.len(), perm: gpu.upload_u32(perm), tiles: gpu.upload_u32(tiles), n_tiles, tt, classes: vec![(tt, 0, n_tiles)], experts }
     }
 
+    /// Tiles of `tt` (16, 32 or 64) slots, whatever the batch looks like: for groups that stay the same from batch to batch.
+    pub fn tiled(gpu: &Gpu, ids: &[u32], n_expert: usize, tt: usize) -> Self {
+        let (perm, tiles) = group_slots(ids, n_expert, tt);
+        let n_tiles = tiles.len() / 3;
+        Groups { slots: perm.len(), perm: gpu.upload_u32(perm), tiles: gpu.upload_u32(tiles), n_tiles, tt, classes: vec![(tt, 0, n_tiles)], experts: Vec::new() }
+    }
+
     /// For [`iq_gemm_classes`]: in half precision full tiles of 64 slots, and the rest of an expert in the smallest tile (16, 32 or 64) that holds it.
     /// With one tile size half of a 2048-token batch's tiles stand half empty. No `experts`: a tile size is a launch over all of them.
     pub fn classed(gpu: &Gpu, ids: &[u32], n_expert: usize) -> Self {
@@ -282,6 +309,12 @@ pub fn iq_gemm_grouped(gpu: &Gpu, tab: &Handle, mat: &IqMat, g: &Groups, (tile0,
     launch(gpu, tab, mat, g.slots, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, 0, 1.0, g.tt, (tile0, tiles, Some(g)), e_stride, x_div);
 }
 
+/// [`iq_gemm_grouped`] over all tiles, in f32 whatever [`Gpu::half_read`] says.
+#[allow(clippy::too_many_arguments)]
+pub fn iq_gemm_grouped_full(gpu: &Gpu, tab: &Handle, mat: &IqMat, g: &Groups, e_stride: usize, x_div: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize) {
+    launch_full(gpu, tab, mat, g.slots, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, 0, 1.0, g.tt, (0, g.n_tiles, Some(g)), e_stride, x_div);
+}
+
 /// [`iq_gemm_grouped`] over all tiles of `g`, a launch a tile size. `xh`: the activations in half precision ([`iq_gemm_ready`]), where the caller has them.
 #[allow(clippy::too_many_arguments)]
 pub fn iq_gemm_classes(gpu: &Gpu, tab: &Handle, mat: &IqMat, g: &Groups, e_stride: usize, x_div: usize, xh: Option<&Handle>, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize) {
@@ -304,14 +337,19 @@ fn launch(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: &Handle, x_len: usi
 /// `convert`: false when the launch just before had the same activations, whose half-precision rows are still there.
 #[allow(clippy::too_many_arguments)]
 fn launch_x(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize, act: u32, scale: f32, tt: usize, (tile0, n_tiles, g): (usize, usize, Option<&Groups>), e_stride: usize, x_div: usize, convert: bool) {
-    let (p, pl, t, tl) = match g {
-        Some(g) => (g.perm.clone(), g.slots, g.tiles.clone(), 3 * g.n_tiles),
-        None => (tab.clone(), 1, tab.clone(), 1),
-    };
     // one expert with a buffer of its own a launch would convert the whole batch's activations each time: that path stays f32
     if gpu.half_read() && (g.is_none() || e_stride != 0) && crate::iqgemm_half::takes(mat, gpu.half_skip) {
         return crate::iqgemm_half::launch(gpu, tab, mat, n, if convert { crate::iqgemm_half::Rows::Floats { x, x_len, x_off, x_stride, act, scale } } else { crate::iqgemm_half::Rows::Before }, out, out_len, o_off, o_stride, tt, (tile0, n_tiles, g), e_stride, x_div);
     }
+    launch_full(gpu, tab, mat, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, act, scale, tt, (tile0, n_tiles, g), e_stride, x_div)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_full(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize, act: u32, scale: f32, tt: usize, (tile0, n_tiles, g): (usize, usize, Option<&Groups>), e_stride: usize, x_div: usize) {
+    let (p, pl, t, tl) = match g {
+        Some(g) => (g.perm.clone(), g.slots, g.tiles.clone(), 3 * g.n_tiles),
+        None => (tab.clone(), 1, tab.clone(), 1),
+    };
     let sbn = if tt >= 32 && mat.cols % 64 == 0 { 2usize } else { 1 };
     unsafe {
         iq_gemm_kernel::launch(
@@ -319,7 +357,7 @@ fn launch_x(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: &Handle, x_len: u
             CubeCount::Static(mat.rows.div_ceil(64) as u32, n_tiles as u32, 1),
             CubeDim::new_1d(4 * tt as u32),
             BufferArg::from_raw_parts(mat.w.clone(), mat.w_words),
-            BufferArg::from_raw_parts(tab.clone(), crate::iq::TAB_WORDS),
+            BufferArg::from_raw_parts(tab.clone(), tab_words(mat)),
             BufferArg::from_raw_parts(x.clone(), x_len),
             BufferArg::from_raw_parts(p, pl),
             BufferArg::from_raw_parts(t, tl),

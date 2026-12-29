@@ -1,5 +1,9 @@
-//! The forward pass on a card (CubeCL): one token at a time while generating, up to [`BATCH`] at a time while reading a prompt. Same ops and the same 48 cache slots as the CPU driver in `model.rs`;
+//! The forward pass on a card (CubeCL): one token at a time while generating, up to [`batch_size`] at a time while reading a prompt. Same ops and the same 48 cache slots as the CPU driver in `model.rs`;
 //! `model.rs` is the yardstick. No `ggml` activation rounding here, so compare with `LB_INK_ACT_EMU=0 LB_INK_KV_F16=0`.
+//!
+//! A token's own weights are about 3.2 GB of reads (48 slots, 8 experts each), so reading a prompt token by token is as slow as writing. A batch therefore
+//! unpacks a weight, a key or a value once for up to 64 rows (`lb_q4_gpu::iqgemm`, `inkling_rows`), from the batch sizes in [`Share`] on; the experts of a
+//! batch are grouped on the host, one small read-back a slot. In half precision where the card is fast at it, except for the router (`LB_INK_READ=full`: never).
 //!
 //! Weights are kept once per PHYSICAL layer: the three loop passes share the expert bank, so a layer that stays off the main card costs a
 //! crossing per pass, and layers outside the loop are the ones to move. A bank lives on the main card ([`Place::Home`]), on a second card
@@ -7,20 +11,53 @@
 //! routes come back through the host and the expert sum goes out again.
 
 use crate::attn::{conv_off_attn, conv_off_ffn, conv_state_len};
-use crate::math::{softcap, tau, MIX_EPS};
+use crate::math::{tau, MIX_EPS};
 use crate::weights::Model;
 use crate::Config;
 use lb_gguf::{GgmlType, QuantMat};
 use lb_q4_gpu::fp4::{self, Fp4Mat};
 use lb_q4_gpu::inkling_ops::{ik_chunks, NO_PUSH};
+use lb_q4_gpu::inkling_rows::Fixed;
 use lb_q4_gpu::iq::{self, IqMat};
+use lb_q4_gpu::iqgemm::{iq_gemm, iq_gemm_classes, iq_gemm_full, Groups};
 use lb_q4_gpu::q8mv::Q8Mat;
 use lb_q4_gpu::{Gpu, Handle};
+use std::cell::Cell;
 
 type R<T> = Result<T, String>;
 
-/// Most tokens of a prompt that go through the card together.
-pub const BATCH: usize = 64;
+/// Fewest key columns the launches of a single token cover.
+const SPAN: usize = 1024;
+
+/// Bytes of work buffers a token of a batch takes on the main card.
+const TOKEN_BYTES: usize = 960 << 10;
+
+/// Most tokens of a prompt that go through the card together: `LB_INK_BATCH`, 512 when unset. The more, the more often two of them pick the same expert,
+/// and the more memory for work buffers ([`TOKEN_BYTES`] a token). A sliding-window slot's ring must hold the window of the first beside the keys of all:
+/// at most `n_swa`.
+pub fn batch_size(c: &Config) -> usize {
+    std::env::var("LB_INK_BATCH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(512usize).clamp(1, c.n_swa.max(1))
+}
+
+/// From how many tokens on a step uses the kernels that unpack a weight once a tile: below, the per-token kernels are faster.
+/// `LB_INK_SHARE=plain,experts,attention` sets them.
+#[derive(Clone, Copy, Debug)]
+pub struct Share {
+    pub plain: usize,
+    pub experts: usize,
+    pub attention: usize,
+}
+
+impl Share {
+    fn from_env() -> R<Self> {
+        let d = Share { plain: 16, experts: 48, attention: 2 };
+        let Ok(v) = std::env::var("LB_INK_SHARE") else { return Ok(d) };
+        match v.split(',').map(|x| x.trim().parse::<usize>()).collect::<Result<Vec<_>, _>>().as_deref() {
+            Ok([plain, experts, attention]) => Ok(Share { plain: *plain, experts: *experts, attention: *attention }),
+            _ => Err(format!("LB_INK_SHARE={v}: three batch sizes, plain,experts,attention")),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
@@ -65,6 +102,20 @@ impl Stack {
             Stack::Iq(m, s) => iq::qmv_pairs(g, tab, m, x, x_len, 0, out, np * m.rows, 0, np, *s, x_stride, x_div, ids, 2 * np, np, 0),
         }
     }
+    /// The same for the pairs grouped by expert: an expert is unpacked once for up to 64 of them.
+    #[allow(clippy::too_many_arguments)]
+    fn run_grouped(&self, g: &Gpu, tab: &Handle, x: &Handle, x_len: usize, x_stride: usize, x_div: usize, groups: &Groups, out: &Handle) {
+        let (mat, tab, stride) = match self {
+            Stack::Fp4(m, s) => (m.shared(), tab, *s),
+            Stack::Q8(m) => {
+                let (mat, scales) = m.shared();
+                let stride = mat.rows * mat.cols;
+                (mat, scales, stride)
+            }
+            Stack::Iq(m, s) => (m.clone(), tab, *s),
+        };
+        iq_gemm_classes(g, tab, &mat, groups, stride, x_div, None, x, x_len, 0, x_stride, out, groups.slots * mat.rows, 0, mat.rows);
+    }
 }
 
 /// The experts of one physical layer on one card.
@@ -75,7 +126,7 @@ struct Bank {
     sdn: Handle,
 }
 
-/// What a card needs to run a bank: its i-quant tables and the work buffers of one token.
+/// What a card needs to run a bank: its i-quant tables and the work buffers of a batch.
 struct ExpertWs {
     tab: Handle,
     x: Handle,
@@ -88,18 +139,27 @@ struct ExpertWs {
 }
 
 impl ExpertWs {
-    fn new(g: &Gpu, c: &Config) -> Self {
+    fn new(g: &Gpu, c: &Config, batch: usize) -> Self {
         let z = |n: usize| g.upload_f32(&vec![0f32; n]);
-        let (e, np, f) = (c.n_embd, BATCH * c.n_expert_used, c.n_ff_exp);
-        ExpertWs { tab: iq::tables(g), x: z(BATCH * e), ids: g.upload_u32(vec![0; 2 * np]), wts: z(np), gu: z(2 * np * f), h: z(np * f), outs: z(np * e), y: z(BATCH * e) }
+        let (e, np, f) = (c.n_embd, batch * c.n_expert_used, c.n_ff_exp);
+        ExpertWs { tab: iq::tables(g), x: z(batch * e), ids: g.upload_u32(vec![0; 2 * np]), wts: z(np), gu: z(2 * np * f), h: z(np * f), outs: z(np * e), y: z(batch * e) }
     }
-    /// `y[m][e]` = weighted expert sums of `x[m][e]` for the routes in `ids` / `wts`.
-    fn run(&self, g: &Gpu, b: &Bank, c: &Config, m: usize) {
+    /// `y[m][e]` = weighted expert sums of `x[m][e]` for the routes in `ids` / `wts`; `routes` = `ids` on the host, when the experts are to be shared.
+    fn run(&self, g: &Gpu, b: &Bank, c: &Config, m: usize, routes: Option<&[u32]>) {
         let (e, k, f, ne) = (c.n_embd, c.n_expert_used, c.n_ff_exp, c.n_expert);
         let np = m * k;
-        b.gu.run(g, &self.tab, &self.x, m * e, e, k, &self.ids, np, &self.gu);
+        let groups = routes.map(|r| Groups::classed(g, &r.iter().step_by(2).copied().collect::<Vec<u32>>(), ne));
+        match &groups {
+            Some(gr) => b.gu.run_grouped(g, &self.tab, &self.x, m * e, e, k, gr, &self.gu),
+            None => b.gu.run(g, &self.tab, &self.x, m * e, e, k, &self.ids, np, &self.gu),
+        }
+        g.tr("experts gate+up", m);
         g.ik_situ(&self.gu, &self.ids, &b.sgu, &self.h, ne, np, f, c.situ_beta, c.situ_linear_beta);
-        b.dn.run(g, &self.tab, &self.h, np * f, f, 1, &self.ids, np, &self.outs);
+        match &groups {
+            Some(gr) => b.dn.run_grouped(g, &self.tab, &self.h, np * f, f, 1, gr, &self.outs),
+            None => b.dn.run(g, &self.tab, &self.h, np * f, f, 1, &self.ids, np, &self.outs),
+        }
+        g.tr("experts down", m);
         g.ik_wsum(&self.outs, &self.wts, &self.ids, &b.sdn, &self.y, ne, k, m, e);
     }
 }
@@ -139,7 +199,7 @@ struct DevLayer {
     bank: Option<Bank>,
 }
 
-/// Work buffers of one token on the main card.
+/// Work buffers of a batch on the main card.
 struct Ws {
     cur: Handle,
     prelude: Handle,
@@ -147,12 +207,16 @@ struct Ws {
     blk: Handle,
     mix: Handle,
     ctl: Handle,
+    /// `[m][3][2][E]`, for the loop control of a batch.
+    pair: Handle,
     g: Handle,
     nrm: Handle,
     msgs: Handle,
     /// Outputs of `DevLayer::proj`, `[m][Q | gate | R | K | V]`, and where each part starts.
     pj: Handle,
     q: Handle,
+    /// The queries of a batch without the other parts between them.
+    qs: Handle,
     gate: Handle,
     rel: Handle,
     kv: Handle,
@@ -167,6 +231,8 @@ struct Ws {
     x: Handle,
     rl: Handle,
     logits: Handle,
+    /// The position of a single token.
+    at: Handle,
 }
 
 /// Where the cached K/V and conv states of one conversation live; made by [`DevModel::cache`].
@@ -207,8 +273,14 @@ pub struct DevModel<'m, 'a> {
     head: Q8Mat,
     blk_rows: usize,
     n_ctx: usize,
-    /// Floats of `Ws::lg`.
+    /// Most tokens of a batch: the size of the work buffers.
+    batch: usize,
+    share: Share,
+    /// Floats of `Ws::lg` and `Ws::part`.
     lg_len: usize,
+    part_len: usize,
+    fixed: Fixed,
+    half_attention: Cell<bool>,
 }
 
 fn f32_mat(g: &Gpu, w: &[f32], rows: usize, cols: usize) -> R<IqMat> {
@@ -225,8 +297,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         let (e, nkv, kvd, qd) = (c.n_embd, c.n_head_kv, c.n_head_kv * c.head_dim, c.n_head * c.head_dim);
         let g = &gpu;
+        let (batch, share) = (batch_size(c), Share::from_env()?);
         let far = far.map(|f| {
-            let w = ExpertWs::new(&f, c);
+            let w = ExpertWs::new(&f, c, batch);
             (f, w)
         });
         let cat = |v: &[&[f32]]| g.upload_f32(&v.concat());
@@ -296,21 +369,24 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let blk_rows = c.n_layer.div_ceil(c.attn_res_block);
         let cap = n_ctx.max(ring(c, n_ctx));
         let rd = c.rel_len * c.n_head;
-        let bz = |n: usize| z(BATCH * n);
+        let bz = |n: usize| z(batch * n);
         let pj = bz(2 * qd + rd + 2 * kvd);
         let part = |off: usize| pj.clone().offset_start(4 * off as u64);
-        // a full batch over 4,096 keys; longer contexts read their prompt in smaller batches (`batch_at`)
-        let lg_len = c.n_head * cap.max(BATCH * cap.min(4096));
+        // 64 tokens over 4,096 keys: `ik_attend_rows` takes a batch in rounds of 64 tokens, in smaller ones where the keys are more
+        let lg_len = c.n_head * cap.max(64 * cap.min(4096));
+        let part_len = c.n_head * 128 * ik_chunks(cap) + lg_len / 2 + 64 * c.n_head * 128;
         let ws = Ws {
             cur: bz(e),
             prelude: bz(e),
             blk: bz(blk_rows * e),
             mix: bz(3 * e),
             ctl: bz(3 * e),
+            pair: bz(6 * e),
             g: bz(4 * c.loop_rank),
             nrm: bz(3 * e),
             msgs: bz((c.loop_end - c.loop_start) * 4 * e),
             q: part(0),
+            qs: bz(qd),
             gate: part(qd),
             rel: part(2 * qd),
             kv: part(2 * qd + rd),
@@ -318,30 +394,55 @@ impl<'m, 'a> DevModel<'m, 'a> {
             sink: bz(c.n_head),
             dy: bz(8 * nkv),
             lg: z(lg_len),
-            part: z(c.n_head * 128 * ik_chunks(cap) + lg_len / 2 + BATCH * c.n_head * 128),
+            part: z(part_len),
             o: bz(qd),
             taus: bz(1),
-            ones: g.upload_f32(&vec![1f32; BATCH]),
+            ones: g.upload_f32(&vec![1f32; batch]),
             a: bz(e),
             x: bz(e),
             rl: bz(c.n_expert),
             logits: z(c.n_vocab),
+            at: g.upload_u32(vec![0]),
         };
-        Ok(DevModel {
+        let dm = DevModel {
             msg_query: g.upload_f32(&msgq),
             out_query: g.upload_f32(&host.output_res_query),
             out_norm: g.upload_f32(&host.output_norm),
             head: Q8Mat::upload(g, &host.output, 1)?,
-            ews: ExpertWs::new(g, c),
+            ews: ExpertWs::new(g, c, batch),
             ws,
             layers,
             far,
             host,
             blk_rows,
             n_ctx,
+            batch,
+            share,
             lg_len,
+            part_len,
+            fixed: Fixed::default(),
+            half_attention: Cell::new(false),
             gpu,
-        })
+        };
+        let read = std::env::var("LB_INK_READ").unwrap_or_else(|_| "half".into());
+        match read.trim() {
+            "half" => dm.read_in_half(true, true),
+            "full" => dm.read_in_half(false, false),
+            "attention" => dm.read_in_half(true, false),
+            "experts" => dm.read_in_half(false, true),
+            o => return Err(format!("LB_INK_READ={o}: half, full, attention or experts")),
+        };
+        Ok(dm)
+    }
+
+    /// Read prompt batches in half precision: the attention projections, the experts. False where a card is not faster at it, which then stays in f32.
+    pub fn read_in_half(&self, attention: bool, experts: bool) -> bool {
+        let can = self.cards().iter().all(|g| g.set_half_read(true));
+        self.cards().iter().for_each(|g| {
+            g.set_half_read(experts);
+        });
+        self.half_attention.set(attention && can);
+        can
     }
 
     pub fn n_ctx(&self) -> usize {
@@ -369,6 +470,27 @@ impl<'m, 'a> DevModel<'m, 'a> {
         cache.epoch += 1;
     }
 
+    /// Read made-up text in batches of the sizes that use kernels of their own, and forget it: a card compiles a kernel when it is first used, some ten
+    /// seconds in all, and that wait belongs before the first request.
+    pub fn warm(&self, cache: &mut DevCache) -> R<()> {
+        self.reset(cache);
+        let mut seed = 1u32;
+        for m in [self.batch, 40, 20, 12, 3, 1] {
+            if m > self.batch || cache.len + m > self.n_ctx {
+                continue;
+            }
+            let text: Vec<u32> = (0..m)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    (seed >> 8) % self.host.cfg.n_vocab_unpadded as u32
+                })
+                .collect();
+            self.forward(&text, cache, true)?;
+        }
+        self.reset(cache);
+        Ok(())
+    }
+
     /// Remember this point of the conversation.
     pub fn mark(&self, cache: &DevCache) -> R<DevMark> {
         let n = conv_state_len(&self.host.cfg);
@@ -388,32 +510,70 @@ impl<'m, 'a> DevModel<'m, 'a> {
         true
     }
 
-    /// Tokens the card takes at once from position `pos` on.
-    pub fn batch_at(&self, pos: usize) -> usize {
-        let n = (pos + BATCH).min(self.n_ctx.max(1));
-        (self.lg_len / (self.host.cfg.n_head * n)).clamp(1, BATCH)
+    /// Tokens the card takes at once.
+    pub fn batch_max(&self) -> usize {
+        self.batch
+    }
+
+    /// `out[t] = w x[t]` for a batch: rows of `w` from `xs` floats a token (from `xo`) to `os` floats a token (from `oo`).
+    #[allow(clippy::too_many_arguments)]
+    fn q8(&self, w: &Q8Mat, m: usize, x: &Handle, x_len: usize, (xo, xs): (usize, usize), out: &Handle, o_len: usize, (oo, os): (usize, usize)) {
+        if m < self.share.plain {
+            return w.mv(&self.gpu, x, x_len, (xo, xs), out, o_len, (oo, os), m);
+        }
+        let (mat, scales) = w.shared();
+        let experts = self.gpu.half_read();
+        self.gpu.set_half_read(self.half_attention.get());
+        iq_gemm(&self.gpu, scales, &mat, m, x, x_len, xo, xs, out, o_len, oo, os, 0, 1.0);
+        self.gpu.set_half_read(experts);
+        self.gpu.tr("q8 shared", mat.rows);
+    }
+
+    /// The same for the small f32 matrices, in f32 on every card: a route or a gate hangs on them.
+    #[allow(clippy::too_many_arguments)]
+    fn small(&self, w: &IqMat, m: usize, x: &Handle, x_len: usize, (xo, xs): (usize, usize), out: &Handle, o_len: usize, (oo, os): (usize, usize)) {
+        let tab = &self.ews.tab;
+        if m < self.share.plain {
+            return iq::qmvn(&self.gpu, tab, w, m, x, x_len, xo, xs, out, o_len, oo, os);
+        }
+        iq_gemm_full(&self.gpu, tab, w, m, x, x_len, xo, xs, out, o_len, oo, os);
+        self.gpu.tr("f32 shared", w.rows);
+    }
+
+    /// Loop control of heads `h0 .. h0 + heads` (Q, K, V, FFN): `cur[m][rows][E]` with messages `m0 ..` into `Ws::ctl`.
+    #[allow(clippy::too_many_arguments)]
+    fn control(&self, cur: &Handle, rows: usize, m0: usize, t: &DevCtl, h0: usize, heads: usize, m: usize) {
+        let c = &self.host.cfg;
+        let (g, w, e, rank) = (&self.gpu, &self.ws, c.n_embd, c.loop_rank);
+        let (msg_rows, mats) = ((c.loop_end - c.loop_start) * 4, (&t.down, &t.gain, &t.forget));
+        if m < self.share.plain || rank % 32 != 0 {
+            return g.ik_control(cur, rows, &w.msgs, msg_rows, m0, mats, h0, heads, &w.g, &w.ctl, m, e, rank, MIX_EPS);
+        }
+        g.ik_control_rows(&self.ews.tab, cur, rows, &w.msgs, msg_rows, m0, mats, h0, heads, &w.pair, &w.g, &w.ctl, m, e, rank, MIX_EPS, &self.fixed);
+    }
+
+    /// Key columns the launches of a single token at `pos` cover, in a slot that has room for all: the next power of two, so that they change seldom.
+    fn span(&self, pos: usize) -> usize {
+        (pos + 1).max(SPAN).next_power_of_two().min(self.n_ctx)
     }
 
     /// One layer as cache slot `slot` for `m` tokens; `msg_row` = first message row of this layer (loop passes 2 and up). `nblk` = depth
-    /// states so far.
+    /// states so far. A single token reads its position from `Ws::at`.
     fn layer(&self, slot: usize, msg_row: Option<usize>, nblk: &mut usize, cache: &DevCache, m: usize) -> R<()> {
         let c = &self.host.cfg;
         let (g, w) = (&self.gpu, &self.ws);
         let ip = c.phys(slot);
         let l = &self.layers[ip];
-        let tab = &self.ews.tab;
         let pos = cache.len;
         let (e, nh, nkv, hd, rl) = (c.n_embd, c.n_head, c.n_head_kv, c.head_dim, c.rel_len);
-        let (qd, kvd, rank) = (nh * hd, nkv * hd, c.loop_rank);
-        let blk_len = BATCH * self.blk_rows * e;
-        let msg_rows = (c.loop_end - c.loop_start) * 4;
+        let (qd, kvd) = (nh * hd, nkv * hd);
         let st_len = conv_state_len(c);
 
         // inputs: depth mix, loop control, norm
         let nq = if l.swa { 1 } else { 3 };
         let mut src = &w.cur;
         if let Some(q) = &l.res_query {
-            g.ik_mix(&w.blk, blk_len, (0, *nblk), &w.cur, q, &w.mix, nq, m, e, MIX_EPS);
+            self.mix((0, *nblk), q, &w.mix, nq, m);
             src = &w.mix;
         } else if !l.swa {
             return Err("a global first layer is not handled".into());
@@ -421,7 +581,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let mut rows = nq;
         if let Some(m0) = msg_row {
             let t = l.ctl.as_ref().ok_or("loop weights")?;
-            g.ik_control(src, nq, &w.msgs, msg_rows, m0, (&t.down, &t.gain, &t.forget), 0, 3, &w.g, &w.ctl, m, e, rank, MIX_EPS);
+            self.control(src, nq, m0, t, 0, 3, m);
             src = &w.ctl;
             rows = 3;
         }
@@ -434,73 +594,114 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let (hd3, all) = (2 * qd + rl * nh, 2 * qd + rl * nh + 2 * kvd);
         let pl = m * all;
         if rows == 1 {
-            l.proj.mv(g, &w.nrm, xl, (0, xs), &w.pj, pl, (0, all), m);
+            self.q8(&l.proj, m, &w.nrm, xl, (0, xs), &w.pj, pl, (0, all));
         } else {
-            l.proj.view(0, hd3).mv(g, &w.nrm, xl, (0, xs), &w.pj, pl, (0, all), m);
-            l.proj.view(hd3, kvd).mv(g, &w.nrm, xl, (ko, xs), &w.pj, pl, (hd3, all), m);
-            l.proj.view(hd3 + kvd, kvd).mv(g, &w.nrm, xl, (vo, xs), &w.pj, pl, (hd3 + kvd, all), m);
+            self.q8(&l.proj.view(0, hd3), m, &w.nrm, xl, (0, xs), &w.pj, pl, (0, all));
+            self.q8(&l.proj.view(hd3, kvd), m, &w.nrm, xl, (ko, xs), &w.pj, pl, (hd3, all));
+            self.q8(&l.proj.view(hd3 + kvd, kvd), m, &w.nrm, xl, (vo, xs), &w.pj, pl, (hd3 + kvd, all));
         }
-        iq::qmvn(g, tab, &l.sink, m, &w.nrm, xl, 0, xs, &w.sink, m * nh, 0, nh);
+        self.small(&l.sink, m, &w.nrm, xl, (0, xs), &w.sink, m * nh, (0, nh));
         if let Some((k, v)) = &l.dynamic {
-            iq::qmvn(g, tab, k, m, &w.nrm, xl, ko, xs, &w.dy, m * 8 * nkv, 0, 8 * nkv);
-            iq::qmvn(g, tab, v, m, &w.nrm, xl, vo, xs, &w.dy, m * 8 * nkv, 4 * nkv, 8 * nkv);
+            self.small(k, m, &w.nrm, xl, (ko, xs), &w.dy, m * 8 * nkv, (0, 8 * nkv));
+            self.small(v, m, &w.nrm, xl, (vo, xs), &w.dy, m * 8 * nkv, (4 * nkv, 8 * nkv));
         }
         g.tr("sink+taps", slot);
 
         // keys, values, attention
         let cap = self.cap(slot);
-        g.ik_kv((&w.kv, pl - hd3, all), &l.kv_conv, &w.dy, l.dynamic.is_some(), &cache.conv[slot], st_len, &cache.kv[slot], nkv, cap, pos, m, c.qk_clip, c.eps);
+        if m == 1 {
+            g.ik_kv_one((&w.kv, pl - hd3), &l.kv_conv, &w.dy, l.dynamic.is_some(), &cache.conv[slot], st_len, &cache.kv[slot], nkv, cap, &w.at, c.qk_clip, c.eps);
+        } else {
+            g.ik_kv((&w.kv, pl - hd3, all), &l.kv_conv, &w.dy, l.dynamic.is_some(), &cache.conv[slot], st_len, &cache.kv[slot], nkv, cap, pos, m, c.qk_clip, c.eps);
+        }
         let taus = if l.swa { &w.ones } else { &w.taus };
         g.ik_q((&w.q, pl), (&w.rel, pl - 2 * qd), all, &l.q_clip, &l.rel_clip, taus, nh, rl, m, c.qk_clip, c.rel_clip);
         let window = if l.swa { c.n_swa } else { cap };
-        g.ik_attend((&w.q, pl), (&w.rel, pl - 2 * qd), (&w.gate, pl - qd), all, &w.sink, &cache.kv[slot], &l.rel_bias, &w.lg, &w.part, &w.o, (nh, nkv, rl), (pos, m, cap), (c.rel_extent, window));
-        l.out.mv(g, &w.o, m * qd, (0, qd), &w.a, m * e, (0, e), m);
+        let (q, rel, gate) = ((&w.q, pl), (&w.rel, pl - 2 * qd), (&w.gate, pl - qd));
+        if m == 1 {
+            g.ik_attend_one(q, rel, gate, &w.sink, &cache.kv[slot], &l.rel_bias, &w.lg, &w.part, &w.o, (nh, nkv, rl), &w.at, (self.span(pos).min(window).min(cap), cap), c.rel_extent);
+        } else if m < self.share.attention && m * nh * (pos + m).min(cap) <= self.lg_len {
+            g.ik_attend(q, rel, gate, all, &w.sink, &cache.kv[slot], &l.rel_bias, &w.lg, &w.part, &w.o, (nh, nkv, rl), (pos, m, cap), (c.rel_extent, window));
+        } else {
+            g.ik_attend_rows(&self.ews.tab, q, rel, gate, all, &w.sink, &cache.kv[slot], &l.rel_bias, &w.qs, (&w.lg, self.lg_len), (&w.part, self.part_len), &w.o, (nh, nkv, rl), (pos, m, cap), (c.rel_extent, window), &self.fixed);
+        }
+        self.q8(&l.out, m, &w.o, m * qd, (0, qd), &w.a, m * e, (0, e));
         let push = if ip.is_multiple_of(c.attn_res_block) {
             *nblk += 1;
             (*nblk - 1) * m * e
         } else {
             NO_PUSH
         };
-        g.ik_conv_add(&w.a, &l.post_conv, &cache.conv[slot], st_len, 3 * conv_off_attn(c), &w.cur, &w.blk, blk_len, push, e, m);
+        self.conv_add(&w.a, &l.post_conv, &cache.conv[slot], 3 * conv_off_attn(c), push, m);
 
         // feed-forward: depth mix, loop control, norm, router, experts, conv
-        g.ik_mix(&w.blk, blk_len, (0, *nblk), &w.cur, &l.ffn_query, &w.mix, 1, m, e, MIX_EPS);
+        self.mix((0, *nblk), &l.ffn_query, &w.mix, 1, m);
         let mut src = &w.mix;
         if let Some(m0) = msg_row {
             let t = l.ctl.as_ref().ok_or("loop weights")?;
-            g.ik_control(src, 1, &w.msgs, msg_rows, m0 + 3, (&t.down, &t.gain, &t.forget), 3, 1, &w.g, &w.ctl, m, e, rank, MIX_EPS);
+            self.control(src, 1, m0 + 3, t, 3, 1, m);
             src = &w.ctl;
         }
         let ew = &self.ews;
         g.q4_rms_rows_b(src, &l.ffn_norm, &ew.x, m, e, e, e, 1, c.eps);
         g.tr("norms", slot);
-        iq::qmvn(g, tab, &l.router, m, &ew.x, m * e, 0, e, &w.rl, m * c.n_expert, 0, c.n_expert);
+        self.small(&l.router, m, &ew.x, m * e, (0, e), &w.rl, m * c.n_expert, (0, c.n_expert));
         g.tr("router", slot);
-        g.ik_route(&w.rl, &l.bias, &ew.ids, &ew.wts, c.n_expert, c.n_expert_used, m, c.expert_weights_scale);
-        match l.place {
-            Place::Home => ew.run(g, l.bank.as_ref().ok_or("bank")?, c, m),
-            Place::Far | Place::Host => {
-                let k = c.n_expert_used;
-                let mut got = g.read_raw(vec![(ew.x.clone(), 4 * m * e), (ew.ids.clone(), 8 * m * k), (ew.wts.clone(), 4 * m * k)])?;
-                let wts = floats(&got.pop().ok_or("weights")?[..4 * m * k]);
-                let ids = words(&got.pop().ok_or("ids")?[..8 * m * k]);
-                let x = floats(&got.pop().ok_or("x")?[..4 * m * e]);
-                let y = if l.place == Place::Far {
-                    let (f, fw) = self.far.as_ref().ok_or("second card")?;
-                    f.write_f32(&fw.x, &x);
-                    f.write_u32(&fw.ids, &ids);
-                    f.write_f32(&fw.wts, &wts);
-                    fw.run(f, l.bank.as_ref().ok_or("bank")?, c, m);
-                    f.read_all(vec![(fw.y.clone(), m * e)])?.remove(0)
-                } else {
-                    let sel: Vec<Vec<usize>> = ids.chunks(2 * k).map(|t| t.iter().step_by(2).map(|&i| i as usize).collect()).collect();
-                    let wts: Vec<Vec<f32>> = wts.chunks(k).map(<[f32]>::to_vec).collect();
-                    self.host.experts(ip, &x, m, &sel, &wts)
-                };
-                g.write_f32(&ew.y, &y);
-            }
+        let k = c.n_expert_used;
+        g.ik_route(&w.rl, &l.bias, &ew.ids, &ew.wts, c.n_expert, k, m, c.expert_weights_scale);
+        if l.place == Place::Home {
+            let ids = if m >= self.share.experts { Some(words(&g.read_raw(vec![(ew.ids.clone(), 8 * m * k)])?.remove(0)[..8 * m * k])) } else { None };
+            ew.run(g, l.bank.as_ref().ok_or("bank")?, c, m, ids.as_deref());
+        } else {
+            self.trip(ip, m)?;
         }
-        g.ik_conv_add(&ew.y, &l.ffn_conv, &cache.conv[slot], st_len, 3 * conv_off_ffn(c), &w.cur, &w.blk, blk_len, NO_PUSH, e, m);
+        self.conv_add(&ew.y, &l.ffn_conv, &cache.conv[slot], 3 * conv_off_ffn(c), NO_PUSH, m);
+        Ok(())
+    }
+
+    /// Depth mix of states `s0 .. s0 + ns` and the current one with `rows` queries, for each of `m` tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn mix(&self, (s0, ns): (usize, usize), query: &Handle, out: &Handle, rows: usize, m: usize) {
+        let (g, w, e) = (&self.gpu, &self.ws, self.host.cfg.n_embd);
+        let blk_len = self.batch * self.blk_rows * e;
+        if m == 1 {
+            g.ik_mix_one(&w.blk, blk_len, (s0, ns), &w.cur, query, out, rows, e, MIX_EPS);
+        } else {
+            g.ik_mix(&w.blk, blk_len, (s0, ns), &w.cur, query, out, rows, m, e, MIX_EPS);
+        }
+    }
+
+    fn conv_add(&self, x: &Handle, weights: &Handle, st: &Handle, st_off: usize, push: usize, m: usize) {
+        let c = &self.host.cfg;
+        let (g, w, e, blk_len) = (&self.gpu, &self.ws, c.n_embd, self.batch * self.blk_rows * c.n_embd);
+        if m == 1 {
+            g.ik_conv_add_one(x, weights, st, conv_state_len(c), st_off, &w.cur, &w.blk, blk_len, push, e);
+        } else {
+            g.ik_conv_add(x, weights, st, conv_state_len(c), st_off, &w.cur, &w.blk, blk_len, push, e, m);
+        }
+    }
+
+    /// The experts of physical layer `ip` where they are kept: on the second card, or by the processor. From `ExpertWs::x` and the routes to `ExpertWs::y`.
+    fn trip(&self, ip: usize, m: usize) -> R<()> {
+        let c = &self.host.cfg;
+        let (g, ew, l, e, k) = (&self.gpu, &self.ews, &self.layers[ip], c.n_embd, c.n_expert_used);
+        let mut got = g.read_raw(vec![(ew.x.clone(), 4 * m * e), (ew.ids.clone(), 8 * m * k), (ew.wts.clone(), 4 * m * k)])?;
+        let wts = floats(&got.pop().ok_or("weights")?[..4 * m * k]);
+        let ids = words(&got.pop().ok_or("ids")?[..8 * m * k]);
+        let x = floats(&got.pop().ok_or("x")?[..4 * m * e]);
+        let y = if l.place == Place::Far {
+            let (f, fw) = self.far.as_ref().ok_or("second card")?;
+            f.write_f32(&fw.x, &x);
+            f.write_u32(&fw.ids, &ids);
+            f.write_f32(&fw.wts, &wts);
+            fw.run(f, l.bank.as_ref().ok_or("bank")?, c, m, (m >= self.share.experts).then_some(&ids[..]));
+            f.read_all(vec![(fw.y.clone(), m * e)])?.remove(0)
+        } else {
+            let sel: Vec<Vec<usize>> = ids.chunks(2 * k).map(|t| t.iter().step_by(2).map(|&i| i as usize).collect()).collect();
+            let wts: Vec<Vec<f32>> = wts.chunks(k).map(<[f32]>::to_vec).collect();
+            self.host.experts(ip, &x, m, &sel, &wts)
+        };
+        g.write_f32(&ew.y, &y);
         Ok(())
     }
 
@@ -509,21 +710,20 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let mut at = 0;
         let mut out = None;
         while at < tokens.len() {
-            let m = self.batch_at(cache.len).min(tokens.len() - at);
+            let m = self.batch.min(tokens.len() - at);
             out = self.batch(&tokens[at..at + m], cache, want && at + m == tokens.len(), None)?;
             at += m;
         }
         Ok(out)
     }
 
-    /// One batch of at most [`DevModel::batch_at`] tokens; `tap` gets `(slot, l_out[m][E])` after every slot (reads the card back each
+    /// One batch of at most [`DevModel::batch_max`] tokens; `tap` gets `(slot, l_out[m][E])` after every slot (reads the card back each
     /// time: for checks only).
     #[allow(clippy::type_complexity)]
-    pub fn batch(&self, tokens: &[u32], cache: &mut DevCache, want: bool, mut tap: Option<&mut dyn FnMut(usize, &[f32])>) -> R<Option<Vec<f32>>> {
-        let c = &self.host.cfg;
-        let (g, w, e, m) = (&self.gpu, &self.ws, c.n_embd, tokens.len());
-        if m == 0 || m > self.batch_at(cache.len) {
-            return Err(format!("a batch of {m} tokens at position {}", cache.len));
+    pub fn batch(&self, tokens: &[u32], cache: &mut DevCache, want: bool, tap: Option<&mut dyn FnMut(usize, &[f32])>) -> R<Option<Vec<f32>>> {
+        let (c, m) = (&self.host.cfg, tokens.len());
+        if m == 0 || m > self.batch {
+            return Err(format!("a batch of {m} tokens, the work buffers hold {}", self.batch));
         }
         if let Some(t) = tokens.iter().find(|&&t| t as usize >= c.n_vocab_unpadded) {
             return Err(format!("token id {t} out of range (vocab {})", c.n_vocab_unpadded));
@@ -531,9 +731,30 @@ impl<'m, 'a> DevModel<'m, 'a> {
         if cache.len + m > self.n_ctx {
             return Err(format!("context of {} tokens is full", self.n_ctx));
         }
+        self.feed(tokens, cache.len);
+        self.walk(cache, m, want, tap)?;
+        cache.len += m;
+        cache.top = cache.top.max(cache.len);
+        if !want {
+            return Ok(None);
+        }
+        let lg = self.gpu.read_all(vec![(self.ws.logits.clone(), c.n_vocab_unpadded)])?.remove(0);
+        Ok(Some(lg))
+    }
+
+    /// What the launches of a batch at positions `pos ..` read.
+    fn feed(&self, tokens: &[u32], pos: usize) {
+        let (g, w, c) = (&self.gpu, &self.ws, &self.host.cfg);
         g.write_f32(&w.cur, &self.host.embed(tokens, None));
-        g.write_f32(&w.taus, &(0..m).map(|t| tau(cache.len + t, c.log_scale_floor, c.log_scale_alpha)).collect::<Vec<_>>());
-        let blk_len = BATCH * self.blk_rows * e;
+        g.write_f32(&w.taus, &(0..tokens.len()).map(|t| tau(pos + t, c.log_scale_floor, c.log_scale_alpha)).collect::<Vec<_>>());
+        g.write_u32(&w.at, &[pos as u32]);
+    }
+
+    /// Every launch of a batch that was fed, up to the logits when they are wanted.
+    #[allow(clippy::type_complexity)]
+    fn walk(&self, cache: &DevCache, m: usize, want: bool, mut tap: Option<&mut dyn FnMut(usize, &[f32])>) -> R<()> {
+        let c = &self.host.cfg;
+        let (g, w, e) = (&self.gpu, &self.ws, c.n_embd);
         let mut nblk = 0usize;
         let mut run = |slot: usize, msg: Option<usize>, nblk: &mut usize| -> R<()> {
             self.layer(slot, msg, nblk, cache, m)?;
@@ -552,7 +773,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             if pass > 0 {
                 // messages of every loop layer: the states the last pass pushed after its first one, and its output
                 let s0 = prelude_blocks + 1;
-                g.ik_mix(&w.blk, blk_len, (s0.min(nblk), nblk.saturating_sub(s0)), &w.cur, &self.msg_query, &w.msgs, nl * 4, m, e, MIX_EPS);
+                self.mix((s0.min(nblk), nblk.saturating_sub(s0)), &self.msg_query, &w.msgs, nl * 4, m);
                 g.ik_copy(&w.prelude, (m * e, 0), &w.cur, (m * e, 0), m * e);
                 nblk = prelude_blocks;
             }
@@ -563,17 +784,13 @@ impl<'m, 'a> DevModel<'m, 'a> {
         for il in c.loop_end..c.n_layer {
             run(il, None, &mut nblk)?;
         }
-        cache.len += m;
-        cache.top = cache.top.max(cache.len);
-        if !want {
-            return Ok(None);
+        if want {
+            self.mix((0, nblk), &self.out_query, &w.x, 1, m);
+            g.q4_rms_rows_b(&w.x, &self.out_norm, &w.a, m, e, e, e, 1, c.eps);
+            self.head.mv(g, &w.a, m * e, ((m - 1) * e, 0), &w.logits, c.n_vocab, (0, 0), 1);
+            g.ik_softcap(&w.logits, c.n_vocab_unpadded, c.softcap);
         }
-        g.ik_mix(&w.blk, blk_len, (0, nblk), &w.cur, &self.out_query, &w.x, 1, m, e, MIX_EPS);
-        g.q4_rms_rows_b(&w.x, &self.out_norm, &w.a, m, e, e, e, 1, c.eps);
-        self.head.mv(g, &w.a, m * e, ((m - 1) * e, 0), &w.logits, c.n_vocab, (0, 0), 1);
-        let mut lg = g.read_all(vec![(w.logits.clone(), c.n_vocab_unpadded)])?.remove(0);
-        softcap(&mut lg, c.softcap);
-        Ok(Some(lg))
+        Ok(())
     }
 
     /// Wait until the card has done everything asked so far.
@@ -583,6 +800,11 @@ impl<'m, 'a> DevModel<'m, 'a> {
 
     pub fn gpu(&self) -> &Gpu {
         &self.gpu
+    }
+
+    /// The main card, and the one that helps with the experts.
+    pub fn cards(&self) -> Vec<&Gpu> {
+        std::iter::once(&self.gpu).chain(self.far.iter().map(|f| &f.0)).collect()
     }
 }
 
@@ -605,7 +827,7 @@ pub fn bank_bytes(m: &Model<'_>) -> Vec<usize> {
     m.layers.iter().map(|l| l.ffn_gate_up_exps.bytes.len() + l.ffn_down_exps.bytes.len()).collect()
 }
 
-/// Bytes the main card needs beside the expert banks: trunk weights, head, the caches for `n_ctx`, and 300 MB of slack.
+/// Bytes the main card needs beside the expert banks: trunk weights, head, the caches for `n_ctx`, the work buffers of a batch, and 290 MB of slack.
 pub fn trunk_bytes(m: &Model<'_>, n_ctx: usize) -> usize {
     let c = &m.cfg;
     let per: usize = m
@@ -615,7 +837,7 @@ pub fn trunk_bytes(m: &Model<'_>, n_ctx: usize) -> usize {
         .sum();
     let ctl = (c.loop_end - c.loop_start) * 16 * c.loop_rank * 2 * c.n_embd;
     let kv: usize = (0..c.n_slots()).map(|s| 8 * c.n_head_kv * c.head_dim * if c.is_swa_slot(s) { ring(c, n_ctx) } else { n_ctx }).sum();
-    per + ctl + kv + m.output.bytes.len() + (350 << 20) + 6 * c.n_head * BATCH * n_ctx.min(4096)
+    per + ctl + kv + m.output.bytes.len() + (290 << 20) + batch_size(c) * TOKEN_BYTES + 6 * c.n_head * 64 * n_ctx.min(4096)
 }
 
 /// Which banks go home with `budget` bytes for them: the ones outside the loop are moved away first (one crossing a token instead of

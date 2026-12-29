@@ -754,8 +754,11 @@ mod tests {
         assert_eq!(r.next(0, &mut vec![29usize], |e| e), (vec![29], true));
         r.need(0, &[21], 9.0, &warm);
         assert!(r.pos[r.at[21] as usize] != NO && r.wait(0, 21).is_some_and(|p| p == m.expert(0, 21)));
-        // a guess that is right is used from where it is, and stays when it is warm enough
+        // a guess that is right is used from where it is, and stays when it is warm enough. This kind was wrong 400 times: on a busy disk its price
+        // would refuse it, and the loop below would wait for a read nobody asked for
+        r.least = Some(0.0);
         r.guess(1, [(0, 30)]);
+        assert!(r.has(1, 30), "the guess has a place");
         while r.ready(1, 30).is_none() {
             std::thread::yield_now();
         }

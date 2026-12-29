@@ -69,7 +69,7 @@ pub(crate) fn e8m0_half(e: u32) -> f32 {
 
 /// `lb_gguf::ue4m3_half`.
 #[cube]
-fn ue4m3_half(x: u32) -> f32 {
+pub(crate) fn ue4m3_half(x: u32) -> f32 {
     let a = x & 127u32;
     let e = a >> 3u32;
     let m = a & 7u32;
@@ -188,6 +188,12 @@ impl Fp4Mat {
     }
     pub fn bytes_on_device(&self) -> usize {
         self.w_words * 4
+    }
+
+    /// The same memory for [`crate::iqgemm`], where tokens share a weight's unpacking.
+    pub fn shared(&self) -> crate::iq::IqMat {
+        let kind = if self.kind == K_NVFP4 { crate::iq::K_NVFP4 } else { crate::iq::K_MXFP4 };
+        crate::iq::IqMat { w: self.w.clone(), w_words: self.w_words, kind, rows: self.rows, cols: self.cols, row_bytes: self.row_bytes, w_off: self.w_off }
     }
 }
 
