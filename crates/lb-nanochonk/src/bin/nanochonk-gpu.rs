@@ -85,6 +85,10 @@ struct Args {
     /// Another machine's expert host (`rdma://10.0.0.1:7412`) for the experts of the file tier.
     #[arg(long)]
     far: Option<String>,
+    /// Write the experts of the file tier to this file, a `layer expert` line each: what the far machine is to hold
+    /// (`lb-expert-host --hold @FILE`).
+    #[arg(long)]
+    file_list: Option<PathBuf>,
     /// How long a step waits for it before the file is used, milliseconds.
     #[arg(long, default_value_t = 50)]
     far_ms: u64,
@@ -148,6 +152,9 @@ fn main() -> Result<()> {
         }
         println!("  pass: {}{}", if l.chain { "a layer in one trip to its card" } else { "product by product" }, if l.delta_on_card { ", the delta-net layers' step and state on the cards" } else { "" });
         println!("  RAM tier: {} experts {:.2} GB; file tier: {} experts{}", l.experts_in_ram, l.ram_bytes as f64 / 1e9, l.experts_on_disk, if a.direct { " (read past the page cache)" } else { "" });
+        if let Some(f) = &a.file_list {
+            std::fs::write(f, l.file_tier.iter().map(|(il, e)| format!("{il} {e}\n")).collect::<String>())?;
+        }
         if !l.far.is_empty() {
             println!("  far RAM: {}", l.far);
         }

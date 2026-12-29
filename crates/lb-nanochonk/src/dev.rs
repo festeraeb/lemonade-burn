@@ -96,6 +96,8 @@ pub struct Loaded {
     pub experts_on_card: Vec<usize>,
     pub experts_in_ram: usize,
     pub experts_on_disk: usize,
+    /// the experts of the file tier (layer, expert): what a far machine is to hold (`lb-expert-host --hold @FILE`)
+    pub file_tier: Vec<(usize, usize)>,
     /// the far machine: what it holds, or why it is not there (empty: none was asked for)
     pub far: String,
     pub ram_bytes: usize,
@@ -693,6 +695,9 @@ impl DevEngine {
                 if *p == Place::Ram {
                     in_ram.push((il, e));
                     loaded.ram_bytes += expert_bytes;
+                }
+                if *p == Place::Disk {
+                    loaded.file_tier.push((il, e));
                 }
             }
         }
