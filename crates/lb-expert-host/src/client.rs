@@ -4,12 +4,15 @@
 use crate::placement::Wait;
 use crate::transport::{self, Conn};
 use crate::wire::{self, HostInfo, Kind, RunReply};
+use std::collections::VecDeque;
 use std::io;
 use std::time::{Duration, Instant};
 
 pub struct HostClient {
     conn: Box<dyn Conn>,
     seq: u64,
+    /// requests sent and not answered yet, in order: the host answers in that order
+    under_way: VecDeque<u64>,
     pub info: HostInfo,
     out: Vec<u8>,
     buf: Vec<u8>,
@@ -32,7 +35,7 @@ impl HostClient {
             (Kind::Error, _) => return Err(invalid(wire::decode_error(&buf))),
             (k, _) => return Err(invalid(format!("{k:?} in reply to Hello"))),
         };
-        Ok(Self { conn, seq: 0, info, out, buf })
+        Ok(Self { conn, seq: 0, under_way: VecDeque::new(), info, out, buf })
     }
 
     pub fn transport(&self) -> &'static str {
@@ -54,22 +57,41 @@ impl HostClient {
         }
     }
 
-    /// Send a `Run`; the reply is collected with [`HostClient::recv_run`].
+    /// Send a `Run`; the reply is collected with [`HostClient::recv_run`]. Several may be sent before the first reply is read.
     pub fn send_run(&mut self, layer: u16, ids: &[u16], groups: &[&[u32]], x: &[f32], m: usize, d: usize) -> io::Result<()> {
         self.seq += 1;
         wire::encode_run(&mut self.out, self.seq, layer, ids, groups, x, m, d);
+        self.under_way.push_back(self.seq);
         self.conn.send(&self.out)
     }
 
-    /// The reply to the last `send_run`. `TimedOut` when `deadline` passes: the connection is
-    /// then unusable and must be dropped.
-    pub fn recv_run(&mut self, deadline: Option<Instant>) -> io::Result<RunReply> {
+    /// The next frame, which has to be the answer to the oldest request that has none.
+    fn answer(&mut self, deadline: Option<Instant>) -> io::Result<()> {
+        let want = self.under_way.pop_front().ok_or_else(|| invalid("no request is waiting for an answer"))?;
         self.conn.recv(&mut self.buf, deadline)?;
         let (_, seq) = wire::peek(&self.buf).map_err(invalid)?;
-        if seq != self.seq {
-            return Err(invalid(format!("reply seq {seq}, expected {}", self.seq)));
+        if seq != want {
+            return Err(invalid(format!("reply seq {seq}, expected {want}")));
         }
+        Ok(())
+    }
+
+    /// The reply to the oldest `send_run` that has none yet. `TimedOut` when `deadline` passes: the connection is
+    /// then unusable and must be dropped.
+    pub fn recv_run(&mut self, deadline: Option<Instant>) -> io::Result<RunReply> {
+        self.answer(deadline)?;
         wire::decode_run_reply(&self.buf).map_err(invalid)
+    }
+
+    /// The weights of `ids`, one expert after the other as the file has them; they stay valid until the next call.
+    pub fn bytes(&mut self, layer: u16, ids: &[u16], deadline: Option<Instant>) -> io::Result<&[u8]> {
+        self.seq += 1;
+        wire::encode_bytes(&mut self.out, self.seq, layer, ids);
+        self.under_way.push_back(self.seq);
+        self.conn.send(&self.out)?;
+        self.answer(deadline)?;
+        wire::check_bytes_reply(&self.buf).map_err(invalid)?;
+        Ok(&self.buf[wire::BYTES_AT..])
     }
 
     /// One request, one reply.

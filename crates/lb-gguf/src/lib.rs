@@ -15,6 +15,7 @@
 //! Tensor shapes follow the GGUF convention: `dims[0]` is the contiguous (fastest) axis,
 //! so a linear layer's weight `[in, out]` in GGUF terms is `out` rows of `in` columns here.
 
+pub mod kern;
 pub mod kernels;
 pub mod kernels_f32x;
 pub mod kernels_i8;

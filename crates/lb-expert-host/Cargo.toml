@@ -27,6 +27,9 @@ anyhow.workspace = true
 clap.workspace = true
 libc = "=0.2.191"
 
+[dev-dependencies]
+half = "2"
+
 [build-dependencies]
 cc = { version = "1", optional = true }
 
@@ -37,3 +40,7 @@ path = "src/bin/lb-expert-host.rs"
 [[bin]]
 name = "lb-hop-bench"
 path = "src/bin/lb-hop-bench.rs"
+
+[[bin]]
+name = "lb-far-bench"
+path = "src/bin/lb-far-bench.rs"

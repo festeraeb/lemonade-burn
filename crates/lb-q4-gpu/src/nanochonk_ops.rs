@@ -5,6 +5,7 @@
 //! * [`relu_sqr`]: the feed-forward activation `relu(limit * tanh(x / limit))^2` in place;
 //! * [`wsum_norm`]: the weighted sum of the routed experts' outputs (plus what the host already summed of the experts no card
 //!   holds), the RMS norm and its weight.
+//! * [`tell`] and [`seal`]: what the host needs of a trip goes into RAM it looks at ([`crate::bar::Mail`]), and then the word that says so.
 //! One cube of 256 units a call for the two norms (their vectors are a few thousand long).
 //!
 //! And the gated delta-net between its six products and its output product, with its state on the card ([`DeltaNet`]): the causal
@@ -165,6 +166,66 @@ pub fn wsum_norm(g: &Gpu, h: &Handle, h_len: usize, (base_off, w_off, wt_off): (
         );
     }
     g.tr("nc_wsum_norm", n);
+}
+
+/// The runs `s1 .. s1 + n1`, `s2 .. s2 + n2` and `s3 .. s3 + n3` of every part of `src` (a part every `stride` elements, a row of cubes
+/// each) to the same places behind `d_off` in `mail`.
+#[cube(launch)]
+fn tell_kernel(src: &[f32], mail: &mut [f32], stride: u32, d_off: u32, s1: u32, n1: u32, s2: u32, n2: u32, s3: u32, n3: u32) {
+    let e = CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X;
+    let mut at = s1 + e;
+    if e >= n1 {
+        at = s2 + (e - n1);
+        if e >= n1 + n2 {
+            at = s3 + (e - n1 - n2);
+        }
+    }
+    if e < n1 + n2 + n3 {
+        let p = CUBE_POS_Y * stride + at;
+        mail[(d_off + p) as usize] = src[p as usize];
+    }
+}
+
+/// Copy up to three `runs` (start, length) of each of `parts` parts of `src` (`src_len` floats, a part every `stride`) into `mail`: element
+/// `i` of `src` to word `d_off + i`. [`seal`] comes last.
+#[allow(clippy::too_many_arguments)]
+pub fn tell(g: &Gpu, src: &Handle, src_len: usize, stride: usize, parts: usize, runs: [(usize, usize); 3], mail: &crate::bar::Mail, d_off: usize) {
+    let n: usize = runs.iter().map(|r| r.1).sum();
+    let last = runs.iter().filter(|r| r.1 > 0).map(|r| r.0 + r.1).max().unwrap_or(0);
+    assert!(parts > 0 && n > 0 && (parts - 1) * stride + last <= src_len && d_off + (parts - 1) * stride + last <= mail.seal(), "tell: outside a buffer");
+    let r = |i: usize| (runs[i].0 as u32, runs[i].1 as u32);
+    unsafe {
+        tell_kernel::launch(
+            &g.client,
+            CubeCount::Static(n.div_ceil(128) as u32, parts as u32, 1),
+            CubeDim::new_1d(128),
+            BufferArg::from_raw_parts(src.clone(), src_len),
+            BufferArg::from_raw_parts(mail.h.clone(), mail.words()),
+            stride as u32,
+            d_off as u32,
+            r(0).0,
+            r(0).1,
+            r(1).0,
+            r(1).1,
+            r(2).0,
+            r(2).1,
+        );
+    }
+    g.tr("nc_tell", n * parts);
+}
+
+/// The word that says that the rest is there.
+#[cube(launch)]
+fn seal_kernel(mail: &mut [u32], at: u32) {
+    if ABSOLUTE_POS == 0usize {
+        mail[at as usize] = 1u32;
+    }
+}
+
+/// The last launch of a trip.
+pub fn seal(g: &Gpu, mail: &crate::bar::Mail) {
+    unsafe { seal_kernel::launch(&g.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(1), BufferArg::from_raw_parts(mail.h.clone(), mail.words()), mail.seal() as u32) };
+    g.tr("nc_seal", 1);
 }
 
 // ---- the gated delta-net ----

@@ -107,6 +107,16 @@ impl Mail {
         Ok(())
     }
 
+    /// `n` floats from word `at` on, where they lie.
+    ///
+    /// # Safety
+    /// After [`wait`](Self::wait) and before the next launch that writes the buffer is handed to the card; the slice is not used later.
+    pub unsafe fn f32s(&self, at: usize, n: usize) -> &[f32] {
+        assert!(at + n < self.words, "{n} floats at {at} of a buffer of {}", self.words);
+        // SAFETY: inside the buffer, which `place` holds; nobody writes it meanwhile
+        unsafe { std::slice::from_raw_parts((self.place.base as *const f32).add(at), n) }
+    }
+
     /// `n` words from word `at` on, as they are now.
     pub fn read(&self, at: usize, n: usize) -> Vec<u32> {
         assert!(at + n <= self.words, "{n} words at {at} of a buffer of {}", self.words);

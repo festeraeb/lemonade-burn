@@ -73,6 +73,9 @@ struct Args {
     /// --card-mb leaves after the dense matrices.
     #[arg(long)]
     expert_mb: Option<String>,
+    /// Threads that compute the experts no card holds, on all sockets together (0: half the cores).
+    #[arg(long, default_value_t = 0)]
+    cold_threads: usize,
     /// The delta-net layers' step and state on the processor instead of on the cards.
     #[arg(long)]
     delta_host: bool,
@@ -130,12 +133,12 @@ fn main() -> Result<()> {
             Some(t) => t.split(',').map(|s| s.trim().parse().map_err(|_| anyhow!("--expert-mb {s:?}"))).collect::<Result<_>>()?,
             None => Vec::new(),
         };
-        let k = Knobs { expert_mb, card_mb, ram_mb: a.ram_mb, dense: !a.no_dense, disk_dir: a.disk_dir.clone(), direct: a.direct, chain: !a.trips && !a.self_check, split, delta_on_card: !a.delta_host, pipe: a.pipe };
+        let k = Knobs { cold_threads: a.cold_threads, expert_mb, card_mb, ram_mb: a.ram_mb, dense: !a.no_dense, disk_dir: a.disk_dir.clone(), direct: a.direct, chain: !a.trips && !a.self_check, split, delta_on_card: !a.delta_host, pipe: a.pipe };
         let (e, l, s) = DevEngine::load(&m, &g, gpus, &k, &counts).map_err(|e| anyhow!(e))?;
         println!("loaded in {:.1} s; counts from {}", l.load_s, a.counts.as_ref().map_or("nowhere (layer order)".to_string(), |f| format!("{} ({} experts counted)", f.display(), counts.len())));
         for ci in 0..l.dense_bytes.len() {
             let last = l.first_layer.get(ci + 1).copied().unwrap_or(c.n_layer) - 1;
-            println!("  card {ci} ({}): layers {} to {last}, dense {:.2} GB, {} experts {:.2} GB", a.cards.split(',').nth(ci).unwrap_or("?"), l.first_layer[ci], l.dense_bytes[ci] as f64 / 1e9, l.experts_on_card[ci], l.expert_bytes[ci] as f64 / 1e9);
+            println!("  card {ci} ({}): layers {} to {last}, dense {:.2} GB, {} experts {:.2} GB, trips {}", a.cards.split(',').nth(ci).unwrap_or("?"), l.first_layer[ci], l.dense_bytes[ci] as f64 / 1e9, l.experts_on_card[ci], l.expert_bytes[ci] as f64 / 1e9, if l.quick[ci] { "straight into its memory and out of RAM" } else { "through the queue" });
         }
         println!("  pass: {}{}", if l.chain { "a layer in one trip to its card" } else { "product by product" }, if l.delta_on_card { ", the delta-net layers' step and state on the cards" } else { "" });
         println!("  RAM tier: {} experts {:.2} GB; file tier: {} experts{}", l.experts_in_ram, l.ram_bytes as f64 / 1e9, l.experts_on_disk, if a.direct { " (read past the page cache)" } else { "" });

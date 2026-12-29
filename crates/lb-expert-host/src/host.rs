@@ -5,7 +5,8 @@
 //! stale placement shows up as a counted refusal at the trunk (which then runs the expert
 //! itself), not as a wrong token.
 
-use crate::expert::swiglu;
+use crate::bank::{Act, Bank, Job};
+use crate::expert::{relu_sqr, swiglu};
 use crate::model::ModelExperts;
 use crate::placement::HeldSet;
 use crate::transport::{Conn, Listener};
@@ -25,6 +26,14 @@ pub trait Backend: Send {
     /// (`groups[i].len()` rows of `model.d`) to `out` in order. Every id is held (the host
     /// checked).
     fn run(&mut self, model: &ModelExperts, layer: usize, ids: &[u16], groups: &[Vec<u32>], x: &[f32], out: &mut Vec<u8>) -> Result<(), String>;
+    /// Append the weights of `ids` as the file has them. Every id is held.
+    fn bytes(&mut self, model: &ModelExperts, layer: usize, ids: &[u16], out: &mut Vec<u8>) -> Result<(), String> {
+        for &e in ids {
+            let parts = model.parts(layer, e as usize).ok_or_else(|| format!("layer {layer} has no experts"))?;
+            parts.iter().for_each(|p| out.extend_from_slice(p));
+        }
+        Ok(())
+    }
 }
 
 /// The CPU reference backend: experts computed from the file mapping with the same kernel as
@@ -58,7 +67,10 @@ impl Backend for CpuBackend {
             .zip(groups.par_iter())
             .map(|(&e, rows)| {
                 let e = e as usize;
-                swiglu(model.mat(&le.gate, e), model.mat(&le.up, e), model.mat(&le.down, e), &gather(x, rows, d), rows.len())
+                match (&le.gate, model.act) {
+                    (Some(g), _) => swiglu(model.mat(g, e), model.mat(&le.up, e), model.mat(&le.down, e), &gather(x, rows, d), rows.len()),
+                    (None, act) => relu_sqr(model.mat(&le.up, e), model.mat(&le.down, e), &gather(x, rows, d), rows.len(), if let Act::ReluSqr(l) = act { l } else { 0.0 }),
+                }
             })
             .collect();
         for y in &ys {
@@ -68,11 +80,61 @@ impl Backend for CpuBackend {
     }
 }
 
+/// The held experts in this machine's memory, every expert's rows shared out over the sockets and computed there ([`crate::bank`]).
+pub struct NearBackend {
+    threads: usize,
+    spin: std::time::Duration,
+    bank: Option<Bank>,
+}
+
+impl NearBackend {
+    /// `threads` in all; they look for work for `spin` after the last request, then sleep.
+    pub fn new(threads: usize, spin: std::time::Duration) -> Self {
+        NearBackend { threads, spin, bank: None }
+    }
+}
+
+impl Backend for NearBackend {
+    fn name(&self) -> &'static str {
+        "near"
+    }
+
+    fn load(&mut self, model: &ModelExperts, held: &HeldSet) -> Result<usize, String> {
+        // the old copies leave first: there may not be room for both
+        self.bank = None;
+        let shape = model.shape().map_err(|e| e.to_string())?;
+        let mut bank = Bank::new(shape, held.len(), self.threads, self.spin)?;
+        bank.fill(held.iter().filter_map(|(l, e)| model.parts(l, e).map(|p| ((l as u16, e as u16), p))))?;
+        let bytes = bank.bytes();
+        eprintln!("lb-expert-host near: {} experts, {:.1} GB, {} threads{}", bank.len(), bytes as f64 / 1e9, bank.threads(), bank.near_percent(64).map_or(String::new(), |p| format!(", {p:.0} % of the memory beside its socket")));
+        self.bank = Some(bank);
+        Ok(bytes)
+    }
+
+    fn run(&mut self, model: &ModelExperts, layer: usize, ids: &[u16], groups: &[Vec<u32>], x: &[f32], out: &mut Vec<u8>) -> Result<(), String> {
+        let bank = self.bank.as_ref().ok_or("nothing is loaded")?;
+        let d = model.d;
+        let jobs: Vec<Job<'_>> = ids.iter().zip(groups).flat_map(|(&e, rows)| rows.iter().map(move |&r| Job { key: (layer as u16, e), x: &x[r as usize * d..(r as usize + 1) * d], bytes: None })).collect();
+        for y in bank.run(&jobs)? {
+            wire::put_f32s(out, &y);
+        }
+        Ok(())
+    }
+
+    fn bytes(&mut self, _model: &ModelExperts, layer: usize, ids: &[u16], out: &mut Vec<u8>) -> Result<(), String> {
+        let bank = self.bank.as_ref().ok_or("nothing is loaded")?;
+        ids.iter().try_for_each(|&e| bank.append((layer as u16, e), out).then_some(()).ok_or_else(|| format!("expert {e} of layer {layer} is not in the bank")))
+    }
+}
+
 /// Experts resident on a device through `lb-q4-gpu` (CUDA with the `cuda` feature and
 /// `LB_CUDA_DEVICE`, otherwise the wgpu adapter named by `LB_WGPU_DEVICE`: that is the seam for
 /// Polaris / Intel / other people's cards, the same code on another runtime). A layer held whole
 /// is uploaded as one stacked buffer per projection, otherwise per expert, exactly as the
 /// trunk's own resident store does, and an expert runs through the same `GpuExpert::launch`.
+#[cfg(feature = "gpu")]
+const NO_GATE: &str = "the card backend computes gated experts only; this family has none (use the near backend)";
+
 #[cfg(feature = "gpu")]
 pub struct GpuBackend {
     gpu: lb_q4_gpu::Gpu,
@@ -159,7 +221,7 @@ impl Backend for GpuBackend {
         for (l, layer) in model.layers.iter().enumerate() {
             let Some(le) = layer else { continue };
             if held.layer_whole(l) && !self.stacks.contains_key(&l) && (0..model.n_expert).all(|e| !self.resident.contains_key(&(l, e))) {
-                let stack = lb_q4_gpu::GpuExpertLayer::upload_stacked(&self.gpu, model.mat_all(&le.gate), model.mat_all(&le.up), model.mat_all(&le.down), model.n_expert)?;
+                let stack = lb_q4_gpu::GpuExpertLayer::upload_stacked(&self.gpu, model.mat_all(le.gate.as_ref().ok_or(NO_GATE)?), model.mat_all(&le.up), model.mat_all(&le.down), model.n_expert)?;
                 for e in 0..model.n_expert {
                     self.resident.insert((l, e), stack.expert(&self.gpu, e)?);
                 }
@@ -171,7 +233,7 @@ impl Backend for GpuBackend {
                 if !held.holds(l, e) || self.resident.contains_key(&(l, e)) {
                     continue;
                 }
-                let ex = lb_q4_gpu::GpuExpert::upload_per_matrix(&self.gpu, model.mat(&le.gate, e), model.mat(&le.up, e), model.mat(&le.down, e))?;
+                let ex = lb_q4_gpu::GpuExpert::upload_per_matrix(&self.gpu, model.mat(le.gate.as_ref().ok_or(NO_GATE)?, e), model.mat(&le.up, e), model.mat(&le.down, e))?;
                 self.bytes += ex.bytes_on_device();
                 self.resident.insert((l, e), ex);
             }
@@ -334,6 +396,30 @@ impl Host {
                         self.stats.experts.fetch_add(run.ids.len() as u64, Ordering::Relaxed);
                         self.stats.compute_ns.fetch_add(ns, Ordering::Relaxed);
                     }
+                    Err(e) => {
+                        self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                        wire::encode_error(out, seq, &e);
+                    }
+                }
+            }
+            Kind::Bytes => {
+                let (layer, ids) = match wire::decode_bytes(frame) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                        return wire::encode_error(out, seq, &e.to_string());
+                    }
+                };
+                let held = self.held.read().unwrap();
+                let missing: Vec<u16> = ids.iter().copied().filter(|&e| !held.holds(layer as usize, e as usize)).collect();
+                if !missing.is_empty() {
+                    self.stats.refused.fetch_add(missing.len() as u64, Ordering::Relaxed);
+                    return wire::encode_refused(out, seq, layer, &missing);
+                }
+                let t = Instant::now();
+                wire::begin_bytes_ok(out, seq, ids.len() as u16);
+                match self.backend.lock().unwrap().bytes(&self.model, layer as usize, &ids, out) {
+                    Ok(()) => wire::set_host_ns(out, t.elapsed().as_nanos() as u64),
                     Err(e) => {
                         self.stats.errors.fetch_add(1, Ordering::Relaxed);
                         wire::encode_error(out, seq, &e);
