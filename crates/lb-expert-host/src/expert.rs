@@ -26,6 +26,24 @@ pub fn swiglu(gate: QuantMat<'_>, up: QuantMat<'_>, down: QuantMat<'_>, x: &[f32
     out
 }
 
+/// One gateless expert on `m` rows of `x`: `down(relu(limit * tanh(up x / limit))^2)`, a row after the other on this thread, exact f32.
+pub fn relu_sqr(up: QuantMat<'_>, down: QuantMat<'_>, x: &[f32], m: usize, limit: f32) -> Vec<f32> {
+    use lb_gguf::kern::{self, Rows};
+    let s = kern::simd();
+    let (u, d) = (Rows::of(&up), Rows::of(&down));
+    let mut h = vec![0f32; up.rows];
+    let mut out = vec![0f32; m * down.rows];
+    for (x, y) in x.chunks_exact(up.cols).zip(out.chunks_exact_mut(down.rows)).take(m) {
+        // SAFETY: `h` has `up.rows` = `down.cols` values, `x` has `up.cols`, `y` has `down.rows`
+        unsafe {
+            kern::rows_dot(s, &u, x.as_ptr(), h.as_mut_ptr());
+            kern::relu_sqr(s, &mut h, limit);
+            kern::rows_dot(s, &d, h.as_ptr(), y.as_mut_ptr());
+        }
+    }
+    out
+}
+
 /// [`swiglu`] with the int8-activation kernel (`lb_gguf::kernels_i8`) when all three matrices
 /// are Q4_0; any other weight type takes [`swiglu`] unchanged. Each row is run on its own
 /// (the kernel quantizes one activation row at a time). Faster than the f32 reference, with

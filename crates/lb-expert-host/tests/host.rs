@@ -22,7 +22,7 @@ fn local(model: &ModelExperts, layer: usize, e: usize, x: &[f32], rows: &[u32]) 
     let le = model.layers[layer].as_ref().unwrap();
     let d = model.d;
     let xs: Vec<f32> = rows.iter().flat_map(|&r| x[r as usize * d..(r as usize + 1) * d].to_vec()).collect();
-    swiglu(model.mat(&le.gate, e), model.mat(&le.up, e), model.mat(&le.down, e), &xs, rows.len())
+    swiglu(model.mat(le.gate.as_ref().unwrap(), e), model.mat(&le.up, e), model.mat(&le.down, e), &xs, rows.len())
 }
 
 fn bits(v: &[f32]) -> Vec<u32> {

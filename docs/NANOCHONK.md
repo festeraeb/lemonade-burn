@@ -13,7 +13,7 @@ which is
 
 Build: `cargo build --release -p lb-server --features nanochonk-vulkan` (`nanochonk-cuda` for NVIDIA cards; `nanochonk` alone = processors only).
 Without `LB_NC_CARDS` the server runs the processor reference decoder (2.2 to 2.4 tok/s on 40 threads of cesarops4). It is a test server: not
-a seat, not in the fleet manifest. The knobs, the measurements and what is open: section "On cards" below.
+a seat, not in the fleet manifest (the seat: section "Second build of 29 December"). The knobs, the measurements and what is open: section "On cards" below.
 
 Thinking is off unless asked for (`enable_thinking`, `reasoning_effort` low/high/max). Set by the server for this model unless given:
 `LB_PROMPT_CACHE_TAIL=4` (a state is kept that many tokens before the prompt's end), `LB_WARMUP=2`.
@@ -210,12 +210,41 @@ Where the time goes (`LB_NC_TIMES=1`):
   are done soon after the last launch is queued: the processor's time to queue launches is what limits reading. Queueing the two cards from
   two threads made it worse (37.9 against 16.1 ms a step).
 
+### Second build of 29 December (f177e91): the seat on both MI25s of cesarops4
+
+Seat `nanochonk-burn-mi25x2-3d`, through Lemonade (`cesaropsserver/config/run-recipes.json`, recipe `nanochonk-burn-mi25x2`): 11,000 MB of the
+most picked experts on each card, all the others in RAM (`LB_NC_RAM_MB=26000`), nothing computed from the file. `LB_THINKING=on`: without
+thinking it answered 30 of the pool's 44 questions right, where the llama.cpp seat (which thinks) had 44.
+
+- **The quick way** (`dev.rs`, `struct Quick`; Vulkan, cards whose whole memory the processor can reach): the inputs are written straight into
+  the card's memory, launches go out eight at a time, the card writes its results into host memory (`nanochonk_ops::tell`) and then a seal word
+  (`seal`), which the host watches. The driver queue's fence cost about 0.7 ms a trip. `LB_NC_QUICK=0` turns it off; HIP and CUDA use the queue.
+- **The RAM bank** (`lb-expert-host/src/bank.rs`): an expert is cut by hidden units, 128 at a time (their rows of `up`, their columns of
+  `down`), each piece in the memory of the processor whose threads compute it. Cut by rows, all threads read the freshly written hidden vector
+  at once and waited for it. One expert on cesarops4 with 24 threads: 500 to 970 us before, 97 after. Same bits for any number of threads.
+- **HIP** (`nanochonk-hip`, `LB_NC_RUNTIME=hip`) runs the same kernels; slower than the quick way, faster than Vulkan through the queue was at first.
+
+Both cards, 200 tokens of unseen text + 32 written, counts of 600 other tokens, RAM 26,000 MB, all equal to the processor yardstick
+(logits 1.69e-6, 32 of 32 tokens):
+
+| Run | Read | Wrote |
+|---|---|---|
+| HIP, the build before (9a3caa7 with the new bank) | 25.7 tok/s | 16.4 tok/s |
+| Vulkan through the queue | 23.6 to 24.9 | 16.9 to 17.9 |
+| Vulkan, the quick way | 22.9 to 26.0 | 20.1 to 20.6 |
+| HIP, this build | 23.7 | 18.6 |
+| the seat through Lemonade, short question, ten speech programs on 30 other cores | 29.4 | 18.1 to 18.3 |
+| the seat, a text of 2,640 tokens, the same company | 19.9 | 11.3, asked again 13.9 |
+
+A written token (quick way): 34 ms waiting for 42 trips, 3.4 queueing, 7.3 experts from RAM, 4 attention on the processor, 1.5 streams. After
+a long text the attention on the processor grows. Giving Lemonade precedence over the background jobs (CPUWeight) changed nothing.
+
 ### Open, in the order it would be done
 
 1. Reading: 22 to 33 tok/s against llama.cpp's 146 to 167. A step queues 574 launches for one token: several tokens a launch (matrix
    products and the small steps for a batch of tokens at the same layer) is the next step; fewer, fused small kernels help too.
-2. Writing: 10 to 17 tok/s against 19 to 21. Next: the streams on the card so that layers without a decision for the host share a trip
-   (41 trips of about 1 ms each today), the experts no card holds overlapped with the card's work.
+2. Writing: 18 to 20 tok/s against 19 to 21, less after a long text. Next: the experts no card holds overlapped with the card's work, the
+   streams on the card so that layers without a decision for the host share a trip, the attention's cache on the card.
 3. The third card of cesarops4 (it runs the llama.cpp seat): with it 84 % of the experts would fit on cards.
 4. NVIDIA: only the kernels ran (Quadro P1000, 4 GB, CUDA and Vulkan). The whole model on an NVIDIA card: no free card with room today.
 5. `--disk-dir` (the SSD copy as a tier of its own) never ran: cesarops4 has no second copy of the file. `LB_NC_COUNT_OUT` never ran.

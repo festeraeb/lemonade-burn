@@ -4,4 +4,5 @@
 //! Exact f32 throughout (no rounding to 8 bits as ggml does); sums are taken in another order than in `math.rs`.
 
 pub mod host;
-pub mod kern;
+/// The vector products and element-wise functions: they live in `lb-gguf` (the expert host uses them too).
+pub use lb_gguf::kern;

@@ -12,6 +12,8 @@
 //! Refused  layer u16 | n u16 | ids [u16; n]          experts of the request the host does not hold
 //! Error    str
 //! Ping / Pong  (no payload)
+//! Bytes    layer u16 | n u16 | ids [u16; n]          the weights themselves, for a trunk that wants to compute them
+//! BytesOk  host_ns u64 | n u16 | pad [u8; 6] | the experts one after the other, each gate (if any), up, down as in the file
 //! ```
 //! `str` is `u16` length then UTF-8.
 //!
@@ -42,6 +44,8 @@ pub enum Kind {
     Error = 6,
     Ping = 7,
     Pong = 8,
+    Bytes = 9,
+    BytesOk = 10,
 }
 
 impl Kind {
@@ -55,6 +59,8 @@ impl Kind {
             6 => Kind::Error,
             7 => Kind::Ping,
             8 => Kind::Pong,
+            9 => Kind::Bytes,
+            10 => Kind::BytesOk,
             _ => return None,
         })
     }
@@ -357,6 +363,43 @@ pub fn encode_refused(out: &mut Vec<u8>, seq: u64, layer: u16, ids: &[u16]) {
     }
 }
 
+/// Ask for the weights of `ids`.
+pub fn encode_bytes(out: &mut Vec<u8>, seq: u64, layer: u16, ids: &[u16]) {
+    encode_refused(out, seq, layer, ids);
+    out[4] = Kind::Bytes as u8;
+}
+
+pub fn decode_bytes(frame: &[u8]) -> Result<(u16, Vec<u16>), WireError> {
+    let mut r = Rd { b: frame, pos: HEADER };
+    let layer = r.u16()?;
+    let n = r.u16()? as usize;
+    let ids = (0..n).map(|_| r.u16()).collect::<Result<Vec<_>, _>>()?;
+    r.end()?;
+    Ok((layer, ids))
+}
+
+/// Start a `BytesOk`; the caller appends the experts.
+pub fn begin_bytes_ok(out: &mut Vec<u8>, seq: u64, n: u16) {
+    header(out, Kind::BytesOk, seq);
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(&[0u8; 6]);
+}
+
+/// Where the experts begin in a `BytesOk` frame.
+pub const BYTES_AT: usize = HEADER + 16;
+
+/// Check the reply to a `Bytes`; the experts are `frame[BYTES_AT ..]`.
+pub fn check_bytes_reply(frame: &[u8]) -> Result<(), WireError> {
+    let (kind, _) = peek(frame)?;
+    match kind {
+        Kind::BytesOk if frame.len() >= BYTES_AT => Ok(()),
+        Kind::Error => bad(decode_error(frame)),
+        Kind::Refused => bad("the host does not hold all of these experts"),
+        other => bad(format!("{other:?} is not a reply to Bytes")),
+    }
+}
+
 /// Decode the reply to a `Run`: `RunOk`, `Refused` or `Error`.
 pub fn decode_run_reply(frame: &[u8]) -> Result<RunReply, WireError> {
     let (kind, _) = peek(frame)?;
@@ -450,6 +493,13 @@ mod tests {
         assert_eq!(decode_run_reply(&out).unwrap(), RunReply::Refused { layer: 7, ids: vec![5, 6] });
         encode_error(&mut out, 9, "no such layer");
         assert_eq!(decode_run_reply(&out).unwrap(), RunReply::Error("no such layer".into()));
+        assert!(check_bytes_reply(&out).unwrap_err().0.contains("no such layer"));
+        encode_bytes(&mut out, 11, 36, &[511, 0, 7]);
+        assert_eq!((peek(&out).unwrap(), decode_bytes(&out).unwrap()), ((Kind::Bytes, 11), (36, vec![511, 0, 7])));
+        begin_bytes_ok(&mut out, 11, 1);
+        out.extend_from_slice(b"weights");
+        check_bytes_reply(&out).unwrap();
+        assert_eq!(&out[BYTES_AT..], b"weights");
         let info = HostInfo { fingerprint: [7; 16], d: 2048, n_ff: 1536, n_layer: 3, n_expert: 70, held_words: 2, held: vec![1, 0, 0, 32, u64::MAX, 3], arith: 99, backend: "cpu".into(), name: "a".into() };
         encode_hello_ok(&mut out, 0, &info);
         let back = decode_hello_ok(&out).unwrap();

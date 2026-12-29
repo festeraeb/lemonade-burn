@@ -9,7 +9,7 @@ description = "nemochonk (NemoChonk-Nano-95B-A7B: 3 hyper-connection streams, ga
 [features]
 default = []
 # the big products on cards (`dev.rs`; CubeCL: wgpu/Vulkan, or CUDA with `cuda`)
-gpu = ["dep:lb-q4-gpu"]
+gpu = ["dep:lb-q4-gpu", "dep:lb-expert-host"]
 cuda = ["gpu", "lb-q4-gpu/cuda"]
 vulkan = ["gpu", "lb-q4-gpu/vulkan"]
 # the same engine on the cubecl-hip runtime (AMD cards through ROCm): cards named `hip:N` or `hip:N@<pci address>`
@@ -18,6 +18,8 @@ hip = ["gpu", "lb-q4-gpu/hip"]
 [dependencies]
 lb-q4-gpu = { workspace = true, optional = true }
 lb-gguf.workspace = true
+# experts no card holds: in RAM beside the socket that computes them, or on another machine (only with `gpu`)
+lb-expert-host = { workspace = true, optional = true }
 lb-capture.workspace = true
 rayon.workspace = true
 half = "2"

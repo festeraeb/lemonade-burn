@@ -13,8 +13,10 @@
 //! * [`host`]: the host and its backends (CPU; device through `lb-q4-gpu` with `gpu`/`cuda`).
 //! * [`client`]: the trunk's end of a connection.
 //! * [`ram`]: RAM as a cache of the experts on a disk, with experts read ahead.
+//! * [`bank`]: experts in RAM, every expert's rows shared out over the sockets and computed there.
 //! * [`testgguf`]: a tiny synthetic MoE GGUF for tests.
 
+pub mod bank;
 pub mod client;
 pub mod expert;
 pub mod host;

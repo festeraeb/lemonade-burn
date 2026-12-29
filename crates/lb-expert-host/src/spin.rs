@@ -80,8 +80,17 @@ impl SpinPool {
         Self::with_exactly(threads.min(allowed), spin_for)
     }
 
+    /// One worker for every entry of `places`, each kept on the processors named there (a socket's), and the caller, which stays where the
+    /// system runs it.
+    pub fn placed(places: Vec<Vec<usize>>, spin_for: Duration) -> Self {
+        Self::start(places.len(), places, spin_for)
+    }
+
     fn with_exactly(threads: usize, spin_for: Duration) -> Self {
-        let n_workers = threads.saturating_sub(1);
+        Self::start(threads.saturating_sub(1), Vec::new(), spin_for)
+    }
+
+    fn start(n_workers: usize, places: Vec<Vec<usize>>, spin_for: Duration) -> Self {
         let shared = Arc::new(Shared {
             ticket: AtomicU64::new(CLOSED),
             n_tasks: AtomicUsize::new(0),
@@ -100,7 +109,14 @@ impl SpinPool {
         let workers = (0..n_workers)
             .map(|i| {
                 let s = shared.clone();
-                std::thread::Builder::new().name(format!("lb-spin-{i}")).spawn(move || worker(s, i)).expect("spawn spin worker")
+                let cpus = places.get(i).cloned().unwrap_or_default();
+                std::thread::Builder::new()
+                    .name(format!("lb-spin-{i}"))
+                    .spawn(move || {
+                        keep_on(&cpus);
+                        worker(s, i)
+                    })
+                    .expect("spawn spin worker")
             })
             .collect();
         Self { shared, n_workers, gate: Mutex::new(0), workers }
@@ -191,6 +207,21 @@ impl Shared {
     fn news(&self, seen: u32) -> Option<u32> {
         let t = self.ticket.load(Ordering::SeqCst);
         ((t >> 32) as u32 != seen && t & CLOSED != CLOSED).then_some((t >> 32) as u32)
+    }
+}
+
+/// Keep the calling thread on these processors (none given: wherever the system puts it).
+fn keep_on(cpus: &[usize]) {
+    if cpus.is_empty() {
+        return;
+    }
+    // SAFETY: a set that lives here, for the calling thread
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        cpus.iter().filter(|&&c| c < libc::CPU_SETSIZE as usize).for_each(|&c| libc::CPU_SET(c, &mut set));
+        if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
+            eprintln!("lb-expert-host: a worker could not be kept on its processors: {}", std::io::Error::last_os_error());
+        }
     }
 }
 

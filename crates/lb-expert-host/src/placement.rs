@@ -246,12 +246,24 @@ impl HeldSet {
     }
 
     /// `"2-39:0-63,5:7"`: comma-separated `layers:experts`, each a number or an inclusive range;
-    /// `*` for everything.
+    /// `*` for everything; `@FILE` for the experts listed in a file, `layer expert` at the start of each line (the form of a counts
+    /// file; what follows on the line is not read, lines with `#` are skipped).
     pub fn parse_spec(spec: &str, n_layer: usize, n_expert: usize) -> Result<Self, String> {
         if spec.trim() == "*" {
             return Ok(Self::all(n_layer, n_expert));
         }
         let mut s = Self::empty(n_layer, n_expert);
+        if let Some(path) = spec.trim().strip_prefix('@') {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            for (i, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with('#')) {
+                let mut n = line.split_whitespace().map(|v| v.parse::<usize>());
+                match (n.next(), n.next()) {
+                    (Some(Ok(l)), Some(Ok(e))) if l < n_layer && e < n_expert => s.set(l, e, true),
+                    _ => return Err(format!("{path}, line {}: {line:?} does not name a layer below {n_layer} and an expert below {n_expert}", i + 1)),
+                }
+            }
+            return Ok(s);
+        }
         for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             let (ls, es) = part.split_once(':').ok_or_else(|| format!("hold spec {part:?}: expected layers:experts"))?;
             let (llo, lhi) = if ls == "*" { (0, n_layer - 1) } else { range(ls, n_layer, "layer")? };

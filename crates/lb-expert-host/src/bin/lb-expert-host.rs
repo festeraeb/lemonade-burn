@@ -12,7 +12,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
-use lb_expert_host::host::{self, Backend, CpuBackend, Host};
+use lb_expert_host::host::{self, Backend, CpuBackend, Host, NearBackend};
 use lb_expert_host::model::hex;
 use lb_expert_host::placement::{HeldSet, PlacementMap, Wait};
 use lb_expert_host::{transport, ModelExperts};
@@ -31,7 +31,7 @@ struct Args {
     /// Placement file; the host holds what it assigns to `--name`.
     #[arg(long, conflicts_with = "hold")]
     placement: Option<PathBuf>,
-    /// Held set without a file: `layers:experts,...` (`2-39:0-63`, `*`).
+    /// Held set without a placement file: `layers:experts,...` (`2-39:0-63`, `*`), or `@FILE` with a `layer expert` line for each.
     #[arg(long)]
     hold: Option<String>,
     /// Address to listen on; repeatable (`tcp://0.0.0.0:7411`, `unix:///run/x.sock`,
@@ -42,12 +42,16 @@ struct Args {
     /// connection, spinning) or `spin:<us>` (spin that long after each request, then block).
     #[arg(long, default_value = "block")]
     wait: String,
-    /// `cpu`, or `gpu` (needs the `gpu` or `cuda` feature).
+    /// `cpu` (from the mapped file, bit for bit what the trunk computes), `near` (copies in RAM, every expert's rows beside the socket that
+    /// multiplies them: for speed), or `gpu` (needs the `gpu` or `cuda` feature).
     #[arg(long, default_value = "cpu")]
     backend: String,
-    /// CPU backend threads (0 = rayon's default, every core).
+    /// Threads of the CPU backends (0 = `cpu`: every core; `near`: half the cores).
     #[arg(long, default_value_t = 0)]
     threads: usize,
+    /// `near`: how long its threads look for work after a request before they sleep, milliseconds.
+    #[arg(long, default_value_t = 5)]
+    spin_ms: u64,
     /// Print a stats line this often (seconds; 0 = never).
     #[arg(long, default_value_t = 60)]
     stats_s: u64,
@@ -62,20 +66,24 @@ fn held_from(placement: &Path, name: &str, m: &ModelExperts) -> Result<HeldSet> 
     Ok(held)
 }
 
-fn backend(kind: &str) -> Result<Box<dyn Backend>> {
+fn backend(kind: &str, threads: usize, spin: Duration) -> Result<Box<dyn Backend>> {
     match kind {
         "cpu" => Ok(Box::new(CpuBackend)),
+        "near" => {
+            let half = std::thread::available_parallelism().map_or(2, |n| n.get()) / 4;
+            Ok(Box::new(NearBackend::new(if threads > 0 { threads } else { half.max(1) }, spin)))
+        }
         #[cfg(feature = "gpu")]
         "gpu" => Ok(Box::new(lb_expert_host::host::GpuBackend::open().map_err(|e| anyhow!(e))?)),
         #[cfg(not(feature = "gpu"))]
         "gpu" => bail!("this binary was built without the `gpu` / `cuda` feature"),
-        other => bail!("unknown backend {other:?} (cpu or gpu)"),
+        other => bail!("unknown backend {other:?} (cpu, near or gpu)"),
     }
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    if args.threads > 0 {
+    if args.threads > 0 && args.backend == "cpu" {
         rayon::ThreadPoolBuilder::new().num_threads(args.threads).build_global().context("thread pool")?;
     }
     let wait = Wait::parse(&args.wait).map_err(|e| anyhow!(e))?;
@@ -92,7 +100,7 @@ fn main() -> Result<()> {
     };
     let bytes: usize = held.iter().map(|(l, _)| model.expert_bytes(l)).sum();
     let n_held = held.len();
-    let host = Arc::new(Host::new(&args.name, model, held, backend(&args.backend)?).map_err(|e| anyhow!(e))?);
+    let host = Arc::new(Host::new(&args.name, model, held, backend(&args.backend, args.threads, Duration::from_millis(args.spin_ms))?).map_err(|e| anyhow!(e))?);
     eprintln!(
         "lb-expert-host {}: model {} (fingerprint {}), {} experts held ({:.0} MB of file), backend {} (arith {:016x}), loaded in {:.1}s",
         args.name,

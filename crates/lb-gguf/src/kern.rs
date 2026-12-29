@@ -6,7 +6,7 @@
 //! Also the element-wise functions of the pass (exp, SiLU, sigmoid, the clamped squared ReLU), written without branches so that the
 //! compiler turns their loops into vector code.
 
-use lb_gguf::{GgmlType, QuantMat};
+use crate::{GgmlType, QuantMat};
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
@@ -38,7 +38,7 @@ pub fn simd() -> Simd {
 }
 
 /// `2^(e - 128)` for every E8M0 byte (`lb_gguf::types::e8m0_half`).
-static E8M0: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| std::array::from_fn(|e| lb_gguf::types::e8m0_half(e as u8)));
+static E8M0: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| std::array::from_fn(|e| crate::types::e8m0_half(e as u8)));
 /// `lb_gguf::types::MXFP4_LEVELS` as f32.
 const LEVELS: [f32; 16] = [0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0];
 
@@ -93,7 +93,16 @@ pub unsafe fn rows_dot(s: Simd, m: &Rows, x: *const f32, out: *mut f32) {
             (Simd::Avx512, GgmlType::Q8_0) => return (0..m.rows).for_each(|r| *out.add(r) = q8_dot_512(m.row(r), nb, x)),
             (Simd::Avx512, GgmlType::MXFP4) => {
                 let t = &*E8M0;
-                return (0..m.rows).for_each(|r| *out.add(r) = fp4_dot_512(m.row(r), nb, x, t));
+                // some blocks out of each of many long rows: too far apart for the processor's own look-ahead
+                let gap = m.rb > nb * 17;
+                return (0..m.rows).for_each(|r| {
+                    if gap {
+                        let p = m.ptr.wrapping_add((r + 10) * m.rb);
+                        _mm_prefetch::<_MM_HINT_T0>(p as *const i8);
+                        _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(nb * 17 - 1) as *const i8);
+                    }
+                    *out.add(r) = fp4_dot_512(m.row(r), nb, x, t)
+                });
             }
             (Simd::Avx2, GgmlType::Q8_0) => return (0..m.rows).for_each(|r| *out.add(r) = q8_dot_256(m.row(r), nb, x)),
             (Simd::Avx2, GgmlType::MXFP4) => {
@@ -409,7 +418,7 @@ unsafe fn fp4_unpack_512(row: *const u8, nb: usize, out: *mut f32, e8: &[f32; 25
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn fp4_bytes(p: *const u8) -> (__m128i, __m128i) {
-    let lev = _mm_loadu_si128(lb_gguf::types::MXFP4_LEVELS.as_ptr() as *const __m128i);
+    let lev = _mm_loadu_si128(crate::types::MXFP4_LEVELS.as_ptr() as *const __m128i);
     let low = _mm_set1_epi8(15);
     let v = _mm_loadu_si128(p.add(1) as *const __m128i);
     (_mm_shuffle_epi8(lev, _mm_and_si128(v, low)), _mm_shuffle_epi8(lev, _mm_and_si128(_mm_srli_epi16::<4>(v), low)))
@@ -801,13 +810,16 @@ mod tests {
             let mut rq = xs.clone();
             relu_sqr(s, &mut rq, 16.0);
             let mut want = xs.clone();
-            crate::math::relu_sqr(&mut want, 16.0);
+            want.iter_mut().for_each(|v| {
+                let c = (v.max(0.0) * (1.0 / 16.0)).tanh() * 16.0;
+                *v = c * c;
+            });
             for (i, &x) in xs.iter().enumerate() {
                 let rel = |a: f32, b: f32| (a - b).abs() / b.abs().max(1e-30);
                 if (-86.0..87.0).contains(&x) {
                     assert!(rel(e[i], x.exp()) < 3e-7, "exp {x}: {} {}", e[i], x.exp());
-                    assert!(rel(sl[i], crate::math::silu(x)) < 5e-7 || x < -80.0, "silu {x}: {} {}", sl[i], crate::math::silu(x));
-                    assert!(rel(sg[i], crate::math::sigmoid(x)) < 5e-7, "sigmoid {x}");
+                    assert!(rel(sl[i], (x / (1.0 + (-x).exp()))) < 5e-7 || x < -80.0, "silu {x}: {} {}", sl[i], (x / (1.0 + (-x).exp())));
+                    assert!(rel(sg[i], (1.0 / (1.0 + (-x).exp()))) < 5e-7, "sigmoid {x}");
                 }
                 assert!(rel(rq[i], want[i]) < 8e-7 || want[i] == 0.0 && rq[i] == 0.0, "relu_sqr {x}: {} {}", rq[i], want[i]);
             }
