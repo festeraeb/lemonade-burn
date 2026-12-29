@@ -6,6 +6,8 @@
 //   * flash attention disabled by default (matches `eval-callback -fa off`); REF_FA=auto|on overrides
 //   * tok mode: if <ids.txt> is not an existing file it is tokenised as a literal string and printed to stdout
 //   * logits/logits1/greedy refuse prompts longer than 2048 ids instead of overflowing the batch
+//   * tok, tokf and detok load the vocabulary only; env REF_NO_REPACK=1 loads the weights without the CPU repack
+//     (a 95B expert model otherwise spends about 20 minutes repacking at every start)
 //  mode "logits":  ids.txt has one prompt per line (space-separated token ids, no BOS). For every position writes the
 //                  full f32 logits (n_vocab floats) to <out>; positions of all prompts concatenated; one decode per prompt.
 //  mode "logits1": same, but fed one token per decode call (token-by-token).
@@ -28,12 +30,16 @@ int main(int argc,char**argv){
   if(argc<5&&!(argc==4&&!strcmp(argv[2],"tok"))){fprintf(stderr,"usage: %s <model.gguf> <logits|logits1|greedy|tok|tokf|detok> <ids.txt|text.txt> <out> [n_greedy]\n       %s <model.gguf> tok \"literal text\"   (prints ids to stdout)\n",argv[0],argv[0]);return 1;}
   llama_backend_init();
   struct llama_model_params mp=llama_model_default_params(); mp.n_gpu_layers=0;
+  // text modes need the vocabulary only; REF_NO_REPACK=1 keeps the weights as they are in the file (mapped, not repacked at load)
+  int text_mode=!strcmp(argv[2],"tok")||!strcmp(argv[2],"tokf")||!strcmp(argv[2],"detok");
+  if(text_mode)mp.vocab_only=true;
+  if(getenv("REF_NO_REPACK")&&!strcmp(getenv("REF_NO_REPACK"),"1"))mp.use_extra_bufts=false;
   struct llama_model*model=llama_model_load_from_file(argv[1],mp); if(!model){fprintf(stderr,"load failed\n");return 1;}
   const struct llama_vocab*vocab=llama_model_get_vocab(model); int nv=llama_vocab_n_tokens(vocab);
   if(!strcmp(argv[2],"tok")&&argc==4){FILE*t=fopen(argv[3],"r");if(t){fclose(t);}else{tok_line(vocab,argv[3],strlen(argv[3]),stdout);return 0;}}
   struct llama_context_params cp=llama_context_default_params(); cp.n_ctx=4096; cp.n_batch=MAXN; cp.n_ubatch=512; cp.n_threads=atoi(getenv("NT")?getenv("NT"):"16"); cp.n_threads_batch=cp.n_threads;
   { const char*fa=getenv("REF_FA"); cp.flash_attn_type = !fa||!strcmp(fa,"off") ? LLAMA_FLASH_ATTN_TYPE_DISABLED : !strcmp(fa,"on") ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_AUTO; }
-  struct llama_context*ctx=llama_init_from_model(model,cp); if(!ctx){fprintf(stderr,"ctx failed\n");return 1;}
+  struct llama_context*ctx=text_mode?NULL:llama_init_from_model(model,cp); if(!ctx&&!text_mode){fprintf(stderr,"ctx failed\n");return 1;}
   if(!strcmp(argv[2],"tokf")){FILE*in=fopen(argv[3],"rb");if(!in){fprintf(stderr,"cannot open %s\n",argv[3]);return 1;}fseek(in,0,SEEK_END);long sz=ftell(in);fseek(in,0,SEEK_SET);char*t=malloc(sz+1);if(fread(t,1,sz,in)!=(size_t)sz){return 1;}fclose(in);
     int cap=sz+16;int*ids=malloc(4*cap);int c=llama_tokenize(vocab,t,sz,ids,cap,false,true);if(c<0){cap=-c;ids=realloc(ids,4*cap);c=llama_tokenize(vocab,t,sz,ids,cap,false,true);}
     FILE*out=fopen(argv[4],"w");for(int i=0;i<c;i++)fprintf(out,i?" %d":"%d",ids[i]);fprintf(out,"\n");fclose(out);return 0;}

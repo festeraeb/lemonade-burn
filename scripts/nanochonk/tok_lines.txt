@@ -1,0 +1,24 @@
+The capital of France is Paris. The capital of Germany is
+def fibonacci(n):\n    if n < 2:\n        return n\n    return
+Trois petits chats dorment sur le canapé pendant que la pluie tombe. In English, this sentence means:
+Hello, world! It's 3.14159 and 1234567 or 12345.
+camelCase HTTPServer XMLHttpRequest don't I'm we'll THEY'RE
+   leading spaces and	tabs\n\nnew paragraph  
+Ünïcödé façade naïve São Paulo Москва 東京 こんにちは 안녕하세요 😀 👍🏽
+fn main() { println!("{}", x[0] + 0x1F); } // path/to/file.rs
+[INST]What is 2+2?[/INST]4</s>
+[SYSTEM_PROMPT]You are Mack.[/SYSTEM_PROMPT][INST]Hi[/INST][THINK]hm[/THINK]Hello
+e=mc^2; 10% of $1,000,000.00 is $100000 (approx.)
+URL: https://example.com/a/b?c=d&e=f#g and email a.b@c.de
+MiXeD CASE wOrDs ABCdef ghiJKL Ab aB AB ab
+0000123456789012345678901234567890 1 22 333 4444 55555
+end   
+\n\n\n
+a\r\nb\n\n\nc //\n/ d
+Größe: 12 m², Temp: -5°C, π≈3.14, ½ + ¼ = ¾, ①②③ Ⅳ
+SELECT * FROM t WHERE id IN (1,2,3) AND name LIKE '%x_y%';
+{"key": [1, 2.5e-3, true, null], "s": "a\\tb"}
+İstanbul ǅ ǈ ʰ ͺ straße ﬁ ǆungla ΑΒΓ αβγ Ωmega
+tab	separated	values and  double  spaces   triple
+it's 5 o'clock; rock'n'roll; 'quoted' "double" `code`
+x1y2z3 abc123def 2026-12-29T07:45:00Z v1.2.3-rc.4

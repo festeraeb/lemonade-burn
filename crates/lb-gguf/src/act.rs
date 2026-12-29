@@ -30,6 +30,12 @@ pub fn q8_0_roundtrip(x: &mut [f32]) {
     for b in x.chunks_exact_mut(32) {
         let amax = b.iter().fold(0f32, |m, v| m.max(v.abs()));
         let d = f16r(amax / 127.0);
+        // A block whose scale rounds to zero in half precision counts as zeros in ggml's dot (`d * sum`). Without this,
+        // a largest value below about 3.7e-37 (squared ReLUs give such) makes `127 / amax` infinite and `0 * inf` a NaN.
+        if d == 0.0 {
+            b.iter_mut().for_each(|v| *v = 0.0);
+            continue;
+        }
         let id = if amax != 0.0 { 127.0 / amax } else { 0.0 };
         for v in b.iter_mut() {
             let q = (*v * id).round_ties_even().clamp(-128.0, 127.0);
@@ -83,6 +89,18 @@ pub fn act_round(ty: GgmlType, x: &mut [f32], cols: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Found with NemoChonk's squared ReLU (2026-12-29): one value of 1e-40 beside zeros gave a block of NaN.
+    #[test]
+    fn a_block_too_small_for_a_half_precision_scale_is_zeros_not_nan() {
+        let mut a = vec![0f32; 64];
+        a[3] = 1e-40;
+        a[40] = 2.5;
+        q8_0_roundtrip(&mut a);
+        assert!(a.iter().all(|v| v.is_finite()), "{a:?}");
+        assert!(a[..32].iter().all(|v| *v == 0.0));
+        assert!((a[40] - 2.5).abs() < 0.02 && a[41] == 0.0);
+    }
+
     #[test]
     fn q8_roundtrips_bound_error_by_half_step() {
         let mut a: Vec<f32> = (0..256).map(|i| ((i * 37 % 101) as f32 - 50.0) / 7.0).collect();

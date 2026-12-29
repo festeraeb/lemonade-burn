@@ -3,6 +3,7 @@
 #   bash run_ref.sh <outdir> [model.gguf]
 # Needs <PROMPT_DIR>/1.txt .. N.txt: the chat-template-rendered prompts as raw text (chat_fixtures.py render-prompts).
 # Env: REF_BIN (default /data/builds/inkling2-ref), NT (threads, default 16), TAP_NAMES (default tap_names.txt next to this script),
+#      REF_EVAL_ARGS (more arguments for eval-callback, e.g. "-nr" = no repack at load; with it also set REF_NO_REPACK=1 for ref_logits),
 #      PROMPT_DIR (default <outdir>/prompts_rendered), N_GREEDY (default 64), CTX (default 4096).
 # Writes:
 #   <outdir>/ids.txt                      one prompt per line, space-separated ids, no BOS (ref_logits tokf, specials parsed)
@@ -38,7 +39,7 @@ for i in $(seq 1 "$NP"); do
   echo "== prompt $i: $N tokens"
   # REF_PROMPT_FILE makes evalcb read the file verbatim and tokenise exactly like ref_logits tokf (no BOS, specials parsed)
   REF_PROMPT_FILE="$PDIR/$i.txt" REF_DUMP_DIR="$D" REF_DUMP_KEEP="$KEEP" nice -n 10 "$BIN/eval-callback" -m "$MODEL" \
-    -ngl 0 -c "${CTX:-4096}" -b 2048 -ub 512 -fa off -t "$NT" > "$OUT/$i/evalcb.log" 2>&1
+    -ngl 0 -c "${CTX:-4096}" -b 2048 -ub 512 -fa off -t "$NT" ${REF_EVAL_ARGS:-} > "$OUT/$i/evalcb.log" 2>&1
   M=$(grep -m1 -o 'number of input tokens = [0-9]*' "$OUT/$i/evalcb.log" | grep -o '[0-9]*$' || true)
   [ "$M" = "$N" ] || { echo "FATAL: prompt $i: eval-callback tokenised ${M:-?} tokens, ref_logits $N" >&2; exit 1; }
   if grep -q 'evalcb: SKIPPED' "$OUT/$i/evalcb.log"; then
