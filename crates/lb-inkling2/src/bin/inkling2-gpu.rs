@@ -197,6 +197,14 @@ fn main() -> Result<()> {
                 bail!("over the limit {:.0e}", a.tol);
             }
         }
+        "without" => {
+            let all = dm.without(&mut cache, "", 40).map_err(|e| anyhow!(e))?;
+            println!("a token: {all:.2} ms on the main card");
+            for n in ["mix", "control", "norm", "proj", "sink+taps", "kv", "q", "attend", "out", "conv", "router", "route", "experts", "head", ""] {
+                let ms = dm.without(&mut cache, n, 40).map_err(|e| anyhow!(e))?;
+                println!("  {:<10} {:6.2} ms", if n.is_empty() { "(again)" } else { n }, all - ms);
+            }
+        }
         "replay" => {
             let (head, tail) = prompt.split_at(prompt.len().checked_sub(a.n).ok_or_else(|| anyhow!("fewer than {} prompt tokens", a.n))?);
             let mut said: Vec<Vec<Vec<f32>>> = Vec::new();
@@ -237,6 +245,7 @@ fn main() -> Result<()> {
             let mut lg = dm.forward(&prompt, &mut cache, true).map_err(|e| anyhow!(e))?.ok_or_else(|| anyhow!("no logits"))?;
             let tp = t.elapsed().as_secs_f64();
             let mut out = vec![argmax(&lg)];
+            dm.clock.iter().for_each(|c| c.set(0.0));
             let t = Instant::now();
             while out.len() < a.n {
                 if a.trace && out.len() + 1 == a.n {
@@ -246,6 +255,8 @@ fn main() -> Result<()> {
                 out.push(argmax(&lg));
             }
             let td = t.elapsed().as_secs_f64();
+            let n1 = (out.len() - 1) as f64;
+            println!("ms a token: {:.2} in all, waiting for the main card before the trips {:.2}, on the second card {:.2}, waiting for the logits {:.2}, softcap {:.2}", 1e3 * td / n1, 1e3 * dm.clock[0].get() / n1, 1e3 * dm.clock[1].get() / n1, 1e3 * dm.clock[2].get() / n1, 1e3 * dm.clock[3].get() / n1);
             if a.trace {
                 print_trace(dm.gpu());
             }

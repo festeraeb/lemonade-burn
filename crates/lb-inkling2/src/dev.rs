@@ -11,7 +11,7 @@
 //! routes come back through the host and the expert sum goes out again.
 
 use crate::attn::{conv_off_attn, conv_off_ffn, conv_state_len};
-use crate::math::{softcap, tau, MIX_EPS};
+use crate::math::{tau, MIX_EPS};
 use crate::weights::Model;
 use crate::Config;
 use lb_gguf::{GgmlType, QuantMat};
@@ -315,6 +315,8 @@ pub struct DevModel<'m, 'a> {
     part_len: usize,
     fixed: Fixed,
     half_attention: Cell<bool>,
+    pub clock: [Cell<f64>; 4],
+    pub skip: std::cell::RefCell<String>,
 }
 
 fn f32_mat(g: &Gpu, w: &[f32], rows: usize, cols: usize) -> R<IqMat> {
@@ -456,6 +458,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
             part_len,
             fixed: Fixed::default(),
             half_attention: Cell::new(false),
+            clock: Default::default(),
+            skip: Default::default(),
             gpu,
         };
         let read = std::env::var("LB_INK_READ").unwrap_or_else(|_| "half".into());
@@ -612,7 +616,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let nq = if l.swa { 1 } else { 3 };
         let mut src = &w.cur;
         if let Some(q) = &l.res_query {
-            g.ik_mix(&w.blk, blk_len, (0, *nblk), &w.cur, q, &w.mix, nq, m, e, MIX_EPS);
+            if self.on("mix") { self.mix((0, *nblk), q, &w.mix, nq, m); }
             src = &w.mix;
         } else if !l.swa {
             return Err("a global first layer is not handled".into());
@@ -620,11 +624,11 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let mut rows = nq;
         if let Some(m0) = msg_row {
             let t = l.ctl.as_ref().ok_or("loop weights")?;
-            self.control(src, nq, m0, t, 0, 3, m);
+            if self.on("control") { self.control(src, nq, m0, t, 0, 3, m); }
             src = &w.ctl;
             rows = 3;
         }
-        g.q4_rms_rows_b(src, &l.inp_norm, &w.nrm, m * rows, e, nq * e, e, nq, c.eps);
+        if self.on("norm") { g.q4_rms_rows_b(src, &l.inp_norm, &w.nrm, m * rows, e, nq * e, e, nq, c.eps); }
         g.tr("norms", slot);
         let (ko, vo) = if rows == 3 { (e, 2 * e) } else { (0, 0) };
         let (xl, xs) = (m * rows * e, rows * e);
@@ -632,15 +636,16 @@ impl<'m, 'a> DevModel<'m, 'a> {
         // projections
         let (hd3, all) = (2 * qd + rl * nh, 2 * qd + rl * nh + 2 * kvd);
         let pl = m * all;
-        if rows == 1 {
+        if !self.on("proj") {
+        } else if rows == 1 {
             self.q8(&l.proj, m, &w.nrm, xl, (0, xs), &w.pj, pl, (0, all));
         } else {
             self.q8(&l.proj.view(0, hd3), m, &w.nrm, xl, (0, xs), &w.pj, pl, (0, all));
             self.q8(&l.proj.view(hd3, kvd), m, &w.nrm, xl, (ko, xs), &w.pj, pl, (hd3, all));
             self.q8(&l.proj.view(hd3 + kvd, kvd), m, &w.nrm, xl, (vo, xs), &w.pj, pl, (hd3 + kvd, all));
         }
-        self.small(&l.sink, m, &w.nrm, xl, (0, xs), &w.sink, m * nh, (0, nh));
-        if let Some((k, v)) = &l.dynamic {
+        if self.on("sink+taps") { self.small(&l.sink, m, &w.nrm, xl, (0, xs), &w.sink, m * nh, (0, nh)); }
+        if let (Some((k, v)), true) = (&l.dynamic, self.on("sink+taps")) {
             self.small(k, m, &w.nrm, xl, (ko, xs), &w.dy, m * 8 * nkv, (0, 8 * nkv));
             self.small(v, m, &w.nrm, xl, (vo, xs), &w.dy, m * 8 * nkv, (4 * nkv, 8 * nkv));
         }
@@ -648,49 +653,51 @@ impl<'m, 'a> DevModel<'m, 'a> {
 
         // keys, values, attention
         let cap = self.cap(slot);
-        if m == 1 {
+        if !self.on("kv") {
+        } else if m == 1 {
             g.ik_kv_one((&w.kv, pl - hd3), &l.kv_conv, &w.dy, l.dynamic.is_some(), &cache.conv[slot], st_len, &cache.kv[slot], nkv, cap, &w.at, c.qk_clip, c.eps);
         } else {
             g.ik_kv((&w.kv, pl - hd3, all), &l.kv_conv, &w.dy, l.dynamic.is_some(), &cache.conv[slot], st_len, &cache.kv[slot], nkv, cap, pos, m, c.qk_clip, c.eps);
         }
         let taus = if l.swa { &w.ones } else { &w.taus };
-        g.ik_q((&w.q, pl), (&w.rel, pl - 2 * qd), all, &l.q_clip, &l.rel_clip, taus, nh, rl, m, c.qk_clip, c.rel_clip);
+        if self.on("q") { g.ik_q((&w.q, pl), (&w.rel, pl - 2 * qd), all, &l.q_clip, &l.rel_clip, taus, nh, rl, m, c.qk_clip, c.rel_clip); }
         let window = if l.swa { c.n_swa } else { cap };
         let (q, rel, gate) = ((&w.q, pl), (&w.rel, pl - 2 * qd), (&w.gate, pl - qd));
-        if m == 1 {
-            g.ik_attend_one(q, rel, gate, &w.sink, &cache.kv[slot], &l.rel_bias, &w.lg, &w.part, &w.o, (nh, nkv, rl), &w.at, (span.min(cap), cap), (c.rel_extent, window));
+        if !self.on("attend") {
+        } else if m == 1 {
+            g.ik_attend_one(q, rel, gate, &w.sink, &cache.kv[slot], &l.rel_bias, &w.lg, &w.part, &w.o, (nh, nkv, rl), &w.at, (span.min(window).min(cap), cap), c.rel_extent);
         } else if m < self.share.attention && m * nh * (pos + m).min(cap) <= self.lg_len {
             g.ik_attend(q, rel, gate, all, &w.sink, &cache.kv[slot], &l.rel_bias, &w.lg, &w.part, &w.o, (nh, nkv, rl), (pos, m, cap), (c.rel_extent, window));
         } else {
             g.ik_attend_rows(&self.ews.tab, q, rel, gate, all, &w.sink, &cache.kv[slot], &l.rel_bias, &w.qs, (&w.lg, self.lg_len), (&w.part, self.part_len), &w.o, (nh, nkv, rl), (pos, m, cap), (c.rel_extent, window), &self.fixed);
         }
-        self.q8(&l.out, m, &w.o, m * qd, (0, qd), &w.a, m * e, (0, e));
+        if self.on("out") { self.q8(&l.out, m, &w.o, m * qd, (0, qd), &w.a, m * e, (0, e)); }
         let push = if ip.is_multiple_of(c.attn_res_block) {
             *nblk += 1;
             (*nblk - 1) * m * e
         } else {
             NO_PUSH
         };
-        self.conv_add(&w.a, &l.post_conv, &cache.conv[slot], 3 * conv_off_attn(c), push, m);
+        if self.on("conv") { self.conv_add(&w.a, &l.post_conv, &cache.conv[slot], 3 * conv_off_attn(c), push, m); }
 
         // feed-forward: depth mix, loop control, norm, router, experts, conv
-        g.ik_mix(&w.blk, blk_len, (0, *nblk), &w.cur, &l.ffn_query, &w.mix, 1, m, e, MIX_EPS);
+        if self.on("mix") { self.mix((0, *nblk), &l.ffn_query, &w.mix, 1, m); }
         let mut src = &w.mix;
         if let Some(m0) = msg_row {
             let t = l.ctl.as_ref().ok_or("loop weights")?;
-            self.control(src, 1, m0 + 3, t, 3, 1, m);
+            if self.on("control") { self.control(src, 1, m0 + 3, t, 3, 1, m); }
             src = &w.ctl;
         }
         let ew = &self.ews;
-        g.q4_rms_rows_b(src, &l.ffn_norm, &ew.x, m, e, e, e, 1, c.eps);
+        if self.on("norm") { g.q4_rms_rows_b(src, &l.ffn_norm, &ew.x, m, e, e, e, 1, c.eps); }
         g.tr("norms", slot);
-        self.small(&l.router, m, &ew.x, m * e, (0, e), &w.rl, m * c.n_expert, (0, c.n_expert));
+        if self.on("router") { self.small(&l.router, m, &ew.x, m * e, (0, e), &w.rl, m * c.n_expert, (0, c.n_expert)); }
         g.tr("router", slot);
         let k = c.n_expert_used;
-        g.ik_route(&w.rl, &l.bias, &ew.ids, &ew.wts, c.n_expert, k, m, c.expert_weights_scale);
+        if self.on("route") { g.ik_route(&w.rl, &l.bias, &ew.ids, &ew.wts, c.n_expert, k, m, c.expert_weights_scale); }
         if l.place == Place::Home {
             let ids = if m >= self.share.experts { Some(words(&g.read_raw(vec![(ew.ids.clone(), 8 * m * k)])?.remove(0)[..8 * m * k])) } else { None };
-            ew.run(g, l.bank.as_ref().ok_or("bank")?, c, m, ids.as_deref());
+            if self.on("experts") { ew.run(g, l.bank.as_ref().ok_or("bank")?, c, m, ids.as_deref()); }
         } else if let Some(r) = rec {
             r.close(g)?;
             r.trips.push(ip);
@@ -699,8 +706,24 @@ impl<'m, 'a> DevModel<'m, 'a> {
         } else {
             self.trip(ip, m)?;
         }
-        self.conv_add(&ew.y, &l.ffn_conv, &cache.conv[slot], 3 * conv_off_ffn(c), NO_PUSH, m);
+        if self.on("conv") { self.conv_add(&ew.y, &l.ffn_conv, &cache.conv[slot], 3 * conv_off_ffn(c), NO_PUSH, m); }
         Ok(())
+    }
+
+    /// Depth mix of states `s0 .. s0 + ns` and the current one with `rows` queries, for each of `m` tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn mix(&self, (s0, ns): (usize, usize), query: &Handle, out: &Handle, rows: usize, m: usize) {
+        let (g, w, e) = (&self.gpu, &self.ws, self.host.cfg.n_embd);
+        let blk_len = self.batch * self.blk_rows * e;
+        if m == 1 {
+            g.ik_mix_one(&w.blk, blk_len, (s0, ns), &w.cur, query, out, rows, e, MIX_EPS);
+        } else {
+            g.ik_mix(&w.blk, blk_len, (s0, ns), &w.cur, query, out, rows, m, e, MIX_EPS);
+        }
+    }
+
+    fn on(&self, name: &str) -> bool {
+        self.skip.borrow().as_str() != name
     }
 
     fn conv_add(&self, x: &Handle, weights: &Handle, st: &Handle, st_off: usize, push: usize, m: usize) {
@@ -717,7 +740,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
     fn trip(&self, ip: usize, m: usize) -> R<()> {
         let c = &self.host.cfg;
         let (g, ew, l, e, k) = (&self.gpu, &self.ews, &self.layers[ip], c.n_embd, c.n_expert_used);
+        let t = std::time::Instant::now();
         let mut got = g.read_raw(vec![(ew.x.clone(), 4 * m * e), (ew.ids.clone(), 8 * m * k), (ew.wts.clone(), 4 * m * k)])?;
+        self.clock[0].set(self.clock[0].get() + t.elapsed().as_secs_f64());
+        let t = std::time::Instant::now();
         let wts = floats(&got.pop().ok_or("weights")?[..4 * m * k]);
         let ids = words(&got.pop().ok_or("ids")?[..8 * m * k]);
         let x = floats(&got.pop().ok_or("x")?[..4 * m * e]);
@@ -733,6 +759,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             let wts: Vec<Vec<f32>> = wts.chunks(k).map(<[f32]>::to_vec).collect();
             self.host.experts(ip, &x, m, &sel, &wts)
         };
+        self.clock[1].set(self.clock[1].get() + t.elapsed().as_secs_f64());
         g.write_f32(&ew.y, &y);
         Ok(())
     }
@@ -773,8 +800,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
         if !want {
             return Ok(None);
         }
-        let mut lg = self.gpu.read_all(vec![(self.ws.logits.clone(), c.n_vocab_unpadded)])?.remove(0);
-        softcap(&mut lg, c.softcap);
+        let t = std::time::Instant::now();
+        let lg = self.gpu.read_all(vec![(self.ws.logits.clone(), c.n_vocab_unpadded)])?.remove(0);
+        self.clock[2].set(self.clock[2].get() + t.elapsed().as_secs_f64());
         Ok(Some(lg))
     }
 
@@ -810,7 +838,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             if pass > 0 {
                 // messages of every loop layer: the states the last pass pushed after its first one, and its output
                 let s0 = prelude_blocks + 1;
-                g.ik_mix(&w.blk, blk_len, (s0.min(nblk), nblk.saturating_sub(s0)), &w.cur, &self.msg_query, &w.msgs, nl * 4, m, e, MIX_EPS);
+                self.mix((s0.min(nblk), nblk.saturating_sub(s0)), &self.msg_query, &w.msgs, nl * 4, m);
                 g.ik_copy(&w.prelude, (m * e, 0), &w.cur, (m * e, 0), m * e);
                 nblk = prelude_blocks;
             }
@@ -822,9 +850,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
             run(il, None, &mut nblk)?;
         }
         if want {
-            g.ik_mix(&w.blk, blk_len, (0, nblk), &w.cur, &self.out_query, &w.x, 1, m, e, MIX_EPS);
+            self.mix((0, nblk), &self.out_query, &w.x, 1, m);
             g.q4_rms_rows_b(&w.x, &self.out_norm, &w.a, m, e, e, e, 1, c.eps);
-            self.head.mv(g, &w.a, m * e, ((m - 1) * e, 0), &w.logits, c.n_vocab, (0, 0), 1);
+            if self.on("head") { self.head.mv(g, &w.a, m * e, ((m - 1) * e, 0), &w.logits, c.n_vocab, (0, 0), 1); }
+            g.ik_softcap(&w.logits, c.n_vocab_unpadded, c.softcap);
         }
         Ok(())
     }
@@ -866,6 +895,22 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         self.reset(cache);
         Ok(can)
+    }
+
+    /// Milliseconds the main card needs for a recorded token without the steps called `name` (trips left out).
+    pub fn without(&self, cache: &mut DevCache, name: &str, reps: usize) -> R<f64> {
+        *self.skip.borrow_mut() = name.into();
+        self.record(cache)?;
+        let r = &cache.recorded[0];
+        let all = || r.graphs.iter().try_for_each(|g| unsafe { g.replay() }.map_err(|e| format!("{e:?}")));
+        (0..5).try_for_each(|_| all())?;
+        self.sync()?;
+        let t = std::time::Instant::now();
+        (0..reps).try_for_each(|_| all())?;
+        self.sync()?;
+        let ms = t.elapsed().as_secs_f64() * 1e3 / reps as f64;
+        self.skip.borrow_mut().clear();
+        Ok(ms)
     }
 
     /// Run a recorded token on what was fed.
