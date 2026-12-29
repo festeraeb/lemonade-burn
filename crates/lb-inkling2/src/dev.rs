@@ -21,10 +21,13 @@ use lb_q4_gpu::inkling_rows::Fixed;
 use lb_q4_gpu::iq::{self, IqMat};
 use lb_q4_gpu::iqgemm::{iq_gemm, iq_gemm_classes, iq_gemm_full, Groups};
 use lb_q4_gpu::q8mv::Q8Mat;
-use lb_q4_gpu::{Gpu, Handle};
+use lb_q4_gpu::{CubeGraph, Gpu, Handle};
 use std::cell::Cell;
 
 type R<T> = Result<T, String>;
+
+/// Fewest key columns the launches of a single token cover.
+const SPAN: usize = 1024;
 
 /// Bytes of work buffers a token of a batch takes on the main card.
 const TOKEN_BYTES: usize = 960 << 10;
@@ -228,6 +231,8 @@ struct Ws {
     x: Handle,
     rl: Handle,
     logits: Handle,
+    /// The position of a single token.
+    at: Handle,
 }
 
 /// Where the cached K/V and conv states of one conversation live; made by [`DevModel::cache`].
@@ -239,6 +244,40 @@ pub struct DevCache {
     top: usize,
     /// Conversations started in these buffers.
     epoch: u64,
+    /// Recorded tokens, the shortest `span` first ([`DevModel::record`]).
+    recorded: Vec<Recording>,
+}
+
+/// One token's launches on the main card, as graphs: one for every stretch between two trips of the experts to another place. They hold for a token at any
+/// position below `span`, in the buffers of the cache that keeps them.
+#[derive(Default)]
+struct Recording {
+    span: usize,
+    graphs: Vec<CubeGraph>,
+    /// The physical layer whose experts are run after each graph but the last.
+    trips: Vec<usize>,
+    /// Scratch buffers the launches were given.
+    _held: Vec<Handle>,
+}
+
+impl Recording {
+    /// Start a stretch. The card's launch parameters have to be known already, from a token that ran as usual.
+    fn open(&self, g: &Gpu, prepared: bool) -> R<()> {
+        if !prepared {
+            g.client.graph_prepare().map_err(|e| format!("graph_prepare: {e:?}"))?;
+        }
+        g.client.start_capture().map_err(|e| format!("start_capture: {e:?}"))
+    }
+
+    /// End a stretch, and run it: a recording launches nothing.
+    fn close(&mut self, g: &Gpu) -> R<()> {
+        let graph = g.client.stop_capture().map_err(|e| format!("stop_capture: {e:?}"))?;
+        self._held.extend(g.take_in_flight());
+        // SAFETY: the model, the cache and `_held` keep every buffer the launches use; the graph runs on the stream it was recorded on.
+        unsafe { graph.replay() }.map_err(|e| format!("replay: {e:?}"))?;
+        self.graphs.push(graph);
+        Ok(())
+    }
 }
 
 /// What [`DevModel::rewind`] needs beside the keys and values still in the cache: the conv states at `len` tokens.
@@ -397,6 +436,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             x: bz(e),
             rl: bz(c.n_expert),
             logits: z(c.n_vocab),
+            at: g.upload_u32(vec![0]),
         };
         let dm = DevModel {
             msg_query: g.upload_f32(&msgq),
@@ -452,7 +492,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let c = &self.host.cfg;
         let z = |n: usize| self.gpu.upload_f32(&vec![0f32; n]);
         let kvd = c.n_head_kv * c.head_dim;
-        DevCache { kv: (0..c.n_slots()).map(|s| z(2 * kvd * self.cap(s))).collect(), conv: (0..c.n_slots()).map(|_| z(conv_state_len(c))).collect(), len: 0, top: 0, epoch: 0 }
+        DevCache { kv: (0..c.n_slots()).map(|s| z(2 * kvd * self.cap(s))).collect(), conv: (0..c.n_slots()).map(|_| z(conv_state_len(c))).collect(), len: 0, top: 0, epoch: 0, recorded: Vec::new() }
     }
 
     /// Start a new conversation in the same buffers. Keys need no clearing: only columns below `len` are read.
@@ -465,7 +505,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
     }
 
     /// Read made-up text in batches of the sizes that use kernels of their own, and forget it: a card compiles a kernel when it is first used, some ten
-    /// seconds in all, and that wait belongs before the first request.
+    /// seconds in all, and that wait belongs before the first request. Then [`DevModel::record`] (`LB_INK_GRAPH=0`: not).
     pub fn warm(&self, cache: &mut DevCache) -> R<()> {
         self.reset(cache);
         let mut seed = 1u32;
@@ -482,6 +522,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
             self.forward(&text, cache, true)?;
         }
         self.reset(cache);
+        if std::env::var("LB_INK_GRAPH").map_or(true, |v| v.trim() != "0") {
+            self.record(cache)?;
+        }
         Ok(())
     }
 
@@ -546,9 +589,15 @@ impl<'m, 'a> DevModel<'m, 'a> {
         g.ik_control_rows(&self.ews.tab, cur, rows, &w.msgs, msg_rows, m0, mats, h0, heads, &w.pair, &w.g, &w.ctl, m, e, rank, MIX_EPS, &self.fixed);
     }
 
+    /// Key columns the launches of a single token at `pos` cover, in a slot that has room for all: the next power of two, so that they change seldom.
+    fn span(&self, pos: usize) -> usize {
+        (pos + 1).max(SPAN).next_power_of_two().min(self.n_ctx)
+    }
+
     /// One layer as cache slot `slot` for `m` tokens; `msg_row` = first message row of this layer (loop passes 2 and up). `nblk` = depth
-    /// states so far.
-    fn layer(&self, slot: usize, msg_row: Option<usize>, nblk: &mut usize, cache: &DevCache, m: usize) -> R<()> {
+    /// states so far. A single token reads its position, below `span`, from `Ws::at`; `rec` takes its launches down.
+    #[allow(clippy::too_many_arguments)]
+    fn layer(&self, slot: usize, msg_row: Option<usize>, nblk: &mut usize, cache: &DevCache, m: usize, span: usize, rec: Option<&mut Recording>) -> R<()> {
         let c = &self.host.cfg;
         let (g, w) = (&self.gpu, &self.ws);
         let ip = c.phys(slot);
@@ -599,12 +648,18 @@ impl<'m, 'a> DevModel<'m, 'a> {
 
         // keys, values, attention
         let cap = self.cap(slot);
-        g.ik_kv((&w.kv, pl - hd3, all), &l.kv_conv, &w.dy, l.dynamic.is_some(), &cache.conv[slot], st_len, &cache.kv[slot], nkv, cap, pos, m, c.qk_clip, c.eps);
+        if m == 1 {
+            g.ik_kv_one((&w.kv, pl - hd3), &l.kv_conv, &w.dy, l.dynamic.is_some(), &cache.conv[slot], st_len, &cache.kv[slot], nkv, cap, &w.at, c.qk_clip, c.eps);
+        } else {
+            g.ik_kv((&w.kv, pl - hd3, all), &l.kv_conv, &w.dy, l.dynamic.is_some(), &cache.conv[slot], st_len, &cache.kv[slot], nkv, cap, pos, m, c.qk_clip, c.eps);
+        }
         let taus = if l.swa { &w.ones } else { &w.taus };
         g.ik_q((&w.q, pl), (&w.rel, pl - 2 * qd), all, &l.q_clip, &l.rel_clip, taus, nh, rl, m, c.qk_clip, c.rel_clip);
         let window = if l.swa { c.n_swa } else { cap };
         let (q, rel, gate) = ((&w.q, pl), (&w.rel, pl - 2 * qd), (&w.gate, pl - qd));
-        if m < self.share.attention && m * nh * (pos + m).min(cap) <= self.lg_len {
+        if m == 1 {
+            g.ik_attend_one(q, rel, gate, &w.sink, &cache.kv[slot], &l.rel_bias, &w.lg, &w.part, &w.o, (nh, nkv, rl), &w.at, (span.min(cap), cap), (c.rel_extent, window));
+        } else if m < self.share.attention && m * nh * (pos + m).min(cap) <= self.lg_len {
             g.ik_attend(q, rel, gate, all, &w.sink, &cache.kv[slot], &l.rel_bias, &w.lg, &w.part, &w.o, (nh, nkv, rl), (pos, m, cap), (c.rel_extent, window));
         } else {
             g.ik_attend_rows(&self.ews.tab, q, rel, gate, all, &w.sink, &cache.kv[slot], &l.rel_bias, &w.qs, (&w.lg, self.lg_len), (&w.part, self.part_len), &w.o, (nh, nkv, rl), (pos, m, cap), (c.rel_extent, window), &self.fixed);
@@ -616,7 +671,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         } else {
             NO_PUSH
         };
-        g.ik_conv_add(&w.a, &l.post_conv, &cache.conv[slot], st_len, 3 * conv_off_attn(c), &w.cur, &w.blk, blk_len, push, e, m);
+        self.conv_add(&w.a, &l.post_conv, &cache.conv[slot], 3 * conv_off_attn(c), push, m);
 
         // feed-forward: depth mix, loop control, norm, router, experts, conv
         g.ik_mix(&w.blk, blk_len, (0, *nblk), &w.cur, &l.ffn_query, &w.mix, 1, m, e, MIX_EPS);
@@ -631,35 +686,54 @@ impl<'m, 'a> DevModel<'m, 'a> {
         g.tr("norms", slot);
         self.small(&l.router, m, &ew.x, m * e, (0, e), &w.rl, m * c.n_expert, (0, c.n_expert));
         g.tr("router", slot);
-        g.ik_route(&w.rl, &l.bias, &ew.ids, &ew.wts, c.n_expert, c.n_expert_used, m, c.expert_weights_scale);
         let k = c.n_expert_used;
-        let shared = m >= self.share.experts;
-        match l.place {
-            Place::Home => {
-                let ids = if shared { Some(words(&g.read_raw(vec![(ew.ids.clone(), 8 * m * k)])?.remove(0)[..8 * m * k])) } else { None };
-                ew.run(g, l.bank.as_ref().ok_or("bank")?, c, m, ids.as_deref())
-            }
-            Place::Far | Place::Host => {
-                let mut got = g.read_raw(vec![(ew.x.clone(), 4 * m * e), (ew.ids.clone(), 8 * m * k), (ew.wts.clone(), 4 * m * k)])?;
-                let wts = floats(&got.pop().ok_or("weights")?[..4 * m * k]);
-                let ids = words(&got.pop().ok_or("ids")?[..8 * m * k]);
-                let x = floats(&got.pop().ok_or("x")?[..4 * m * e]);
-                let y = if l.place == Place::Far {
-                    let (f, fw) = self.far.as_ref().ok_or("second card")?;
-                    f.write_f32(&fw.x, &x);
-                    f.write_u32(&fw.ids, &ids);
-                    f.write_f32(&fw.wts, &wts);
-                    fw.run(f, l.bank.as_ref().ok_or("bank")?, c, m, shared.then_some(&ids[..]));
-                    f.read_all(vec![(fw.y.clone(), m * e)])?.remove(0)
-                } else {
-                    let sel: Vec<Vec<usize>> = ids.chunks(2 * k).map(|t| t.iter().step_by(2).map(|&i| i as usize).collect()).collect();
-                    let wts: Vec<Vec<f32>> = wts.chunks(k).map(<[f32]>::to_vec).collect();
-                    self.host.experts(ip, &x, m, &sel, &wts)
-                };
-                g.write_f32(&ew.y, &y);
-            }
+        g.ik_route(&w.rl, &l.bias, &ew.ids, &ew.wts, c.n_expert, k, m, c.expert_weights_scale);
+        if l.place == Place::Home {
+            let ids = if m >= self.share.experts { Some(words(&g.read_raw(vec![(ew.ids.clone(), 8 * m * k)])?.remove(0)[..8 * m * k])) } else { None };
+            ew.run(g, l.bank.as_ref().ok_or("bank")?, c, m, ids.as_deref());
+        } else if let Some(r) = rec {
+            r.close(g)?;
+            r.trips.push(ip);
+            self.trip(ip, m)?;
+            r.open(g, false)?;
+        } else {
+            self.trip(ip, m)?;
         }
-        g.ik_conv_add(&ew.y, &l.ffn_conv, &cache.conv[slot], st_len, 3 * conv_off_ffn(c), &w.cur, &w.blk, blk_len, NO_PUSH, e, m);
+        self.conv_add(&ew.y, &l.ffn_conv, &cache.conv[slot], 3 * conv_off_ffn(c), NO_PUSH, m);
+        Ok(())
+    }
+
+    fn conv_add(&self, x: &Handle, weights: &Handle, st: &Handle, st_off: usize, push: usize, m: usize) {
+        let c = &self.host.cfg;
+        let (g, w, e, blk_len) = (&self.gpu, &self.ws, c.n_embd, self.batch * self.blk_rows * c.n_embd);
+        if m == 1 {
+            g.ik_conv_add_one(x, weights, st, conv_state_len(c), st_off, &w.cur, &w.blk, blk_len, push, e);
+        } else {
+            g.ik_conv_add(x, weights, st, conv_state_len(c), st_off, &w.cur, &w.blk, blk_len, push, e, m);
+        }
+    }
+
+    /// The experts of physical layer `ip` where they are kept: on the second card, or by the processor. From `ExpertWs::x` and the routes to `ExpertWs::y`.
+    fn trip(&self, ip: usize, m: usize) -> R<()> {
+        let c = &self.host.cfg;
+        let (g, ew, l, e, k) = (&self.gpu, &self.ews, &self.layers[ip], c.n_embd, c.n_expert_used);
+        let mut got = g.read_raw(vec![(ew.x.clone(), 4 * m * e), (ew.ids.clone(), 8 * m * k), (ew.wts.clone(), 4 * m * k)])?;
+        let wts = floats(&got.pop().ok_or("weights")?[..4 * m * k]);
+        let ids = words(&got.pop().ok_or("ids")?[..8 * m * k]);
+        let x = floats(&got.pop().ok_or("x")?[..4 * m * e]);
+        let y = if l.place == Place::Far {
+            let (f, fw) = self.far.as_ref().ok_or("second card")?;
+            f.write_f32(&fw.x, &x);
+            f.write_u32(&fw.ids, &ids);
+            f.write_f32(&fw.wts, &wts);
+            fw.run(f, l.bank.as_ref().ok_or("bank")?, c, m, (m >= self.share.experts).then_some(&ids[..]));
+            f.read_all(vec![(fw.y.clone(), m * e)])?.remove(0)
+        } else {
+            let sel: Vec<Vec<usize>> = ids.chunks(2 * k).map(|t| t.iter().step_by(2).map(|&i| i as usize).collect()).collect();
+            let wts: Vec<Vec<f32>> = wts.chunks(k).map(<[f32]>::to_vec).collect();
+            self.host.experts(ip, &x, m, &sel, &wts)
+        };
+        g.write_f32(&ew.y, &y);
         Ok(())
     }
 
@@ -678,9 +752,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
     /// One batch of at most [`DevModel::batch_max`] tokens; `tap` gets `(slot, l_out[m][E])` after every slot (reads the card back each
     /// time: for checks only).
     #[allow(clippy::type_complexity)]
-    pub fn batch(&self, tokens: &[u32], cache: &mut DevCache, want: bool, mut tap: Option<&mut dyn FnMut(usize, &[f32])>) -> R<Option<Vec<f32>>> {
-        let c = &self.host.cfg;
-        let (g, w, e, m) = (&self.gpu, &self.ws, c.n_embd, tokens.len());
+    pub fn batch(&self, tokens: &[u32], cache: &mut DevCache, want: bool, tap: Option<&mut dyn FnMut(usize, &[f32])>) -> R<Option<Vec<f32>>> {
+        let (c, m) = (&self.host.cfg, tokens.len());
         if m == 0 || m > self.batch {
             return Err(format!("a batch of {m} tokens, the work buffers hold {}", self.batch));
         }
@@ -690,12 +763,38 @@ impl<'m, 'a> DevModel<'m, 'a> {
         if cache.len + m > self.n_ctx {
             return Err(format!("context of {} tokens is full", self.n_ctx));
         }
+        self.feed(tokens, cache.len);
+        match cache.recorded.iter().find(|r| m == 1 && tap.is_none() && cache.len < r.span) {
+            Some(r) => self.replay(r)?,
+            None => self.walk(cache, m, self.span(cache.len), want, tap, None)?,
+        }
+        cache.len += m;
+        cache.top = cache.top.max(cache.len);
+        if !want {
+            return Ok(None);
+        }
+        let mut lg = self.gpu.read_all(vec![(self.ws.logits.clone(), c.n_vocab_unpadded)])?.remove(0);
+        softcap(&mut lg, c.softcap);
+        Ok(Some(lg))
+    }
+
+    /// What the launches of a batch at positions `pos ..` read.
+    fn feed(&self, tokens: &[u32], pos: usize) {
+        let (g, w, c) = (&self.gpu, &self.ws, &self.host.cfg);
         g.write_f32(&w.cur, &self.host.embed(tokens, None));
-        g.write_f32(&w.taus, &(0..m).map(|t| tau(cache.len + t, c.log_scale_floor, c.log_scale_alpha)).collect::<Vec<_>>());
+        g.write_f32(&w.taus, &(0..tokens.len()).map(|t| tau(pos + t, c.log_scale_floor, c.log_scale_alpha)).collect::<Vec<_>>());
+        g.write_u32(&w.at, &[pos as u32]);
+    }
+
+    /// Every launch of a batch that was fed, up to the logits when they are wanted.
+    #[allow(clippy::type_complexity)]
+    fn walk(&self, cache: &DevCache, m: usize, span: usize, want: bool, mut tap: Option<&mut dyn FnMut(usize, &[f32])>, mut rec: Option<&mut Recording>) -> R<()> {
+        let c = &self.host.cfg;
+        let (g, w, e) = (&self.gpu, &self.ws, c.n_embd);
         let blk_len = self.batch * self.blk_rows * e;
         let mut nblk = 0usize;
         let mut run = |slot: usize, msg: Option<usize>, nblk: &mut usize| -> R<()> {
-            self.layer(slot, msg, nblk, cache, m)?;
+            self.layer(slot, msg, nblk, cache, m, span, rec.as_deref_mut())?;
             if let Some(t) = tap.as_mut() {
                 t(slot, &g.read_all(vec![(w.cur.clone(), m * e)])?[0]);
             }
@@ -722,17 +821,63 @@ impl<'m, 'a> DevModel<'m, 'a> {
         for il in c.loop_end..c.n_layer {
             run(il, None, &mut nblk)?;
         }
-        cache.len += m;
-        cache.top = cache.top.max(cache.len);
-        if !want {
-            return Ok(None);
+        if want {
+            g.ik_mix(&w.blk, blk_len, (0, nblk), &w.cur, &self.out_query, &w.x, 1, m, e, MIX_EPS);
+            g.q4_rms_rows_b(&w.x, &self.out_norm, &w.a, m, e, e, e, 1, c.eps);
+            self.head.mv(g, &w.a, m * e, ((m - 1) * e, 0), &w.logits, c.n_vocab, (0, 0), 1);
         }
-        g.ik_mix(&w.blk, blk_len, (0, nblk), &w.cur, &self.out_query, &w.x, 1, m, e, MIX_EPS);
-        g.q4_rms_rows_b(&w.x, &self.out_norm, &w.a, m, e, e, e, 1, c.eps);
-        self.head.mv(g, &w.a, m * e, ((m - 1) * e, 0), &w.logits, c.n_vocab, (0, 0), 1);
-        let mut lg = g.read_all(vec![(w.logits.clone(), c.n_vocab_unpadded)])?.remove(0);
-        softcap(&mut lg, c.softcap);
-        Ok(Some(lg))
+        Ok(())
+    }
+
+    /// Record a token for every length a conversation in `cache` can reach (spans of 1,024 columns, then twice as many each time), so that single tokens
+    /// are replayed from now on. The conversation must be empty and is empty afterwards. False on a card that cannot record: its tokens run as before.
+    pub fn record(&self, cache: &mut DevCache) -> R<bool> {
+        assert!(cache.len == 0, "a recording runs made-up tokens");
+        cache.recorded.clear();
+        let mut span = self.span(0);
+        let mut can = true;
+        while can {
+            let mut r = Recording { span, ..Recording::default() };
+            let token = |rec: Option<&mut Recording>| -> R<()> {
+                self.feed(&[0], span - 1);
+                self.walk(cache, 1, span, true, None, rec)
+            };
+            let mut take = || -> R<()> {
+                self.gpu.client.graph_prepare().map_err(|e| format!("graph_prepare: {e:?}"))?;
+                token(None)?;
+                r.open(&self.gpu, true)?;
+                token(Some(&mut r))?;
+                r.close(&self.gpu)
+            };
+            match take() {
+                Ok(()) => cache.recorded.push(r),
+                Err(e) => {
+                    // the window may still be open; closing it leaves the stream as it was
+                    let _ = self.gpu.client.stop_capture();
+                    eprintln!("inkling2: tokens are not recorded: {e}");
+                    cache.recorded.clear();
+                    can = false;
+                }
+            }
+            if span == self.n_ctx {
+                break;
+            }
+            span = (2 * span).min(self.n_ctx);
+        }
+        self.reset(cache);
+        Ok(can)
+    }
+
+    /// Run a recorded token on what was fed.
+    fn replay(&self, r: &Recording) -> R<()> {
+        for (i, graph) in r.graphs.iter().enumerate() {
+            // SAFETY: as in `Recording::close`; the caller took the recording from the cache whose buffers it was made on.
+            unsafe { graph.replay() }.map_err(|e| format!("replay: {e:?}"))?;
+            if let Some(&ip) = r.trips.get(i) {
+                self.trip(ip, 1)?;
+            }
+        }
+        Ok(())
     }
 
     /// Wait until the card has done everything asked so far.
