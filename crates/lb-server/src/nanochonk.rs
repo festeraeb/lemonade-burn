@@ -18,6 +18,7 @@ pub struct Chonk {
     model: &'static Model<'static>,
     cap: usize,
     bos: u32,
+    kernel: &'static str,
 }
 
 pub struct ChonkCache {
@@ -56,7 +57,20 @@ pub fn load(path: &Path, ctx: usize) -> Result<Loaded> {
         std::env::set_var("LB_WARMUP", "2");
     }
     let g: &'static GgufSet = Box::leak(Box::new(GgufSet::open(path).map_err(|e| anyhow!("{e}"))?));
-    let model: &'static Model<'static> = Box::leak(Box::new(Model::load(g)?));
+    #[allow(unused_mut)]
+    let mut model = Model::load(g)?;
+    #[allow(unused_mut)]
+    let mut kernel = "nemochonk on the processor, one token at a time (reference decoder)";
+    #[cfg(feature = "nanochonk-gpu")]
+    if let Some((l, _stats)) = lb_nanochonk::dev::attach_from_env(&mut model, g).map_err(|e| anyhow!("nanochonk on cards: {e}"))? {
+        for ci in 0..l.dense_bytes.len() {
+            let last = l.first_layer.get(ci + 1).copied().unwrap_or(model.cfg.n_layer) - 1;
+            eprintln!("nanochonk: card {ci}: layers {} to {last}, dense {:.2} GB, {} experts {:.2} GB", l.first_layer[ci], l.dense_bytes[ci] as f64 / 1e9, l.experts_on_card[ci], l.expert_bytes[ci] as f64 / 1e9);
+        }
+        eprintln!("nanochonk: RAM tier {} experts {:.2} GB, file tier {} experts; loaded in {:.1} s; {}", l.experts_in_ram, l.ram_bytes as f64 / 1e9, l.experts_on_disk, l.load_s, if l.chain { "a layer in one trip to its card" } else { "product by product" });
+        kernel = "nemochonk on cards, one token at a time; routed experts on cards, in RAM, in the file";
+    }
+    let model: &'static Model<'static> = Box::leak(Box::new(model));
     let train = g.meta_u64("nemochonk.context_length").unwrap_or(32768) as usize;
     let cap = if ctx == 0 { train.min(32768) } else { ctx.min(train) };
     let id = |key: &str, or: u32| g.meta_u64(key).map_or(or, |v| v as u32);
@@ -65,7 +79,7 @@ pub fn load(path: &Path, ctx: usize) -> Result<Loaded> {
     let text = |id: u32| tok.id_to_token(id).ok_or_else(|| anyhow!("the vocabulary has no token {id}"));
     let family = Family::MistralV15 { bos: text(bos)?, eos: text(eos)? };
     let codec = Arc::new(TextCodec { tok, bos, style: ChatStyle::MistralV15, stops: vec![eos] });
-    Ok(Loaded { model: Chonk { model, cap, bos }, codec, ctx: cap, template: g.meta_str("tokenizer.chat_template").map(str::to_string), family, kernel: "nemochonk on the processor, one token at a time (reference decoder)" })
+    Ok(Loaded { model: Chonk { model, cap, bos, kernel }, codec, ctx: cap, template: g.meta_str("tokenizer.chat_template").map(str::to_string), family, kernel })
 }
 
 impl Decoder for Chonk {
@@ -108,6 +122,6 @@ impl Decoder for Chonk {
         self.bos
     }
     fn kernel_name(&self) -> &'static str {
-        "nemochonk on the processor"
+        self.kernel
     }
 }

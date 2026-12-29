@@ -916,6 +916,63 @@ impl HostSide {
     }
 }
 
+/// Open the cards named in `spec`, separated by commas: CUDA device numbers when built with `cuda`, else wgpu specs such as
+/// `discrete:1` (see `LB_WGPU_DEVICE`).
+pub fn open_cards(spec: &str) -> R<Vec<Gpu>> {
+    spec.split(',')
+        .map(|s| {
+            let s = s.trim();
+            #[cfg(feature = "cuda")]
+            return Gpu::open_cuda(s.parse().map_err(|_| format!("card {s:?}: a CUDA device number"))?);
+            #[cfg(not(feature = "cuda"))]
+            return Gpu::open_wgpu(s);
+        })
+        .collect()
+}
+
+/// Put `m` on the cards the environment names, for a program without options of its own for it (the server). Nothing is done
+/// without `LB_NC_CARDS`. The knobs:
+/// * `LB_NC_CARDS`: the cards, as [`open_cards`] reads them;
+/// * `LB_NC_CARD_MB`: what each may hold in all, MB, one number a card (default: one number, 14000);
+/// * `LB_NC_RAM_MB`: the RAM tier, MB (default 8000);
+/// * `LB_NC_COUNTS`: a file of `layer expert count` lines: the most picked experts go on the cards (default: layer order);
+/// * `LB_NC_SPLIT`: the first layer of the second and every further card (default: by the cards' budgets);
+/// * `LB_NC_DISK_DIR`: read the file tier from the same file names in this folder; `LB_NC_DIRECT=1`: past the page cache;
+/// * `LB_NC_TRIPS=1`: product by product instead of a layer a trip.
+pub fn attach_from_env(m: &mut Model<'_>, g: &GgufSet) -> R<Option<(Loaded, Arc<Mutex<Stats>>)>> {
+    let Ok(cards) = std::env::var("LB_NC_CARDS") else { return Ok(None) };
+    let var = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
+    let nums = |n: &str, v: &str| -> R<Vec<usize>> { v.split(',').map(|x| x.trim().parse().map_err(|_| format!("{n}={v:?}: numbers separated by commas"))).collect() };
+    let gpus = open_cards(&cards)?;
+    let mut card_mb = nums("LB_NC_CARD_MB", &var("LB_NC_CARD_MB").unwrap_or_else(|| "14000".into()))?;
+    if card_mb.len() == 1 {
+        card_mb = vec![card_mb[0]; gpus.len()];
+    }
+    let k = Knobs {
+        card_mb,
+        ram_mb: match var("LB_NC_RAM_MB") {
+            Some(v) => v.parse().map_err(|_| format!("LB_NC_RAM_MB={v:?}"))?,
+            None => 8000,
+        },
+        dense: true,
+        disk_dir: var("LB_NC_DISK_DIR").map(PathBuf::from),
+        direct: var("LB_NC_DIRECT").is_some_and(|v| v != "0"),
+        chain: !var("LB_NC_TRIPS").is_some_and(|v| v != "0"),
+        split: match var("LB_NC_SPLIT") {
+            Some(v) => nums("LB_NC_SPLIT", &v)?,
+            None => Vec::new(),
+        },
+    };
+    let counts = match var("LB_NC_COUNTS") {
+        Some(f) => tiers::parse_counts(&std::fs::read_to_string(&f).map_err(|e| format!("LB_NC_COUNTS, {f}: {e}"))?).map_err(|e| format!("LB_NC_COUNTS, {f}: {e}"))?,
+        None => Counts::new(),
+    };
+    m.round = false;
+    let (eng, loaded, stats) = DevEngine::load(m, g, gpus, &k, &counts)?;
+    m.engine = Some(Mutex::new(Box::new(eng)));
+    Ok(Some((loaded, stats)))
+}
+
 impl Engine for DevEngine {
     fn token(&mut self, m: &Model<'_>, st: &mut State, tok: u32, want_logits: bool) -> Option<R<Option<Vec<f32>>>> {
         self.chain.then(|| self.pass(m, st, tok, want_logits))
