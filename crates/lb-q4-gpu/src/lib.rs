@@ -24,6 +24,7 @@ pub mod iq;
 /// A device buffer, for crates that hold some without depending on cubecl themselves.
 pub use cubecl::server::Handle;
 pub mod inkling_ops;
+pub mod glimmer_ops;
 pub mod q8mv;
 pub mod spans;
 pub mod iqgemm;

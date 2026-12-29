@@ -4135,6 +4135,7 @@ dependencies = [
  "half",
  "lb-gguf",
  "lb-inkling2",
+ "lb-q4-gpu",
  "rayon",
  "serde",
  "serde_json",

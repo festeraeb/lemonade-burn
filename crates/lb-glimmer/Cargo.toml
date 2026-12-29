@@ -6,7 +6,14 @@ license.workspace = true
 publish.workspace = true
 description = "muse-glimmer (Muse Glimmer 1.5 30B: 52 dense layers, gated attention with 2 key/value heads, 3 local layers to 1 global) CPU reference decoder"
 
+[features]
+default = []
+# the device forward (`dev.rs`), CUDA cards only: the kernels need fast f16 and planes of 32
+gpu = ["dep:lb-q4-gpu"]
+cuda = ["gpu", "lb-q4-gpu/cuda"]
+
 [dependencies]
+lb-q4-gpu = { workspace = true, optional = true }
 lb-gguf.workspace = true
 # shared with Inkling 2: the matmul with ggml's activation rounding, the row norms, and the tokenizer (`tokenizer.ggml.pre = inkling2`)
 lb-inkling2 = { path = "../lb-inkling2" }
