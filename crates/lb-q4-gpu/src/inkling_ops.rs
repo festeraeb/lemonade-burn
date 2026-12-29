@@ -429,7 +429,7 @@ fn vsum_kernel(wt: &[f32], kv: &[f32], part: &mut [f32], n: u32, cap: u32, nkv: 
 
 /// Sum of the chunks, times `sigmoid(gate)`.
 #[cube(launch)]
-fn gate_kernel(part: &[f32], gate: &[f32], out: &mut [f32], chunks: u32, n: u32, m: u32, stride: u32) {
+pub(crate) fn gate_kernel(part: &[f32], gate: &[f32], out: &mut [f32], chunks: u32, n: u32, m: u32, stride: u32) {
     let p = ABSOLUTE_POS;
     if p < (n * m) as usize {
         let h = p / 128usize;

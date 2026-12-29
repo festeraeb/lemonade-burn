@@ -7,6 +7,7 @@
 //! summation order. Checked by `tests/iq_matvec.rs`.
 
 use crate::store::Gpu;
+use crate::fp4::{e8m0_half, nib_level, ue4m3_half};
 use crate::f16_to_f32;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
@@ -35,6 +36,12 @@ pub const K_Q4_1: u32 = 18;
 pub const K_Q5_0: u32 = 19;
 pub const K_Q5_1: u32 = 20;
 pub const K_Q2K: u32 = 21;
+/// Formats only the shared-read products ([`crate::iqgemm`]) take; [`kind_of`] does not hand them out. Q8_0 as [`crate::q8mv::Q8Mat`] keeps it: the
+/// bytes in `w`, 32 a block, and one f32 scale a block in the table buffer.
+pub const K_Q8S: u32 = 22;
+/// NVFP4 and MXFP4 as in the file ([`crate::fp4`]).
+pub const K_NVFP4: u32 = 23;
+pub const K_MXFP4: u32 = 24;
 
 pub fn kind_of(t: GgmlType) -> Option<u32> {
     Some(match t {
@@ -1085,6 +1092,51 @@ pub(crate) fn dec_sub(w: &[u32], tab: &[u32], base: usize, sb: usize, wv: &mut A
             let q1 = (byte >> 4u32) | (((qh >> ((j + 16usize) as u32)) & 1u32) << 4u32);
             wv[j] = d * q0 as f32 + m;
             wv[16usize + j] = d * q1 as f32 + m;
+        }
+    } else if kind == 22u32 {
+        // Q8_0 with its scales apart: block b = 8 words at 8 b, scale b in `tab`
+        let b = (base >> 5usize) + sb;
+        let d = f32::reinterpret(tab[b]);
+        #[unroll]
+        for k in 0..8usize {
+            let v = w[b * 8usize + k];
+            #[unroll]
+            for i in 0..4usize {
+                wv[4usize * k + i] = s8((v >> (8u32 * i as u32)) & 255u32) * d;
+            }
+        }
+    } else if kind == 23u32 {
+        // half an NVFP4 block (nine words, always on a word): two scales of 16 values
+        let blk = (base >> 2usize) + (sb / 2usize) * 9usize;
+        let h = sb % 2usize;
+        let sc = w[blk] >> (16u32 * h as u32);
+        #[unroll]
+        for k in 0..2usize {
+            let d = ue4m3_half((sc >> (8u32 * k as u32)) & 255u32);
+            #[unroll]
+            for t in 0..2usize {
+                let q = w[blk + 1usize + 4usize * h + 2usize * k + t];
+                #[unroll]
+                for i in 0..4usize {
+                    let by = q >> (8u32 * i as u32);
+                    wv[16usize * k + 4usize * t + i] = nib_level(by) * d;
+                    wv[16usize * k + 4usize * t + i + 8usize] = nib_level(by >> 4u32) * d;
+                }
+            }
+        }
+    } else if kind == 24u32 {
+        // MXFP4: 17 bytes for 32 values
+        let blk = base + sb * 17usize;
+        let d = e8m0_half(b8(w, blk));
+        #[unroll]
+        for k in 0..4usize {
+            let q = ld32u(w, blk + 1usize + 4usize * k);
+            #[unroll]
+            for i in 0..4usize {
+                let by = q >> (8u32 * i as u32);
+                wv[4usize * k + i] = nib_level(by) * d;
+                wv[4usize * k + i + 16usize] = nib_level(by >> 4u32) * d;
+            }
         }
     } else {
         // Q2_K

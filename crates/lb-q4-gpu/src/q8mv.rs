@@ -110,6 +110,13 @@ impl Q8Mat {
         self.n * self.rows * self.cols / 32 * 36
     }
 
+    /// The same memory for [`crate::iqgemm`], where tokens share a weight's unpacking: the matrix (one of the stack, `rows * cols` bytes apart) and
+    /// the scales, which go in as its table.
+    pub fn shared(&self) -> (crate::iq::IqMat, &Handle) {
+        let mat = crate::iq::IqMat { w: self.qs.clone(), w_words: self.n * self.rows * self.cols / 4, kind: crate::iq::K_Q8S, rows: self.rows, cols: self.cols, row_bytes: self.cols, w_off: 0 };
+        (mat, &self.sc)
+    }
+
     /// `m` tokens: `out[o_off + t*o_stride ..] = W . x[x_off + t*x_stride ..]`.
     #[allow(clippy::too_many_arguments)]
     pub fn mv(&self, g: &Gpu, x: &Handle, x_len: usize, (x_off, x_stride): (usize, usize), out: &Handle, out_len: usize, (o_off, o_stride): (usize, usize), m: usize) {
