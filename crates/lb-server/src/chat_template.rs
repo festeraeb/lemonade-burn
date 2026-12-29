@@ -12,6 +12,19 @@ use serde_json::Value as Json;
 
 pub struct ChatTemplate {
     env: Environment<'static>,
+    family: Family,
+}
+
+/// What the server has to know about a template besides its text: which switches it reads, how a call is opened, how thinking is closed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Family {
+    /// `enable_thinking`; calls in `<tool_call>` blocks
+    Qwen4,
+    /// Mistral v15 (`nemochonk`): `bos_token`, `eos_token` and `reasoning_effort` (low, high or max; the template's default is high) are
+    /// template variables, there is no thinking switch. Thinking off = the prompt goes on with an empty reasoning block, `[THINK][/THINK]`
+    /// (checked on 2026-12-29 with llama.cpp: the model then answers at once, right on three questions of three). Calls are
+    /// `[TOOL_CALLS]NAME[ARGS]{..}`.
+    MistralV15 { bos: String, eos: String },
 }
 
 /// `tool_choice` of a request.
@@ -35,6 +48,10 @@ pub struct Prompt {
 
 impl ChatTemplate {
     pub fn new(source: &str) -> Result<Self, String> {
+        Self::for_family(source, Family::Qwen4)
+    }
+
+    pub fn for_family(source: &str, family: Family) -> Result<Self, String> {
         let mut env = Environment::new();
         env.set_syntax(SyntaxConfig::builder().trim_blocks(true).lstrip_blocks(true).build().map_err(|e| e.to_string())?);
         env.set_auto_escape_callback(|_| AutoEscape::None);
@@ -51,12 +68,21 @@ impl ChatTemplate {
         env.add_function("raise_exception", |msg: String| -> Result<Value, Error> { Err(Error::new(ErrorKind::InvalidOperation, msg)) });
         env.add_filter("tojson", tojson);
         env.add_template_owned("chat", pass_generation_tags(source)).map_err(|e| format!("{e:#}"))?;
-        Ok(Self { env })
+        Ok(Self { env, family })
+    }
+
+    pub fn is_mistral(&self) -> bool {
+        matches!(self.family, Family::MistralV15 { .. })
     }
 
     /// The template's text for `messages` (already in the form templates read, see [`template_messages`]) with the generation prompt.
     /// An error is the template's own refusal (`raise_exception`) or a value it cannot work with.
     pub fn render(&self, messages: &[Value], tools: Option<&Value>, think: bool) -> Result<String, String> {
+        self.render_effort(messages, tools, think, None)
+    }
+
+    /// [`ChatTemplate::render`] with a reasoning effort for the templates that read one (Mistral v15; `None`: the template's own default).
+    pub fn render_effort(&self, messages: &[Value], tools: Option<&Value>, think: bool, effort: Option<&str>) -> Result<String, String> {
         let tmpl = self.env.get_template("chat").map_err(|e| e.to_string())?;
         let ctx = context! {
             messages => Value::from(messages.to_vec()),
@@ -64,7 +90,15 @@ impl ChatTemplate {
             add_generation_prompt => true,
             enable_thinking => think,
         };
-        tmpl.render(ctx).map_err(|e| e.detail().map(str::to_string).unwrap_or_else(|| e.to_string()))
+        let ctx = match &self.family {
+            Family::Qwen4 => ctx,
+            Family::MistralV15 { bos, eos } => context! { bos_token => bos, eos_token => eos, reasoning_effort => effort, ..ctx },
+        };
+        let mut text = tmpl.render(ctx).map_err(|e| e.detail().map(str::to_string).unwrap_or_else(|| e.to_string()))?;
+        if self.is_mistral() && !think {
+            text.push_str("[THINK][/THINK]");
+        }
+        Ok(text)
     }
 
     /// The prompt of an OpenAI-style chat request. `tools` and `tool_choice` are the request's fields as sent.
@@ -75,7 +109,15 @@ impl ChatTemplate {
     ///   before the `=` because the Qwen4 tokenizer writes `=get` or `=find` as one token: a prompt ending in `=` would not be a
     ///   start of the tokens the model itself writes (checked with `qwen4-check tokenize`, docs/QWEN4.md round 14). Only with
     ///   thinking off: with it on, the reasoning block would have to come first.
+    ///
+    /// Mistral v15: the same three, the opened call is `[TOOL_CALLS]` or `[TOOL_CALLS]NAME[ARGS]` (each tag is one token).
     pub fn chat_prompt(&self, messages: &[Value], tools: Option<&Value>, tool_choice: Option<&Json>, think: bool) -> Result<Prompt, String> {
+        self.chat_prompt_effort(messages, tools, tool_choice, think, None)
+    }
+
+    /// [`ChatTemplate::chat_prompt`] with a reasoning effort for the templates that read one.
+    pub fn chat_prompt_effort(&self, messages: &[Value], tools: Option<&Value>, tool_choice: Option<&Json>, think: bool, effort: Option<&str>) -> Result<Prompt, String> {
+        let mistral = self.is_mistral();
         let choice = parse_tool_choice(tool_choice)?;
         let names = tool_names(tools)?;
         let listed = !names.is_empty() && choice != ToolChoice::None;
@@ -83,11 +125,13 @@ impl ChatTemplate {
             ToolChoice::Auto | ToolChoice::None => None,
             _ if names.is_empty() => return Err("tool_choice asks for a tool call, but the request has no tools".into()),
             _ if think => return Err("tool_choice \"required\" or a named function works only with thinking off on this server (it has no constrained sampling): send enable_thinking=false, or tool_choice \"auto\"".into()),
+            ToolChoice::Required if mistral => Some("[TOOL_CALLS]".to_string()),
             ToolChoice::Required => Some("<tool_call>\n<function".to_string()),
+            ToolChoice::Named(n) if names.contains(n) && mistral => Some(format!("[TOOL_CALLS]{n}[ARGS]")),
             ToolChoice::Named(n) if names.contains(n) => Some(format!("<tool_call>\n<function={n}>\n")),
             ToolChoice::Named(n) => return Err(format!("tool_choice names the function {n:?}, which is not in tools")),
         };
-        let mut text = self.render(&template_messages(messages)?, tools.filter(|_| listed), think)?;
+        let mut text = self.render_effort(&messages_for(messages, mistral)?, tools.filter(|_| listed), think, effort)?;
         if let Some(f) = &forced {
             text.push_str(f);
         }
@@ -147,6 +191,13 @@ pub fn tool_names(tools: Option<&Value>) -> Result<Vec<String>, String> {
 ///
 /// The rest stays as sent.
 pub fn template_messages(messages: &[Value]) -> Result<Vec<Value>, String> {
+    messages_for(messages, false)
+}
+
+/// [`template_messages`]; `mistral`: arguments sent as a string stay one (that template writes a string as it is, so the prompt repeats a call
+/// with the tokens the model wrote; another spacing would end the prefix the next turn can reuse), and the role "developer", which it refuses,
+/// is read as "system".
+fn messages_for(messages: &[Value], mistral: bool) -> Result<Vec<Value>, String> {
     let mut out = Vec::with_capacity(messages.len());
     for (i, m) in messages.iter().enumerate() {
         if m.kind() != ValueKind::Map {
@@ -160,9 +211,12 @@ pub fn template_messages(messages: &[Value]) -> Result<Vec<Value>, String> {
                 m = with_key(&m, "content", Value::from(text));
             }
         }
+        if mistral && attr(&m, "role").as_str() == Some("developer") {
+            m = with_key(&m, "role", Value::from("system"));
+        }
         let m = &m;
         let calls = attr(m, "tool_calls");
-        if calls.is_none() || calls.is_undefined() {
+        if mistral && calls.kind() == ValueKind::Seq || calls.is_none() || calls.is_undefined() {
             out.push(m.clone());
             continue;
         }

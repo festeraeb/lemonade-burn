@@ -1,0 +1,113 @@
+//! NemoChonk-Nano (`nemochonk`) behind the server: a [`Decoder`] over `lb-nanochonk` (docs/NANOCHONK.md).
+//!
+//! The delta-net layers fold every token into one state and cannot take it back, so a checkpoint is the whole state of the sequence. The
+//! server keeps one at the end of each prompt and one a few tokens before it (`LB_PROMPT_CACHE_TAIL`): the next turn of a conversation
+//! repeats the text up to the answer, and only what is new is read.
+
+use crate::chat_template::{ChatTemplate, Family};
+use crate::Decoder;
+use anyhow::{anyhow, Result};
+use burn::tensor::{Device, Tensor, TensorData};
+use lb_gguf::GgufSet;
+use lb_model::text::{ChatStyle, TextCodec};
+use lb_nanochonk::{Model, State};
+use std::path::Path;
+use std::sync::Arc;
+
+pub struct Chonk {
+    model: &'static Model<'static>,
+    cap: usize,
+    bos: u32,
+}
+
+pub struct ChonkCache {
+    st: State,
+}
+
+pub fn is_nanochonk(p: &Path) -> bool {
+    lb_gguf::Gguf::open(p).ok().and_then(|g| g.meta_str("general.architecture").map(|a| a == "nemochonk")) == Some(true)
+}
+
+/// What the server needs besides the decoder.
+pub struct Loaded {
+    pub model: Chonk,
+    pub codec: Arc<TextCodec>,
+    pub ctx: usize,
+    pub template: Option<String>,
+    pub family: Family,
+    pub kernel: &'static str,
+}
+
+/// The file's chat template ready to write prompts; `None` (and a line on stderr saying why): chat requests are then refused.
+pub fn compile_template(source: Option<&str>, family: Family) -> Option<ChatTemplate> {
+    let Some(source) = source else {
+        eprintln!("nanochonk: the file has no tokenizer.chat_template: chat requests will be refused");
+        return None;
+    };
+    ChatTemplate::for_family(source, family).map_err(|e| eprintln!("nanochonk: the file's chat template does not compile ({e}): chat requests will be refused")).ok()
+}
+
+pub fn load(path: &Path, ctx: usize) -> Result<Loaded> {
+    // what a next turn does not repeat is short here: an empty reasoning block (2 tokens), or an opened call (3 or more)
+    if std::env::var("LB_PROMPT_CACHE_TAIL").is_err() {
+        std::env::set_var("LB_PROMPT_CACHE_TAIL", "4");
+    }
+    if std::env::var("LB_WARMUP").is_err() {
+        std::env::set_var("LB_WARMUP", "2");
+    }
+    let g: &'static GgufSet = Box::leak(Box::new(GgufSet::open(path).map_err(|e| anyhow!("{e}"))?));
+    let model: &'static Model<'static> = Box::leak(Box::new(Model::load(g)?));
+    let train = g.meta_u64("nemochonk.context_length").unwrap_or(32768) as usize;
+    let cap = if ctx == 0 { train.min(32768) } else { ctx.min(train) };
+    let id = |key: &str, or: u32| g.meta_u64(key).map_or(or, |v| v as u32);
+    let (bos, eos) = (id("tokenizer.ggml.bos_token_id", 1), id("tokenizer.ggml.eos_token_id", 2));
+    let tok = lb_nanochonk::tokenizer::from_gguf(g.first())?;
+    let text = |id: u32| tok.id_to_token(id).ok_or_else(|| anyhow!("the vocabulary has no token {id}"));
+    let family = Family::MistralV15 { bos: text(bos)?, eos: text(eos)? };
+    let codec = Arc::new(TextCodec { tok, bos, style: ChatStyle::MistralV15, stops: vec![eos] });
+    Ok(Loaded { model: Chonk { model, cap, bos }, codec, ctx: cap, template: g.meta_str("tokenizer.chat_template").map(str::to_string), family, kernel: "nemochonk on the processor, one token at a time (reference decoder)" })
+}
+
+impl Decoder for Chonk {
+    type Cache = ChonkCache;
+    type Checkpoint = State;
+    fn new_cache(&self) -> ChonkCache {
+        ChonkCache { st: self.model.new_state() }
+    }
+    fn checkpoint(&self, cache: &mut ChonkCache, _base: Option<&State>) -> Option<State> {
+        Some(cache.st.clone())
+    }
+    fn rewind(&self, cache: &mut ChonkCache, cp: &State) -> bool {
+        cache.st = cp.clone();
+        true
+    }
+    fn checkpoint_bytes(&self, cp: &State) -> usize {
+        cp.bytes()
+    }
+    fn whole_checkpoints(&self) -> bool {
+        true
+    }
+    fn forward(&self, tokens: &[u32], cache: &mut ChonkCache, all_logits: bool) -> Tensor<2> {
+        let v = self.forward_vec(tokens, cache, all_logits);
+        let n = v.len();
+        Tensor::from_data(TensorData::new(v, [1, n]), &Device::flex())
+    }
+    fn forward_vec(&self, tokens: &[u32], cache: &mut ChonkCache, all_logits: bool) -> Vec<f32> {
+        assert!(!all_logits, "the nemochonk decoder returns the last position's logits only");
+        assert!(cache.st.pos + tokens.len() <= self.cap, "{} tokens do not fit the context of {}", cache.st.pos + tokens.len(), self.cap);
+        let mut last = None;
+        for (i, &t) in tokens.iter().enumerate() {
+            last = self.model.forward(&mut cache.st, t, i + 1 == tokens.len(), None).expect("forward");
+        }
+        last.expect("at least one token")
+    }
+    fn max_context(&self) -> usize {
+        self.cap
+    }
+    fn bos(&self) -> u32 {
+        self.bos
+    }
+    fn kernel_name(&self) -> &'static str {
+        "nemochonk on the processor"
+    }
+}

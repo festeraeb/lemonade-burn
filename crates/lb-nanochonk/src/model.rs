@@ -18,6 +18,7 @@ pub struct Model<'a> {
 }
 
 /// What a sequence has built up: nothing but the mixers keep anything.
+#[derive(Clone)]
 pub struct State {
     /// tokens taken in
     pub pos: usize,
@@ -30,6 +31,13 @@ pub struct State {
     vc: Vec<Vec<f32>>,
     /// per attention layer: the indexer's key of every cell
     ik: Vec<Vec<f32>>,
+}
+
+impl State {
+    /// Memory it holds.
+    pub fn bytes(&self) -> usize {
+        [&self.conv, &self.s, &self.kc, &self.vc, &self.ik].iter().flat_map(|v| v.iter()).map(|v| 4 * v.len()).sum()
+    }
 }
 
 /// Values of the reference put in place of ours inside one layer, for the check tool: what do the products AFTER them give on

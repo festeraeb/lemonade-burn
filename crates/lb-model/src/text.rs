@@ -27,7 +27,15 @@ pub enum ChatStyle {
     /// is not a system one, no BOS and no generation prompt (the model opens its own turn). Its reasoning block is decoded as
     /// `<think>..</think>` so the rest of the server needs no second rule.
     Inkling2,
+    /// Mistral's v15 format (`nemochonk`): the prompt is always written by the model file's own template (`lb-server`,
+    /// `chat_template.rs`); the text codec only reads replies: the control tokens `[THINK]` and `[/THINK]` become `<think>` and
+    /// `</think>`. The tokenizer does not add the BOS, the template writes it.
+    MistralV15,
 }
+
+/// Control tokens of [`ChatStyle::MistralV15`] around the reasoning (ids of the tekken v15 vocabulary).
+const MISTRAL_THINK: u32 = 34;
+const MISTRAL_END_THINK: u32 = 35;
 
 /// Marker tokens of [`ChatStyle::Inkling2`] that shape the decoded text.
 const INK_THINKING: u32 = 200008;
@@ -189,14 +197,16 @@ impl TextCodec {
     }
 
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
-        if self.style == ChatStyle::Inkling2 {
+        if matches!(self.style, ChatStyle::Inkling2 | ChatStyle::MistralV15) {
             // the text between a thinking marker and its end of message becomes a <think> block; every other marker is dropped
+            // (the tokenizer keeps those the reader of a reply needs, such as Mistral's `[TOOL_CALLS]`)
+            let (open, close) = if self.style == ChatStyle::Inkling2 { (INK_THINKING, INK_END_MESSAGE) } else { (MISTRAL_THINK, MISTRAL_END_THINK) };
             let mut out = String::new();
             let (mut from, mut thinking) = (0usize, false);
             for (i, &id) in ids.iter().enumerate() {
                 let tag = match id {
-                    INK_THINKING if !thinking => "<think>",
-                    INK_END_MESSAGE if thinking => "</think>",
+                    _ if id == open && !thinking => "<think>",
+                    _ if id == close && thinking => "</think>",
                     _ => continue,
                 };
                 out.push_str(&self.tok.decode(&ids[from..i], true).map_err(|e| anyhow!("decode: {e}"))?);

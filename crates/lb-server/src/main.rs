@@ -1,7 +1,7 @@
 //! lemonade-burn-server: OpenAI-compatible server for the Burn + ternary BitNet runtime.
 //!
 //! Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (blocking and
-//! SSE; with OpenAI function tools for qwen4exp files, see `chat_template.rs` and
+//! SSE; with OpenAI function tools for qwen4exp and nemochonk files, see `chat_template.rs` and
 //! `tool_calls.rs`), `POST /v1/completions` (blocking and SSE), `GET /api/v1/topology` (single-node
 //! description, so the lemonade bridge's topology proxy has something to return),
 //! `GET /v1/placement` (where expert calls went), `GET`/`POST /v1/tunables` (every knob the
@@ -50,6 +50,8 @@ mod inkling2;
 mod qwen4;
 #[cfg(feature = "deepseek4")]
 mod deepseek4;
+#[cfg(feature = "nanochonk")]
+mod nanochonk;
 pub mod chat_template;
 pub mod kept;
 pub mod saved;
@@ -882,6 +884,18 @@ fn thinking_on(req: &ChatReq) -> bool {
     std::env::var("LB_THINKING").map(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "true" | "yes")).unwrap_or(false)
 }
 
+/// The reasoning effort of a request in the words of the Mistral v15 template (low, high, max), `chat_template_kwargs` first; `None` (the
+/// template's default, high) for anything else. "medium" and "minimal" of the OpenAI API are read as high and low.
+fn effort(req: &ChatReq) -> Option<String> {
+    let e = req.chat_template_kwargs.as_ref().and_then(|k| k.get("reasoning_effort")).and_then(Value::as_str).map(str::to_string).or_else(|| req.reasoning_effort.clone())?;
+    match e.to_ascii_lowercase().as_str() {
+        "low" | "minimal" => Some("low".into()),
+        "high" | "medium" => Some("high".into()),
+        "max" | "xhigh" => Some("max".into()),
+        _ => None,
+    }
+}
+
 /// Splits a Qwen3.x reply into `reasoning_content` and `content`. With the reasoning block open in the prompt (`<think>\n`) the reply starts in
 /// reasoning and the first `</think>` ends it; with it closed the reply is content (a reply that opens its own `<think>` first is still split).
 /// Tags may arrive split across stream chunks, so a possible tag prefix is held back until it resolves.
@@ -1009,9 +1023,10 @@ fn uses_tools(req: &ChatReq, plain: &[Value]) -> bool {
 /// The prompt of a request with tools ([`uses_tools`]) and the reader of its reply's tool calls (`None`: the reply is not searched,
 /// there are no tools or `tool_choice` is "none").
 fn tool_prompt(tmpl: &ChatTemplate, req: &ChatReq, think: bool) -> Result<(String, Option<ToolSplit>), String> {
-    let p = tmpl.chat_prompt(&req.messages, req.tools.as_ref(), req.tool_choice.as_ref(), think)?;
+    let effort = effort(req);
+    let p = tmpl.chat_prompt_effort(&req.messages, req.tools.as_ref(), req.tool_choice.as_ref(), think, effort.as_deref())?;
     let split = p.tools_on.then(|| {
-        let mut sp = ToolSplit::new(req.tools.as_ref().and_then(|t| serde_json::to_value(t).ok()).as_ref());
+        let mut sp = if tmpl.is_mistral() { ToolSplit::mistral() } else { ToolSplit::new(req.tools.as_ref().and_then(|t| serde_json::to_value(t).ok()).as_ref()) };
         // a call the prompt already opened: the reply goes on inside it
         if let Some(f) = &p.forced {
             sp.push(f, false);
@@ -1032,7 +1047,7 @@ async fn chat(State(st): State<Arc<AppState>>, received: Option<axum::Extension<
     if msgs.is_empty() {
         return err(StatusCode::BAD_REQUEST, "messages must not be empty");
     }
-    let qwen35 = matches!(st.codec.style, ChatStyle::Qwen35 | ChatStyle::Qwen4 | ChatStyle::Inkling2);
+    let qwen35 = matches!(st.codec.style, ChatStyle::Qwen35 | ChatStyle::Qwen4 | ChatStyle::Inkling2 | ChatStyle::MistralV15);
     // Qwen3.x: thinking is off unless the request (or LB_THINKING=on) turns it on, the prompt then ends `<think>\n\n</think>\n\n`; other families keep
     // the old rule (only an explicit enable_thinking=false closes the block).
     let think = if qwen35 { Some(thinking_on(&req)) } else { None };
@@ -1041,11 +1056,14 @@ async fn chat(State(st): State<Arc<AppState>>, received: Option<axum::Extension<
         None => req.chat_template_kwargs.as_ref().and_then(|k| k.get("enable_thinking")).and_then(Value::as_bool) == Some(false),
     };
     let t_enc = std::time::Instant::now();
-    // qwen4exp with tools, tool calls or tool results: the model file's own template writes the prompt. Anything else: as before.
+    // qwen4exp with tools, tool calls or tool results: the model file's own template writes the prompt; Mistral v15: always. Anything else: as
+    // before.
     let mut tools = None;
-    let enc_res = if st.codec.style == ChatStyle::Qwen4 && uses_tools(&req, &plain) {
+    let mistral = st.codec.style == ChatStyle::MistralV15;
+    let enc_res = if mistral || st.codec.style == ChatStyle::Qwen4 && uses_tools(&req, &plain) {
         let Some(tmpl) = st.template.as_ref() else {
-            return err(StatusCode::NOT_IMPLEMENTED, "tools need the model file's chat template (tokenizer.chat_template), and this file has none the server could compile");
+            let what = if mistral { "a chat prompt needs" } else { "tools need" };
+            return err(StatusCode::NOT_IMPLEMENTED, format!("{what} the model file's chat template (tokenizer.chat_template), and this file has none the server could compile"));
         };
         match tool_prompt(tmpl, &req, !no_think) {
             Ok((text, split)) => {
@@ -1064,8 +1082,8 @@ async fn chat(State(st): State<Arc<AppState>>, received: Option<axum::Extension<
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    // Inkling 2 opens its reasoning block itself, so its reply starts outside one
-    let opened = think.map(|t| t && st.codec.style != ChatStyle::Inkling2);
+    // Inkling 2 and Mistral v15 open their reasoning block themselves, so the reply starts outside one
+    let opened = think.map(|t| t && !matches!(st.codec.style, ChatStyle::Inkling2 | ChatStyle::MistralV15));
     respond(st, req, prompt, true, opened, tools, asked).await
 }
 
@@ -1356,6 +1374,9 @@ static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// Why the model cannot answer, from the check after a request that failed; `None` again after the next one that works.
 static FAULT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+/// What a user of the loaded model should know about it in this engine (`/health`, `note`).
+static NOTE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 fn set_fault(f: Option<String>) {
     *FAULT.lock().unwrap_or_else(|e| e.into_inner()) = f;
 }
@@ -1367,7 +1388,11 @@ async fn health(State(st): State<Arc<AppState>>) -> Response {
         let detail = if word == "loading" { "warming up".to_string() } else { fault.unwrap_or_default() };
         return (code, Json(json!({"status": word, "runtime": RUNTIME_NAME, "model": st.model_id, "detail": detail}))).into_response();
     }
-    Json(json!({"status": "ok", "runtime": RUNTIME_NAME, "version": env!("CARGO_PKG_VERSION"), "model": st.model_id, "model_loaded": st.model_id})).into_response()
+    let mut v = json!({"status": "ok", "runtime": RUNTIME_NAME, "version": env!("CARGO_PKG_VERSION"), "model": st.model_id, "model_loaded": st.model_id});
+    if let Some(n) = NOTE.get() {
+        v["note"] = json!(n);
+    }
+    Json(v).into_response()
 }
 
 /// Where the expert calls went since start: how many the GPU residents caught, how many
@@ -1506,7 +1531,38 @@ fn main() -> Result<()> {
     let is_deepseek4 = is_gguf && deepseek4::is_deepseek4(&args.model);
     #[cfg(not(feature = "deepseek4"))]
     let is_deepseek4 = false;
-    let (codec, ctx, model_id, kernel, placement, timings, live): Loaded = if is_inkling2 {
+    #[cfg(feature = "nanochonk")]
+    let is_nanochonk = is_gguf && nanochonk::is_nanochonk(&args.model);
+    #[cfg(not(feature = "nanochonk"))]
+    let is_nanochonk = false;
+    let (codec, ctx, model_id, kernel, placement, timings, live): Loaded = if is_nanochonk {
+        #[cfg(feature = "nanochonk")]
+        {
+            // loaded on the model thread, which alone uses it
+            let (ltx, lrx) = std_mpsc::channel();
+            let (path, ctx_arg) = (args.model.clone(), args.ctx);
+            let (whub, wok) = (hub.clone(), capture_ok.clone());
+            std::thread::Builder::new().name("lb-model".into()).spawn(move || match nanochonk::load(&path, ctx_arg) {
+                Ok(l) => {
+                    let _ = ltx.send(Ok((l.codec.clone(), l.ctx, l.template, l.family, l.kernel)));
+                    worker(l.model, l.codec, jrx, whub, wok)
+                }
+                Err(e) => {
+                    let _ = ltx.send(Err(e.to_string()));
+                }
+            })?;
+            let (codec, ctx, source, family, kernel) = lrx.recv()?.map_err(|e: String| anyhow::anyhow!("nemochonk load: {e}"))?;
+            template = nanochonk::compile_template(source.as_deref(), family).map(Arc::new);
+            if ctx > 2048 {
+                let _ = NOTE.set("past 2048 tokens the attention layers choose their cells with the model's indexer, which has not been compared with a reference yet (docs/NANOCHONK.md)".into());
+            }
+            let model_id = args.model_id.clone().unwrap_or_else(|| args.model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "nemochonk".into()));
+            let live = LiveTargets { knobs: None, scraper: None, capture: Some(hub.clone()), default_max_tokens: default_max_tokens.clone(), ctx };
+            (codec, ctx, model_id, kernel, None, None, live)
+        }
+        #[cfg(not(feature = "nanochonk"))]
+        unreachable!()
+    } else if is_inkling2 {
         #[cfg(feature = "inkling2")]
         {
             // loaded on the model thread: cubecl gives every OS thread its own stream
@@ -2217,6 +2273,8 @@ mod tool_tests {
 
     const TEMPLATE: &str = include_str!("../tests/data/qwen4-chat-template.jinja");
     const CASES: &str = include_str!("../tests/data/qwen4_chat_cases.json");
+    const MISTRAL_TEMPLATE: &str = include_str!("../tests/data/nanochonk-chat-template.jinja");
+    const MISTRAL_CASES: &str = include_str!("../tests/data/nanochonk_chat_cases.json");
 
     /// A case of `scripts/qwen4/chat_cases.py`; the request keeps its key order.
     #[derive(Deserialize)]
@@ -2261,7 +2319,7 @@ mod tool_tests {
         std::thread::spawn(move || {
             while let Ok(job) = jrx.recv() {
                 wa.lock().unwrap().push(job.asked.clone());
-                wp.lock().unwrap().push(wc.decode(&job.prompt).unwrap());
+                wp.lock().unwrap().push(wc.tok.decode(&job.prompt, false).unwrap());
                 let chunks = wr.lock().unwrap().clone();
                 for c in &chunks {
                     let _ = job.tx.send(Gen::Text(c.clone()));
@@ -2274,7 +2332,13 @@ mod tool_tests {
             ctx: 1 << 20,
             default_max_tokens: Arc::new(AtomicUsize::new(64)),
             codec,
-            template: template.then(|| Arc::new(ChatTemplate::new(TEMPLATE).unwrap())),
+            template: template.then(|| {
+                Arc::new(if style == ChatStyle::MistralV15 {
+                    ChatTemplate::for_family(MISTRAL_TEMPLATE, chat_template::Family::MistralV15 { bos: "<s>".into(), eos: "</s>".into() }).unwrap()
+                } else {
+                    ChatTemplate::new(TEMPLATE).unwrap()
+                })
+            }),
             jobs: jtx,
             started: 0,
             kernel: "none",
@@ -2521,6 +2585,71 @@ mod tool_tests {
         let (status, v) = r.ask(json!({"messages": [{"role": "user", "content": "Hello there"}], "enable_thinking": false})).await;
         assert_eq!((status, &v["choices"][0]["message"]["content"]), (200, &json!("hi")));
         assert_eq!(r.last_prompt(), "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHello there<|im_end|>\n<|im_start|>assistant\n<think></think>");
+    }
+
+    /// NemoChonk-Nano: every prompt comes from the file's template, thinking off closes the reasoning block (scripts/nanochonk/chat_cases.py).
+    #[tokio::test]
+    async fn mistral_prompts_are_the_ones_jinja2_writes() {
+        let r = rig(ChatStyle::MistralV15, true);
+        let cases: Vec<Case> = serde_json::from_str(MISTRAL_CASES).unwrap();
+        assert_eq!(cases.len(), 36);
+        let mut refused = 0;
+        for c in &cases {
+            let (status, text) = r.post(serde_json::to_string(&c.request).unwrap()).await;
+            match (&c.expected, &c.error) {
+                (Some(want), _) => {
+                    assert_eq!(status, 200, "case {}: {text}", c.name);
+                    assert_eq!(&r.last_prompt(), want, "case {}", c.name);
+                }
+                (None, why) => {
+                    assert_eq!(status, 400, "case {}", c.name);
+                    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["error"]["message"], json!(why), "case {}", c.name);
+                    refused += 1;
+                }
+            }
+        }
+        assert_eq!(refused, 1);
+        // thinking is off unless asked for; an effort asks for it
+        r.ask(json!({"messages": [{"role": "user", "content": "Hi"}]})).await;
+        assert_eq!(r.last_prompt(), "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST][THINK][/THINK]");
+        r.ask(json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "low"})).await;
+        assert_eq!(r.last_prompt(), "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hi[/INST]");
+        // no template: no chat
+        let r = rig(ChatStyle::MistralV15, false);
+        assert_eq!(r.ask(json!({"messages": [{"role": "user", "content": "Hi"}]})).await.0, 501);
+    }
+
+    /// The model opens its reasoning itself; calls come as `[TOOL_CALLS]NAME[ARGS]{..}`; what the client sends back is the text the model wrote.
+    #[tokio::test]
+    async fn mistral_replies_with_reasoning_and_calls() {
+        let r = rig(ChatStyle::MistralV15, true);
+        r.answer(&["<think>Need the wea", "ther.</think>I will", " check.[TOOL_CALLS]get_wea", "ther[ARGS]{\"city\":\"Oslo\",", "\"day\":\"2026-12-24\"}[TOOL_CALLS]find_files[ARGS]{\"folder\": \"/srv\", \"pattern\": \"*\"}"]);
+        let (status, v) = r.ask(body(json!({"enable_thinking": true}))).await;
+        assert_eq!(status, 200, "{v}");
+        let msg = &v["choices"][0]["message"];
+        assert_eq!((&msg["content"], &msg["reasoning_content"], &v["choices"][0]["finish_reason"]), (&json!("I will check."), &json!("Need the weather."), &json!("tool_calls")));
+        assert_eq!(msg["tool_calls"][0]["function"], json!({"name": "get_weather", "arguments": "{\"city\":\"Oslo\",\"day\":\"2026-12-24\"}"}));
+        assert_eq!(msg["tool_calls"][1]["function"]["name"], "find_files");
+        // the next turn repeats the call as the model wrote it
+        let next = json!({"messages": [{"role": "user", "content": "Weather?"}, msg, {"role": "tool", "tool_call_id": msg["tool_calls"][0]["id"], "content": "snow"}], "tools": tools()});
+        assert_eq!(r.ask(next).await.0, 200);
+        assert!(r.last_prompt().contains("[/INST][THINK]Need the weather.[/THINK]I will check.[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Oslo\",\"day\":\"2026-12-24\"}[TOOL_CALLS]find_files"), "{}", r.last_prompt());
+        // streamed
+        let events = r.stream(body(json!({}))).await;
+        let chunks: Vec<Value> = events[..events.len() - 1].iter().map(|e| serde_json::from_str(e).unwrap()).collect();
+        let calls: Vec<&Value> = chunks.iter().filter_map(|c| c["choices"][0]["delta"]["tool_calls"].as_array()).flatten().collect();
+        assert_eq!((calls.len(), &calls[1]["index"]), (2, &json!(1)));
+        assert_eq!(chunks.iter().filter_map(|c| c["choices"][0]["delta"]["content"].as_str()).collect::<String>(), "I will check.");
+        assert_eq!(chunks.last().unwrap()["choices"][0]["finish_reason"], "tool_calls");
+        // a named function: the prompt opens the call
+        r.answer(&["{\"folder\": \"/srv\", ", "\"pattern\": \"*\"}"]);
+        let (_, v) = r.ask(body(json!({"tool_choice": {"type": "function", "function": {"name": "find_files"}}}))).await;
+        assert!(r.last_prompt().ends_with("[/INST][THINK][/THINK][TOOL_CALLS]find_files[ARGS]"), "{}", r.last_prompt());
+        assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"], json!({"name": "find_files", "arguments": "{\"folder\": \"/srv\", \"pattern\": \"*\"}"}));
+        // no tools in the request: the text stays as it is
+        r.answer(&["It is 144."]);
+        let (_, v) = r.ask(json!({"messages": [{"role": "user", "content": "12 x 12?"}]})).await;
+        assert_eq!((&v["choices"][0]["message"]["content"], &v["choices"][0]["finish_reason"]), (&json!("It is 144."), &json!("stop")));
     }
 
     /// Other families do not read `tools` (as before): the prompt has none and a block in the reply is text.

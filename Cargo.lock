@@ -4334,6 +4334,7 @@ dependencies = [
  "lb-inkling2",
  "lb-lfm2",
  "lb-model",
+ "lb-nanochonk",
  "lb-q4-gpu",
  "lb-qwen35",
  "lb-qwen4",

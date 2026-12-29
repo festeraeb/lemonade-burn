@@ -35,6 +35,9 @@ inkling2 = ["dep:lb-inkling2", "dep:lb-gguf", "dep:lb-q4-gpu", "lb-inkling2/gpu"
 inkling2-cuda = ["inkling2", "lb-inkling2/cuda", "lb-q4-gpu/cuda"]
 inkling2-vulkan = ["inkling2", "lb-inkling2/vulkan", "lb-q4-gpu/vulkan"]
 
+# NemoChonk-Nano (`nemochonk`) on the processors (docs/NANOCHONK.md).
+nanochonk = ["dep:lb-nanochonk", "dep:lb-gguf"]
+
 # DeepSeek V4.1 Flash (`deepseek41`): CPU reference + multi-GPU CubeCL MoE/Engram runner.
 deepseek4 = ["dep:lb-deepseek4", "dep:lb-gguf"]
 deepseek4-gpu = ["deepseek4", "lb-deepseek4/gpu"]
@@ -44,6 +47,7 @@ deepseek4-cuda = ["deepseek4-gpu", "lb-deepseek4/cuda"]
 lb-embed = { path = "../lb-embed", optional = true }
 lb-inkling2 = { path = "../lb-inkling2", optional = true }
 lb-deepseek4 = { path = "../lb-deepseek4", optional = true }
+lb-nanochonk = { path = "../lb-nanochonk", optional = true }
 lb-q4-gpu = { workspace = true, optional = true }
 lb-qwen4 = { path = "../lb-qwen4", optional = true }
 lb-model.workspace = true

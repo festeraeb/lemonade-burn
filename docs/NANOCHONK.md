@@ -1,5 +1,20 @@
 # NemoChonk-Nano-95B-A7B (`nemochonk`) on lemonade-burn
 
+## Start the server
+
+On cesarops4 (binary on the share of t440, model on the Optane), port 18432:
+
+    cd /mnt/t440/fast/burn-nanochonk-1229
+    setsid nohup ./bin/lemonade-burn-server-v1 \
+      --model /mnt/optane/weights/nemochonk-nano-95b-a7b/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+      --host 0.0.0.0 --port 18432 --ctx 16384 --threads 40 --model-id nanochonk > server-v1.log 2>&1 < /dev/null &
+
+    curl http://10.44.0.14:18432/v1/chat/completions -H 'content-type: application/json' \
+      -d '{"messages": [{"role": "user", "content": "What is 17 times 23?"}], "max_tokens": 200}'
+
+Build: `cargo build --release -p lb-server --features nanochonk` (binary `lemonade-burn-server`). This first version runs the reference
+decoder, one token at a time: 31 prompt tokens in 13.4 s (2.3 tok/s), right answer (2026-12-29 10:10 UTC, llama.cpp's server idle beside it).
+
 Branch `cesarops/nanochonk-2026-12-29` (from master 1fdca14), work copy `/data/builds/lb-nanochonk-20261229`.
 Reference: llama.cpp tree `/data/builds/llama-glimmer-20261219` (b76274a5e, 2026-12-22), `src/models/nemochonk.cpp`, run on the processor.
 Model: `/mnt/ssd8/models/nemochonk-nano-95b-a7b/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf` (two parts, 53 GB:
