@@ -89,6 +89,11 @@ impl Decoder for Chonk {
         ChonkCache { st: self.model.new_state() }
     }
     fn checkpoint(&self, cache: &mut ChonkCache, _base: Option<&State>) -> Option<State> {
+        // on cards the delta-net layers' state lives there: fetch it, or the copy would be an old one
+        if let Err(e) = self.model.sync_state(&mut cache.st) {
+            eprintln!("nanochonk: no checkpoint ({e})");
+            return None;
+        }
         Some(cache.st.clone())
     }
     fn rewind(&self, cache: &mut ChonkCache, cp: &State) -> bool {

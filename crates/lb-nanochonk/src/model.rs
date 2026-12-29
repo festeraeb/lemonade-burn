@@ -41,6 +41,10 @@ pub struct State {
     pub(crate) vc: Vec<Vec<f32>>,
     /// per attention layer: the indexer's key of every cell
     pub(crate) ik: Vec<Vec<f32>>,
+    /// An engine that keeps the delta-net layers' state on its cards marks here which of its states this sequence is (0: none)
+    /// and whether `conv` and `s` above are still the newest (`Model::sync_state` fetches them). Copy a state only after a sync.
+    pub(crate) card: u64,
+    pub(crate) host_fresh: bool,
 }
 
 impl State {
@@ -92,6 +96,8 @@ impl<'a> Model<'a> {
             kc: vec![Vec::new(); n],
             vc: vec![Vec::new(); n],
             ik: vec![Vec::new(); n],
+            card: 0,
+            host_fresh: true,
         }
     }
 
@@ -365,6 +371,18 @@ impl<'a> Model<'a> {
         self.mm1(&self.w.output, h)
     }
 
+    /// Make `st` hold everything of its sequence: an engine that keeps the delta-net layers' state on its cards hands it over.
+    /// To be called before a state is copied (a checkpoint); cheap when nothing is out.
+    pub fn sync_state(&self, st: &mut State) -> Result<()> {
+        if st.host_fresh {
+            return Ok(());
+        }
+        match &self.engine {
+            Some(e) => e.lock().unwrap().save_state(st).map_err(|e| anyhow!("fetching the state from the engine: {e}")),
+            None => Err(anyhow!("the newest state of this sequence is with an engine that is gone")),
+        }
+    }
+
     /// One token. Returns the logits when asked for them (the head costs a product with the whole vocabulary).
     pub fn forward(&self, st: &mut State, tok: u32, want_logits: bool, mut taps: Option<&mut Taps>) -> Result<Option<Vec<f32>>> {
         // an engine that runs whole layers takes the token (nothing can be tapped inside it)
@@ -374,6 +392,9 @@ impl<'a> Model<'a> {
                 return r.map_err(|e| anyhow!("the engine failed in a token: {e}"));
             }
         }
+        // this pass moves the state held here on: fetch it first if an engine has the newest, and the engine's copy is then old
+        self.sync_state(st)?;
+        st.card = 0;
         let mut streams = self.embed(tok)?;
         for il in 0..self.cfg.n_layer {
             self.layer(il, &mut streams, st, &mut taps);

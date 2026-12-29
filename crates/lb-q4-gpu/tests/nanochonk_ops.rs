@@ -71,3 +71,75 @@ fn steps() {
         assert!(d < 2e-6 && got[..4] == x[..4] && got[4 + n..] == x[4 + n..]);
     }
 }
+
+/// The delta-net layer on the card against plain f32, several tokens in a row so that the window and the state carry on.
+#[test]
+fn delta_net() {
+    use lb_q4_gpu::nanochonk_ops::{DeltaNet, DeltaShape};
+    let gpu = Gpu::open().expect("device");
+    let mut s = 0x0f1e_2d3c_4b5a_6978u64;
+    for sh in [DeltaShape { heads: 3, d: 32, v: 16, r: 3, kd: 4, decay_min: -5.0, eps: 1e-6 }, DeltaShape { heads: 24, d: 128, v: 64, r: 3, kd: 4, decay_min: -5.0, eps: 1e-6 }] {
+        let (h, d, v, r, kd, ch) = (sh.heads, sh.d, sh.v, sh.r, sh.kd, sh.channels());
+        let taps: Vec<f32> = (0..kd * ch).map(|_| rnd(&mut s) * 0.5).collect();
+        let dt_b: Vec<f32> = (0..h).map(|_| rnd(&mut s)).collect();
+        let a: Vec<f32> = (0..h).map(|_| -rnd(&mut s).abs()).collect();
+        let norm: Vec<f32> = (0..h * v).map(|_| rnd(&mut s)).collect();
+        let net = DeltaNet::new(&gpu, sh, &taps, &dt_b, &a, &norm).unwrap();
+        let g_off = 5usize;
+        let (mx, y) = (gpu.upload_f32(&vec![0f32; ch]), gpu.upload_f32(&vec![0f32; h * v]));
+        // the reference's window and state
+        let (mut win, mut st) = (vec![0f32; (kd - 1) * ch], vec![0f32; h * v * d]);
+        let mut worst = 0f32;
+        for _tok in 0..6 {
+            let grp: Vec<f32> = (0..g_off + sh.group_len()).map(|_| rnd(&mut s) * 2.0).collect();
+            let gh = gpu.upload_f32(&grp);
+            net.step(&gpu, &gh, grp.len(), g_off, &mx, ch, &y, h * v);
+            let got = gpu.read_all(vec![(y.clone(), h * v)]).unwrap().remove(0);
+            // ---- plain f32
+            let x = &grp[g_off..g_off + ch];
+            let mut mixed = vec![0f32; ch];
+            for c in 0..ch {
+                let mut sum = x[c] * taps[(kd - 1) * ch + c];
+                for t in 0..kd - 1 {
+                    sum += win[t * ch + c] * taps[t * ch + c];
+                }
+                mixed[c] = sum / (1.0 + (-sum).exp());
+            }
+            win.copy_within(ch.., 0);
+            win[(kd - 2) * ch..].copy_from_slice(x);
+            for c in mixed[..h * d * (1 + r)].chunks_mut(d) {
+                let n = (c.iter().map(|x| x * x).sum::<f32>() + 1e-6).sqrt();
+                c.iter_mut().for_each(|x| *x /= n);
+            }
+            let (beta, alpha, gate) = (&grp[g_off + ch..], &grp[g_off + ch + r * h..], &grp[g_off + ch + r * h + h..]);
+            let mut want = vec![0f32; h * v];
+            for hh in 0..h {
+                let sp = |x: f32| if x > 20.0 { x } else { x.exp().ln_1p() };
+                let decay = (sp(alpha[hh] + dt_b[hh]) * a[hh]).clamp(sh.decay_min, 0.0).exp();
+                for j in 0..v {
+                    let row = &mut st[(hh * v + j) * d..][..d];
+                    for u in 0..r {
+                        let k = &mixed[(h + u * h + hh) * d..][..d];
+                        let b = 1.0 / (1.0 + (-beta[u * h + hh]).exp());
+                        let dec = if u == 0 { decay } else { 1.0 };
+                        let dot: f32 = row.iter().zip(k).map(|(x, y)| x * y).sum();
+                        let delta = (mixed[h * d * (1 + r) + (u * h + hh) * v + j] - dec * dot) * b;
+                        row.iter_mut().zip(k).for_each(|(x, kk)| *x = dec * *x + delta * kk);
+                    }
+                    let o: f32 = row.iter().zip(&mixed[hh * d..][..d]).map(|(x, y)| x * y).sum();
+                    let z = gate[hh * v + j];
+                    want[hh * v + j] = o / (d as f32).sqrt() * (z / (1.0 + (-z).exp()));
+                }
+                let hv = &mut want[hh * v..(hh + 1) * v];
+                let rr = 1.0 / (hv.iter().map(|x| x * x).sum::<f32>() / v as f32 + sh.eps).sqrt();
+                hv.iter_mut().zip(&norm[hh * v..]).for_each(|(x, w)| *x = *x * rr * w);
+            }
+            worst = worst.max(self::worst(&got, &want));
+        }
+        // the state the card holds is the reference's
+        let got_state = gpu.read_all(vec![(net.state.clone(), sh.state_len()), (net.conv.clone(), sh.conv_len())]).unwrap();
+        let (ds, dc) = (self::worst(&got_state[0], &st), self::worst(&got_state[1], &win));
+        println!("delta-net {h} heads x {v} x {d}: outputs of 6 tokens {worst:.1e}, state {ds:.1e}, window {dc:.1e}");
+        assert!(worst < 2e-4 && ds < 2e-4 && dc < 1e-6);
+    }
+}

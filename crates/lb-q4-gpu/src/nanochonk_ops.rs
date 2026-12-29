@@ -5,8 +5,12 @@
 //! * [`relu_sqr`]: the feed-forward activation `relu(limit * tanh(x / limit))^2` in place;
 //! * [`wsum_norm`]: the weighted sum of the routed experts' outputs (plus what the host already summed of the experts no card
 //!   holds), the RMS norm and its weight.
-//! One cube of 256 units a call for the two norms (their vectors are a few thousand long). Checked against plain f32 by
-//! `tests/nanochonk_ops.rs`.
+//! One cube of 256 units a call for the two norms (their vectors are a few thousand long).
+//!
+//! And the gated delta-net between its six products and its output product, with its state on the card ([`DeltaNet`]): the causal
+//! convolution over q, k and v with its SiLU ([`conv_silu`]), the unit length of every q and k ([`l2_chunks`]), the state's updates
+//! and its read through the output gate ([`delta_update`]), the RMS norm of each head ([`chunk_norm`]).
+//! Checked against plain f32 by `tests/nanochonk_ops.rs`.
 
 use crate::lane_sum;
 use crate::store::Gpu;
@@ -161,4 +165,256 @@ pub fn wsum_norm(g: &Gpu, h: &Handle, h_len: usize, (base_off, w_off, wt_off): (
         );
     }
     g.tr("nc_wsum_norm", n);
+}
+
+// ---- the gated delta-net ----
+
+/// `ggml_ssm_conv` for one new column, then SiLU, a unit a channel: `out[c] = silu(sum_t state[t][c] * taps[t][c] + x[c] * taps[kd-1][c])`;
+/// the window (`state`, the `kd - 1` columns before `x`, oldest first) moves on by one.
+#[cube(launch)]
+fn conv_silu_kernel(x: &[f32], taps: &[f32], state: &mut [f32], out: &mut [f32], ch: u32, x_off: u32, #[comptime] kd: usize) {
+    let c = ABSOLUTE_POS as usize;
+    let n = ch as usize;
+    if c < n {
+        let xv = x[x_off as usize + c];
+        let mut sum = xv * taps[comptime!(kd - 1usize) * n + c];
+        #[unroll]
+        for t in 0..comptime!(kd - 1usize) {
+            sum = fma(state[t * n + c], taps[t * n + c], sum);
+        }
+        #[unroll]
+        for t in 0..comptime!(kd - 2usize) {
+            state[t * n + c] = state[(t + 1usize) * n + c];
+        }
+        state[comptime!(kd - 2usize) * n + c] = xv;
+        out[c] = sum / (1.0f32 + Exp::exp(0.0f32 - sum));
+    }
+}
+
+/// `x[k*d ..][..d] /= sqrt(sum of its squares + eps)` for the chunks `k < chunks`, a cube a chunk.
+#[cube(launch)]
+fn l2_chunks_kernel(x: &mut [f32], chunks: u32, d: u32, eps: f32) {
+    let mut sm = Shared::<[f32]>::new_slice(256usize);
+    let k = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
+    let d = d as usize;
+    let ok = k < chunks as usize;
+    let mut ss = 0.0f32;
+    if ok {
+        let mut i = UNIT_POS as usize;
+        while i < d {
+            let v = x[k * d + i];
+            ss += v * v;
+            i += CUBE_DIM_X as usize;
+        }
+    }
+    let tot = lane_sum(&mut sm, ss, false);
+    if ok {
+        let r = 1.0f32 / Sqrt::sqrt(tot + eps);
+        let mut i = UNIT_POS as usize;
+        while i < d {
+            x[k * d + i] = x[k * d + i] * r;
+            i += CUBE_DIM_X as usize;
+        }
+    }
+}
+
+/// `ggml_gated_delta_net` for one token and its read through the output gate, a unit a row of a head's state.
+/// `mx`: q `[head][d]`, then k `[update][head][d]` (both of unit length), then the values `[update][head][v]`. `g`: the layer's
+/// products on its input; beta `[update][head]` at `beta_off`, alpha `[head]` at `alpha_off`, the gate `[head][v]` at `gate_off`.
+/// `cst`: `dt_b [head]`, then `a [head]`. `state`: `[head][v][d]`. The decay (`exp(clamp(softplus(alpha + dt_b) * a, decay_min, 0))`)
+/// applies on the first update only; the read with q comes after the last. `out[head][v] = read / sqrt(d) * silu(gate)`.
+#[cube(launch)]
+fn delta_update_kernel(mx: &[f32], g: &[f32], cst: &[f32], state: &mut [f32], out: &mut [f32], heads: u32, d: u32, v: u32, beta_off: u32, alpha_off: u32, gate_off: u32, decay_min: f32, #[comptime] r: usize) {
+    let p = ABSOLUTE_POS as usize;
+    let (h, d, v) = (heads as usize, d as usize, v as usize);
+    if p < h * v {
+        let hh = p / v;
+        let j = p - hh * v;
+        let row = p * d;
+        let al = g[alpha_off as usize + hh] + cst[hh];
+        let mut sp = al;
+        if al <= 20.0f32 {
+            sp = Log::ln(1.0f32 + Exp::exp(al));
+        }
+        let mut gg = sp * cst[h + hh];
+        if decay_min < 0.0f32 {
+            if gg < decay_min {
+                gg = decay_min;
+            }
+            if gg > 0.0f32 {
+                gg = 0.0f32;
+            }
+        }
+        let decay = Exp::exp(gg);
+        // the values lie behind q and the keys
+        let vals = h * d * comptime!(1usize + r);
+        #[unroll]
+        for u in 0..r {
+            let kb = (h + (u * h + hh)) * d;
+            let b = 1.0f32 / (1.0f32 + Exp::exp(0.0f32 - g[beta_off as usize + u * h + hh]));
+            let mut dec = 1.0f32;
+            if u == 0usize {
+                dec = decay;
+            }
+            let mut dot = 0.0f32;
+            let mut i = 0usize;
+            while i < d {
+                dot = fma(state[row + i], mx[kb + i], dot);
+                i += 1usize;
+            }
+            // (decay * row) . k = decay * (row . k)
+            let delta = (mx[vals + (u * h + hh) * v + j] - dec * dot) * b;
+            let mut i = 0usize;
+            while i < d {
+                state[row + i] = fma(delta, mx[kb + i], dec * state[row + i]);
+                i += 1usize;
+            }
+        }
+        let mut o = 0.0f32;
+        let mut i = 0usize;
+        while i < d {
+            o = fma(state[row + i], mx[hh * d + i], o);
+            i += 1usize;
+        }
+        let z = g[gate_off as usize + p];
+        out[p] = o / Sqrt::sqrt(d as f32) * (z / (1.0f32 + Exp::exp(0.0f32 - z)));
+    }
+}
+
+/// `x[k*n ..][..n] *= w[w_off + k*n ..] / sqrt(mean of its squares + eps)` for the chunks `k < chunks`, a cube a chunk.
+#[cube(launch)]
+fn chunk_norm_kernel(x: &mut [f32], w: &[f32], chunks: u32, n: u32, w_off: u32, eps: f32) {
+    let mut sm = Shared::<[f32]>::new_slice(256usize);
+    let k = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
+    let n = n as usize;
+    let ok = k < chunks as usize;
+    let mut ss = 0.0f32;
+    if ok {
+        let mut i = UNIT_POS as usize;
+        while i < n {
+            let v = x[k * n + i];
+            ss += v * v;
+            i += CUBE_DIM_X as usize;
+        }
+    }
+    let tot = lane_sum(&mut sm, ss, false);
+    if ok {
+        let r = 1.0f32 / Sqrt::sqrt(tot / (n as f32) + eps);
+        let mut i = UNIT_POS as usize;
+        while i < n {
+            x[k * n + i] = x[k * n + i] * r * w[w_off as usize + k * n + i];
+            i += CUBE_DIM_X as usize;
+        }
+    }
+}
+
+fn grid(cubes: usize) -> CubeCount {
+    let gx = cubes.clamp(1, 32768);
+    CubeCount::Static(gx as u32, cubes.div_ceil(gx).max(1) as u32, 1)
+}
+
+/// The sizes of a gated delta-net layer.
+#[derive(Clone, Copy, Debug)]
+pub struct DeltaShape {
+    pub heads: usize,
+    /// key width
+    pub d: usize,
+    /// value width
+    pub v: usize,
+    /// updates a token
+    pub r: usize,
+    /// taps of the convolution
+    pub kd: usize,
+    pub decay_min: f32,
+    pub eps: f32,
+}
+
+impl DeltaShape {
+    /// Channels of the convolution: q, the keys, the values.
+    pub fn channels(&self) -> usize {
+        self.heads * (self.d + self.r * (self.d + self.v))
+    }
+    pub fn conv_len(&self) -> usize {
+        (self.kd - 1) * self.channels()
+    }
+    pub fn state_len(&self) -> usize {
+        self.heads * self.v * self.d
+    }
+    /// Floats of the layer's products on its input that the delta-net reads: q, k, v, beta, alpha, gate, in this order.
+    pub fn group_len(&self) -> usize {
+        self.channels() + self.r * self.heads + self.heads + self.heads * self.v
+    }
+}
+
+/// A gated delta-net layer on a card: its constants and the state of the sequence being read.
+pub struct DeltaNet {
+    pub shape: DeltaShape,
+    /// the convolution's weights, a run of channels a tap
+    taps: Handle,
+    /// `dt_b`, `a`, then the norm's weight of every head
+    cst: Handle,
+    /// the convolution's window and the heads' states: what a sequence has built up in this layer
+    pub conv: Handle,
+    pub state: Handle,
+}
+
+impl DeltaNet {
+    /// `taps`: `[tap][channel]`; `dt_b`, `a`: a value a head; `norm`: `[head][v]`. The state starts at zero.
+    pub fn new(g: &Gpu, shape: DeltaShape, taps: &[f32], dt_b: &[f32], a: &[f32], norm: &[f32]) -> Result<Self, String> {
+        let s = &shape;
+        if taps.len() != s.kd * s.channels() || dt_b.len() != s.heads || a.len() != s.heads || norm.len() != s.heads * s.v || s.kd < 2 || s.d > 256 * 64 {
+            return Err(format!("DeltaNet: {} taps, {} dt_b, {} a, {} norm weights for {s:?}", taps.len(), dt_b.len(), a.len(), norm.len()));
+        }
+        let mut cst = dt_b.to_vec();
+        cst.extend_from_slice(a);
+        cst.extend_from_slice(norm);
+        Ok(DeltaNet { shape, taps: g.upload_f32(taps), cst: g.upload_f32(&cst), conv: g.upload_f32(&vec![0f32; s.conv_len()]), state: g.upload_f32(&vec![0f32; s.state_len()]) })
+    }
+
+    /// One token: from the layer's products on its input (`grp`, [`DeltaShape::group_len`] floats from `g_off`) to the input of
+    /// the output product, `y[head][v]` (the heads' reads through the gate, normed). `mx` is room for [`DeltaShape::channels`]
+    /// floats. Moves the layer's state on by the token.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(&self, g: &Gpu, grp: &Handle, grp_len: usize, g_off: usize, mx: &Handle, mx_len: usize, y: &Handle, y_len: usize) {
+        let s = &self.shape;
+        let ch = s.channels();
+        assert!(g_off + s.group_len() <= grp_len && ch <= mx_len && s.heads * s.v <= y_len);
+        unsafe {
+            conv_silu_kernel::launch(&g.client, grid(ch.div_ceil(256)), CubeDim::new_1d(256), BufferArg::from_raw_parts(grp.clone(), grp_len), BufferArg::from_raw_parts(self.taps.clone(), s.kd * ch), BufferArg::from_raw_parts(self.conv.clone(), s.conv_len()), BufferArg::from_raw_parts(mx.clone(), mx_len), ch as u32, g_off as u32, s.kd);
+        }
+        g.tr("nc_conv_silu", ch);
+        // q and the keys: the first heads * (1 + r) chunks of d
+        let chunks = s.heads * (1 + s.r);
+        unsafe {
+            l2_chunks_kernel::launch(&g.client, grid(chunks), CubeDim::new_1d(256), BufferArg::from_raw_parts(mx.clone(), mx_len), chunks as u32, s.d as u32, 1e-6);
+        }
+        g.tr("nc_l2_chunks", chunks);
+        let rows = s.heads * s.v;
+        let (beta_off, alpha_off) = (g_off + ch, g_off + ch + s.r * s.heads);
+        unsafe {
+            delta_update_kernel::launch(
+                &g.client,
+                grid(rows.div_ceil(64)),
+                CubeDim::new_1d(64),
+                BufferArg::from_raw_parts(mx.clone(), mx_len),
+                BufferArg::from_raw_parts(grp.clone(), grp_len),
+                BufferArg::from_raw_parts(self.cst.clone(), 2 * s.heads + rows),
+                BufferArg::from_raw_parts(self.state.clone(), s.state_len()),
+                BufferArg::from_raw_parts(y.clone(), y_len),
+                s.heads as u32,
+                s.d as u32,
+                s.v as u32,
+                beta_off as u32,
+                alpha_off as u32,
+                (alpha_off + s.heads) as u32,
+                s.decay_min,
+                s.r,
+            );
+        }
+        g.tr("nc_delta_update", rows);
+        unsafe {
+            chunk_norm_kernel::launch(&g.client, grid(s.heads), CubeDim::new_1d(256), BufferArg::from_raw_parts(y.clone(), y_len), BufferArg::from_raw_parts(self.cst.clone(), 2 * s.heads + rows), s.heads as u32, s.v as u32, (2 * s.heads) as u32, s.eps);
+        }
+        g.tr("nc_chunk_norm", s.heads);
+    }
 }

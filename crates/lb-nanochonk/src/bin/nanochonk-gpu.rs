@@ -69,6 +69,13 @@ struct Args {
     /// The first layer of the second and every further card (default: by the cards' budgets).
     #[arg(long)]
     split: Option<String>,
+    /// The delta-net layers' step and state on the processor instead of on the cards.
+    #[arg(long)]
+    delta_host: bool,
+    /// After the prompt: keep a copy of the state, write the tokens, go back to the copy and write them again. They must be the
+    /// same (a kept state must hold everything, also what lives on the cards).
+    #[arg(long)]
+    check_state: bool,
 }
 
 fn open(spec: &str) -> Result<Gpu> {
@@ -118,14 +125,14 @@ fn main() -> Result<()> {
             Some(t) => t.split(',').map(|s| s.trim().parse().map_err(|_| anyhow!("--split {s:?}"))).collect::<Result<_>>()?,
             None => Vec::new(),
         };
-        let k = Knobs { card_mb, ram_mb: a.ram_mb, dense: !a.no_dense, disk_dir: a.disk_dir.clone(), direct: a.direct, chain: !a.trips && !a.self_check, split };
+        let k = Knobs { card_mb, ram_mb: a.ram_mb, dense: !a.no_dense, disk_dir: a.disk_dir.clone(), direct: a.direct, chain: !a.trips && !a.self_check, split, delta_on_card: !a.delta_host };
         let (e, l, s) = DevEngine::load(&m, &g, gpus, &k, &counts).map_err(|e| anyhow!(e))?;
         println!("loaded in {:.1} s; counts from {}", l.load_s, a.counts.as_ref().map_or("nowhere (layer order)".to_string(), |f| format!("{} ({} experts counted)", f.display(), counts.len())));
         for ci in 0..l.dense_bytes.len() {
             let last = l.first_layer.get(ci + 1).copied().unwrap_or(c.n_layer) - 1;
             println!("  card {ci} ({}): layers {} to {last}, dense {:.2} GB, {} experts {:.2} GB", a.cards.split(',').nth(ci).unwrap_or("?"), l.first_layer[ci], l.dense_bytes[ci] as f64 / 1e9, l.experts_on_card[ci], l.expert_bytes[ci] as f64 / 1e9);
         }
-        println!("  pass: {}", if l.chain { "a layer in one trip to its card" } else { "product by product" });
+        println!("  pass: {}{}", if l.chain { "a layer in one trip to its card" } else { "product by product" }, if l.delta_on_card { ", the delta-net layers' step and state on the cards" } else { "" });
         println!("  RAM tier: {} experts {:.2} GB; file tier: {} experts{}", l.experts_in_ram, l.ram_bytes as f64 / 1e9, l.experts_on_disk, if a.direct { " (read past the page cache)" } else { "" });
         stats = Some(s);
         eng = Some(e);
@@ -199,6 +206,12 @@ fn main() -> Result<()> {
     }
     let read_s = t0.elapsed().as_secs_f64();
     let after_prompt = logits.clone();
+    let kept = if a.check_state {
+        m.sync_state(&mut st)?;
+        Some(st.clone())
+    } else {
+        None
+    };
     // the times by part are those of the written tokens: the prompt's first token also builds every kernel
     lb_nanochonk::prof::reset();
     let trips_prompt = stats.as_ref().map(|s| *s.lock().unwrap());
@@ -210,6 +223,20 @@ fn main() -> Result<()> {
         logits = m.forward(&mut st, top, true, None)?.unwrap();
     }
     let write_s = t1.elapsed().as_secs_f64();
+    if let Some(mut st2) = kept {
+        let (mut again, mut lg) = (Vec::new(), after_prompt.clone());
+        for _ in 0..a.n {
+            let top = math::argmax(&lg) as u32;
+            again.push(top);
+            lg = m.forward(&mut st2, top, true, None)?.unwrap();
+        }
+        let d = rel(&lg, &logits);
+        println!("kept state: went back to the end of the prompt and wrote again: {} of {} tokens the same, last logits differ by {d:.2e}", again.iter().zip(&gen).take_while(|(x, y)| x == y).count(), gen.len());
+        if again != gen || d > 1e-6 {
+            println!("THE KEPT STATE DID NOT HOLD EVERYTHING");
+            std::process::exit(1);
+        }
+    }
     println!("read {} tokens in {read_s:.2} s ({:.2} a second); wrote {} tokens in {write_s:.2} s ({:.2} a second)", ids.len(), ids.len() as f64 / read_s, gen.len(), gen.len() as f64 / write_s.max(1e-9));
     println!("written: {}", gen.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "));
     if lb_nanochonk::prof::on() {

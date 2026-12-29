@@ -23,6 +23,12 @@ pub trait Engine: Send {
         None
     }
 
+    /// Copy into `st` what the engine holds of its sequence beyond `st` itself (the delta-net layers' state when it lives on
+    /// the cards), so that `st` can be copied and used again later.
+    fn save_state(&mut self, _st: &mut State) -> Result<(), String> {
+        Ok(())
+    }
+
     /// The end of a token: hand back what the token borrowed.
     fn token_done(&mut self) -> Result<(), String> {
         Ok(())
