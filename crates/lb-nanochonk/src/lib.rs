@@ -21,6 +21,7 @@ pub mod config;
 pub mod math;
 pub mod model;
 pub mod tap;
+pub mod tokenizer;
 pub mod weights;
 
 pub use config::{Config, FfnKind, Mixer};

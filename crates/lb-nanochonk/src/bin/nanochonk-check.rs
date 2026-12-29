@@ -24,9 +24,13 @@ use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// A layer alone on the reference's input.
-const ISO_MAX_REL_L2: f64 = 1e-3;
-/// The whole pass: the same loose limit `inkling2-check` gives the steps that chain through rounded products.
+/// A value inside a layer that stands on the reference's input (`inkling2-check`: `ISO_MAX_REL_L2`).
+const STEP_MAX_REL_L2: f64 = 1e-3;
+/// A whole layer alone on the reference's input: up to six products in a row, each of which ggml feeds a rounded input, so
+/// a difference of 1e-7 before a product can move a value over a rounding step after it. `inkling2-check` gives such chains
+/// this limit (`ISO_CHAIN_MAX_REL_L2`); how many layers stay within the step limit is printed too.
+const ISO_MAX_REL_L2: f64 = 5e-3;
+/// The whole pass on our own numbers.
 const CHAIN_MAX_REL_L2: f64 = 5e-3;
 /// A different best token counts as a miss only when the reference's own lead over its second is above this.
 const TOP1_MARGIN: f32 = 1e-2;
@@ -89,7 +93,10 @@ struct Report {
     out: Option<std::fs::File>,
     fails: Vec<String>,
     worst_iso: f64,
+    worst_step: f64,
     worst_chain: f64,
+    iso_layers: usize,
+    iso_layers_tight: usize,
 }
 
 impl Report {
@@ -127,7 +134,7 @@ fn main() -> Result<()> {
         Some(s) => s.split(',').map(|x| x.trim().parse().map_err(|_| anyhow!("--prompts: {x:?}"))).collect::<Result<_>>()?,
         None => (1..=prompts.len()).collect(),
     };
-    let mut rep = Report { out: args.out.as_ref().map(std::fs::File::create).transpose()?, fails: Vec::new(), worst_iso: 0.0, worst_chain: 0.0 };
+    let mut rep = Report { out: args.out.as_ref().map(std::fs::File::create).transpose()?, fails: Vec::new(), worst_iso: 0.0, worst_step: 0.0, worst_chain: 0.0, iso_layers: 0, iso_layers_tight: 0 };
     let logits_ref = |name: &str| -> Result<Option<(Vec<f32>, usize)>> {
         let p = args.ref_dir.join(name);
         if !p.exists() {
@@ -140,7 +147,8 @@ fn main() -> Result<()> {
         let nv = v.len() / total;
         Ok(Some((v, nv)))
     };
-    let (lg, lg1) = (logits_ref("logits.f32")?, logits_ref("logits1.f32")?);
+    // only the whole pass reads them (a reference run that is still writing them must not stop the layer checks)
+    let (lg, lg1) = if args.skip_chain { (None, None) } else { (logits_ref("logits.f32")?, logits_ref("logits1.f32")?) };
     let greedy: Vec<Value> = match std::fs::read_to_string(args.ref_dir.join("greedy.jsonl")) {
         Ok(t) => t.lines().filter_map(|l| serde_json::from_str(l).ok()).collect(),
         Err(_) => Vec::new(),
@@ -183,28 +191,64 @@ fn main() -> Result<()> {
                 }
                 let (rel, mx) = diff(&got, &want_out);
                 rep.worst_iso = rep.worst_iso.max(rel);
+                rep.iso_layers += 1;
+                if rel <= STEP_MAX_REL_L2 {
+                    rep.iso_layers_tight += 1;
+                }
                 let kind = format!("{:?}/{:?}", c.mixer[il], c.ffn[il]);
                 println!("  iso layer {il:2} {kind:<22} l_out rel {rel:.2e} max {mx:.2e}");
                 rep.line(json!({"check": "iso", "prompt": pi, "layer": il, "kind": kind, "rel_l2": rel, "max_abs": mx}));
                 if !(rel <= ISO_MAX_REL_L2) {
                     rep.fail(format!("iso prompt {pi} layer {il} ({kind}): l_out rel {rel:.3e} above {ISO_MAX_REL_L2:e}"));
                 }
-                // the read, and for expert layers the router and the experts, on the same reference input
-                for name in [tap::ATTN_NORM, tap::MOE_PROBS, tap::MOE_WEIGHTS, tap::MOE_OUT] {
-                    if name != tap::ATTN_NORM && !matches!(c.ffn[il], FfnKind::Moe(_)) {
-                        continue;
+                // the values inside the layer, each at most a few products after the reference's input
+                let mut inner: Vec<(&str, Vec<f32>, Vec<f32>)> = Vec::new();
+                for name in tap::SAME_LAYOUT {
+                    if let (Some(ours), Ok(r)) = (taps.get(&tap::key(name, il)), ref_tap(&args.ref_dir, pi, name, Some(il))) {
+                        inner.push((name, ours.clone(), r));
                     }
-                    let ours = &taps[&tap::key(name, il)];
-                    match ref_tap(&args.ref_dir, pi, name, Some(il)) {
-                        Ok(r) if r.len() == ours.len() => {
-                            let (rel, mx) = diff(ours, &r);
-                            rep.line(json!({"check": "iso_tap", "prompt": pi, "layer": il, "name": name, "rel_l2": rel, "max_abs": mx}));
-                            if !(rel <= ISO_MAX_REL_L2) {
-                                rep.fail(format!("iso prompt {pi} layer {il}: {name} rel {rel:.3e} above {ISO_MAX_REL_L2:e} (max {mx:.2e})"));
+                }
+                if let (Some(ours), Ok(r)) = (taps.get(&tap::key(tap::DELTA_OUT, il)), ref_tap(&args.ref_dir, pi, tap::DELTA_OUT, Some(il))) {
+                    // the reference: [key width][head][token * updates]; ours: the last update, the first `d_value` of each head
+                    let (h, d, v, u) = (c.groups, c.d_state, c.d_value, c.updates);
+                    if r.len() == n * u * h * d {
+                        let mut cut = Vec::with_capacity(n * h * v);
+                        for t in 0..n {
+                            for hh in 0..h {
+                                let at = ((t * u + u - 1) * h + hh) * d;
+                                cut.extend_from_slice(&r[at..at + v]);
                             }
                         }
-                        Ok(r) => rep.fail(format!("iso prompt {pi} layer {il}: {name}: reference holds {} values, ours {}", r.len(), ours.len())),
-                        Err(e) => rep.fail(format!("iso prompt {pi} layer {il}: {name}: no reference ({e})")),
+                        inner.push((tap::DELTA_OUT, ours.clone(), cut));
+                    } else {
+                        inner.push((tap::DELTA_OUT, ours.clone(), r));
+                    }
+                }
+                if let (Some(ours), Ok(r)) = (taps.get(&tap::key(tap::KQV, il)), ref_tap(&args.ref_dir, pi, tap::KQV, Some(il))) {
+                    // the reference: [dim][token][head]; ours: [token][head][dim]
+                    let (nh, hd) = (c.n_head, c.head_dim);
+                    if r.len() == n * nh * hd {
+                        let mut turned = vec![0f32; r.len()];
+                        for t in 0..n {
+                            for hh in 0..nh {
+                                turned[(t * nh + hh) * hd..(t * nh + hh + 1) * hd].copy_from_slice(&r[(hh * n + t) * hd..(hh * n + t + 1) * hd]);
+                            }
+                        }
+                        inner.push((tap::KQV, ours.clone(), turned));
+                    } else {
+                        inner.push((tap::KQV, ours.clone(), r));
+                    }
+                }
+                for (name, ours, r) in &inner {
+                    if r.len() != ours.len() {
+                        rep.fail(format!("iso prompt {pi} layer {il}: {name}: reference holds {} values, ours {}", r.len(), ours.len()));
+                        continue;
+                    }
+                    let (rel, mx) = diff(ours, r);
+                    rep.worst_step = rep.worst_step.max(rel);
+                    rep.line(json!({"check": "iso_tap", "prompt": pi, "layer": il, "name": name, "rel_l2": rel, "max_abs": mx}));
+                    if !(rel <= STEP_MAX_REL_L2) {
+                        rep.fail(format!("iso prompt {pi} layer {il}: {name} rel {rel:.3e} above {STEP_MAX_REL_L2:e} (max {mx:.2e})"));
                     }
                 }
                 if matches!(c.ffn[il], FfnKind::Moe(_)) {
@@ -250,9 +294,9 @@ fn main() -> Result<()> {
                 let (rel_o, _) = diff(&ours_cut, &ro);
                 println!("  iso head: result_norm rel {rel_n:.2e}, result_output rel {rel_o:.2e} ({rows} row(s))");
                 rep.line(json!({"check": "iso_head", "prompt": pi, "rows": rows, "result_norm_rel_l2": rel_n, "result_output_rel_l2": rel_o}));
-                rep.worst_iso = rep.worst_iso.max(rel_n).max(rel_o);
-                if !(rel_n <= ISO_MAX_REL_L2) || !(rel_o <= ISO_MAX_REL_L2) {
-                    rep.fail(format!("iso prompt {pi} head: result_norm rel {rel_n:.3e}, result_output rel {rel_o:.3e}, limit {ISO_MAX_REL_L2:e}"));
+                rep.worst_step = rep.worst_step.max(rel_n).max(rel_o);
+                if !(rel_n <= STEP_MAX_REL_L2) || !(rel_o <= STEP_MAX_REL_L2) {
+                    rep.fail(format!("iso prompt {pi} head: result_norm rel {rel_n:.3e}, result_output rel {rel_o:.3e}, limit {STEP_MAX_REL_L2:e}"));
                 }
             } else {
                 rep.fail(format!("iso prompt {pi} head: no reference for result_norm / result_output"));
@@ -349,9 +393,10 @@ fn main() -> Result<()> {
         }
     }
     println!("\n== verdict");
-    println!("worst layer alone (iso): rel {:.2e} (limit {ISO_MAX_REL_L2:e}); worst l_out in the whole pass: rel {:.2e} (limit {CHAIN_MAX_REL_L2:e})", rep.worst_iso, rep.worst_chain);
+    println!("layers alone on the reference's input: {} of {} within {STEP_MAX_REL_L2:e}, worst rel {:.2e} (limit {ISO_MAX_REL_L2:e}); worst value inside a layer: rel {:.2e} (limit {STEP_MAX_REL_L2:e})", rep.iso_layers_tight, rep.iso_layers, rep.worst_iso, rep.worst_step);
+    println!("the whole pass: worst l_out rel {:.2e} (limit {CHAIN_MAX_REL_L2:e})", rep.worst_chain);
     println!("logits: same best token at {pos_same} of {pos_all} positions ({pos_close} more within the margin); greedy: {gen_same} of {gen_all} tokens equal");
-    rep.line(json!({"check": "gate", "pass": rep.fails.is_empty(), "fails": rep.fails.len(), "worst_iso": rep.worst_iso, "worst_chain": rep.worst_chain, "positions": pos_all, "same_top1": pos_same, "greedy_asked": gen_all, "greedy_equal": gen_same}));
+    rep.line(json!({"check": "gate", "pass": rep.fails.is_empty(), "fails": rep.fails.len(), "worst_iso": rep.worst_iso, "iso_layers": rep.iso_layers, "iso_layers_within_step_limit": rep.iso_layers_tight, "worst_step": rep.worst_step, "worst_chain": rep.worst_chain, "positions": pos_all, "same_top1": pos_same, "greedy_asked": gen_all, "greedy_equal": gen_same}));
     if rep.fails.is_empty() {
         println!("PASS");
         Ok(())

@@ -33,9 +33,21 @@ pub const MOE_TOPK: &str = "ffn_moe_topk";
 pub const MOE_WEIGHTS: &str = "ffn_moe_weights_scaled";
 /// The sum of the weighted expert outputs, in the latent. `moe_latent_size` a token.
 pub const MOE_OUT: &str = "ffn_moe_out";
+/// What the delta-net reads from its state after the last update of a token, before the output gate. Ours is
+/// `[head][value width]` a token; the reference keeps every update at the op's full width: `[key width][head][token * updates]`.
+pub const DELTA_OUT: &str = "attn_output";
+/// What attention hands to `attn_output.weight`. Ours is `[head][dim]` a token; the reference `[dim][token][head]`.
+pub const KQV: &str = "kqv";
+/// A plain or shared feed-forward after `up`, and after the clamped squared ReLU. Its width a token.
+pub const FFN_UP: &str = "ffn_up";
+pub const FFN_ACT: &str = "ffn_sqr(relu)";
+/// The chosen experts, best first: after `up`, after the activation, after `down`. `n_expert_used` times the width a token.
+pub const MOE_UP: &str = "ffn_moe_up";
+pub const MOE_ACT: &str = "ffn_moe_relu_sqr";
+pub const MOE_DOWN: &str = "ffn_moe_down";
 /// The head's input: the last hyper-connection read with `output_norm`.
 pub const RESULT_NORM: &str = "result_norm";
 pub const RESULT_OUTPUT: &str = "result_output";
 
-/// Every layer value with its width, for the tools.
-pub const LAYER_TAPS: [&str; 6] = [ATTN_NORM, L_OUT, MOE_PROBS, MOE_TOPK, MOE_WEIGHTS, MOE_OUT];
+/// Layer values that ours and the reference hold in the same layout.
+pub const SAME_LAYOUT: [&str; 9] = [ATTN_NORM, MOE_PROBS, MOE_WEIGHTS, MOE_UP, MOE_ACT, MOE_DOWN, MOE_OUT, FFN_UP, FFN_ACT];

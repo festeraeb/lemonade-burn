@@ -93,7 +93,7 @@ impl<'a> Model<'a> {
     }
 
     /// `build_gdp`: the gated delta-net of one layer for one token.
-    fn delta(&self, il: usize, d: &Delta<'_>, x: &[f32], st: &mut State) -> Vec<f32> {
+    fn delta(&self, il: usize, d: &Delta<'_>, x: &[f32], st: &mut State, taps: &mut Option<&mut Taps>) -> Vec<f32> {
         let c = &self.cfg;
         let geo = DeltaGeom { heads: c.groups, d: c.d_state, v: c.d_value, r: c.updates };
         // q, k and v one after the other: the convolution's channels
@@ -107,6 +107,7 @@ impl<'a> Model<'a> {
             g.iter_mut().for_each(|v| *v = v.clamp(c.decay_min, 0.0));
         }
         let mut out = math::delta_token(&geo, &mixed, &beta, &g, &mut st.s[il]);
+        tap::put(taps, tap::DELTA_OUT, il, &out);
         // the output gate, then an RMS norm of each head and the norm's weight
         let gate = self.mm(&d.wg, x);
         out.iter_mut().zip(&gate).for_each(|(o, z)| *o *= math::silu(*z));
@@ -146,7 +147,7 @@ impl<'a> Model<'a> {
 
     /// `build_mqa`: multi-query attention of one layer for one token. No positions are encoded here: the delta-net layers
     /// carry the order.
-    fn attention(&self, il: usize, a: &Attn<'_>, x: &[f32], st: &mut State) -> Vec<f32> {
+    fn attention(&self, il: usize, a: &Attn<'_>, x: &[f32], st: &mut State, taps: &mut Option<&mut Taps>) -> Vec<f32> {
         let c = &self.cfg;
         let mut q = self.mm(&a.wq, x);
         let mut k = self.mm(&a.wk, x);
@@ -160,6 +161,7 @@ impl<'a> Model<'a> {
         st.vc[il].extend_from_slice(&v);
         let cells = self.indexer(&a.idx, x, &mut st.ik[il]);
         let o = math::attend(&q, &st.kc[il], &st.vc[il], c.n_head, 1, c.head_dim, cells.as_deref());
+        tap::put(taps, tap::KQV, il, &o);
         self.mm(&a.wo, &o)
     }
 
@@ -191,13 +193,21 @@ impl<'a> Model<'a> {
         let narrow = self.mm(&m.latent_down, routed);
         let mut sum = vec![0f32; c.latent];
         for (&e, &we) in ids.iter().zip(&w) {
-            let y = self.expert(m, e, &narrow);
+            // the same steps as [`Model::expert`], handed out one by one
+            let mut h = self.mm(&sub(&m.up_exps, e * m.ff, m.ff), &narrow);
+            tap::put(taps, tap::MOE_UP, il, &h);
+            math::relu_sqr(&mut h, c.relu_clamp);
+            tap::put(taps, tap::MOE_ACT, il, &h);
+            let y = self.mm(&sub(&m.down_exps, e * c.latent, c.latent), &h);
+            tap::put(taps, tap::MOE_DOWN, il, &y);
             sum.iter_mut().zip(&y).for_each(|(s, y)| *s += y * we);
         }
         tap::put(taps, tap::MOE_OUT, il, &sum);
         let normed = math::rms_norm_w(&sum, &m.routed_norm, c.eps);
         let mut h = self.mm(&m.up_shexp, x);
+        tap::put(taps, tap::FFN_UP, il, &h);
         math::relu_sqr(&mut h, c.relu_clamp);
+        tap::put(taps, tap::FFN_ACT, il, &h);
         let mut out = self.mm(&m.down_shexp, &h);
         let wide = self.mm(&m.latent_up, &normed);
         out.iter_mut().zip(&wide).for_each(|(o, w)| *o += w);
@@ -216,8 +226,8 @@ impl<'a> Model<'a> {
             _ => None,
         };
         let update = match &l.mixer {
-            MixerW::Delta(d) => self.delta(il, d, &cur, st),
-            MixerW::Attn(a) => self.attention(il, a, &cur, st),
+            MixerW::Delta(d) => self.delta(il, d, &cur, st, taps),
+            MixerW::Attn(a) => self.attention(il, a, &cur, st, taps),
         };
         math::hc_write(streams, &l.attn_port.mix, &l.attn_port.write, &update);
         match &l.ffn {
@@ -225,7 +235,9 @@ impl<'a> Model<'a> {
             FfnW::Dense { norm, port, up, down } => {
                 let cur = self.read(streams, &port.read, norm);
                 let mut h = self.mm(up, &cur);
+                tap::put(taps, tap::FFN_UP, il, &h);
                 math::relu_sqr(&mut h, c.relu_clamp);
+                tap::put(taps, tap::FFN_ACT, il, &h);
                 let update = self.mm(down, &h);
                 math::hc_write(streams, &port.mix, &port.write, &update);
             }

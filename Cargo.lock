@@ -4239,6 +4239,7 @@ dependencies = [
 name = "lb-nanochonk"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "anyhow",
  "clap",
  "half",
@@ -4246,6 +4247,7 @@ dependencies = [
  "lb-gguf",
  "rayon",
  "serde_json",
+ "tokenizers",
 ]
 
 [[package]]
