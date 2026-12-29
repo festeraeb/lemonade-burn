@@ -1119,6 +1119,18 @@ pub struct DevModel<'m, 'a> {
     pub bprof: [std::cell::Cell<f64>; 10],
 }
 
+/// What the input of an expert is multiplied with: gate and up as one matrix of `2 ff` rows where they have one format and lie side by side (`up` begins
+/// where `gate` ends), else each on its own. With each the rows of an expert's `[gate | up]` that come before it.
+fn gate_up(hl: &Layer<'_>, h: &Handle, words: usize, (ff, ne): (usize, usize), gate: usize, up: usize) -> Vec<(IqMat, usize)> {
+    let m = |ty: GgmlType, rows: usize, off: usize| IqMat { w: h.clone(), w_words: words, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols: ne, row_bytes: ty.row_bytes(ne).unwrap(), w_off: off };
+    let (tg, tu) = (hl.gate_exps.ty, hl.up_exps.ty);
+    if tg == tu && up == gate + ff * tg.row_bytes(ne).unwrap() {
+        vec![(m(tg, 2 * ff, gate), 0)]
+    } else {
+        vec![(m(tg, ff, gate), 0), (m(tu, ff, up), ff)]
+    }
+}
+
 fn per_part_b(q: &QuantMat<'_>, n_expert: usize) -> usize {
     (q.row_bytes() * q.rows / n_expert).div_ceil(4) * 4
 }
@@ -3243,6 +3255,18 @@ impl<'m, 'a> DevModel<'m, 'a> {
             g.q4_b_silu_gu(&wb.sh_g, nb * wb.s_shg, &wb.sh_h, nb * wb.s_shh, c.ff_shexp, 1, wb.s_shg, wb.s_shh, n);
             mm(g, tab, &dl.sh_down, n, &wb.sh_h, nb * wb.s_shh, 0, wb.s_shh, &wb.sh_o, nb * ne, 0, ne);
             lap(3);
+            // gate and up of every (token, expert) pair and their product: in one launch with outputs [token][k][gate | up], or two into buffers of their own
+            let pairs_gu = |gu: &[(IqMat, usize)], stride: usize, ids: &Handle, ids_len: usize| {
+                if let [(one, _)] = gu {
+                    qmv_pairs(g, tab, one, &wb.cur, nb * ne, 0, &wb.eg, nb * wb.s_eg, 0, n * kk, stride, ne, kk, ids, ids_len, kk, 64);
+                    g.q4_b_silu_gu(&wb.eg, nb * wb.s_eg, &wb.eh, nb * wb.s_eh, ff, kk, wb.s_eg, wb.s_eh, n);
+                } else {
+                    for ((m, _), out) in gu.iter().zip([&wb.eg, &wb.eu]) {
+                        qmv_pairs(g, tab, m, &wb.cur, nb * ne, 0, out, n * kk * ff, 0, n * kk, stride, ne, kk, ids, ids_len, kk, 64);
+                    }
+                    g.q4_silu_mul(&wb.eg, &wb.eu, &wb.eh, n * kk * ff);
+                }
+            };
             if grouped_from(li) {
                 // each expert once for every (token, rank) slot that picked it: the picks come to the host, which sorts them
                 while let Some(p) = pend.pop_front() {
@@ -3250,9 +3274,6 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 }
                 let per_g = hl.gate_exps.row_bytes() * hl.gate_exps.rows / c.n_expert;
                 let per_u = hl.up_exps.row_bytes() * hl.up_exps.rows / c.n_expert;
-                if !(hl.gate_exps.ty == hl.up_exps.ty && per_g % 4 == 0) {
-                    bail!("batched forward needs gate and up experts of one type, adjacent");
-                }
                 assert!(wb.s_eg == 2 * kk * ff && wb.s_eh == kk * ff && wb.s_ey == kk * ne, "expert buffer strides");
                 let tw = std::time::Instant::now();
                 let banked = self.lane.is_some() && li >= self.res.len();
@@ -3287,9 +3308,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
                 let (leg, leh, ley) = (nb * wb.s_eg, nb * wb.s_eh, nb * wb.s_ey);
                 if li < self.res.len() {
                     let r = &self.res[li];
-                    assert!(r.off[1] == per_g);
                     let grp = grp.expect("grouped");
-                    iq_gemm_classes(g, tab, &mke(&r.h, r.words, hl.gate_exps.ty, 2 * ff, ne, r.off[0]), &grp, r.stride, kk, ready.then_some(&wb.cur_h), &wb.cur, nb * ne, 0, ne, &wb.eg, leg, 0, 2 * ff);
+                    for (gu, row) in gate_up(hl, &r.h, r.words, (ff, ne), r.off[0], r.off[1]) {
+                        iq_gemm_classes(g, tab, &gu, &grp, r.stride, kk, ready.then_some(&wb.cur_h), &wb.cur, nb * ne, 0, ne, &wb.eg, leg, row, 2 * ff);
+                    }
                     g.q4_b_silu_gu(&wb.eg, leg, &wb.eh, leh, ff, kk, wb.s_eg, wb.s_eh, n);
                     iq_gemm_classes(g, tab, &mke(&r.h, r.words, hl.down_exps.ty, ne, ff, r.off[2]), &grp, r.stride, 1, None, &wb.eh, leh, 0, ff, &wb.ey, ley, 0, ne);
                 } else {
@@ -3325,7 +3347,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
                             uses[e as usize] += 1;
                             bk.heat[e as usize] += 1.0;
                         }
-                        let odb = per_part_b(&hl.gate_exps, c.n_expert) + per_part_b(&hl.up_exps, c.n_expert);
+                        let up_at = per_part_b(&hl.gate_exps, c.n_expert);
+                        let odb = up_at + per_part_b(&hl.up_exps, c.n_expert);
                         let (mut here, gone): (Vec<u32>, Vec<u32>) = uniq.iter().map(|&e| e as u32).partition(|&e| bk.idx[e as usize] != u32::MAX);
                         self.slots.hits += here.len() as u64;
                         self.slots.pinned_hits += here.len() as u64;
@@ -3342,7 +3365,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                             // three at once: the card computes the experts it has, the CPU the uses of others, and the writer brings the rest in
                             let run = |h: &Handle, words: usize, places: usize, at: &dyn Fn(usize) -> u32| {
                                 let at: Vec<u32> = ids.iter().map(|&e| at(e as usize)).collect();
-                                let (gu, dn) = (mke(h, words, hl.gate_exps.ty, 2 * ff, ne, 0), mke(h, words, hl.down_exps.ty, ne, ff, odb));
+                                let (gu, dn) = (gate_up(hl, h, words, (ff, ne), 0, up_at), mke(h, words, hl.down_exps.ty, ne, ff, odb));
                                 if at.iter().all(|&p| p == NO_EXPERT) {
                                 } else if n < group_from() {
                                     let mut pos = vec![NO_EXPERT; n * 64];
@@ -3350,13 +3373,14 @@ impl<'m, 'a> DevModel<'m, 'a> {
                                         pos[(s / kk) * 64 + 2 * (s % kk)] = p;
                                     }
                                     let pos = g.upload_u32(pos);
-                                    qmv_pairs(g, tab, &gu, &wb.cur, nb * ne, 0, &wb.eg, leg, 0, n * kk, pstride, ne, kk, &pos, n * 64, kk, 64);
-                                    g.q4_b_silu_gu(&wb.eg, leg, &wb.eh, leh, ff, kk, wb.s_eg, wb.s_eh, n);
+                                    pairs_gu(&gu, pstride, &pos, n * 64);
                                     qmv_pairs(g, tab, &dn, &wb.eh, leh, 0, &wb.ey, ley, 0, n * kk, pstride, ff, 1, &pos, n * 64, kk, 64);
                                 } else {
                                     let grp = Groups::new(g, &at.iter().map(|&p| p.min(places as u32)).collect::<Vec<_>>(), places + 1);
                                     let tiles: usize = grp.experts.iter().filter(|x| (x.0 as usize) < places).map(|x| x.2).sum();
-                                    iq_gemm_grouped(g, tab, &gu, &grp, (0, tiles), pstride, kk, &wb.cur, nb * ne, 0, ne, &wb.eg, leg, 0, 2 * ff);
+                                    for (gu, row) in &gu {
+                                        iq_gemm_grouped(g, tab, gu, &grp, (0, tiles), pstride, kk, &wb.cur, nb * ne, 0, ne, &wb.eg, leg, *row, 2 * ff);
+                                    }
                                     g.q4_b_silu_gu(&wb.eg, leg, &wb.eh, leh, ff, kk, wb.s_eg, wb.s_eh, n);
                                     iq_gemm_grouped(g, tab, &dn, &grp, (0, tiles), pstride, 1, &wb.eh, leh, 0, ff, &wb.ey, ley, 0, ne);
                                 }
@@ -3479,8 +3503,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                                 pos[(s / kk) * 64 + 2 * (s % kk)] = if bk.idx[e as usize] == u32::MAX { 0 } else { bk.idx[e as usize] };
                             }
                             let pos = g.upload_u32(pos);
-                            qmv_pairs(g, tab, &mke(&ph, pwords, hl.gate_exps.ty, 2 * ff, ne, 0), &wb.cur, nb * ne, 0, &wb.eg, leg, 0, n * kk, pstride, ne, kk, &pos, n * 64, kk, 64);
-                            g.q4_b_silu_gu(&wb.eg, leg, &wb.eh, leh, ff, kk, wb.s_eg, wb.s_eh, n);
+                            pairs_gu(&gate_up(hl, &ph, pwords, (ff, ne), 0, up_at), pstride, &pos, n * 64);
                             qmv_pairs(g, tab, &mke(&ph, pwords, hl.down_exps.ty, ne, ff, odb), &wb.eh, leh, 0, &wb.ey, ley, 0, n * kk, pstride, ff, 1, &pos, n * 64, kk, 64);
                         }
                         let (stage, ring) = self.stage.clone().expect("a bank comes with a stage");
@@ -3514,10 +3537,14 @@ impl<'m, 'a> DevModel<'m, 'a> {
                             });
                             let bank_now = r == 0 && here_tiles > 0;
                             if bank_now {
-                                iq_gemm_grouped(g, tab, &mke(&ph, pwords, hl.gate_exps.ty, 2 * ff, ne, 0), &grp, (0, here_tiles), pstride, kk, &wb.cur, nb * ne, 0, ne, &wb.eg, leg, 0, 2 * ff);
+                                for (gu, row) in gate_up(hl, &ph, pwords, (ff, ne), 0, up_at) {
+                                    iq_gemm_grouped(g, tab, &gu, &grp, (0, here_tiles), pstride, kk, &wb.cur, nb * ne, 0, ne, &wb.eg, leg, row, 2 * ff);
+                                }
                             }
                             if let Some((ag, tiles)) = &away_grp {
-                                iq_gemm_grouped(g, tab, &mke(&stage, sw, hl.gate_exps.ty, 2 * ff, ne, 0), ag, (0, *tiles), pstride, kk, &wb.cur, nb * ne, 0, ne, &wb.eg, leg, 0, 2 * ff);
+                                for (gu, row) in gate_up(hl, &stage, sw, (ff, ne), 0, up_at) {
+                                    iq_gemm_grouped(g, tab, &gu, ag, (0, *tiles), pstride, kk, &wb.cur, nb * ne, 0, ne, &wb.eg, leg, row, 2 * ff);
+                                }
                             }
                             if bank_now || !part.is_empty() {
                                 g.q4_b_silu_gu(&wb.eg, leg, &wb.eh, leh, ff, kk, wb.s_eg, wb.s_eh, n);
@@ -3584,7 +3611,9 @@ impl<'m, 'a> DevModel<'m, 'a> {
                     let slot = self.slots.ensure_set(&self.gpu, il, &uniq, &|e| [eb(&hl.gate_exps, e, c.n_expert), eb(&hl.up_exps, e, c.n_expert), eb(&hl.down_exps, e, c.n_expert)]);
                     let (w, od) = (self.slots.slot_bytes / 4, per_g.div_ceil(4) * 4 + per_u.div_ceil(4) * 4);
                     for (x, &sl) in grp.experts.iter().zip(&slot) {
-                        iq_gemm_grouped(g, tab, &mke(&self.slots.handles[sl], w, hl.gate_exps.ty, 2 * ff, ne, 0), &grp, (x.1, x.2), 0, kk, &wb.cur, nb * ne, 0, ne, &wb.eg, leg, 0, 2 * ff);
+                        for (gu, row) in gate_up(hl, &self.slots.handles[sl], w, (ff, ne), 0, per_g.div_ceil(4) * 4) {
+                            iq_gemm_grouped(g, tab, &gu, &grp, (x.1, x.2), 0, kk, &wb.cur, nb * ne, 0, ne, &wb.eg, leg, row, 2 * ff);
+                        }
                     }
                     g.q4_b_silu_gu(&wb.eg, leg, &wb.eh, leh, ff, kk, wb.s_eg, wb.s_eh, n);
                     for (x, &sl) in grp.experts.iter().zip(&slot) {
@@ -3617,14 +3646,8 @@ impl<'m, 'a> DevModel<'m, 'a> {
             if li < self.res.len() {
                 let r = &self.res[li];
                 let mkm = |ty: GgmlType, rows: usize, cols: usize, off: usize| IqMat { w: r.h.clone(), w_words: r.words, kind: lb_q4_gpu::iq::kind_of(ty).unwrap(), rows, cols, row_bytes: ty.row_bytes(cols).unwrap(), w_off: off };
-                let per_g = hl.gate_exps.row_bytes() * hl.gate_exps.rows / c.n_expert;
-                if !(hl.gate_exps.ty == hl.up_exps.ty && per_g % 4 == 0 && r.off[1] == per_g) {
-                    bail!("batched forward needs gate and up experts of one type, adjacent");
-                }
                 assert!(wb.s_eg == 2 * kk * ff && wb.s_eh == kk * ff && wb.s_ey == kk * ne, "expert buffer strides");
-                // gate+up of every (token, expert) pair in one launch, outputs [token][k][gate | up]
-                qmv_pairs(g, tab, &mkm(hl.gate_exps.ty, 2 * ff, ne, r.off[0]), &wb.cur, nb * ne, 0, &wb.eg, nb * wb.s_eg, 0, n * kk, r.stride, ne, kk, &wb.routes, nb * 64, kk, 64);
-                g.q4_b_silu_gu(&wb.eg, nb * wb.s_eg, &wb.eh, nb * wb.s_eh, ff, kk, wb.s_eg, wb.s_eh, n);
+                pairs_gu(&gate_up(hl, &r.h, r.words, (ff, ne), r.off[0], r.off[1]), r.stride, &wb.routes, nb * 64);
                 qmv_pairs(g, tab, &mkm(hl.down_exps.ty, ne, ff, r.off[2]), &wb.eh, nb * wb.s_eh, 0, &wb.ey, nb * wb.s_ey, 0, n * kk, r.stride, ff, 1, &wb.routes, nb * 64, kk, 64);
                 g.q4_b_moe_combine(&wb.ey, nb * wb.s_ey, &wb.weights, nb * 64, &wb.sh_o, nb * ne, &wb.logits_r, nb * wb.s_rt, &wb.fo, ne, kk, n, 64, wb.s_ey, ne, wb.s_rt, c.n_expert);
                 g.q4_b_hc_combine(&wb.res, &wb.fo, nb * ne, &wb.lo, nb * wb.s_lo, ne, hc, n, c.hc_lr, wb.s_lo, ne);
