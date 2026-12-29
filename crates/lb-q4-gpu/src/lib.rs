@@ -28,6 +28,8 @@ pub mod glimmer_ops;
 pub mod q8mv;
 pub mod nibbles;
 pub mod halves;
+pub mod mxmv;
+pub mod nanochonk_ops;
 pub mod spans;
 pub mod iqgemm;
 pub mod iqgemm_half;

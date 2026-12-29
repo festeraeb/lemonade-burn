@@ -18,9 +18,15 @@
 //! * head: one more read with `output_norm`, then `output.weight`.
 
 pub mod config;
+#[cfg(feature = "gpu")]
+pub mod dev;
+pub mod engine;
+pub mod fast;
 pub mod math;
 pub mod model;
+pub mod prof;
 pub mod tap;
+pub mod tiers;
 pub mod tokenizer;
 pub mod weights;
 

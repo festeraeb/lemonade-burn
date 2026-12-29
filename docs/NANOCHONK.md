@@ -1,5 +1,23 @@
 # NemoChonk-Nano-95B-A7B (`nemochonk`) on lemonade-burn
 
+## Start the server
+
+On cards, routed experts in tiers (cards, RAM, the weight file). On cesarops4, binary on the share of t440, model on the Optane, port 18432:
+
+    cd /home/cesarops/nanochonk-tiers-1229 && ./serve.sh        # stop: kill $(cat server.pid)
+
+which is
+
+    LB_NC_CARDS=discrete:2,discrete:1 LB_NC_CARD_MB=14500,10500 LB_NC_RAM_MB=8000 LB_NC_COUNTS=long600.use.txt RAYON_NUM_THREADS=24 \
+    lemonade-burn-server --model .../NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --host 0.0.0.0 --port 18432 --ctx 16384 --threads 24 --model-id nanochonk
+
+Build: `cargo build --release -p lb-server --features nanochonk-vulkan` (`nanochonk-cuda` for NVIDIA cards; `nanochonk` alone = processors only).
+Without `LB_NC_CARDS` the server runs the processor reference decoder (2.2 to 2.4 tok/s on 40 threads of cesarops4). It is a test server: not
+a seat, not in the fleet manifest. The knobs, the measurements and what is open: section "On cards" below.
+
+Thinking is off unless asked for (`enable_thinking`, `reasoning_effort` low/high/max). Set by the server for this model unless given:
+`LB_PROMPT_CACHE_TAIL=4` (a state is kept that many tokens before the prompt's end), `LB_WARMUP=2`.
+
 Branch `cesarops/nanochonk-2026-12-29` (from master 1fdca14), work copy `/data/builds/lb-nanochonk-20261229`.
 Reference: llama.cpp tree `/data/builds/llama-glimmer-20261219` (b76274a5e, 2026-12-22), `src/models/nemochonk.cpp`, run on the processor.
 Model: `/mnt/ssd8/models/nemochonk-nano-95b-a7b/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf` (two parts, 53 GB:
@@ -13,9 +31,10 @@ experts MXFP4, every other matrix Q8_0, norms and hyper-connection weights F32).
 | 2. crate `lb-nanochonk` | done: processor reference decoder, 14 unit tests |
 | 3. `nanochonk-check` | done; every limit holds (numbers below) |
 | 4. tokenizer `tekken-num3` | done: 24 of 24 test lines give llama.cpp's ids (`nanochonk-tok`) |
-| chat format, server | NOT done. The file's template is Mistral's v15 (10 k characters, tools, thinking, model settings); `lb-server` can render a file's own template (`chat_template.rs`), a `Decoder` for this crate is not written |
-| card path | NOT done. Nothing in `lb-q4-gpu` was touched |
-| the indexer beyond 2048 cells | written (`Model::indexer`), NOT compared with llama.cpp: that needs a reference run of more than 2048 tokens |
+| chat format, server | done: `lb-server` feature `nanochonk` (prompts from the file's own template, tool calls, streaming, state kept between turns); on cards with `nanochonk-vulkan` / `nanochonk-cuda` |
+| faster processor path | partly: `src/fast/kern.rs` (vector products; its AVX-512 code first ran on cesarops4, tests pass) and `src/fast/host.rs` (stream reads and writes, delta-net between its products, router choice, one expert) are what the card path runs on the processor. A processor-only pass on them is not written |
+| card path | done on AMD cards (Vulkan), equal to the processor decoder: section "On cards". On an NVIDIA card only the kernels ran (Quadro P1000), not the model |
+| the indexer beyond 2048 cells | written (`Model::indexer`), NOT compared with llama.cpp step by step. One text of 2,628 tokens through our server and the llama.cpp server (`scripts/nanochonk/long_check.py`): the same first 34 characters, then other words with the same content; ours quotes the prompt's last words correctly |
 | draft (MTP) block | not in this file; a file that holds one is refused |
 
 ## What the pass is (all of it from nemochonk.cpp and the ggml ops it calls)
@@ -105,9 +124,80 @@ Not measured as a benchmark. The second whole-pass run of the day (96 tokens wit
 2 min 27 s with the model's files already in the page cache. The file is mapped; a token touches the ten chosen experts of
 28 layers.
 
-## Not done, in the order it would be done
+## On cards (2026-12-29, branch `cesarops/nanochonk-tiers-2026-12-29`)
 
-1. A reference run of more than 2048 tokens for the indexer's choice of cells.
-2. `Decoder` in `lb-server` with the file's chat template, and a served request compared with llama.cpp's server.
-3. A card path. The device ops for Q8_0 and MXFP4 products exist in `lb-q4-gpu`; the delta-net with three updates a token and
-   the hyper-connection write are not there in this form (the Qwen 4 ones differ).
+Operator's order: "use the recipe that gives hot experts in vram then ram optane ssd", and "use the optimised kernels we built; if we dont
+have one continue to optimise for amd and nvidia". Code: `crates/lb-nanochonk/src/dev.rs` (the engine), `tiers.rs` (who lives where),
+`fast/host.rs` (the processor's part), `crates/lb-q4-gpu/src/mxmv.rs` and `nanochonk_ops.rs` (new kernels), tool `nanochonk-gpu`.
+
+### How a token runs
+
+A layer is ONE trip to its card (`Engine::token`; 41 trips a token on one card, 42 on two):
+
+1. the card makes the mixer's output product, then the read of the streams after that write. A read is a weighted sum of the three streams and
+   a write adds a multiple of an update to each, so every read is `base + c1*u + c2*f + c3*wide`: the host works out `base` and the
+   coefficients from the streams it has, the card adds the updates it has just made (`nanochonk_ops::affine_norm`, with the RMS norm);
+2. the feed-forward: shared expert (or the plain one) with its activation on the card (`relu_sqr`); the picked experts that sit on the card
+   as one routed launch each way (`mxmv`), their weighted sum with what the processor already summed of the others (`wsum_norm`), the
+   product that widens it;
+3. the NEXT layer's products on its input: the mixer's (six matrices stored as one = one launch) and the router's scores with the narrow input;
+4. the host reads the two updates and those products, moves its copy of the streams on, picks the experts (`host::route`), and does the
+   mixer's own step on the processor: the delta-net's convolution and state (`host::delta_mid`) or attention over the cache. Picked experts
+   that no card holds are done on the processor meanwhile (`host::expert_one`, one a thread).
+
+`--trips` (or `LB_NC_TRIPS=1`) runs product by product instead (145 trips a token): the plain form to compare with.
+
+### Tiers
+
+`tiers::plan_at`: every routed expert is 3.34 MB; the most picked go first. A layer's experts go on the card that runs the layer until that
+card's budget is full, then into RAM (a copy of their own) until its budget is full; the rest stays in the weight file and is used straight
+from the mapping (what the page cache holds costs no copy). `--direct` reads the file tier past the page cache, `--disk-dir D` from the same
+file names in another folder. "Most picked" comes from a counts file (`layer expert count`, the form of `lb-pack`): any run writes one with
+`--count-out`. Layers are shared out among the cards in runs, by the budgets or by `--split`.
+
+### Kernels (per card through `lb-card-profile`: environment > profile > default)
+
+| Knob | What | Measured |
+|---|---|---|
+| `LB_MXMV_LANES_SHORT` / `_LONG` | units a row in the new MXFP4 kernel `mxmv` (rows of up to 1024 values / longer). Split layout: exponent bytes and nibbles in separate aligned buffers, as large as the file | 10 picked experts, generic `fp4::qmv_multi` -> `mxmv`: MI25 `up` 196 -> 77 us (4 lanes), `down` 289 -> 197 us (8); RX 6700 XT 174 -> 55 (4), 204 -> 85 (4); Quadro P1000 (CUDA) 5488 -> 1155 (2), 5093 -> 1233 (2). All within 6.7e-8 of `lb_gguf` (`tests/mxmv.rs`) |
+| `LB_MXMV_SUB` | `mxmv` reads a code as the bits of a small float (needs f32 subnormals: CUDA) | P1000: 5 to 12 % at 2 lanes; on in the sm_61 profile |
+| `LB_Q8MV_LANES` | Q8_0 matrices through `q8mv` with that many lanes; 0 = the generic `iq` kernel | P1000 (CUDA): `q8mv` 4 lanes 14 to 16 GB/s, `iq` 7 to 9. MI25 and RX 6700 XT: no clear winner alone, and in the model 63.6 against 67.5 ms a token waiting, within the run-to-run spread. Default: 4 on CUDA, 0 elsewhere |
+
+`nanochonk-gpu --self-check` compares the card kernels with the processor's row kernels on real rows of the file: worst 3.9e-7 on both AMD cards.
+
+### Measured on cesarops4 (MI25 da:00 = `discrete:2`, RX 6700 XT = `discrete:1`; 24 processor threads; quiet machine unless said)
+
+| Run | Equal to the processor decoder | Speed |
+|---|---|---|
+| processor alone, exact products (`--cpu`) | it is the yardstick | read 1.5, wrote 1.3 tok/s |
+| MI25 alone, product by product, 22 + 24 tokens | 24 of 24 tokens, logits 8.2e-7 | wrote 4.0 tok/s (another job on the machine) |
+| MI25 alone, a layer a trip, same prompt with its own counts (96 % of look-ups on the card) | 24 of 24, 7.1e-7 | wrote 14.1 to 15.4 tok/s |
+| RX 6700 XT alone, same | 24 of 24, 9.9e-7 | wrote 13.2 tok/s |
+| both cards, unseen text of 200 tokens + 32 written, counts of 600 other tokens | 32 of 32, 2.0e-6 | read 10.5, wrote 11.3 tok/s |
+| the same, file tier read past the page cache (`--direct`, before the mapping change) | 32 of 32, 2.0e-6 | read 8.5, wrote 8.5 tok/s; Optane 1.2 GB/s (the readers' time added up) |
+| server, tool conversation of `tool_check.py` (100 + 28 prompt tokens) | right answers, turn 2 read 32 of 128 tokens | read 9.5, wrote 9.8 tok/s (other jobs on the machine) |
+| server, one text of 2,628 tokens + 64 written | see the indexer row above | read 10.8, wrote 8.8 tok/s; asked again: 7.8 s (the prompt is kept) |
+| llama.cpp seat on the third card (MI25 3d:00 at 110 W, experts on the processors), same questions | | read 20.3 tok/s (32 tokens) and 146 to 167 tok/s (2,628 tokens, in batches), wrote 19.2 to 21.1 tok/s |
+
+Look-ups in the unseen-text run: cards 82.1 % (they hold 6,476 of 14,336 experts), RAM 9.9 % (2,509), file 8.0 % (5,351).
+
+Where a written token's time goes (MI25 alone, `LB_NC_TIMES=1`): 39 ms waiting for the 41 trips, 13 ms delta-net on the processor (its
+0.8 MB of state a layer is not in a processor's cache when its turn comes), 6 ms queueing launches, 3 ms the reads' bases, 2.5 ms
+attention, 0.8 ms router, 3 ms experts of the RAM tier. On unseen text the experts no card holds cost 25 ms a token more.
+
+### Open, in the order it would be done
+
+1. Reading is as slow as writing: one token at a time. llama.cpp reads a long prompt in batches at 146 to 167 tok/s.
+2. Writing is about half of llama.cpp's on the same machine. Next steps, largest first: the delta-net's state and step on the card (four
+   small kernels; a kept state must then be fetched from the card), the streams on the card so that layers without a decision for the
+   host share a trip, the experts no card holds overlapped with the card's work.
+3. The indexer step by step against a llama.cpp run of more than 2,048 tokens (`ref-long/run.sh` beside the first work copy was stopped
+   after 4 minutes; the whole run is an hour of processors).
+4. NVIDIA: only the kernels ran (Quadro P1000, 4 GB). The whole model on an NVIDIA card: no free card with room today.
+5. `--disk-dir` (the SSD copy as a tier of its own) never ran: cesarops4 has no second copy of the file.
+6. Counts come from 600 tokens of one text. The server does not write counts of real use yet.
+7. The third card of cesarops4 (it runs the llama.cpp seat): with it 84 % of the experts would fit on cards.
+
+## Not done on the reference decoder
+
+1. A reference run of more than 2048 tokens for the indexer's choice of cells (see "On cards", open item 3).

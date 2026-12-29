@@ -25,6 +25,14 @@
     "LB_IQ_CUBE": {
       "value": 256,
       "source": "autotune_iq (2026-12-18, c1 RX 6700 XT 0000:0c:00.0, [2304x5120 -> 5120x2304], iters=30): IQ2_XXS 652.3->537.8 us (1.21x), IQ1_S 670.5->564.2 us (1.19x), IQ2_XS 661.2->556.7 us (1.19x), IQ1_M 665.4->583.2 us (1.14x), rel_err 2.3e-6..7.3e-6."
+    },
+    "LB_MXMV_LANES_SHORT": {
+      "value": 4,
+      "source": "crates/lb-q4-gpu/tests/mxmv.rs (2026-12-29, c4 RX 6700 XT b1:00.0, Vulkan): nemochonk expert shapes x 10 picked, `up` 4096 x 768 lanes 4 55 us (2: 57, 8: 91, generic fp4 174), `down` 768 x 4096 lanes 4 85 us (8: 102, 16: 177, generic 204)"
+    },
+    "LB_MXMV_LANES_LONG": {
+      "value": 4,
+      "source": "same run as LB_MXMV_LANES_SHORT"
     }
   },
   "notes": [

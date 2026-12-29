@@ -1,0 +1,2643 @@
+[
+ {
+  "name": "plain_off",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello there"
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello there[/INST][THINK][/THINK]"
+ },
+ {
+  "name": "plain_on",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello there"
+    }
+   ],
+   "enable_thinking": true
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello there[/INST]"
+ },
+ {
+  "name": "system_history_off",
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "Hi  there\n"
+    },
+    {
+     "role": "assistant",
+     "content": " Hello! \n"
+    },
+    {
+     "role": "user",
+     "content": "Name a lake."
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi  there\n[/INST] Hello! \n</s>[INST]Name a lake.[/INST][THINK][/THINK]"
+ },
+ {
+  "name": "system_history_on",
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "Hi  there\n"
+    },
+    {
+     "role": "assistant",
+     "content": " Hello! \n"
+    },
+    {
+     "role": "user",
+     "content": "Name a lake."
+    }
+   ],
+   "enable_thinking": true
+  },
+  "expected": "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi  there\n[/INST] Hello! \n</s>[INST]Name a lake.[/INST]"
+ },
+ {
+  "name": "tools_user_off",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Oslo on 2026-12-24?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is the weather in Oslo on 2026-12-24?[/INST][THINK][/THINK]"
+ },
+ {
+  "name": "tools_user_on",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Oslo on 2026-12-24?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": true
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is the weather in Oslo on 2026-12-24?[/INST]"
+ },
+ {
+  "name": "system_tools_user_off",
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helper with tools. Call a tool when it is needed."
+    },
+    {
+     "role": "user",
+     "content": "List at most 20 files ending in .log in /srv/logs."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<s>[SYSTEM_PROMPT]You are a helper with tools. Call a tool when it is needed.[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]List at most 20 files ending in .log in /srv/logs.[/INST][THINK][/THINK]"
+ },
+ {
+  "name": "system_tools_user_on",
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helper with tools. Call a tool when it is needed."
+    },
+    {
+     "role": "user",
+     "content": "List at most 20 files ending in .log in /srv/logs."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": true
+  },
+  "expected": "<s>[SYSTEM_PROMPT]You are a helper with tools. Call a tool when it is needed.[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]List at most 20 files ending in .log in /srv/logs.[/INST]"
+ },
+ {
+  "name": "developer_tools_user",
+  "request": {
+   "messages": [
+    {
+     "role": "developer",
+     "content": "Answer in one line."
+    },
+    {
+     "role": "user",
+     "content": "Weather in Lima tomorrow?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<s>[SYSTEM_PROMPT]Answer in one line.[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Weather in Lima tomorrow?[/INST][THINK][/THINK]"
+ },
+ {
+  "name": "call_result_off",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Find the engine log under /srv/logs and show me its lines 100 to 140."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "find_files",
+        "arguments": "{\"folder\": \"/srv/logs\", \"pattern\": \"*engine*\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "[\"/srv/logs/engine-1.log\",\"/srv/logs/engine-2.log\"]"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Find the engine log under /srv/logs and show me its lines 100 to 140.[/INST][TOOL_CALLS]find_files[ARGS]{\"folder\": \"/srv/logs\", \"pattern\": \"*engine*\"}</s>[TOOL_RESULTS][\"/srv/logs/engine-1.log\",\"/srv/logs/engine-2.log\"][/TOOL_RESULTS][THINK][/THINK]"
+ },
+ {
+  "name": "call_result_on",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Find the engine log under /srv/logs and show me its lines 100 to 140."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "find_files",
+        "arguments": "{\"folder\": \"/srv/logs\", \"pattern\": \"*engine*\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "[\"/srv/logs/engine-1.log\",\"/srv/logs/engine-2.log\"]"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": true
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Find the engine log under /srv/logs and show me its lines 100 to 140.[/INST][TOOL_CALLS]find_files[ARGS]{\"folder\": \"/srv/logs\", \"pattern\": \"*engine*\"}</s>[TOOL_RESULTS][\"/srv/logs/engine-1.log\",\"/srv/logs/engine-2.log\"][/TOOL_RESULTS]"
+ },
+ {
+  "name": "call_result_user_off",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Find the engine log under /srv/logs and show me its lines 100 to 140."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "find_files",
+        "arguments": "{\"folder\": \"/srv/logs\", \"pattern\": \"*engine*\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "[\"/srv/logs/engine-1.log\",\"/srv/logs/engine-2.log\"]"
+    },
+    {
+     "role": "user",
+     "content": "The second one, please."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Find the engine log under /srv/logs and show me its lines 100 to 140.[/INST][TOOL_CALLS]find_files[ARGS]{\"folder\": \"/srv/logs\", \"pattern\": \"*engine*\"}</s>[TOOL_RESULTS][\"/srv/logs/engine-1.log\",\"/srv/logs/engine-2.log\"][/TOOL_RESULTS][INST]The second one, please.[/INST][THINK][/THINK]"
+ },
+ {
+  "name": "call_result_user_on",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Find the engine log under /srv/logs and show me its lines 100 to 140."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "find_files",
+        "arguments": "{\"folder\": \"/srv/logs\", \"pattern\": \"*engine*\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "[\"/srv/logs/engine-1.log\",\"/srv/logs/engine-2.log\"]"
+    },
+    {
+     "role": "user",
+     "content": "The second one, please."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": true
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Find the engine log under /srv/logs and show me its lines 100 to 140.[/INST][TOOL_CALLS]find_files[ARGS]{\"folder\": \"/srv/logs\", \"pattern\": \"*engine*\"}</s>[TOOL_RESULTS][\"/srv/logs/engine-1.log\",\"/srv/logs/engine-2.log\"][/TOOL_RESULTS][INST]The second one, please.[/INST]"
+ },
+ {
+  "name": "call_result_no_tools_field",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Find the engine log under /srv/logs and show me its lines 100 to 140."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "find_files",
+        "arguments": "{\"folder\": \"/srv/logs\", \"pattern\": \"*engine*\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "[\"/srv/logs/engine-1.log\",\"/srv/logs/engine-2.log\"]"
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Find the engine log under /srv/logs and show me its lines 100 to 140.[/INST][TOOL_CALLS]find_files[ARGS]{\"folder\": \"/srv/logs\", \"pattern\": \"*engine*\"}</s>[TOOL_RESULTS][\"/srv/logs/engine-1.log\",\"/srv/logs/engine-2.log\"][/TOOL_RESULTS][THINK][/THINK]"
+ },
+ {
+  "name": "call_content_null",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Oslo today?"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "a",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Oslo\", \"day\": \"2026-12-22\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "{\"temp_c\": -3.5, \"sky\": \"snow\"}"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Weather in Oslo today?[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Oslo\", \"day\": \"2026-12-22\"}</s>[TOOL_RESULTS]{\"temp_c\": -3.5, \"sky\": \"snow\"}[/TOOL_RESULTS][THINK][/THINK]"
+ },
+ {
+  "name": "two_calls_results_swapped_off",
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Use the tools."
+    },
+    {
+     "role": "user",
+     "content": "Compare the weather in Oslo and Lima on 2026-12-24."
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "\nTwo cities, so two calls.\n",
+     "content": "I will look both up.\n",
+     "tool_calls": [
+      {
+       "id": "call_a",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Oslo\", \"day\": \"2026-12-24\"}"
+       }
+      },
+      {
+       "id": "call_b",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"day\": \"2026-12-24\", \"city\": \"Lima\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_b",
+     "content": "{\"temp_c\": 24}"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_a",
+     "content": "{\"temp_c\": -6}"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<s>[SYSTEM_PROMPT]Use the tools.[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Compare the weather in Oslo and Lima on 2026-12-24.[/INST][THINK]\nTwo cities, so two calls.\n[/THINK]I will look both up.\n[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Oslo\", \"day\": \"2026-12-24\"}[TOOL_CALLS]get_weather[ARGS]{\"day\": \"2026-12-24\", \"city\": \"Lima\"}</s>[TOOL_RESULTS]{\"temp_c\": -6}[/TOOL_RESULTS][TOOL_RESULTS]{\"temp_c\": 24}[/TOOL_RESULTS][THINK][/THINK]"
+ },
+ {
+  "name": "two_calls_results_swapped_on",
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Use the tools."
+    },
+    {
+     "role": "user",
+     "content": "Compare the weather in Oslo and Lima on 2026-12-24."
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "\nTwo cities, so two calls.\n",
+     "content": "I will look both up.\n",
+     "tool_calls": [
+      {
+       "id": "call_a",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Oslo\", \"day\": \"2026-12-24\"}"
+       }
+      },
+      {
+       "id": "call_b",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"day\": \"2026-12-24\", \"city\": \"Lima\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_b",
+     "content": "{\"temp_c\": 24}"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_a",
+     "content": "{\"temp_c\": -6}"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": true
+  },
+  "expected": "<s>[SYSTEM_PROMPT]Use the tools.[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Compare the weather in Oslo and Lima on 2026-12-24.[/INST][THINK]\nTwo cities, so two calls.\n[/THINK]I will look both up.\n[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Oslo\", \"day\": \"2026-12-24\"}[TOOL_CALLS]get_weather[ARGS]{\"day\": \"2026-12-24\", \"city\": \"Lima\"}</s>[TOOL_RESULTS]{\"temp_c\": -6}[/TOOL_RESULTS][TOOL_RESULTS]{\"temp_c\": 24}[/TOOL_RESULTS]"
+ },
+ {
+  "name": "two_calls_then_user",
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Use the tools."
+    },
+    {
+     "role": "user",
+     "content": "Compare the weather in Oslo and Lima on 2026-12-24."
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "\nTwo cities, so two calls.\n",
+     "content": "I will look both up.\n",
+     "tool_calls": [
+      {
+       "id": "call_a",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Oslo\", \"day\": \"2026-12-24\"}"
+       }
+      },
+      {
+       "id": "call_b",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"day\": \"2026-12-24\", \"city\": \"Lima\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_b",
+     "content": "{\"temp_c\": 24}"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_a",
+     "content": "{\"temp_c\": -6}"
+    },
+    {
+     "role": "assistant",
+     "content": "Oslo is 30 degrees colder."
+    },
+    {
+     "role": "user",
+     "content": "And Cairo?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": true
+  },
+  "expected": "<s>[SYSTEM_PROMPT]Use the tools.[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Compare the weather in Oslo and Lima on 2026-12-24.[/INST][THINK]\nTwo cities, so two calls.\n[/THINK]I will look both up.\n[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Oslo\", \"day\": \"2026-12-24\"}[TOOL_CALLS]get_weather[ARGS]{\"day\": \"2026-12-24\", \"city\": \"Lima\"}</s>[TOOL_RESULTS]{\"temp_c\": -6}[/TOOL_RESULTS][TOOL_RESULTS]{\"temp_c\": 24}[/TOOL_RESULTS]Oslo is 30 degrees colder.</s>[INST]And Cairo?[/INST]"
+ },
+ {
+  "name": "result_ids_unknown",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Both, please."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "x1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"A\", \"day\": \"d\"}"
+       }
+      },
+      {
+       "id": "x2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"B\", \"day\": \"d\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "x2",
+     "content": "second"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "nope",
+     "content": "first"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Both, please.[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \"A\", \"day\": \"d\"}[TOOL_CALLS]get_weather[ARGS]{\"city\": \"B\", \"day\": \"d\"}</s>[TOOL_RESULTS]second[/TOOL_RESULTS][TOOL_RESULTS]first[/TOOL_RESULTS][THINK][/THINK]"
+ },
+ {
+  "name": "result_id_twice",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Both, please."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "x1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"A\", \"day\": \"d\"}"
+       }
+      },
+      {
+       "id": "x2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"B\", \"day\": \"d\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "x2",
+     "content": "r1"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "x1",
+     "content": "r2"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "x2",
+     "content": "r3"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "x1",
+     "content": "r4"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Both, please.[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \"A\", \"day\": \"d\"}[TOOL_CALLS]get_weather[ARGS]{\"city\": \"B\", \"day\": \"d\"}</s>[TOOL_RESULTS]r2[/TOOL_RESULTS][TOOL_RESULTS]r4[/TOOL_RESULTS][TOOL_RESULTS]r1[/TOOL_RESULTS][TOOL_RESULTS]r3[/TOOL_RESULTS][THINK][/THINK]"
+ },
+ {
+  "name": "argument_types",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Open valve 7 a quarter."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "v1",
+       "type": "function",
+       "function": {
+        "name": "set_valve",
+        "arguments": "{\"open\": true, \"id\": 7, \"ratio\": 0.25, \"tags\": [\"a b\", \"éè 温度\", \"<x> & 'y' \\\"z\\\"\"], \"options\": {\"mode\": \"slow\", \"steps\": [1, 2.5, null, false], \"deep\": {\"k\": \"v\"}}, \"note\": null, \"limit\": 1e-07}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "v1",
+     "content": "ok"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"set_valve\", \"description\": \"Set a valve. Use <id> & 'ratio' as \\\"given\\\" — größe 温度.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}, \"open\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\", \"minimum\": 0.0, \"maximum\": 1.0, \"multipleOf\": 1e-05}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"options\": {\"type\": \"object\"}, \"note\": {\"type\": [\"string\", \"null\"]}, \"limit\": {\"type\": \"number\", \"maximum\": 1e+16, \"minimum\": -2.5e-07, \"default\": 12345678901234567890}}, \"required\": [\"id\", \"open\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Open valve 7 a quarter.[/INST][TOOL_CALLS]set_valve[ARGS]{\"open\": true, \"id\": 7, \"ratio\": 0.25, \"tags\": [\"a b\", \"éè 温度\", \"<x> & 'y' \\\"z\\\"\"], \"options\": {\"mode\": \"slow\", \"steps\": [1, 2.5, null, false], \"deep\": {\"k\": \"v\"}}, \"note\": null, \"limit\": 1e-07}</s>[TOOL_RESULTS]ok[/TOOL_RESULTS][THINK][/THINK]"
+ },
+ {
+  "name": "argument_text_shapes",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write the note."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "n1",
+       "type": "function",
+       "function": {
+        "name": "find_files",
+        "arguments": "{\"folder\": \"line one\\nline two\\n\", \"pattern\": \"  spaced  \", \"limit\": 20}"
+       }
+      },
+      {
+       "id": "n2",
+       "type": "function",
+       "function": {
+        "name": "find_files",
+        "arguments": "{\"folder\": \"\", \"pattern\": \"12\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "n1",
+     "content": "done"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "n2",
+     "content": ""
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Write the note.[/INST][TOOL_CALLS]find_files[ARGS]{\"folder\": \"line one\\nline two\\n\", \"pattern\": \"  spaced  \", \"limit\": 20}[TOOL_CALLS]find_files[ARGS]{\"folder\": \"\", \"pattern\": \"12\"}</s>[TOOL_RESULTS]done[/TOOL_RESULTS][TOOL_RESULTS][/TOOL_RESULTS][THINK][/THINK]"
+ },
+ {
+  "name": "arguments_object_and_empty",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Go."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "o1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "day": "2026-12-24",
+         "city": "Oslo"
+        }
+       }
+      },
+      {
+       "id": "o2",
+       "type": "function",
+       "function": {
+        "name": "ping",
+        "arguments": "{}"
+       }
+      },
+      {
+       "id": "o3",
+       "type": "function",
+       "function": {
+        "name": "ping",
+        "arguments": ""
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "o1",
+     "content": "cold"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "o2",
+     "content": "pong"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "o3",
+     "content": "pong"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping",
+      "description": "No arguments."
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"ping\", \"description\": \"No arguments.\", \"parameters\": {}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Go.[/INST][TOOL_CALLS]get_weather[ARGS]{\"day\": \"2026-12-24\", \"city\": \"Oslo\"}[TOOL_CALLS]ping[ARGS]{}[TOOL_CALLS]ping[ARGS]{}</s>[TOOL_RESULTS]cold[/TOOL_RESULTS][TOOL_RESULTS]pong[/TOOL_RESULTS][TOOL_RESULTS]pong[/TOOL_RESULTS][THINK][/THINK]"
+ },
+ {
+  "name": "content_parts",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Weather in "
+      },
+      {
+       "type": "text",
+       "text": "Oslo today?"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "Looking."
+      }
+     ],
+     "tool_calls": [
+      {
+       "id": "p1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Oslo\", \"day\": \"2026-12-22\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "p1",
+     "content": [
+      {
+       "type": "text",
+       "text": "snow, "
+      },
+      {
+       "type": "text",
+       "text": "-3"
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Weather in Oslo today?[/INST]Looking.[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Oslo\", \"day\": \"2026-12-22\"}</s>[TOOL_RESULTS]snow, -3[/TOOL_RESULTS][THINK][/THINK]"
+ },
+ {
+  "name": "choice_none",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 12 times 12?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_valve",
+      "description": "Set a valve. Use <id> & 'ratio' as \"given\" — größe 温度.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "open": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number",
+         "minimum": 0.0,
+         "maximum": 1.0,
+         "multipleOf": 1e-05
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "options": {
+         "type": "object"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "limit": {
+         "type": "number",
+         "maximum": 1e+16,
+         "minimum": -2.5e-07,
+         "default": 12345678901234567890
+        }
+       },
+       "required": [
+        "id",
+        "open"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false,
+   "tool_choice": "none"
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is 12 times 12?[/INST][THINK][/THINK]"
+ },
+ {
+  "name": "choice_auto",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 12 times 12?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false,
+   "tool_choice": "auto"
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is 12 times 12?[/INST][THINK][/THINK]"
+ },
+ {
+  "name": "choice_required",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Oslo today?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false,
+   "tool_choice": "required"
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Weather in Oslo today?[/INST][THINK][/THINK][TOOL_CALLS]"
+ },
+ {
+  "name": "choice_named",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Oslo today?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "find_files",
+      "description": "Find files by name pattern under a folder.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "folder": {
+         "type": "string"
+        },
+        "pattern": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "folder",
+        "pattern"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false,
+   "tool_choice": {
+    "type": "function",
+    "function": {
+     "name": "find_files"
+    }
+   }
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"find_files\", \"description\": \"Find files by name pattern under a folder.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"folder\": {\"type\": \"string\"}, \"pattern\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"folder\", \"pattern\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Weather in Oslo today?[/INST][THINK][/THINK][TOOL_CALLS]find_files[ARGS]"
+ },
+ {
+  "name": "refused_role",
+  "request": {
+   "messages": [
+    {
+     "role": "narrator",
+     "content": "x"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "error": "Unsupported role: narrator"
+ },
+ {
+  "name": "effort_low",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Name a lake."
+    }
+   ],
+   "enable_thinking": true,
+   "reasoning_effort": "low"
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Name a lake.[/INST]"
+ },
+ {
+  "name": "effort_high",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Name a lake."
+    }
+   ],
+   "enable_thinking": true,
+   "reasoning_effort": "high"
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Name a lake.[/INST]"
+ },
+ {
+  "name": "effort_max",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Name a lake."
+    }
+   ],
+   "enable_thinking": true,
+   "reasoning_effort": "max"
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Name a lake.[/INST]"
+ },
+ {
+  "name": "spaces_at_the_end_of_an_answer",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello!  \n  "
+    },
+    {
+     "role": "user",
+     "content": "Bye "
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]Hello!  \n</s>[INST]Bye [/INST][THINK][/THINK]"
+ },
+ {
+  "name": "two_user_messages",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "One."
+    },
+    {
+     "role": "user",
+     "content": "Two."
+    },
+    {
+     "role": "assistant",
+     "content": "Both read."
+    },
+    {
+     "role": "user",
+     "content": "Three."
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]One.\n\nTwo.[/INST]Both read.</s>[INST]Three.[/INST][THINK][/THINK]"
+ },
+ {
+  "name": "answer_then_call_then_answer",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Oslo?"
+    },
+    {
+     "role": "assistant",
+     "content": "I will look.",
+     "tool_calls": [
+      {
+       "id": "a1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\":\"Oslo\",\"day\":\"2026-12-24\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a1",
+     "content": "{\"temp_c\": -6}"
+    },
+    {
+     "role": "assistant",
+     "content": "It is -6 degrees."
+    },
+    {
+     "role": "user",
+     "content": "And in Lima?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather in a city for one day.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "day": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        }
+       },
+       "required": [
+        "city",
+        "day"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city for one day.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"day\": {\"type\": \"string\", \"description\": \"YYYY-MM-DD\"}}, \"required\": [\"city\", \"day\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Weather in Oslo?[/INST]I will look.[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Oslo\",\"day\":\"2026-12-24\"}</s>[TOOL_RESULTS]{\"temp_c\": -6}[/TOOL_RESULTS]It is -6 degrees.</s>[INST]And in Lima?[/INST][THINK][/THINK]"
+ },
+ {
+  "name": "media_parts",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,AAAA"
+       }
+      },
+      {
+       "type": "text",
+       "text": "What is in the picture?"
+      }
+     ]
+    }
+   ],
+   "enable_thinking": false
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is in the picture?[/INST][THINK][/THINK]"
+ }
+]

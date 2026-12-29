@@ -8,8 +8,13 @@ description = "nemochonk (NemoChonk-Nano-95B-A7B: 3 hyper-connection streams, ga
 
 [features]
 default = []
+# the big products on cards (`dev.rs`; CubeCL: wgpu/Vulkan, or CUDA with `cuda`)
+gpu = ["dep:lb-q4-gpu"]
+cuda = ["gpu", "lb-q4-gpu/cuda"]
+vulkan = ["gpu", "lb-q4-gpu/vulkan"]
 
 [dependencies]
+lb-q4-gpu = { workspace = true, optional = true }
 lb-gguf.workspace = true
 lb-capture.workspace = true
 rayon.workspace = true
@@ -27,3 +32,8 @@ path = "src/bin/nanochonk-check.rs"
 [[bin]]
 name = "nanochonk-tok"
 path = "src/bin/nanochonk-tok.rs"
+
+[[bin]]
+name = "nanochonk-gpu"
+path = "src/bin/nanochonk-gpu.rs"
+required-features = ["gpu"]

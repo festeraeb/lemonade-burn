@@ -38,6 +38,9 @@ Branch `fable/engine-fleet-2026-11-21`. Crate `crates/lb-card-profile`, profiles
 | `LB_TC_STAGE2` | T10 | off | lb-q4-gpu `gemm.rs::tc_stage2` | no | one block per stage 8584 / 10168 GFLOP/s vs two 7338 / 8775 (`PREFILL_SPLIT.md`) |
 | `LB_Q4_CUBE` | none | 2 planes | lb-q4-gpu `Gpu::open` | yes | measured flat 32..256 on a P100 (commit message), no gain |
 | `LB_ROUTER_SPLIT_ANY` | RDNA2 (6700 XT, wave32, plane 32..64) | 1 (= default) | lb-q4-gpu `decode.rs::router_split_ok` | yes | `docs/ENGINE_VULKAN.md` 10.2 (126f07b): 14.18 -> 16.25 tok/s on 2 cards, 1590/1590 identical |
+| `LB_MXMV_LANES_SHORT`, `LB_MXMV_LANES_LONG` | Vega 10: 4, 8; RDNA2: 4, 4; Pascal sm_61: 2, 2 | default 4 | lb-nanochonk `dev.rs::Tune` (units a row in `lb_q4_gpu::mxmv`, rows of up to 1024 values / longer) | yes | `tests/mxmv.rs` 2026-12-29 on c4 MI25 da:00 and RX 6700 XT (Vulkan) and t440 Quadro P1000 (CUDA); numbers in `docs/NANOCHONK.md` |
+| `LB_MXMV_SUB` | Pascal sm_61 | 1 (default 0; CUDA only) | lb-nanochonk `dev.rs::Tune` | yes | same run on the P1000: 5 to 12 % at 2 lanes |
+| `LB_Q8MV_LANES` | none set | 4 on CUDA, 0 (generic `iq`) elsewhere | lb-nanochonk `dev.rs::Tune` | yes | P1000: `q8mv` 4 lanes twice `iq`; MI25 and RX 6700 XT: no clear winner (`docs/NANOCHONK.md`) |
 | `LB_DD_FAST` | Polaris (RX 570 / WX 5100) | on | lb-lfm2 `knobs.rs` | no | `ENGINE_VULKAN.md` 10.2: router split over 64 cubes 5.09 -> 5.36 tok/s |
 | `LB_NO_PINNED` | CUDA cards | off (pinned pool on) | lb-q4-gpu `Gpu::open` | no | 8.3 vs 10.8 s load, sha unchanged (fa2859e) |
 | `LB_NO_REGISTER` | P100 | off (register on) | lb-lfm2 `moe.rs` | no | `cuMemHostRegister` miss path 0.28 ms vs 1.1 ms, 1.40x (memory gpu-zero-copy-miss-path, eec4500) |

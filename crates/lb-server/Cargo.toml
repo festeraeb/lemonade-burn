@@ -38,6 +38,14 @@ inkling2-vulkan = ["inkling2", "lb-inkling2/vulkan", "lb-q4-gpu/vulkan"]
 # Muse Glimmer 1.5 (`muse-glimmer`) over one CUDA card or several (CUDA_VISIBLE_DEVICES lists them in stage order); docs/GLIMMER.md.
 glimmer-cuda = ["dep:lb-glimmer", "dep:lb-qwen4", "dep:lb-gguf", "dep:lb-q4-gpu", "lb-glimmer/cuda", "lb-q4-gpu/cuda"]
 
+# NemoChonk-Nano (`nemochonk`) on the processors (docs/NANOCHONK.md).
+nanochonk = ["dep:lb-nanochonk", "dep:lb-gguf"]
+# ... with its big products on cards and its routed experts in tiers (cards, RAM, the weight file): LB_NC_CARDS and the
+# other LB_NC_* knobs (`lb_nanochonk::dev::attach_from_env`). Without LB_NC_CARDS the processors, as above.
+nanochonk-gpu = ["nanochonk", "lb-nanochonk/gpu"]
+nanochonk-cuda = ["nanochonk-gpu", "lb-nanochonk/cuda"]
+nanochonk-vulkan = ["nanochonk-gpu", "lb-nanochonk/vulkan"]
+
 # DeepSeek V4.1 Flash (`deepseek41`): CPU reference + multi-GPU CubeCL MoE/Engram runner.
 deepseek4 = ["dep:lb-deepseek4", "dep:lb-gguf"]
 deepseek4-gpu = ["deepseek4", "lb-deepseek4/gpu"]
@@ -48,6 +56,7 @@ lb-embed = { path = "../lb-embed", optional = true }
 lb-inkling2 = { path = "../lb-inkling2", optional = true }
 lb-glimmer = { path = "../lb-glimmer", optional = true }
 lb-deepseek4 = { path = "../lb-deepseek4", optional = true }
+lb-nanochonk = { path = "../lb-nanochonk", optional = true }
 lb-q4-gpu = { workspace = true, optional = true }
 lb-qwen4 = { path = "../lb-qwen4", optional = true }
 lb-model.workspace = true

@@ -16,6 +16,9 @@
 //! A `<tool_call>` block holding one JSON object `{"name": .., "arguments": {..}}` (the older Qwen form) is read too.
 //! A block that is not a call is given back as content, unchanged. Text arrives in chunks: nothing of a block, or of what may be
 //! the start of one, is sent as content before it is known what it is.
+//!
+//! Mistral v15 ([`ToolSplit::mistral`]) writes `[TOOL_CALLS]NAME[ARGS]{..}` (an optional `[CALL_ID]ID` before `[ARGS]`), one after the
+//! other, with no closing tag: a call ends with the brace that closes its JSON object. The arguments stay as the model wrote them.
 
 use minijinja::value::ValueKind;
 use serde_json::Value as Json;
@@ -43,6 +46,46 @@ pub struct ToolSplit {
     gap: String,
     /// whitespace right after a call is dropped, also when it arrives in a later chunk
     after_call: bool,
+    /// Mistral's form instead of the tags above
+    mistral: bool,
+    /// Mistral: how far the JSON object of the call in `buf` was read
+    json: Braces,
+}
+
+const M_OPEN: &str = "[TOOL_CALLS]";
+const M_ARGS: &str = "[ARGS]";
+const M_ID: &str = "[CALL_ID]";
+
+/// Finds the end of a JSON object that arrives in pieces: how many bytes were looked at, the open braces, whether inside a string.
+#[derive(Default)]
+struct Braces {
+    at: usize,
+    depth: usize,
+    text: bool,
+    escaped: bool,
+}
+
+impl Braces {
+    /// The byte after the brace that closes the object `s` starts with; `None`: not there yet (the next call goes on where this one ended).
+    fn end(&mut self, s: &str) -> Option<usize> {
+        for (i, b) in s.bytes().enumerate().skip(self.at) {
+            self.at = i + 1;
+            match (self.text, b) {
+                (true, _) if self.escaped => self.escaped = false,
+                (true, b'\\') => self.escaped = true,
+                (_, b'"') => self.text = !self.text,
+                (false, b'{') => self.depth += 1,
+                (false, b'}') => {
+                    self.depth = self.depth.saturating_sub(1);
+                    if self.depth == 0 {
+                        return Some(i + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
 }
 
 /// Function name -> its parameters that the schema declares as strings.
@@ -66,12 +109,101 @@ pub fn tag_prefix_len(s: &str, tag: &str) -> usize {
 impl ToolSplit {
     /// `tools`: the request's `tools` array (function tools, or bare function objects); only the parameter types are read.
     pub fn new(tools: Option<&Json>) -> Self {
-        Self { text_params: text_params(tools), buf: String::new(), in_block: false, searched: 0, gap: String::new(), after_call: false }
+        Self { text_params: text_params(tools), buf: String::new(), in_block: false, searched: 0, gap: String::new(), after_call: false, mistral: false, json: Braces::default() }
+    }
+
+    /// The reader of `[TOOL_CALLS]NAME[ARGS]{..}`.
+    pub fn mistral() -> Self {
+        Self { mistral: true, ..Self::new(None) }
+    }
+
+    /// The call `buf` starts with: its name, the start of its arguments and its end. `Ok(None)`: more text is needed; `Err(n)`: no call, the
+    /// first `n` bytes are plain text.
+    fn mistral_call(&mut self, last: bool) -> Result<Option<(ToolCall, usize)>, usize> {
+        let head = M_OPEN.len();
+        let Some(a) = self.buf[head..].find(M_ARGS).map(|i| head + i) else {
+            // a name is one short line: anything else is text that holds the tag
+            let odd = self.buf[head..].contains('\n') || self.buf[head..].contains(M_OPEN);
+            return if last || odd { Err(head) } else { Ok(None) };
+        };
+        let name = self.buf[head..a].split(M_ID).next().unwrap_or("").trim().to_string();
+        if name.is_empty() || name.contains(['\n', '[', '{']) {
+            return Err(a + M_ARGS.len());
+        }
+        let body = &self.buf[a + M_ARGS.len()..];
+        let lead = body.len() - body.trim_start().len();
+        let from = a + M_ARGS.len() + lead;
+        match body[lead..].chars().next() {
+            None => return if last { Err(self.buf.len()) } else { Ok(None) },
+            Some('{') => {}
+            Some(_) => return Err(from),
+        }
+        match self.json.end(&self.buf[from..]) {
+            None => {
+                if last {
+                    Err(self.buf.len())
+                } else {
+                    Ok(None)
+                }
+            }
+            Some(n) => {
+                let arguments = self.buf[from..from + n].to_string();
+                if serde_json::from_str::<serde::de::IgnoredAny>(&arguments).is_err() {
+                    return Err(from + n);
+                }
+                Ok(Some((ToolCall { name, arguments }, from + n)))
+            }
+        }
+    }
+
+    fn push_mistral(&mut self, t: &str, last: bool) -> (String, Vec<ToolCall>) {
+        self.buf.push_str(t);
+        let (mut out, mut calls) = (String::new(), Vec::new());
+        loop {
+            if self.in_block {
+                match self.mistral_call(last) {
+                    Ok(None) => break,
+                    Ok(Some((c, end))) => {
+                        calls.push(c);
+                        self.gap.clear();
+                        self.buf.drain(..end);
+                        self.after_call = true;
+                    }
+                    Err(n) => {
+                        out.push_str(&std::mem::take(&mut self.gap));
+                        out.extend(self.buf.drain(..n));
+                    }
+                }
+                self.json = Braces::default();
+                self.in_block = false;
+                continue;
+            }
+            if self.after_call {
+                let lead = self.buf.len() - self.buf.trim_start().len();
+                self.buf.drain(..lead);
+                self.after_call = self.buf.is_empty();
+            }
+            if let Some(i) = self.buf.find(M_OPEN) {
+                let text = self.buf[..i].trim_end().len();
+                out.push_str(&self.buf[..text]);
+                self.gap = self.buf[text..i].to_string();
+                self.buf.drain(..i);
+                self.in_block = true;
+                continue;
+            }
+            let n = if last { self.buf.len() } else { self.buf[..self.buf.len() - tag_prefix_len(&self.buf, M_OPEN)].trim_end().len() };
+            out.extend(self.buf.drain(..n));
+            break;
+        }
+        (out, calls)
     }
 
     /// Feed reply text (reasoning already taken out); returns the content ready to send and the calls completed by it.
     /// `last` ends the reply: what was held back is resolved.
     pub fn push(&mut self, t: &str, last: bool) -> (String, Vec<ToolCall>) {
+        if self.mistral {
+            return self.push_mistral(t, last);
+        }
         self.buf.push_str(t);
         let (mut out, mut calls) = (String::new(), Vec::new());
         loop {
@@ -521,5 +653,61 @@ mod tests {
         ] {
             assert_eq!(only_string(&schema), want, "{schema}");
         }
+    }
+
+    /// A reply in the given chunks through the Mistral reader. Content sent on the way never holds the start of a tag.
+    fn run_mistral(chunks: &[&str]) -> (String, Vec<ToolCall>) {
+        let mut sp = ToolSplit::mistral();
+        let (mut content, mut calls) = (String::new(), Vec::new());
+        for ch in chunks {
+            let (c, mut k) = sp.push(ch, false);
+            assert_eq!(tag_prefix_len(&c, M_OPEN), 0, "the start of a tag was sent: {c:?}");
+            content += &c;
+            calls.append(&mut k);
+        }
+        let (c, mut k) = sp.push("", true);
+        content += &c;
+        calls.append(&mut k);
+        (content, calls)
+    }
+
+    #[test]
+    fn mistral_calls_at_every_cut() {
+        let args = [r#"{"city": "Oslo", "day": "2026-12-24"}"#, r#"{"folder": "/srv/{a}", "pattern": "\"}\\", "limit": 20, "o": {"x": [{}]}}"#, "{}"];
+        let reply = format!("On it.\n[TOOL_CALLS]get_weather[ARGS]{}[TOOL_CALLS]find_files[CALL_ID]a1b2c3d4e[ARGS]{}\n[TOOL_CALLS]now[ARGS] {}", args[0], args[1], args[2]);
+        let want = ("On it.".to_string(), vec![call("get_weather", args[0]), call("find_files", args[1]), call("now", args[2])]);
+        assert_eq!(run_mistral(&[&reply]), want);
+        for a in 1..reply.len() {
+            assert_eq!(run_mistral(&[&reply[..a], &reply[a..]]), want, "cut at {a}");
+        }
+        let chars: Vec<String> = reply.chars().map(String::from).collect();
+        assert_eq!(run_mistral(&chars.iter().map(String::as_str).collect::<Vec<_>>()), want);
+        // a call is given out with its last brace, before the reply ends
+        let mut sp = ToolSplit::mistral();
+        assert_eq!(sp.push(&reply[..reply.find("[TOOL_CALLS]find").unwrap()], false).1, want.1[..1]);
+    }
+
+    #[test]
+    fn mistral_text_that_is_no_call_stays() {
+        for t in [
+            "It is 144. No tool needed.\n",
+            "a [TOOL",
+            "[TOOL_CALLS]",
+            "[TOOL_CALLS]get_weather",
+            "[TOOL_CALLS]get_weather[ARGS]",
+            "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Os",
+            "[TOOL_CALLS]get_weather[ARGS]{city: Oslo}",
+            "[TOOL_CALLS]get_weather[ARGS]Oslo",
+            "the tag [TOOL_CALLS] opens a call\nand [ARGS] its arguments",
+        ] {
+            assert_eq!(run_mistral(&[t]), (t.to_string(), vec![]), "{t:?}");
+            for a in (1..t.len()).filter(|&a| t.is_char_boundary(a)) {
+                assert_eq!(run_mistral(&[&t[..a], &t[a..]]), (t.to_string(), vec![]), "{t:?} cut at {a}");
+            }
+        }
+        // a call the prompt opened (`tool_choice`)
+        let mut sp = ToolSplit::mistral();
+        assert_eq!(sp.push("[TOOL_CALLS]now[ARGS]", false), (String::new(), vec![]));
+        assert_eq!(sp.push("{\"a\": 1}", false), (String::new(), vec![call("now", "{\"a\": 1}")]));
     }
 }
