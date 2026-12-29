@@ -1,5 +1,6 @@
 //! One token through the `nemochonk` trunk on the processor (llama.cpp `llama_model_nemochonk::graph::build_trunk`).
 
+use crate::prof;
 use crate::config::{Config, FfnKind, Mixer};
 use crate::math::{self, DeltaGeom};
 use crate::tap::{self, Taps};
@@ -112,6 +113,7 @@ impl<'a> Model<'a> {
 
     /// Several products on one input, in the order of `ws`: on the engine when there is one, else each as [`Model::mm`].
     pub fn group(&self, ws: &[&QuantMat<'_>], x: &[f32]) -> Vec<Vec<f32>> {
+        let _t = prof::span(prof::PRODUCTS);
         match self.on_engine() {
             Some(e) => e.lock().unwrap().group(ws, x, &|w, x| matvec_raw(w, x)).unwrap_or_else(|err| panic!("the engine failed in a product: {err}")),
             None => ws.iter().map(|w| self.mm(w, x)).collect(),
@@ -136,6 +138,7 @@ impl<'a> Model<'a> {
 
     /// `read` of `build_trunk`: the weighted sum of the streams, RMS norm, the norm's weight.
     fn read(&self, streams: &[f32], w: &[f32], norm: &[f32]) -> Vec<f32> {
+        let _t = prof::span(prof::READ);
         math::rms_norm_w(&math::hc_read(streams, w, self.cfg.n_embd), norm, self.cfg.eps)
     }
 
@@ -146,6 +149,7 @@ impl<'a> Model<'a> {
         // the six products of the layer's input in one go (one trip to a card when an engine holds them)
         let mut six = self.group(&[&d.wq, &d.wk, &d.wv, &d.beta, &d.alpha, &d.wg], x).into_iter();
         let (q, k, v, beta, alpha, gate) = (six.next().unwrap(), six.next().unwrap(), six.next().unwrap(), six.next().unwrap(), six.next().unwrap(), six.next().unwrap());
+        let t = prof::span(prof::DELTA);
         // q, k and v one after the other: the convolution's channels
         let mut qkv = q;
         qkv.extend(k);
@@ -166,6 +170,7 @@ impl<'a> Model<'a> {
             normed.extend(math::rms_norm(head, c.eps));
         }
         normed.iter_mut().zip(&d.norm).for_each(|(o, w)| *o *= w);
+        drop(t);
         self.mm1(&d.wo, &normed)
     }
 
@@ -205,6 +210,7 @@ impl<'a> Model<'a> {
         // keys and values rounded to half precision as its cache holds them, queries and softmax weights left in f32:
         // 1.5e-6 to 1.0e-5; queries rounded too: 3.2e-5 to 9.6e-5; weights rounded too: 8.3e-5 to 1.6e-4; nothing rounded:
         // 1.9e-4 to 2.2e-4. So only the cache rounds.
+        let t = prof::span(prof::ATTEND);
         if self.round {
             f16r(&mut k);
             f16r(&mut v);
@@ -214,12 +220,14 @@ impl<'a> Model<'a> {
         let cells = self.indexer(&a.idx, x, &mut st.ik[il]);
         let o = math::attend(&q, &st.kc[il], &st.vc[il], c.n_head, 1, c.head_dim, cells.as_deref(), false);
         tap::put(taps, tap::KQV, il, &o);
+        drop(t);
         self.mm1(&a.wo, &o)
     }
 
     /// The experts the router picks for `routed`, best first, with their weights.
     pub fn route(&self, il: usize, m: &Moe<'_>, routed: &[f32]) -> (Vec<f32>, Vec<usize>, Vec<f32>) {
         let c = &self.cfg;
+        let _t = prof::span(prof::ROUTE);
         let logits = self.mm(&m.gate_inp, routed);
         let probs: Vec<f32> = logits.iter().map(|&l| math::sigmoid(l)).collect();
         let (ids, w) = math::route(&logits, &m.probs_b, c.n_expert_used[il], c.bias_on_logits, c.w_norm, c.w_scale);
@@ -246,11 +254,16 @@ impl<'a> Model<'a> {
             let mut p = p.lock().unwrap();
             ids.iter().for_each(|&e| *p.entry((il, e)).or_insert(0) += 1);
         }
+        let t = prof::span(prof::NARROW);
         let narrow = self.mm(&m.latent_down, routed);
+        drop(t);
         // with an engine: the experts wherever their tier holds them, and the shared expert, in two trips; the sums are made
         // here in the router's order, as below
         if let (Some(eng), true) = (self.on_engine(), taps.is_none() && feed.ffn_act.is_none() && feed.moe_out.is_none()) {
+            let t = prof::span(prof::EXPERTS);
             let (ys, mut out) = eng.lock().unwrap().moe(il, m, x, &narrow, &ids, c.relu_clamp).unwrap_or_else(|err| panic!("the engine failed in the experts of layer {il}: {err}"));
+            drop(t);
+            let _t = prof::span(prof::WIDE);
             let mut sum = vec![0f32; c.latent];
             for (y, &we) in ys.iter().zip(&w) {
                 sum.iter_mut().zip(y).for_each(|(s, y)| *s += y * we);
@@ -308,7 +321,9 @@ impl<'a> Model<'a> {
             MixerW::Delta(d) => self.delta(il, d, &cur, st, taps),
             MixerW::Attn(a) => self.attention(il, a, &cur, st, taps),
         };
+        let t = prof::span(prof::WRITE);
         math::hc_write(streams, &l.attn_port.mix, &l.attn_port.write, &update);
+        drop(t);
         match &l.ffn {
             FfnW::None => debug_assert_eq!(c.ffn[il], FfnKind::None),
             FfnW::Dense { norm, port, up, down } => {
@@ -321,11 +336,13 @@ impl<'a> Model<'a> {
                     h.copy_from_slice(theirs);
                 }
                 let update = self.mm1(down, &h);
+                let _t = prof::span(prof::WRITE);
                 math::hc_write(streams, &port.mix, &port.write, &update);
             }
             FfnW::Moe { norm, port, moe } => {
                 let cur = self.read(streams, &port.read, norm);
                 let update = self.moe(il, moe, &cur, routed.as_deref().unwrap(), taps, feed);
+                let _t = prof::span(prof::WRITE);
                 math::hc_write(streams, &port.mix, &port.write, &update);
             }
         }

@@ -59,7 +59,7 @@ fn level(c: u32) -> f32 {
 
 /// `lb_gguf::e8m0_half`: `2^(e-128)`, e = 0 and 1 are f32 subnormals.
 #[cube]
-fn e8m0_half(e: u32) -> f32 {
+pub(crate) fn e8m0_half(e: u32) -> f32 {
     let mut bits = (e - 1u32) << 23u32;
     if e < 2u32 {
         bits = 0x0020_0000u32 << e;
@@ -344,19 +344,19 @@ pub fn qmv_multi(gpu: &Gpu, m: &Fp4Mat, x: &Handle, x_len: usize, out: &Handle, 
 /// NVFP4 code (`m` = magnitude bits) times 2^-127 as a float without a conversion: the code IS a small float, exponent field `m >> 1`,
 /// top mantissa bit `m & 1`; codes 0 and 1 land on 0 and a subnormal, so this needs a device that keeps f32 subnormals (CUDA does).
 #[cube]
-fn raw_level(c: u32) -> f32 {
+pub(crate) fn raw_level(c: u32) -> f32 {
     f32::reinterpret(((c & 7u32) << 22u32) | ((c & 8u32) << 28u32))
 }
 
 /// As [`level`] from a constant of eight nibbles; no subnormals needed.
 #[cube]
-fn nib_level(c: u32) -> f32 {
+pub(crate) fn nib_level(c: u32) -> f32 {
     let v = ((0xC864_3210u32 >> ((c & 7u32) << 2u32)) & 15u32) as f32;
     f32::reinterpret(u32::reinterpret(v) | ((c & 8u32) << 28u32))
 }
 
 #[cube]
-fn lv(c: u32, #[comptime] sub: bool) -> f32 {
+pub(crate) fn lv(c: u32, #[comptime] sub: bool) -> f32 {
     if sub {
         raw_level(c)
     } else {

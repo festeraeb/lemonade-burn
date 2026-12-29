@@ -25,6 +25,8 @@ pub mod iq;
 pub use cubecl::server::Handle;
 pub mod inkling_ops;
 pub mod q8mv;
+pub mod mxmv;
+pub mod nanochonk_ops;
 pub mod spans;
 pub mod iqgemm;
 pub mod iqgemm_half;

@@ -24,6 +24,7 @@ pub mod engine;
 pub mod fast;
 pub mod math;
 pub mod model;
+pub mod prof;
 pub mod tap;
 pub mod tiers;
 pub mod tokenizer;

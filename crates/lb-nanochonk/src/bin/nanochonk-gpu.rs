@@ -197,6 +197,9 @@ fn main() -> Result<()> {
     let write_s = t1.elapsed().as_secs_f64();
     println!("read {} tokens in {read_s:.2} s ({:.2} a second); wrote {} tokens in {write_s:.2} s ({:.2} a second)", ids.len(), ids.len() as f64 / read_s, gen.len(), gen.len() as f64 / write_s.max(1e-9));
     println!("written: {}", gen.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "));
+    if lb_nanochonk::prof::on() {
+        print!("where the time went (prompt and written tokens together):\n{}", lb_nanochonk::prof::report(ids.len() + gen.len()));
+    }
     if let Some(s) = &stats {
         let s = *s.lock().unwrap();
         let tokens = (ids.len() + gen.len()) as f64;

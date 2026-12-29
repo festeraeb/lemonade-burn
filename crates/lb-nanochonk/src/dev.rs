@@ -1,10 +1,11 @@
 //! The cards as an [`Engine`]: the big matrix products of the `nemochonk` trunk on one or more cards (CubeCL), the routed
-//! experts in tiers. First version: only kernels the engine already had and tested (`lb_q4_gpu::iq` for the Q8_0 matrices,
-//! `lb_q4_gpu::fp4` for the MXFP4 experts, weights as they are in the file). Everything between the products stays on the
+//! experts in tiers. The kernels: for the Q8_0 matrices `lb_q4_gpu::q8mv` (tuned on a P100) or the generic `lb_q4_gpu::iq`,
+//! whichever the card's profile names (`LB_Q8MV_LANES`, 0 = generic); for the MXFP4 experts `lb_q4_gpu::mxmv`
+//! (`LB_MXMV_LANES_SHORT` / `_LONG` for rows of up to 1024 values / longer). Everything between the products stays on the
 //! host in `model.rs`, and so does the state of a sequence. A group of products on one input is one trip to a card.
 //!
 //! The tiers of the routed experts (`tiers.rs` decides, most picked first):
-//! 1. on a card, in a bank a layer and card: the picked ones of a token run as one routed launch (`fp4::qmv_multi`);
+//! 1. on a card, in a bank a layer and card: the picked ones of a token run as one routed launch (`MxMat::multi`);
 //! 2. in RAM, a copy of their own: the processor does them while the cards work;
 //! 3. in the weight file: read when the router asks (`pread`, optionally past the page cache), then as tier 2. The file is
 //!    the model's own (on c4: the Optane copy) or the same file names in another folder (`disk_dir`: the SSD copy).
@@ -16,8 +17,9 @@ use crate::tiers::{self, Counts, Place, Plan, Served};
 use crate::weights::{sub, FfnW, MixerW, Moe};
 use crate::{math, Model};
 use lb_gguf::{GgufSet, QuantMat};
-use lb_q4_gpu::fp4::{self, Fp4Mat};
 use lb_q4_gpu::iq::{self, IqMat};
+use lb_q4_gpu::mxmv::MxMat;
+use lb_q4_gpu::q8mv::Q8Mat;
 use lb_q4_gpu::{Gpu, Handle};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -70,22 +72,63 @@ pub struct Stats {
 }
 
 struct Bank {
-    up: Fp4Mat,
-    down: Fp4Mat,
-    up_stride: usize,
-    down_stride: usize,
+    up: MxMat,
+    down: MxMat,
+}
+
+/// A dense matrix on a card, under the kernel the card's profile picked.
+enum Dense {
+    Iq(IqMat),
+    Q8(Q8Mat),
+}
+
+impl Dense {
+    fn rows(&self) -> usize {
+        match self {
+            Dense::Iq(m) => m.rows,
+            Dense::Q8(m) => m.rows,
+        }
+    }
+}
+
+/// The kernel choices of one card: its profile, the environment on top (`lb-card-profile`).
+#[derive(Clone, Copy, Debug)]
+pub struct Tune {
+    /// units a row in `q8mv`; 0 = the generic `iq::qmv`
+    pub q8_lanes: usize,
+    /// units a row in `mxmv` for rows of up to 1024 values, and for longer ones
+    pub mx_short: usize,
+    pub mx_long: usize,
+    /// `mxmv`'s form that reads a code as a float's bits (CUDA only)
+    pub mx_sub: bool,
+}
+
+impl Tune {
+    pub fn of(g: &Gpu) -> Self {
+        let n = |name: &str, d: usize| g.knob(name).and_then(|v| v.parse().ok()).unwrap_or(d);
+        // not measured on a card of this kind: q8mv's own default on CUDA (found on a P100), the generic kernel elsewhere
+        let q8 = n("LB_Q8MV_LANES", if g.is_cuda() { lb_q4_gpu::q8mv::LANES } else { 0 });
+        Tune { q8_lanes: q8, mx_short: n("LB_MXMV_LANES_SHORT", lb_q4_gpu::mxmv::LANES), mx_long: n("LB_MXMV_LANES_LONG", lb_q4_gpu::mxmv::LANES), mx_sub: g.is_cuda() && n("LB_MXMV_SUB", 0) != 0 }
+    }
+    fn mx(&self, m: &MxMat, nk: usize) -> usize {
+        let want = if m.cols <= 1024 { self.mx_short } else { self.mx_long };
+        // the nearest lane count the rows fill
+        (0..8).map(|s| want.max(1).next_power_of_two() << s).find(|&l| m.lanes_ok(l, nk)).unwrap_or(128)
+    }
 }
 
 struct Card {
     gpu: Gpu,
+    tune: Tune,
     tab: Handle,
     /// input buffers by their length in floats
     inputs: HashMap<usize, Handle>,
     ids: Handle,
+    zero: Handle,
     /// the picked experts' activations for the `down` launch, `MAX_K * ff` floats (by `ff`)
     hbuf: HashMap<usize, Handle>,
     /// key = address of the matrix's bytes in the mapped file
-    dense: HashMap<usize, IqMat>,
+    dense: HashMap<usize, Dense>,
     banks: HashMap<usize, Bank>,
 }
 
@@ -97,6 +140,16 @@ impl Card {
     fn h(&mut self, ff: usize) -> Handle {
         let g = &self.gpu;
         self.hbuf.entry(ff).or_insert_with(|| g.upload_f32(&vec![0f32; MAX_K * ff])).clone()
+    }
+    /// Launch `out = W . x` for the dense matrix under `k`; `x` holds `n` floats.
+    fn mv(&self, k: usize, x: &Handle, n: usize) -> (Handle, usize) {
+        let m = &self.dense[&k];
+        let o = self.gpu.scratch(m.rows() * 4);
+        match m {
+            Dense::Iq(m) => iq::qmv(&self.gpu, &self.tab, m, x, n, 0, &o, m.rows, 0),
+            Dense::Q8(m) => m.go(&self.gpu, x, n, (0, 0, 1), &o, m.rows, (0, 0), 1, &self.zero, 2, self.tune.q8_lanes),
+        }
+        (o, m.rows())
     }
 }
 
@@ -153,14 +206,6 @@ pub fn expert_layers(m: &Model<'_>) -> (Vec<usize>, usize) {
     (layers, bytes)
 }
 
-fn words_of(parts: &[&[u8]]) -> Vec<u32> {
-    let total: usize = parts.iter().map(|p| p.len()).sum();
-    let mut bytes = Vec::with_capacity(total + 8);
-    parts.iter().for_each(|p| bytes.extend_from_slice(p));
-    bytes.resize(total.div_ceil(4) * 4 + 4, 0);
-    bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
-}
-
 /// `out[r] = W[r] . x` on the processor.
 fn cpu_mv(w: &QuantMat<'_>, x: &[f32]) -> Vec<f32> {
     let mut out = vec![0f32; w.rows];
@@ -184,8 +229,8 @@ impl DevEngine {
         let mut cards: Vec<Card> = gpus
             .into_iter()
             .map(|gpu| {
-                let (tab, ids) = (iq::tables(&gpu), gpu.upload_u32(vec![0u32; 2 * MAX_K]));
-                Card { gpu, tab, inputs: HashMap::new(), ids, hbuf: HashMap::new(), dense: HashMap::new(), banks: HashMap::new() }
+                let (tab, ids, zero) = (iq::tables(&gpu), gpu.upload_u32(vec![0u32; 2 * MAX_K]), gpu.upload_u32(vec![0u32; 2]));
+                Card { tune: Tune::of(&gpu), gpu, tab, inputs: HashMap::new(), ids, zero, hbuf: HashMap::new(), dense: HashMap::new(), banks: HashMap::new() }
             })
             .collect();
         let budget: Vec<usize> = k.card_mb.iter().map(|mb| mb << 20).collect();
@@ -193,8 +238,9 @@ impl DevEngine {
         if k.dense {
             for w in dense_list(m) {
                 let Some(ci) = (0..cards.len()).find(|&i| loaded.dense_bytes[i] + w.bytes.len() <= budget[i]) else { continue };
-                let mat = IqMat::upload(&cards[ci].gpu, w.ty, w.rows, w.cols, w.bytes)?;
-                cards[ci].dense.insert(key(w), mat);
+                let card = &mut cards[ci];
+                let mat = if card.tune.q8_lanes > 0 && w.ty == lb_gguf::GgmlType::Q8_0 && w.cols % 32 == 0 { Dense::Q8(Q8Mat::upload(&card.gpu, w, 1)?) } else { Dense::Iq(IqMat::upload(&card.gpu, w.ty, w.rows, w.cols, w.bytes)?) };
+                card.dense.insert(key(w), mat);
                 loaded.dense_bytes[ci] += w.bytes.len();
             }
             for (ci, card) in cards.iter().enumerate() {
@@ -209,7 +255,6 @@ impl DevEngine {
         for &il in &layers {
             let FfnW::Moe { moe, .. } = &m.w.layers[il].ffn else { unreachable!() };
             let (ff, lat) = (moe.ff, c.latent);
-            let (up_stride, down_stride) = (moe.up_exps.bytes.len() / c.n_expert, moe.down_exps.bytes.len() / c.n_expert);
             for (ci, card) in cards.iter_mut().enumerate() {
                 let es = tiers::bank(&plan, il, ci);
                 if es.is_empty() {
@@ -217,12 +262,10 @@ impl DevEngine {
                 }
                 let ups: Vec<&[u8]> = es.iter().map(|&e| sub(&moe.up_exps, e * ff, ff).bytes).collect();
                 let downs: Vec<&[u8]> = es.iter().map(|&e| sub(&moe.down_exps, e * lat, lat).bytes).collect();
-                let kind = fp4::kind_of(moe.up_exps.ty).ok_or_else(|| format!("layer {il}: no card kernel for expert type {}", moe.up_exps.ty.name()))?;
-                let mk = |gpu: &Gpu, parts: &[&[u8]], rows: usize, cols: usize, row_bytes: usize| {
-                    let w = words_of(parts);
-                    Fp4Mat { w_words: w.len(), w: gpu.upload_u32(w), kind, rows, cols, row_bytes, w_off: 0 }
-                };
-                let bank = Bank { up: mk(&card.gpu, &ups, ff, lat, up_stride / ff), down: mk(&card.gpu, &downs, lat, ff, down_stride / lat), up_stride, down_stride };
+                if moe.up_exps.ty != lb_gguf::GgmlType::MXFP4 || moe.down_exps.ty != lb_gguf::GgmlType::MXFP4 {
+                    return Err(format!("layer {il}: no card kernel for expert type {}", moe.up_exps.ty.name()));
+                }
+                let bank = Bank { up: MxMat::upload_parts(&card.gpu, ff, lat, &ups)?, down: MxMat::upload_parts(&card.gpu, lat, ff, &downs)? };
                 card.banks.insert(il, bank);
                 loaded.expert_bytes[ci] += es.len() * expert_bytes;
                 card.gpu.sync().map_err(|e| format!("card {ci}, experts of layer {il}: {e}"))?;
@@ -315,10 +358,8 @@ impl Engine for DevEngine {
             card.gpu.write_f32(&xb, x);
             let mut list = Vec::with_capacity(mine.len());
             for i in mine {
-                let m = &card.dense[&key(ws[i])];
-                let o = card.gpu.scratch(m.rows * 4);
-                iq::qmv(&card.gpu, &card.tab, m, &xb, n, 0, &o, m.rows, 0);
-                list.push((i, o, m.rows));
+                let (o, rows) = card.mv(key(ws[i]), &xb, n);
+                list.push((i, o, rows));
                 out[i] = Some(Vec::new()); // taken
             }
             pending.push((ci, list));
@@ -362,9 +403,7 @@ impl Engine for DevEngine {
             if shexp_card == Some(ci) {
                 let xb = card.input(e);
                 card.gpu.write_f32(&xb, x);
-                let o = card.gpu.scratch(ff * 4);
-                iq::qmv(&card.gpu, &card.tab, &card.dense[&ks], &xb, e, 0, &o, ff, 0);
-                hs = Some(o);
+                hs = Some(card.mv(ks, &xb, e).0);
             }
             let mut he = None;
             if !mine.is_empty() {
@@ -378,7 +417,7 @@ impl Engine for DevEngine {
                 card.gpu.write_f32(&xb, narrow);
                 let bank = &card.banks[&il];
                 let o = card.gpu.scratch(mine.len() * ff * 4);
-                fp4::qmv_multi(&card.gpu, &bank.up, &xb, lat, &o, mine.len(), bank.up_stride, 0, &card.ids);
+                bank.up.multi(&card.gpu, &xb, lat, 0, 1, &o, mine.len(), &card.ids, card.tune.mx(&bank.up, mine.len()), card.tune.mx_sub && bank.up.sub_ok(&card.gpu));
                 he = Some(o);
                 served.card += mine.len() as u64;
             }
@@ -441,8 +480,7 @@ impl Engine for DevEngine {
             let card = &mut self.cards[ci];
             let hb = card.input(ff);
             card.gpu.write_f32(&hb, &h_shared);
-            let o = card.gpu.scratch(e * 4);
-            iq::qmv(&card.gpu, &card.tab, &card.dense[&kd], &hb, ff, 0, &o, e, 0);
+            let o = card.mv(kd, &hb, ff).0;
             pending.push((ci, Vec::new(), Some(o), None));
         } else {
             shared_out = Some(cpu_mv(&m.down_shexp, &h_shared));
@@ -455,7 +493,7 @@ impl Engine for DevEngine {
             card.gpu.write_f32(&hb, &h);
             let bank = &card.banks[&il];
             let o = card.gpu.scratch(mine.len() * lat * 4);
-            fp4::qmv_multi(&card.gpu, &bank.down, &hb, MAX_K * ff, &o, mine.len(), bank.down_stride, ff, &card.ids);
+            bank.down.multi(&card.gpu, &hb, MAX_K * ff, ff, 1, &o, mine.len(), &card.ids, card.tune.mx(&bank.down, mine.len()), card.tune.mx_sub && bank.down.sub_ok(&card.gpu));
             match pending.iter_mut().find(|p| p.0 == ci) {
                 Some(p) => {
                     p.1 = mine;
@@ -497,17 +535,5 @@ impl Engine for DevEngine {
         st.served.disk_s += served.disk_s;
         let ys: Vec<Vec<f32>> = ys.into_iter().enumerate().map(|(k, y)| y.ok_or_else(|| format!("layer {il}: picked expert {} got no result", ids[k]))).collect::<R<_>>()?;
         Ok((ys, shared_out.ok_or("no shared expert output")?))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::words_of;
-
-    #[test]
-    fn bytes_become_little_endian_words_with_room_at_the_end() {
-        let w = words_of(&[&[1, 0, 0, 0, 2, 0], &[0, 0, 3]]);
-        // 9 bytes: three words, the last padded, and one spare word for a row that ends inside a word
-        assert_eq!(w, vec![1, 2, 3, 0]);
     }
 }
