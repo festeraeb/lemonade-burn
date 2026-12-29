@@ -22,6 +22,7 @@ use lb_q4_gpu::iq::{self, IqMat};
 use lb_q4_gpu::iqgemm::{iq_gemm, iq_gemm_classes, iq_gemm_full, Groups};
 use lb_q4_gpu::q8mv::Q8Mat;
 use lb_q4_gpu::{Gpu, Handle};
+use std::cell::Cell;
 
 type R<T> = Result<T, String>;
 
@@ -274,6 +275,7 @@ pub struct DevModel<'m, 'a> {
     lg_len: usize,
     part_len: usize,
     fixed: Fixed,
+    half_attention: Cell<bool>,
 }
 
 fn f32_mat(g: &Gpu, w: &[f32], rows: usize, cols: usize) -> R<IqMat> {
@@ -291,10 +293,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let (e, nkv, kvd, qd) = (c.n_embd, c.n_head_kv, c.n_head_kv * c.head_dim, c.n_head * c.head_dim);
         let g = &gpu;
         let (batch, share) = (batch_size(c), Share::from_env()?);
-        let half = std::env::var("LB_INK_READ").map_or(true, |v| v.trim() != "full");
-        g.set_half_read(half);
         let far = far.map(|f| {
-            f.set_half_read(half);
             let w = ExpertWs::new(&f, c, batch);
             (f, w)
         });
@@ -399,7 +398,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
             rl: bz(c.n_expert),
             logits: z(c.n_vocab),
         };
-        Ok(DevModel {
+        let dm = DevModel {
             msg_query: g.upload_f32(&msgq),
             out_query: g.upload_f32(&host.output_res_query),
             out_norm: g.upload_f32(&host.output_norm),
@@ -416,8 +415,28 @@ impl<'m, 'a> DevModel<'m, 'a> {
             lg_len,
             part_len,
             fixed: Fixed::default(),
+            half_attention: Cell::new(false),
             gpu,
-        })
+        };
+        let read = std::env::var("LB_INK_READ").unwrap_or_else(|_| "half".into());
+        match read.trim() {
+            "half" => dm.read_in_half(true, true),
+            "full" => dm.read_in_half(false, false),
+            "attention" => dm.read_in_half(true, false),
+            "experts" => dm.read_in_half(false, true),
+            o => return Err(format!("LB_INK_READ={o}: half, full, attention or experts")),
+        };
+        Ok(dm)
+    }
+
+    /// Read prompt batches in half precision: the attention projections, the experts. False where a card is not faster at it, which then stays in f32.
+    pub fn read_in_half(&self, attention: bool, experts: bool) -> bool {
+        let can = self.cards().iter().all(|g| g.set_half_read(true));
+        self.cards().iter().for_each(|g| {
+            g.set_half_read(experts);
+        });
+        self.half_attention.set(attention && can);
+        can
     }
 
     pub fn n_ctx(&self) -> usize {
@@ -497,7 +516,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
             return w.mv(&self.gpu, x, x_len, (xo, xs), out, o_len, (oo, os), m);
         }
         let (mat, scales) = w.shared();
+        let experts = self.gpu.half_read();
+        self.gpu.set_half_read(self.half_attention.get());
         iq_gemm(&self.gpu, scales, &mat, m, x, x_len, xo, xs, out, o_len, oo, os, 0, 1.0);
+        self.gpu.set_half_read(experts);
         self.gpu.tr("q8 shared", mat.rows);
     }
 

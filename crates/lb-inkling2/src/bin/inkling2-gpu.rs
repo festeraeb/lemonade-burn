@@ -242,35 +242,39 @@ fn main() -> Result<()> {
             }
         }
         "agree" => {
-            let mut said: Vec<Vec<Vec<f32>>> = Vec::new();
-            for half in [false, true] {
-                if dm.cards().iter().map(|g| g.set_half_read(half)).any(|on| on != half) {
+            let one = |part: &[u32], cache: &mut _| dm.forward(part, cache, true).map_err(|e| anyhow!(e))?.ok_or_else(|| anyhow!("no logits"));
+            let mut read = |attention: bool, experts: bool| -> Result<Vec<Vec<f32>>> {
+                if !dm.read_in_half(attention, experts) {
                     bail!("a card here has no fast half precision");
                 }
                 dm.reset(&mut cache);
-                let one = |part: &[u32], cache: &mut _| dm.forward(part, cache, true).map_err(|e| anyhow!(e))?.ok_or_else(|| anyhow!("no logits"));
-                said.push(prompt.chunks(a.batch).map(|p| one(p, &mut cache)).collect::<Result<_>>()?);
-            }
+                prompt.chunks(a.batch).map(|p| one(p, &mut cache)).collect()
+            };
             let logp = |v: &[f32]| -> Vec<f64> {
                 let m = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
                 let z = v.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln();
                 v.iter().map(|&x| x as f64 - m - z).collect()
             };
-            let (mut same, mut kls, mut rels) = (0usize, Vec::new(), Vec::new());
-            for (i, (f, h)) in said[0].iter().zip(&said[1]).enumerate() {
-                let (p, q) = (logp(f), logp(h));
-                kls.push(p.iter().zip(&q).map(|(a, b)| a.exp() * (a - b)).sum::<f64>());
-                rels.push(rel(h, f));
-                let (x, y) = (argmax(f) as usize, argmax(h) as usize);
-                same += (x == y) as usize;
-                if x != y {
-                    println!("after {} tokens: full takes {x} (chance {:.3}, the other's {:.3}), half takes {y} ({:.3}, {:.3})", (i + 1) * a.batch, p[x].exp(), p[y].exp(), q[y].exp(), q[x].exp());
+            let full = read(false, false)?;
+            for (name, attention, experts) in [("attention and experts", true, true), ("attention", true, false), ("experts", false, true)] {
+                let half = read(attention, experts)?;
+                let (mut same, mut kls, mut rels) = (0usize, Vec::new(), Vec::new());
+                for (i, (f, h)) in full.iter().zip(&half).enumerate() {
+                    let (p, q) = (logp(f), logp(h));
+                    let (x, y) = (argmax(f) as usize, argmax(h) as usize);
+                    kls.push((p.iter().zip(&q).map(|(a, b)| a.exp() * (a - b)).sum::<f64>(), i));
+                    rels.push(rel(h, f));
+                    same += (x == y) as usize;
+                    if a.trace || x != y {
+                        println!("  after {:>5} tokens: KL {:.1e}, logits rel {:.1e}; full takes {x} ({:.3}, the other's {:.3}), half takes {y} ({:.3}, {:.3})", ((i + 1) * a.batch).min(prompt.len()), kls[i].0, rels[i], p[x].exp(), p[y].exp(), q[y].exp(), q[x].exp());
+                    }
                 }
+                kls.sort_by(|a, b| a.0.total_cmp(&b.0));
+                rels.sort_by(f64::total_cmp);
+                let n = kls.len();
+                let mean = kls.iter().map(|k| k.0).sum::<f64>() / n as f64;
+                println!("RESULT, {name} in half: {n} places in {} tokens, same top token at {same}; KL divergence mean {mean:.1e}, median {:.1e}, largest {:.1e} (after {}); logits rel median {:.1e}, largest {:.1e}", prompt.len(), kls[n / 2].0, kls[n - 1].0, (kls[n - 1].1 + 1) * a.batch, rels[n / 2], rels[n - 1]);
             }
-            kls.sort_by(f64::total_cmp);
-            rels.sort_by(f64::total_cmp);
-            let n = kls.len();
-            println!("RESULT: {n} places in {} tokens, same top token at {same}; KL divergence median {:.1e}, largest {:.1e}; logits rel median {:.1e}, largest {:.1e}", prompt.len(), kls[n / 2], kls[n - 1], rels[n / 2], rels[n - 1]);
         }
         o => bail!("mode {o}: check, long, force, run, read or agree"),
     }
