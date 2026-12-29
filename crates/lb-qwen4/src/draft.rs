@@ -15,6 +15,8 @@ use std::collections::HashMap;
 
 /// The longest pass (its first token included): the card's row matvecs decode a weight once for up to 8 tokens.
 pub const MOST: usize = 8;
+/// The longest a [`Price`] can be told to go to ([`Price::up_to`]).
+const LIMIT: usize = 16;
 /// Runs looked up, longest first.
 const RUNS: [usize; 4] = [16, 8, 5, 3];
 /// A match is measured back this far at most.
@@ -120,13 +122,15 @@ pub struct Price {
     row: f64,
     /// a longer pass must win by this
     margin: f64,
+    /// the longest pass
+    most: usize,
     /// ms of a pass = scale x base[length]
     scale: f64,
-    base: [f64; MOST + 1],
-    seen: [u64; MOST + 1],
+    base: [f64; LIMIT + 1],
+    seen: [u64; LIMIT + 1],
     /// passes of a length ever, and passes to wait before it is tried again though it does not pay
-    passes: [u64; MOST + 1],
-    wait: [u64; MOST + 1],
+    passes: [u64; LIMIT + 1],
+    wait: [u64; LIMIT + 1],
     round: u64,
     right: [f64; CLASS.len()],
     tested: [f64; CLASS.len()],
@@ -134,7 +138,13 @@ pub struct Price {
 
 impl Price {
     pub fn new(row: f64, margin: f64) -> Self {
-        Price { row, margin, scale: 0.0, base: [0.0; MOST + 1], seen: [0; MOST + 1], passes: [0; MOST + 1], wait: [STALE; MOST + 1], round: 0, right: [0.0; CLASS.len()], tested: [0.0; CLASS.len()] }
+        Price { row, margin, most: MOST, scale: 0.0, base: [0.0; LIMIT + 1], seen: [0; LIMIT + 1], passes: [0; LIMIT + 1], wait: [STALE; LIMIT + 1], round: 0, right: [0.0; CLASS.len()], tested: [0.0; CLASS.len()] }
+    }
+
+    /// Passes of up to `most` tokens (at most 16) instead of [`MOST`].
+    pub fn up_to(mut self, most: usize) -> Self {
+        self.most = most.clamp(1, LIMIT);
+        self
     }
 
     fn shape(&self, t: usize) -> f64 {
@@ -149,7 +159,7 @@ impl Price {
             return self.base[t];
         }
         let mut lower = (1..t).rev().filter(ok);
-        let (lo, below, hi) = (lower.next(), lower.next(), (t + 1..=MOST).find(ok));
+        let (lo, below, hi) = (lower.next(), lower.next(), (t + 1..=self.most).find(ok));
         let b = &self.base;
         match (lo, below, hi) {
             (Some(l), _, Some(h)) => b[l] + (b[h] - b[l]) * (t - l) as f64 / (h - l) as f64,
@@ -161,7 +171,7 @@ impl Price {
 
     /// Milliseconds of a pass of `t` tokens; before any pass, in passes of one token.
     pub fn ms(&self, t: usize) -> f64 {
-        let t = t.clamp(1, MOST);
+        let t = t.clamp(1, self.most);
         (if self.scale > 0.0 { self.scale } else { 1.0 }) * self.rel(t)
     }
 
@@ -174,7 +184,7 @@ impl Price {
     /// How many of `have` copied tokens to check in the next pass. `against`: tokens a millisecond of what would run instead
     /// (`None`: a pass of one token).
     pub fn drafts(&self, have: usize, matched: usize, against: Option<f64>) -> usize {
-        let have = have.min(MOST - 1);
+        let have = have.min(self.most - 1);
         // without a pass of one token measured there is nothing to weigh a longer one against
         if have == 0 || self.passes[1] == 0 || self.round - self.seen[1] > PLAIN_OLD {
             return 0;
@@ -202,7 +212,7 @@ impl Price {
 
     /// A pass of `t` tokens took this long.
     pub fn took(&mut self, t: usize, ms: f64) {
-        let t = t.clamp(1, MOST);
+        let t = t.clamp(1, self.most);
         self.round += 1;
         if ms <= 0.0 {
             return;
