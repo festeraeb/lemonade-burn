@@ -4260,6 +4260,7 @@ dependencies = [
  "half",
  "lb-capture",
  "lb-gguf",
+ "lb-q4-gpu",
  "rayon",
  "serde_json",
  "tokenizers",
