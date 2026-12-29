@@ -24,10 +24,11 @@ cuda = ["gpu", "lb-lfm2/cuda"]
 qwen = ["cuda", "dep:lb-qwen35", "dep:lb-gguf", "lb-qwen35/cuda"]
 
 # The qwen4exp family on the CPU reference decoder (no GPU path yet).
-qwen4 = ["dep:lb-qwen4", "dep:lb-gguf"]
+# With `--mmproj` it reads pictures (lb-vision: on the processors, or with qwen4-cuda on a card).
+qwen4 = ["dep:lb-qwen4", "dep:lb-gguf", "dep:lb-vision", "dep:sha2"]
 # ... with the device forward (`--gpu`, `--gpu-budget-mb`; card by LB_CUDA_DEVICE / LB_WGPU_DEVICE)
 qwen4-gpu = ["qwen4", "lb-qwen4/gpu"]
-qwen4-cuda = ["qwen4-gpu", "lb-qwen4/cuda"]
+qwen4-cuda = ["qwen4-gpu", "lb-qwen4/cuda", "lb-vision/cuda"]
 qwen4-vulkan = ["qwen4-gpu", "lb-qwen4/vulkan"]
 
 # Inkling 2 (`inkling2_loop`) on a card: LB_CUDA_DEVICE / LB_WGPU_DEVICE is the main one, LB_INK_FAR a second one for what does not fit.
@@ -62,6 +63,7 @@ lb-deepseek4 = { path = "../lb-deepseek4", optional = true }
 lb-nanochonk = { path = "../lb-nanochonk", optional = true }
 lb-q4-gpu = { workspace = true, optional = true }
 lb-qwen4 = { path = "../lb-qwen4", optional = true }
+lb-vision = { workspace = true, optional = true }
 lb-model.workspace = true
 lb-lfm2.workspace = true
 lb-capture.workspace = true
@@ -77,6 +79,9 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 rayon.workspace = true
 axum = "0.8"
+# pictures in chat requests: data: URLs, and the name a picture has in a prompt
+base64 = "0.22"
+sha2 = { version = "0.10", optional = true }
 # the model file's own Jinja chat template, for requests with tools (chat_template.rs); `preserve_order` keeps JSON key order
 minijinja = { version = "3.1", default-features = false, features = ["builtins", "macros", "serde", "preserve_order", "loop_controls", "adjacent_loop_items"] }
 minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }

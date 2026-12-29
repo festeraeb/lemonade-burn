@@ -1019,8 +1019,9 @@ impl HostIn {
         };
         let emb = emb.then(|| {
             let mut e = vec![0f32; n * c.n_embd];
-            for (&t, row) in toks.iter().zip(e.chunks_exact_mut(c.n_embd)) {
-                m.tok_embd.dequant_row(t as usize, row);
+            let places = m.pics.places(&tokens[..pos0 + n]);
+            for (i, (&t, row)) in toks.iter().zip(e.chunks_exact_mut(c.n_embd)).enumerate() {
+                m.embed(t, pos0 + i, places.as_ref(), row);
             }
             e
         });
@@ -1050,6 +1051,8 @@ pub struct DevModel<'m, 'a> {
     /// the n-gram table: the mapped file, or a card that holds it (`LB_Q4_TABLE`)
     table: crate::ple::TableRows,
     next_in: Option<HostIn>,
+    /// where the cells of the sequence are, when it has pictures in it (as of the last pass of the trunk)
+    places: std::cell::RefCell<Option<crate::pics::Places>>,
     /// Set by the pipe: a stage before the last leaves its streams in `out` as the runtime read them, and returns nothing.
     pub keep_out: bool,
     pub out: Option<lb_q4_gpu::Bytes>,
@@ -1732,7 +1735,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let _ = gpu.sync();
         eprintln!("qwen4 device: layers {l0}..{l1}{}: dense weights + state {:.0} MB, {} expert slots of {:.2} MB = {:.0} MB (of {} experts)", if last { " + head" } else { "" }, bytes as f64 / 1e6, n_slots, slot_bytes as f64 / 1e6, (n_slots * slot_bytes) as f64 / 1e6, nl * c.n_expert);
         let batch_pipe = ["LB_Q4_BATCH_PIPE", "LB_Q4_PIPE"].iter().find_map(|k| std::env::var(k).ok().and_then(|v| v.parse().ok())).unwrap_or(2);
-        Ok(DevModel { rows_at, stage_at, early, disk, stage: stage.map(|h| (h, n_slots)), side, batch_pipe, pins, lane, writer, pin_routes, near, lookup, card_pos, mail, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var("LB_Q4_FLUSH").map_or(lane_on, |v| v != "0"), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, table, next_in: None, keep_out: false, out: None, tab, l0, l1, layers, head, output, head_nat, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
+        Ok(DevModel { rows_at, stage_at, early, disk, stage: stage.map(|h| (h, n_slots)), side, batch_pipe, pins, lane, writer, pin_routes, near, lookup, card_pos, mail, counts: std::cell::RefCell::new(vec![0u32; c.n_layer * c.n_expert]), n_expert: c.n_expert, job_last: Default::default(), job_max: Default::default(), wait_s: Default::default(), layer_s: Default::default(), sync_every: Some(std::env::var("LB_Q4_SYNC_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).filter(|&n| n > 0), res: res_layers, prof: Prof { on: std::env::var("LB_Q4_PROF").is_ok(), flush: std::env::var("LB_Q4_FLUSH").map_or(lane_on, |v| v != "0"), gpu_on: std::env::var_os("LB_Q4_GPUPROF").is_some(), ..Default::default() }, m, gpu, table, next_in: None, places: Default::default(), keep_out: false, out: None, tab, l0, l1, layers, head, output, head_nat, ws, wb, mtp, keep: None, last_pass: None, slots, simple_dn, qsa_tokens: Default::default(), cap, dense_bytes: bytes, bprof: Default::default() })
     }
 
     fn job_mark(&self, record: bool) {
@@ -2028,6 +2031,26 @@ impl<'m, 'a> DevModel<'m, 'a> {
         self.slots.fill_s = 0.0;
     }
 
+
+    /// Before a pass over `n` cells from `pos0` on of the sequence `tokens`: its rotary places go to the card if it has pictures in it.
+    fn place(&self, tokens: &[u32], pos0: usize, n: usize) -> Result<()> {
+        let p = self.m.pics.places(&tokens[..pos0 + n]);
+        if let Some(at) = p.as_ref().and_then(|p| p.missing(pos0)) {
+            bail!("the picture at token {at} has no vectors yet");
+        }
+        *self.places.borrow_mut() = p;
+        self.send_places(pos0, n);
+        Ok(())
+    }
+
+    /// The places of `n` cells from `pos0` on, and of the block of the sparse attention's index the first of them is in.
+    fn send_places(&self, pos0: usize, n: usize) {
+        let c = &self.m.cfg;
+        let p = self.places.borrow();
+        let first = pos0 - pos0 % c.kpool.max(1);
+        let at: Option<Vec<crate::pics::At>> = p.as_ref().map(|p| (first..pos0 + n).map(|i| p.at(i)).collect());
+        self.gpu.set_places(at.as_ref().map(|a| (first, &a[..], c.eps, c.rope_base.powf(-2.0 / c.n_rot as f32))));
+    }
 
     /// What the attention of token `pos` selects from: the complete blocks, and the entries it takes. `None` while it takes them all.
     fn picks(&self, pos: usize) -> Option<[u32; 2]> {
@@ -2409,6 +2432,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         if pos == 0 {
             self.reset();
         }
+        self.place(tokens, pos, 1)?;
         self.job_mark(false);
         let began = std::time::Instant::now();
         let mut tl = began;
@@ -2427,7 +2451,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         // a later stage gets its streams from set_res
         if self.l0 == 0 {
             let mut emb = vec![0f32; ne];
-            m.tok_embd.dequant_row(tok as usize, &mut emb);
+            m.embed(tok, pos, self.places.borrow().as_ref(), &mut emb);
             self.gpu.write_f32(&self.ws.emb, &emb);
             self.gpu.q4_hc_init(&self.ws.emb, &self.ws.res, ne, hc);
         }
@@ -3069,6 +3093,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
         }
         let t_in = std::time::Instant::now();
         let ahead = self.next_in.take();
+        self.place(tokens, pos0, n)?;
         self.job_mark(false);
         if let Some(d) = &mut self.disk {
             d.pause();
@@ -3893,8 +3918,10 @@ impl<'m, 'a> DevModel<'m, 'a> {
         let vw = |h: &Handle, i: usize, st: usize| h.clone().offset_start((i * st * 4) as u64);
         let mut emb = vec![0f32; n * ne];
         for (i, &t) in toks.iter().enumerate() {
-            m.tok_embd.dequant_row(t as usize, &mut emb[i * ne..(i + 1) * ne]);
+            m.embed(t, pos0 + i, self.places.borrow().as_ref(), &mut emb[i * ne..(i + 1) * ne]);
         }
+        // these cells need not be those of the trunk's last pass
+        self.send_places(pos0, n);
         g.write_f32_owned(&wb.emb.clone().offset_end(((nb - n) * ne * 4) as u64), emb);
         g.q4_rms_rows_b(&wb.emb, &mt.enorm, &mt.en, n, ne, ne, 0, 1, c.eps);
         g.q4_rms_rows_b(&mt.hsrc, &mt.hnorm, &mt.hn, n * hc, ne, hcd, ne, hc, c.eps);
