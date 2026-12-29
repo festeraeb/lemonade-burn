@@ -76,10 +76,21 @@ How exact it is:
 
 So half precision is about as far from the exact result as llama.cpp's own arithmetic. `inkling2-gpu agree --text FILE` repeats the comparison.
 
+## Writing (2026-12-29, the same two cards)
+
+41.1 tok/s after 140 tokens, 39.3 after 1,222 (before: 24 to 26). Every slot is within 3.0e-6 of the CPU crate over 30 single tokens, and the greedy tokens are the
+ones the old path wrote. What a token's steps share now is in `lb-q4-gpu/src/inkling_one.rs`: the position in a buffer, conv states moved on by the launch that reads
+them, keys and values read once for the three heads that share them, softcap on the card.
+
+Where the 22.5 ms on the P100 go, found by leaving out one kind of step at a time (1,024 keys): experts 7.4, attention projections 3.5, attention 2.6, loop control 2.2,
+output matrix 1.7, depth mix 1.0, head 1.0, router 0.7, norms 0.6, sinks and taps 0.9, the rest under 0.4 each. The three trips to the second card take 2 ms more.
+
+Recording a token as CUDA graphs (commit acb4dbf) was no faster, because the card is the limit and not the launches; its replayed tokens were also wrong, and why was
+not looked for.
+
 ## Not done
 
 - Not run on an AMD card or through Vulkan. `fp4::raw_level` needs f32 subnormals, so off CUDA the other decode is chosen.
-- New tokens: 24 to 26 tok/s on the P100 with the RTX 2060. A token is about 1,400 kernel launches, which is where its time goes.
 - The Q3_K_XL file is refused by the loader (mixed expert types). No pictures.
 - Keys and values are stored as f32.
 
