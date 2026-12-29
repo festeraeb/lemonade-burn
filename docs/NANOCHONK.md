@@ -149,8 +149,10 @@ A layer is ONE trip to its card (`DevEngine::run`; 41 trips a token on one card,
 
 A prompt is read in blocks (`--block`, `LB_NC_BLOCK`, default 64): all tokens of a block go through a layer in the same trip, each launch
 does its work for all of them (`DevEngine::queue_block`), so a dense matrix is read and unpacked once for the block. The picked experts lie
-behind each other whatever their number a token. A card has one block in work, and the next block enters when the first card is free, so two
-cards work on two blocks. The delta-net's steps stay in order inside their launch; attention adds all keys first and lets every token see the
+behind each other whatever their number a token. A card has one block of a set in work, and the next block enters when the first card is free, so two
+cards work on two blocks. Two such sets take turns (`DevEngine::run`; `LB_NC_OVERLAP=0`: one set): while the cards make the trip of one, the
+processor prepares the other's (the experts no card holds, attention, the reads). A trip is sent only after the one before it has landed, so
+the sets share all buffers but the delta-net's output, which waits on the card for the block's next trip. The delta-net's steps stay in order inside their launch; attention adds all keys first and lets every token see the
 cells up to its own. Fewer than 4 tokens, or a delta-net on the processor: as below.
 
 With `--block 0` the tokens are in flight one by one: each is one stage (a layer, or a card's entry) behind the one before it, and a step is
@@ -312,12 +314,20 @@ Long texts: at 600 and 1,200 tokens blocks are as near to the old way (1e-6) as 
 on the logits differ by 2e-3 to 5e-3 because a few expert picks fall the other way (11 of 617,120 at 2,200 tokens); there blocks and the
 delta-net on the processor made the same picks and gave the same difference, so it is a tie decided by rounding. The written tokens were equal.
 
-A token in a block of 64 (11.7 ms): 5.9 waiting for the cards, 4.3 experts from RAM, 0.5 each for attention, queueing and the streams.
+Two sets of blocks taking turns (the build after; blocks of 64, the same tokens and the same expert picks as with one set):
+
+| | One set | Two sets |
+|---|---|---|
+| 200 tokens, unseen text | 86.3 tok/s | 111.6, 111.9, 113.6 (blocks of 32: 110.8) |
+| 2,628 tokens | 92.0 tok/s | 141.6 |
+
+Writing is not touched by it (19.6 to 20.8; one run gave 15.1, not explained, not seen again).
+
+A token in a block of 64, one set (11.7 ms): 5.9 waiting for the cards, 4.3 experts from RAM, 0.5 each for attention, queueing and the streams.
 
 ### Open, in the order it would be done
 
-1. Reading: 85 tok/s against llama.cpp's 146 to 167. The cards wait while the processor does the experts from RAM (4.3 of 11.7 ms): two
-   blocks a card, one on the card while the processor works for the other. Then an expert that several tokens picked read once for all.
+1. Reading: 142 tok/s on a long text against llama.cpp's 146 to 167. Next: an expert that several tokens of a block picked read once for all.
 2. Writing: 18 to 20 tok/s against 19 to 21, less after a long text. Next: the experts no card holds overlapped with the card's work, the
    streams on the card so that layers without a decision for the host share a trip, the attention's cache on the card.
 3. The third card of cesarops4 (it runs the llama.cpp seat): with it 84 % of the experts would fit on cards.
