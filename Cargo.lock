@@ -1870,8 +1870,6 @@ dependencies = [
 [[package]]
 name = "cubecl-ir"
 version = "0.11.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2ad4a314873d57982a69ae680befc183b9d23d473d5d76a7a77b20e6c4e3c0b"
 dependencies = [
  "bumpalo",
  "cubecl-common",

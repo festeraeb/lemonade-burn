@@ -1284,13 +1284,24 @@ impl HostSide {
 }
 
 /// Open the cards named in `spec`, separated by commas: CUDA device numbers when built with `cuda`, else wgpu specs such as
-/// `discrete:1` (see `LB_WGPU_DEVICE`) or PCI addresses (`0000:3d:00.0`).
+/// `discrete:1` (see `LB_WGPU_DEVICE`) or PCI addresses (`0000:3d:00.0`); with the `hip` feature also `hip:N` or
+/// `hip:N@<pci address>` for a card on the HIP runtime.
 pub fn open_cards(spec: &str) -> R<Vec<Gpu>> {
     spec.split(',')
         .map(|s| {
             let s = s.trim();
             #[cfg(feature = "cuda")]
             return Gpu::open_cuda(s.parse().map_err(|_| format!("card {s:?}: a CUDA device number"))?);
+            // `hip:N` is HIP device N (ROCm's order inside ROCR_VISIBLE_DEVICES); `hip:N@0000:3d:00.0` also says which card
+            // that is, so that its profile is found
+            #[cfg(feature = "hip")]
+            if let Some(rest) = s.strip_prefix("hip:") {
+                let (n, pci) = match rest.split_once('@') {
+                    Some((n, p)) => (n, Some(p)),
+                    None => (rest, None),
+                };
+                return Gpu::open_hip(n.parse().map_err(|_| format!("card {s:?}: hip:N"))?, pci);
+            }
             // a bare PCI address (0000:3d:00.0, as the fleet's recipe book names a card) is that card
             #[cfg(not(feature = "cuda"))]
             return if s.split(':').count() == 3 && s.contains('.') && s.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.') { Gpu::open_wgpu(&format!("bus:{s}")) } else { Gpu::open_wgpu(s) };
@@ -1301,6 +1312,8 @@ pub fn open_cards(spec: &str) -> R<Vec<Gpu>> {
 /// Put `m` on the cards the environment names, for a program without options of its own for it (the server). Nothing is done
 /// without `LB_NC_CARDS`. The knobs:
 /// * `LB_NC_CARDS`: the cards, as [`open_cards`] reads them;
+/// * `LB_NC_RUNTIME=hip` (build with the `hip` feature): the cards run on ROCm's HIP instead of Vulkan; `LB_NC_CARDS` then
+///   lists their addresses in the order of `ROCR_VISIBLE_DEVICES`;
 /// * `LB_NC_CARD_MB`: what each may hold in all, MB, one number a card (default: one number, 14000);
 /// * `LB_NC_EXPERT_MB`: what each card may hold of routed experts, MB (one number for all, or one a card); the dense
 ///   matrices come on top and `LB_NC_CARD_MB` then only has to be large enough for them;
@@ -1317,6 +1330,13 @@ pub fn attach_from_env(m: &mut Model<'_>, g: &GgufSet) -> R<Option<(Loaded, Arc<
     let Ok(cards) = std::env::var("LB_NC_CARDS") else { return Ok(None) };
     let var = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
     let nums = |n: &str, v: &str| -> R<Vec<usize>> { v.split(',').map(|x| x.trim().parse().map_err(|_| format!("{n}={v:?}: numbers separated by commas"))).collect() };
+    // LB_NC_RUNTIME=hip: the cards are given by address in the order ROCm sees them (ROCR_VISIBLE_DEVICES), so the i-th is
+    // HIP device i
+    let cards = match var("LB_NC_RUNTIME").as_deref() {
+        Some("hip") => cards.split(',').enumerate().map(|(i, c)| if c.trim().starts_with("hip:") { c.trim().to_string() } else { format!("hip:{i}@{}", c.trim()) }).collect::<Vec<_>>().join(","),
+        Some(other) if other != "vulkan" && other != "cuda" => return Err(format!("LB_NC_RUNTIME={other:?}: hip, vulkan or cuda")),
+        _ => cards,
+    };
     let gpus = open_cards(&cards)?;
     let mut card_mb = nums("LB_NC_CARD_MB", &var("LB_NC_CARD_MB").unwrap_or_else(|| "14000".into()))?;
     if card_mb.len() == 1 {

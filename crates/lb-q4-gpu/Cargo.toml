@@ -16,6 +16,10 @@ cuda = ["cubecl/cuda", "dep:cudarc"]
 # The wgpu runtime with the SPIR-V compiler on Vulkan (cubecl `vulkan` = `wgpu-spirv`) instead of WGSL: f16, dot products and
 # subgroup ops where the driver has them. Off by default; see docs/ENGINE_VULKAN.md.
 vulkan = ["cubecl/vulkan"]
+# The cubecl-hip runtime (AMD cards through ROCm) beside wgpu. `LB_HIP_DEVICE=N` opens HIP device N (ROCm's order inside
+# `ROCR_VISIBLE_DEVICES`). Nothing is linked at build time: libamdhip64 and libhiprtc are loaded at run time, so they have to be
+# on the library path (a ROCm or TheRock install).
+hip = ["cubecl/hip"]
 
 
 [dependencies]
