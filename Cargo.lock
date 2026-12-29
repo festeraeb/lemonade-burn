@@ -4248,6 +4248,7 @@ dependencies = [
  "burn",
  "clap",
  "movidius-rust",
+ "serde_json",
 ]
 
 [[package]]
