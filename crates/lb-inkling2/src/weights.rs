@@ -190,7 +190,7 @@ pub struct Model<'a> {
     pub kv_f16: bool,
 }
 
-fn info<'g>(g: &'g GgufSet, name: &str, dims: &[usize]) -> Result<&'g TensorInfo> {
+pub fn info<'g>(g: &'g GgufSet, name: &str, dims: &[usize]) -> Result<&'g TensorInfo> {
     let t = g.tensor(name).ok_or_else(|| anyhow!("missing tensor {name}"))?;
     if t.dims != dims {
         bail!("tensor {name} has dims {:?}, expected {dims:?}", t.dims);
@@ -199,7 +199,7 @@ fn info<'g>(g: &'g GgufSet, name: &str, dims: &[usize]) -> Result<&'g TensorInfo
 }
 
 /// Quantised matrix view, dims checked; rows = product of dims[1..].
-fn qmat<'a>(g: &'a GgufSet, name: &str, dims: &[usize]) -> Result<QuantMat<'a>> {
+pub fn qmat<'a>(g: &'a GgufSet, name: &str, dims: &[usize]) -> Result<QuantMat<'a>> {
     info(g, name, dims)?;
     let (f, t) = g.find(name).ok_or_else(|| anyhow!("missing tensor {name}"))?;
     if t.ty.row_bytes(t.dims[0]).is_none() {
@@ -210,7 +210,7 @@ fn qmat<'a>(g: &'a GgufSet, name: &str, dims: &[usize]) -> Result<QuantMat<'a>> 
 }
 
 /// Whole tensor as f32, dims checked.
-fn vecf(g: &GgufSet, name: &str, dims: &[usize]) -> Result<Vec<f32>> {
+pub fn vecf(g: &GgufSet, name: &str, dims: &[usize]) -> Result<Vec<f32>> {
     info(g, name, dims)?;
     g.tensor_f32(name).ok_or_else(|| anyhow!("missing tensor {name}"))
 }

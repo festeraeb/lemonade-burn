@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/lb-ternary", "crates/lb-convert", "crates/lb-model", "crates/lb-server", "crates/lb-gguf", "crates/lb-lfm2", "crates/lb-ternary-gpu", "crates/lb-q4-gpu", "crates/lb-calibrate", "crates/lb-addmodel", "crates/lb-expert-predict", "crates/lb-expert-host", "crates/lb-qwen35", "crates/lb-littlebit", "crates/lb-card-profile", "crates/lb-mimo2", "crates/lb-deepseek4", "crates/lb-inkling2", "crates/lb-capture", "crates/lb-qwen4", "crates/lb-table-host", "crates/lb-kimi-linear", "tools/shader-debug", "crates/lb-diffusion", "crates/lb-units", "crates/lb-myriad", "crates/lb-cofire", "crates/lb-gemma4", "crates/lb-embed"]
+members = ["crates/lb-ternary", "crates/lb-convert", "crates/lb-model", "crates/lb-server", "crates/lb-gguf", "crates/lb-lfm2", "crates/lb-ternary-gpu", "crates/lb-q4-gpu", "crates/lb-calibrate", "crates/lb-addmodel", "crates/lb-expert-predict", "crates/lb-expert-host", "crates/lb-qwen35", "crates/lb-littlebit", "crates/lb-card-profile", "crates/lb-mimo2", "crates/lb-deepseek4", "crates/lb-inkling2", "crates/lb-capture", "crates/lb-qwen4", "crates/lb-table-host", "crates/lb-kimi-linear", "tools/shader-debug", "crates/lb-diffusion", "crates/lb-units", "crates/lb-myriad", "crates/lb-cofire", "crates/lb-gemma4", "crates/lb-embed", "crates/lb-glimmer"]
 # patched copies of crates.io crates: each is its own package (`cd vendor/cubecl-common && cargo test`)
 exclude = ["vendor"]
 # `cargo build` at the root stays CPU-only; the GPU crates (wgpu) build with -p or the `gpu` features.
@@ -35,6 +35,7 @@ lb-expert-host = { path = "crates/lb-expert-host" }
 lb-littlebit = { path = "crates/lb-littlebit" }
 lb-card-profile = { path = "crates/lb-card-profile" }
 lb-gemma4 = { path = "crates/lb-gemma4" }
+lb-glimmer = { path = "crates/lb-glimmer" }
 cubecl = { version = "=0.11.2", default-features = false, features = ["std", "wgpu"] }
 burn = { version = "=0.22.1", default-features = false, features = ["std", "flex", "extension"] }
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }

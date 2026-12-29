@@ -23,6 +23,12 @@ pub const EOS_ID: u32 = 200006;
 pub const INKLING2_PRE: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 pub fn from_gguf(g: &GgufSet) -> Result<Tokenizer> {
+    from_gguf_n(g, VOCAB_SIZE)
+}
+
+/// The same tokenizer for another model of the family (`tokenizer.ggml.pre = inkling2`), with that model's own number of real
+/// tokens: the first `n_real` entries of the GGUF's list.
+pub fn from_gguf_n(g: &GgufSet, n_real: usize) -> Result<Tokenizer> {
     let pre = g.meta_str("tokenizer.ggml.pre").unwrap_or("");
     if g.meta_str("tokenizer.ggml.model") != Some("gpt2") || pre != "inkling2" {
         return Err(anyhow!("tokenizer model/pre {:?}/{pre:?} not supported (gpt2/inkling2)", g.meta_str("tokenizer.ggml.model")));
@@ -31,11 +37,11 @@ pub fn from_gguf(g: &GgufSet) -> Result<Tokenizer> {
     let toks = meta.get("tokenizer.ggml.tokens").and_then(|v| v.as_array()).ok_or_else(|| anyhow!("no tokens"))?;
     let merges = meta.get("tokenizer.ggml.merges").and_then(|v| v.as_array()).ok_or_else(|| anyhow!("no merges"))?;
     let types = meta.get("tokenizer.ggml.token_type").and_then(|v| v.as_array()).ok_or_else(|| anyhow!("no token_type"))?;
-    if toks.len() < VOCAB_SIZE || types.len() < VOCAB_SIZE {
-        return Err(anyhow!("token list has {} entries / token_type {}, need at least {VOCAB_SIZE}", toks.len(), types.len()));
+    if toks.len() < n_real || types.len() < n_real {
+        return Err(anyhow!("token list has {} entries / token_type {}, need at least {n_real}", toks.len(), types.len()));
     }
-    let toks: Vec<&str> = toks[..VOCAB_SIZE].iter().enumerate().map(|(i, t)| t.as_str().ok_or_else(|| anyhow!("token {i} is not a string"))).collect::<Result<_>>()?;
-    let mut vocab: HashMap<String, u32> = HashMap::with_capacity(VOCAB_SIZE);
+    let toks: Vec<&str> = toks[..n_real].iter().enumerate().map(|(i, t)| t.as_str().ok_or_else(|| anyhow!("token {i} is not a string"))).collect::<Result<_>>()?;
+    let mut vocab: HashMap<String, u32> = HashMap::with_capacity(n_real);
     for (i, t) in toks.iter().enumerate() {
         if let Some(prev) = vocab.insert(t.to_string(), i as u32) {
             return Err(anyhow!("duplicate token {t:?} at ids {prev} and {i}"));
@@ -62,7 +68,7 @@ pub fn from_gguf(g: &GgufSet) -> Result<Tokenizer> {
     {
         let mut special = Vec::new();
         let mut user = Vec::new();
-        for (i, t) in types.iter().take(VOCAB_SIZE).enumerate() {
+        for (i, t) in types.iter().take(n_real).enumerate() {
             match t.as_u64() {
                 Some(3) => special.push(AddedToken::from(toks[i].to_string(), true)),
                 Some(4) => user.push(AddedToken::from(toks[i].to_string(), false)),
