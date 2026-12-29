@@ -33,6 +33,9 @@ pub const MOE_TOPK: &str = "ffn_moe_topk";
 pub const MOE_WEIGHTS: &str = "ffn_moe_weights_scaled";
 /// The sum of the weighted expert outputs, in the latent. `moe_latent_size` a token.
 pub const MOE_OUT: &str = "ffn_moe_out";
+/// The delta-net's projections of a token (q, the keys, the values) before the convolution. Ours is the channels of one
+/// token; the reference holds the convolution's whole input: `[d_conv - 1 + tokens][channels]`, the state's columns first.
+pub const QKV: &str = "conv_input";
 /// What the delta-net reads from its state after the last update of a token, before the output gate. Ours is
 /// `[head][value width]` a token; the reference keeps every update at the op's full width: `[key width][head][token * updates]`.
 pub const DELTA_OUT: &str = "attn_output";
@@ -51,3 +54,8 @@ pub const RESULT_OUTPUT: &str = "result_output";
 
 /// Layer values that ours and the reference hold in the same layout.
 pub const SAME_LAYOUT: [&str; 9] = [ATTN_NORM, MOE_PROBS, MOE_WEIGHTS, MOE_UP, MOE_ACT, MOE_DOWN, MOE_OUT, FFN_UP, FFN_ACT];
+
+/// Values that stand at most ONE product with a rounded input behind the layer's input (the read is exact, the delta-net
+/// and attention work in f32 after their projections). The others stand behind two or more such products: the experts
+/// behind `latent_down` and `up`, the shared feed-forward behind the mixer's output matrix and its own `up`.
+pub const ONE_PRODUCT: [&str; 6] = [ATTN_NORM, QKV, DELTA_OUT, KQV, MOE_PROBS, MOE_WEIGHTS];

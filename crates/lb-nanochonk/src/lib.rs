@@ -25,5 +25,5 @@ pub mod tokenizer;
 pub mod weights;
 
 pub use config::{Config, FfnKind, Mixer};
-pub use model::{deinterleave, interleave, Model, State};
+pub use model::{deinterleave, interleave, Feed, Model, State};
 pub use tap::Taps;

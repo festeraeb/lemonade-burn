@@ -32,6 +32,18 @@ pub struct State {
     ik: Vec<Vec<f32>>,
 }
 
+/// Values of the reference put in place of ours inside one layer, for the check tool: what do the products AFTER them give on
+/// the reference's own input? (ggml rounds the input of every product with a quantised matrix to 8 bits a block of 32; a
+/// difference of 1e-7 before such a product can move one value over a rounding step, and after a squared ReLU one step
+/// is up to 2.)
+#[derive(Default, Clone, Copy)]
+pub struct Feed<'f> {
+    /// the plain or shared feed-forward after its activation (`ffn_sqr(relu)`)
+    pub ffn_act: Option<&'f [f32]>,
+    /// the routed experts' sum in the latent (`ffn_moe_out`)
+    pub moe_out: Option<&'f [f32]>,
+}
+
 /// `out[r] = W[r, :] . x`.
 fn matvec_raw(w: &QuantMat<'_>, x: &[f32]) -> Vec<f32> {
     debug_assert_eq!(x.len(), w.cols);
@@ -100,6 +112,7 @@ impl<'a> Model<'a> {
         let mut qkv = self.mm(&d.wq, x);
         qkv.extend(self.mm(&d.wk, x));
         qkv.extend(self.mm(&d.wv, x));
+        tap::put(taps, tap::QKV, il, &qkv);
         let mixed = math::conv_step(&mut st.conv[il], &qkv, &d.conv, c.d_conv);
         let beta: Vec<f32> = self.mm(&d.beta, x).into_iter().map(math::sigmoid).collect();
         let mut g: Vec<f32> = self.mm(&d.alpha, x).iter().zip(&d.dt_b).zip(&d.a).map(|((a, b), s)| math::softplus(a + b) * s).collect();
@@ -149,18 +162,21 @@ impl<'a> Model<'a> {
     /// carry the order.
     fn attention(&self, il: usize, a: &Attn<'_>, x: &[f32], st: &mut State, taps: &mut Option<&mut Taps>) -> Vec<f32> {
         let c = &self.cfg;
-        let mut q = self.mm(&a.wq, x);
+        let q = self.mm(&a.wq, x);
         let mut k = self.mm(&a.wk, x);
         let mut v = self.mm(&a.wv, x);
+        // Measured against llama.cpp 2026-12-29 on four attention layers (what attention hands on, relative difference):
+        // keys and values rounded to half precision as its cache holds them, queries and softmax weights left in f32:
+        // 1.5e-6 to 1.0e-5; queries rounded too: 3.2e-5 to 9.6e-5; weights rounded too: 8.3e-5 to 1.6e-4; nothing rounded:
+        // 1.9e-4 to 2.2e-4. So only the cache rounds.
         if self.round {
-            f16r(&mut q);
             f16r(&mut k);
             f16r(&mut v);
         }
         st.kc[il].extend_from_slice(&k);
         st.vc[il].extend_from_slice(&v);
         let cells = self.indexer(&a.idx, x, &mut st.ik[il]);
-        let o = math::attend(&q, &st.kc[il], &st.vc[il], c.n_head, 1, c.head_dim, cells.as_deref());
+        let o = math::attend(&q, &st.kc[il], &st.vc[il], c.n_head, 1, c.head_dim, cells.as_deref(), false);
         tap::put(taps, tap::KQV, il, &o);
         self.mm(&a.wo, &o)
     }
@@ -184,7 +200,7 @@ impl<'a> Model<'a> {
 
     /// `build_moe`: the routed experts work on a narrow copy of `routed` (the streams as they were before the mixer wrote),
     /// the shared expert on `x`.
-    fn moe(&self, il: usize, m: &Moe<'_>, x: &[f32], routed: &[f32], taps: &mut Option<&mut Taps>) -> Vec<f32> {
+    fn moe(&self, il: usize, m: &Moe<'_>, x: &[f32], routed: &[f32], taps: &mut Option<&mut Taps>, feed: &Feed<'_>) -> Vec<f32> {
         let c = &self.cfg;
         let (probs, ids, w) = self.route(il, m, routed);
         tap::put(taps, tap::MOE_PROBS, il, &probs);
@@ -203,11 +219,17 @@ impl<'a> Model<'a> {
             sum.iter_mut().zip(&y).for_each(|(s, y)| *s += y * we);
         }
         tap::put(taps, tap::MOE_OUT, il, &sum);
+        if let Some(theirs) = feed.moe_out {
+            sum.copy_from_slice(theirs);
+        }
         let normed = math::rms_norm_w(&sum, &m.routed_norm, c.eps);
         let mut h = self.mm(&m.up_shexp, x);
         tap::put(taps, tap::FFN_UP, il, &h);
         math::relu_sqr(&mut h, c.relu_clamp);
         tap::put(taps, tap::FFN_ACT, il, &h);
+        if let Some(theirs) = feed.ffn_act {
+            h.copy_from_slice(theirs);
+        }
         let mut out = self.mm(&m.down_shexp, &h);
         let wide = self.mm(&m.latent_up, &normed);
         out.iter_mut().zip(&wide).for_each(|(o, w)| *o += w);
@@ -216,6 +238,11 @@ impl<'a> Model<'a> {
 
     /// One layer of `build_trunk` on `streams` (`[stream][n_embd]`), with the layer's own part of the state.
     pub fn layer(&self, il: usize, streams: &mut [f32], st: &mut State, taps: &mut Option<&mut Taps>) {
+        self.layer_fed(il, streams, st, taps, &Feed::default())
+    }
+
+    /// [`Model::layer`] with values of the reference put in place of ours where `feed` holds them.
+    pub fn layer_fed(&self, il: usize, streams: &mut [f32], st: &mut State, taps: &mut Option<&mut Taps>, feed: &Feed<'_>) {
         let c = &self.cfg;
         let l: &Layer<'_> = &self.w.layers[il];
         let cur = self.read(streams, &l.attn_port.read, &l.attn_norm);
@@ -238,12 +265,15 @@ impl<'a> Model<'a> {
                 tap::put(taps, tap::FFN_UP, il, &h);
                 math::relu_sqr(&mut h, c.relu_clamp);
                 tap::put(taps, tap::FFN_ACT, il, &h);
+                if let Some(theirs) = feed.ffn_act {
+                    h.copy_from_slice(theirs);
+                }
                 let update = self.mm(down, &h);
                 math::hc_write(streams, &port.mix, &port.write, &update);
             }
             FfnW::Moe { norm, port, moe } => {
                 let cur = self.read(streams, &port.read, norm);
-                let update = self.moe(il, moe, &cur, routed.as_deref().unwrap(), taps);
+                let update = self.moe(il, moe, &cur, routed.as_deref().unwrap(), taps, feed);
                 math::hc_write(streams, &port.mix, &port.write, &update);
             }
         }

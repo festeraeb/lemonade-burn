@@ -75,12 +75,26 @@ pub fn relu_sqr(x: &mut [f32], limit: f32) {
     }
 }
 
+/// `sum_j w[j] * x(j)` the way ggml's f32 product adds a short row on this kind of processor: the first product, then one
+/// fused multiply-add a term. Found 2026-12-29 by rebuilding the first layer's input for two tokens with several orders:
+/// only this one gave the reference's exact bits (3072 of 3072 values); a sum in f64 gave 83 to 85 %. The exact bits matter
+/// in the first layer: its input comes straight from 8-bit embeddings, a dozen of its 3072 values lie exactly on a rounding
+/// step of the next product, and one bit decides which way they go.
+#[inline]
+fn fused_row(w: &[f32], x: impl Fn(usize) -> f32) -> f32 {
+    let mut s = w[0] * x(0);
+    for j in 1..w.len() {
+        s = w[j].mul_add(x(j), s);
+    }
+    s
+}
+
 /// The hyper-connection read of `build_trunk` (`read` without its norm): one weight a stream. `streams` holds stream `s` at
 /// `[s * n ..][..n]`.
 pub fn hc_read(streams: &[f32], w: &[f32], n: usize) -> Vec<f32> {
     let ns = w.len();
     debug_assert_eq!(streams.len(), ns * n);
-    (0..n).map(|e| (0..ns).map(|s| (w[s] * streams[s * n + e]) as f64).sum::<f64>() as f32).collect()
+    (0..n).map(|e| fused_row(w, |s| streams[s * n + e])).collect()
 }
 
 /// The hyper-connection write of `build_trunk`: `streams = mix @ streams + w (x) update`. `mix` is row-major as in the file:
@@ -93,7 +107,7 @@ pub fn hc_write(streams: &mut [f32], mix: &[f32], w: &[f32], update: &[f32]) {
     let old = streams.to_vec();
     for i in 0..ns {
         for e in 0..n {
-            let mixed = (0..ns).map(|j| (mix[i * ns + j] * old[j * n + e]) as f64).sum::<f64>() as f32;
+            let mixed = fused_row(&mix[i * ns..(i + 1) * ns], |j| old[j * n + e]);
             streams[i * n + e] = mixed + w[i] * update[e];
         }
     }
@@ -191,8 +205,10 @@ pub fn route(logits: &[f32], bias: &[f32], keep: usize, bias_on_logits: bool, no
 
 /// `build_attn_mha` without flash attention for ONE query token: every head scores all cached keys (`kc` and `vc` are
 /// `[cell][kv_head][dim]`), softmax, weighted values. Head `h` reads key/value head `h / (n_head / n_kv)`.
-/// `cells` limits the cells seen (the indexer's choice); `None` = all.
-pub fn attend(q: &[f32], kc: &[f32], vc: &[f32], n_head: usize, n_kv: usize, dim: usize, cells: Option<&[usize]>) -> Vec<f32> {
+/// `cells` limits the cells seen (the indexer's choice); `None` = all. `half_weights` rounds the softmax weights to half
+/// precision before they weigh the values. llama.cpp does NOT do that on the processor (measured, see `Model::attention`);
+/// the switch is kept for a backend that does.
+pub fn attend(q: &[f32], kc: &[f32], vc: &[f32], n_head: usize, n_kv: usize, dim: usize, cells: Option<&[usize]>, half_weights: bool) -> Vec<f32> {
     let n = kc.len() / (n_kv * dim);
     let scale = 1.0 / (dim as f32).sqrt();
     let group = n_head / n_kv;
@@ -210,7 +226,7 @@ pub fn attend(q: &[f32], kc: &[f32], vc: &[f32], n_head: usize, n_kv: usize, dim
             sum += *s;
         }
         for (i, s) in sc.iter().enumerate() {
-            let p = s / sum;
+            let p = if half_weights { half::f16::from_f32(s / sum).to_f32() } else { s / sum };
             let vv = &vc[(cell(i) * n_kv + kvh) * dim..][..dim];
             oh.iter_mut().zip(vv).for_each(|(o, v)| *o += p * v);
         }
@@ -290,6 +306,17 @@ mod tests {
         assert_eq!(s, vec![100.0, 200.0, 12.0, 18.0, 11.0, 22.0]);
     }
 
+    /// 1 + 2^-24 is not an f32: a plain product rounds it away before the sum, the fused one does not.
+    #[test]
+    fn the_read_adds_with_fused_multiply_adds_after_the_first_product() {
+        let a = 1.0f32 + f32::EPSILON;
+        // a * a = 1 + 2^-22 + 2^-46: the plain product is 1 + 2^-22, and the fused add of -(1 + 2^-22) keeps the 2^-46
+        let s = vec![-(1.0f32 + 2.0 * f32::EPSILON), a];
+        let got = hc_read(&s, &[1.0, a], 1)[0];
+        assert_eq!(got, f32::EPSILON * f32::EPSILON, "{got:e}");
+        assert_ne!(got, (a * a) - (1.0 + 2.0 * f32::EPSILON));
+    }
+
     #[test]
     fn the_convolution_is_causal_and_moves_its_window_on() {
         // one channel pair, kernel 3: state holds the two columns before
@@ -353,14 +380,21 @@ mod tests {
         let kc = [1.0f32, 0.0, 0.0, 1.0];
         let vc = [10.0f32, 0.0, 0.0, 20.0];
         let q = [50.0f32, 0.0, 0.0, 50.0];
-        let o = attend(&q, &kc, &vc, 2, 1, 2, None);
+        let o = attend(&q, &kc, &vc, 2, 1, 2, None, false);
         // each head points hard at one cell
         assert!((o[0] - 10.0).abs() < 1e-3 && o[1].abs() < 1e-3 && o[2].abs() < 1e-3 && (o[3] - 20.0).abs() < 1e-3, "{o:?}");
         // limited to cell 0, both heads read its value
-        let o = attend(&q, &kc, &vc, 2, 1, 2, Some(&[0]));
+        let o = attend(&q, &kc, &vc, 2, 1, 2, Some(&[0]), false);
         assert!((o[0] - 10.0).abs() < 1e-5 && (o[2] - 10.0).abs() < 1e-5, "{o:?}");
         // equal scores give the mean of the values
-        let o = attend(&[0.0, 0.0, 0.0, 0.0], &kc, &vc, 2, 1, 2, None);
+        let o = attend(&[0.0, 0.0, 0.0, 0.0], &kc, &vc, 2, 1, 2, None, false);
         assert!(close(o[0], 5.0) && close(o[1], 10.0), "{o:?}");
+        // three equal cells: a third is not a half-precision number, so the rounded weights no longer add up to one
+        let (kc3, vc3) = ([0.0f32; 6], [3.0f32, 0.0, 3.0, 0.0, 3.0, 0.0]);
+        let exact = attend(&[0.0, 0.0, 0.0, 0.0], &kc3, &vc3, 2, 1, 2, None, false);
+        let half = attend(&[0.0, 0.0, 0.0, 0.0], &kc3, &vc3, 2, 1, 2, None, true);
+        assert!(close(exact[0], 3.0));
+        let third = half::f16::from_f32(1.0 / 3.0).to_f32();
+        assert!(close(half[0], 9.0 * third) && half[0] != exact[0], "{half:?}");
     }
 }
