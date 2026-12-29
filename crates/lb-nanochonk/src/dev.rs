@@ -17,8 +17,9 @@
 //! The tiers of the routed experts (`tiers.rs` decides, most picked first):
 //! 1. on a card, in a bank a layer and card: the picked ones of a token run as one routed launch (`MxMat::multi`);
 //! 2. in RAM, a copy of their own: the processor does them while the cards work;
-//! 3. in the weight file: read when the router asks (`pread`, optionally past the page cache), then as tier 2. The file is
-//!    the model's own (on c4: the Optane copy) or the same file names in another folder (`disk_dir`: the SSD copy).
+//! 3. in the weight file (on c4: the Optane copy): computed straight from the mapped file, so what the page cache holds costs
+//!    no copy and the rest is read by the kernel when touched. With `direct` (past the page cache: what the disk itself
+//!    gives) or `disk_dir` (the same file names in another folder: the SSD copy) an expert is read with `pread` first.
 //!
 //! Numbers: the same as the processor path with llama.cpp's rounding off, up to the order of f32 sums in the kernels.
 
@@ -257,6 +258,9 @@ struct HostSide {
     ram: HashMap<(usize, usize), (Vec<u8>, Vec<u8>)>,
     shards: Vec<Shard>,
     direct: bool,
+    /// The file tier computes straight from the mapped file (what is in the page cache costs no copy; the rest the kernel reads
+    /// from the disk when touched). Off with `direct` or another folder: then an expert is read into memory first.
+    mapped: bool,
     /// the card of each layer
     layer_card: Vec<usize>,
     /// per delta layer: the convolution's weights a tap (`host::conv_taps`)
@@ -521,7 +525,7 @@ impl DevEngine {
         loaded.load_s = t0.elapsed().as_secs_f64();
         loaded.chain = k.chain && k.dense;
         let stats = Arc::new(Mutex::new(Stats::default()));
-        let host = HostSide { simd: kern::simd(), plan, ram, shards, direct: k.direct, layer_card, taps };
+        let host = HostSide { simd: kern::simd(), plan, ram, shards, direct: k.direct, mapped: !k.direct && k.disk_dir.is_none(), layer_card, taps };
         Ok((DevEngine { cards, host, chain: loaded.chain, latent: lat, stats: stats.clone() }, loaded, stats))
     }
 
@@ -818,7 +822,7 @@ impl HostSide {
         let FfnW::Moe { moe, .. } = &m.w.layers[il].ffn else { return Err(format!("layer {il} has no experts")) };
         let _t = prof::span(prof::ROUTE);
         let c = &m.cfg;
-        let (ids, w) = math::route(scores, &moe.probs_b, c.n_expert_used[il], c.bias_on_logits, c.w_norm, c.w_scale);
+        let (ids, w) = host::route(self.simd, scores, &moe.probs_b, c.n_expert_used[il], c.bias_on_logits, c.w_norm, c.w_scale);
         if let Some(p) = &m.picks {
             let mut p = p.lock().unwrap();
             ids.iter().for_each(|&e| *p.entry((il, e)).or_insert(0) += 1);
@@ -852,19 +856,22 @@ impl HostSide {
         let (ff, lat) = (moe.ff, c.latent);
         let t0 = Instant::now();
         let _t = prof::span(prof::COLD);
+        // an expert a thread when there are several; one alone has its rows shared among the threads
+        let run = |up: &QuantMat<'_>, down: &QuantMat<'_>| if cold.len() > 1 { host::expert_one(s, up, down, narrow, c.relu_clamp) } else { host::expert(s, up, down, narrow, c.relu_clamp) };
         let done: Vec<R<(Vec<f32>, u64, f64)>> = cold
             .par_iter()
             .map(|&(e, _, disk)| {
                 let (vu, vd) = (sub(&moe.up_exps, e * ff, ff), sub(&moe.down_exps, e * lat, lat));
-                if disk {
+                if !disk {
+                    let (up, down) = &self.ram[&(il, e)];
+                    Ok((run(&QuantMat::new(vu.ty, ff, lat, up), &QuantMat::new(vd.ty, lat, ff, down)), 0, 0.0))
+                } else if self.mapped {
+                    Ok((run(&vu, &vd), (vu.bytes.len() + vd.bytes.len()) as u64, 0.0))
+                } else {
                     let td = Instant::now();
                     let (up, down) = (self.read_file(vu.bytes)?, self.read_file(vd.bytes)?);
                     let ds = td.elapsed().as_secs_f64();
-                    let y = host::expert(s, &QuantMat::new(vu.ty, ff, lat, &up), &QuantMat::new(vd.ty, lat, ff, &down), narrow, c.relu_clamp);
-                    Ok((y, (up.len() + down.len()) as u64, ds))
-                } else {
-                    let (up, down) = &self.ram[&(il, e)];
-                    Ok((host::expert(s, &QuantMat::new(vu.ty, ff, lat, up), &QuantMat::new(vd.ty, lat, ff, down), narrow, c.relu_clamp), 0, 0.0))
+                    Ok((run(&QuantMat::new(vu.ty, ff, lat, &up), &QuantMat::new(vd.ty, lat, ff, &down)), (up.len() + down.len()) as u64, ds))
                 }
             })
             .collect();

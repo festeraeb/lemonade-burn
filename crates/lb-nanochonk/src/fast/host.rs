@@ -155,11 +155,54 @@ pub fn delta_mid(s: Simd, geo: &DeltaGeom, kd: usize, taps: &[f32], six: [&[f32]
     out
 }
 
-/// One routed expert from the bytes of its two matrices: `down(relu_sqr(up(x)))`.
+/// `math::route` without sorting all the scores: the `keep` best by the biased score (ties to the lower index), their unbiased
+/// scores divided by their sum and scaled.
+pub fn route(s: Simd, logits: &[f32], bias: &[f32], keep: usize, bias_on_logits: bool, norm: bool, scale: f32) -> (Vec<usize>, Vec<f32>) {
+    let mut probs = logits.to_vec();
+    kern::sigmoid(s, &mut probs);
+    // the best so far, best first
+    let mut top: Vec<(f32, usize)> = Vec::with_capacity(keep + 1);
+    for i in 0..logits.len() {
+        let v = if bias_on_logits { logits[i] } else { probs[i] } + bias[i];
+        if top.len() == keep && !(v > top[keep - 1].0) {
+            continue;
+        }
+        // behind every entry that is at least as good: an equal score keeps the lower index in front
+        let at = top.iter().position(|&(t, _)| v > t).unwrap_or(top.len());
+        top.insert(at, (v, i));
+        top.truncate(keep);
+    }
+    let ids: Vec<usize> = top.iter().map(|x| x.1).collect();
+    let mut w: Vec<f32> = ids.iter().map(|&i| probs[i]).collect();
+    if norm {
+        let sum = w.iter().sum::<f32>().max(6.103515625e-5);
+        w.iter_mut().for_each(|x| *x /= sum);
+    }
+    if scale != 0.0 && scale != 1.0 {
+        w.iter_mut().for_each(|x| *x *= scale);
+    }
+    (ids, w)
+}
+
+/// One routed expert from the bytes of its two matrices: `down(relu_sqr(up(x)))`, its rows shared among the pool's threads.
 pub fn expert(s: Simd, up: &QuantMat<'_>, down: &QuantMat<'_>, narrow: &[f32], clamp: f32) -> Vec<f32> {
     let mut h = mv(s, up, narrow);
     kern::relu_sqr(s, &mut h, clamp);
     mv(s, down, &h)
+}
+
+/// [`expert`] on the calling thread alone: for several experts at once, one a thread (measured on c4, an expert of 3.34 MB: 0.48 ms
+/// on one thread, 0.25 ms shared among 24, so five side by side are done in the time of two shared ones).
+pub fn expert_one(s: Simd, up: &QuantMat<'_>, down: &QuantMat<'_>, narrow: &[f32], clamp: f32) -> Vec<f32> {
+    assert!(narrow.len() == up.cols && up.rows == down.cols);
+    let mut h = vec![0f32; up.rows];
+    // SAFETY: `h` has `up.rows` values, `narrow` has `up.cols`
+    unsafe { kern::rows_dot(s, &Rows::of(up), narrow.as_ptr(), h.as_mut_ptr()) };
+    kern::relu_sqr(s, &mut h, clamp);
+    let mut y = vec![0f32; down.rows];
+    // SAFETY: `y` has `down.rows` values, `h` has `down.cols`
+    unsafe { kern::rows_dot(s, &Rows::of(down), h.as_ptr(), y.as_mut_ptr()) };
+    y
 }
 
 #[cfg(test)]
@@ -253,6 +296,33 @@ mod tests {
     }
 
     #[test]
+    fn the_router_picks_what_the_reference_picks() {
+        let mut r = rng(23);
+        for round in 0..200 {
+            let n = 512;
+            // some rounds with many equal scores, so that the order among equals is tried
+            let logits: Vec<f32> = (0..n).map(|_| if round % 4 == 0 { (r() * 3.0).round() } else { r() * 4.0 }).collect();
+            let bias: Vec<f32> = (0..n).map(|_| if round % 4 == 0 { 0.0 } else { r() * 0.1 }).collect();
+            for on_logits in [false, true] {
+                let (ids, w) = math::route(&logits, &bias, 10, on_logits, true, 3.16);
+                for s in levels() {
+                    let (i2, w2) = route(s, &logits, &bias, 10, on_logits, true, 3.16);
+                    // with equal sigmoid scores the two sigmoids (libm and vector code) may order neighbours differently
+                    if round % 4 != 0 || on_logits {
+                        assert_eq!(ids, i2, "round {round} {on_logits} {s:?}");
+                        near(&w2, &w, 1e-5);
+                    } else {
+                        let (mut a, mut b) = (w.clone(), w2.clone());
+                        a.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                        b.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                        near(&b, &a, 1e-5);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_product_and_an_expert_are_those_of_the_row_reader() {
         use lb_gguf::GgmlType;
         let mut r = rng(5);
@@ -267,6 +337,21 @@ mod tests {
         let want: Vec<f32> = (0..rows).map(|i| w.dot(i, &x)).collect();
         for s in levels() {
             near(&mv(s, &w, &x), &want, 1e-5);
+        }
+        // an expert alone on a thread is the shared one: `up` 96 x 192, `down` 192 x 96
+        let q8 = |rows: usize, cols: usize, r: &mut dyn FnMut() -> f32| {
+            let mut b = vec![0u8; rows * cols / 32 * 34];
+            for blk in b.chunks_mut(34) {
+                blk[..2].copy_from_slice(&half::f16::from_f32(0.02).to_le_bytes());
+                blk[2..].iter_mut().for_each(|x| *x = (r() * 127.0) as i8 as u8);
+            }
+            b
+        };
+        let (b2, b3) = (q8(96, 192, &mut r), q8(192, 96, &mut r));
+        let (up, down) = (QuantMat::new(GgmlType::Q8_0, 96, 192, &b2), QuantMat::new(GgmlType::Q8_0, 192, 96, &b3));
+        let xin: Vec<f32> = (0..192).map(|_| r()).collect();
+        for s in levels() {
+            near(&expert_one(s, &up, &down, &xin, 16.0), &expert(s, &up, &down, &xin, 16.0), 1e-6);
         }
     }
 
@@ -305,6 +390,45 @@ mod tests {
             }
             let t_delta = t.elapsed().as_secs_f64() / n as f64 * 1e6;
             println!("{s:?}: convolution with its SiLU {t_conv:.0} us (SiLU of {ch} alone {t_silu:.0} us), state updates {t_delta:.0} us");
+        }
+    }
+
+    /// Not a check: the time of one routed expert of this model's size on the processor, with all of the pool's threads and
+    /// with one. `cargo test --release -p lb-nanochonk --lib -- --ignored --nocapture expert_times`
+    #[test]
+    #[ignore]
+    fn expert_times() {
+        use lb_gguf::GgmlType;
+        use std::time::Instant;
+        let mut r = rng(9);
+        let (ff, lat) = (4096usize, 768usize);
+        let mk = |rows: usize, cols: usize, r: &mut dyn FnMut() -> f32| {
+            let mut b = vec![0u8; rows * cols / 32 * 17];
+            for blk in b.chunks_mut(17) {
+                blk[0] = 118;
+                blk[1..].iter_mut().for_each(|x| *x = (r() * 127.0) as i8 as u8);
+            }
+            b
+        };
+        let (ub, db) = (mk(ff, lat, &mut r), mk(lat, ff, &mut r));
+        let (up, down) = (QuantMat::new(GgmlType::MXFP4, ff, lat, &ub), QuantMat::new(GgmlType::MXFP4, lat, ff, &db));
+        let x: Vec<f32> = (0..lat).map(|_| r()).collect();
+        let one = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        for s in levels() {
+            let n = 20;
+            let t = Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(expert(s, &up, &down, &x, 16.0));
+            }
+            let all = t.elapsed().as_secs_f64() / n as f64 * 1e6;
+            let t = Instant::now();
+            one.install(|| {
+                for _ in 0..n {
+                    std::hint::black_box(expert(s, &up, &down, &x, 16.0));
+                }
+            });
+            let single = t.elapsed().as_secs_f64() / n as f64 * 1e6;
+            println!("{s:?}: one expert (3.34 MB) {all:.0} us with {} threads, {single:.0} us with one ({:.2} GB/s a thread)", rayon::current_num_threads(), 3.34e-3 / (single * 1e-6));
         }
     }
 }

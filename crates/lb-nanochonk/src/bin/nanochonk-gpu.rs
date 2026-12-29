@@ -223,8 +223,10 @@ fn main() -> Result<()> {
         if let (Some(p), true) = (trips_prompt, !gen.is_empty()) {
             println!("written tokens alone: {:.1} ms a token in trips, {:.1} ms a token on RAM and file experts", 1e3 * (s.trip_s - p.trip_s) / gen.len() as f64, 1e3 * (s.cpu_expert_s - p.cpu_expert_s) / gen.len() as f64);
         }
-        if s.served.disk > 0 {
-            println!("file tier: {:.1} MB read in {:.2} s ({:.0} MB/s)", s.served.disk_bytes as f64 / 1e6, s.served.disk_s, s.served.disk_bytes as f64 / 1e6 / s.served.disk_s.max(1e-9));
+        if s.served.disk > 0 && s.served.disk_s > 0.0 {
+            println!("file tier: {:.1} MB read in {:.2} s ({:.0} MB/s, the readers' time added up)", s.served.disk_bytes as f64 / 1e6, s.served.disk_s, s.served.disk_bytes as f64 / 1e6 / s.served.disk_s.max(1e-9));
+        } else if s.served.disk > 0 {
+            println!("file tier: {:.1} MB used straight from the mapped file", s.served.disk_bytes as f64 / 1e6);
         }
     }
     if let Some(f) = &a.count_out {

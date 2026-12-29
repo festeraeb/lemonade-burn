@@ -20,6 +20,18 @@
     "LB_Q4_ROWS": {
       "value": 4,
       "source": "docs/WORK_LOG.md (2026-11-07): rows 4 gave 1.16x (wgpu) / 1.31x (cuda) on the GTX 1070's distinct-expert stream. Same as the code default; measured on the GTX 1070 only."
+    },
+    "LB_MXMV_LANES_SHORT": {
+      "value": 2,
+      "source": "crates/lb-q4-gpu/tests/mxmv.rs (2026-12-29, t440 Quadro P1000, CUDA): nemochonk expert shapes x 10 picked, `up` lanes 2 with sub 1155 us (2 plain 1261, 1: 1361, 4: 2153, generic fp4 5488); `down` lanes 2 with sub 1233 us (2 plain 1399, 1: 1545, 4: 2248, generic 5093). Measured on the P1000 only, not on a GTX 1070 or P106"
+    },
+    "LB_MXMV_LANES_LONG": {
+      "value": 2,
+      "source": "same run as LB_MXMV_LANES_SHORT"
+    },
+    "LB_MXMV_SUB": {
+      "value": 1,
+      "source": "same run as LB_MXMV_LANES_SHORT: reading a code as a float's bits, 5 to 12 % at lanes 2; all results within 6.4e-8 of lb_gguf"
     }
   },
   "notes": [
