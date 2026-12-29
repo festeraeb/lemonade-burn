@@ -167,11 +167,17 @@ pub fn iq_gemm(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: &Handle, x_len
     launch(gpu, tab, mat, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, act, scale, tt, (0, n.div_ceil(tt), None), 0, 1);
 }
 
+/// Tokens a tile for a matrix of few rows: small tiles where large ones would leave most of the card without a cube.
+fn tile_for(n: usize, rows: usize) -> usize {
+    let tt = tile_tokens(n);
+    if n.div_ceil(tt) * rows.div_ceil(64) < 48 { 16 } else { tt }
+}
+
 /// [`iq_gemm`], in f32 whatever [`Gpu::half_read`] says: for products that a decision hangs on (a router).
 #[allow(clippy::too_many_arguments)]
 pub fn iq_gemm_full(gpu: &Gpu, tab: &Handle, mat: &IqMat, n: usize, x: &Handle, x_len: usize, x_off: usize, x_stride: usize, out: &Handle, out_len: usize, o_off: usize, o_stride: usize) {
     assert!(mat.cols % 32 == 0 && n > 0);
-    let tt = tile_tokens(n);
+    let tt = tile_for(n, mat.rows);
     launch_full(gpu, tab, mat, n, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride, 0, 1.0, tt, (0, n.div_ceil(tt), None), 0, 1);
 }
 

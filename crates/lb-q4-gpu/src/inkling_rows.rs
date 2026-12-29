@@ -1,15 +1,18 @@
-//! The attention of an inkling2_loop block for a prompt batch: what `inkling_ops::ik_attend` computes, with every kept key and value read once for up to
-//! 64 (token, head) rows of its key head instead of once for each of them. At 10,000 tokens those reads outweigh the model's weights.
+//! The attention and the loop control of an inkling2_loop block for a prompt batch: what `inkling_ops::ik_attend` and `ik_control` compute, with every
+//! kept key and value, and every control weight, read once for up to 64 rows instead of once for each of them. At 10,000 tokens the keys and values
+//! outweigh the model's weights; the control weights are 226 MB a token in Inkling 2 Mini.
 //!
 //! Keys count along the conversation, not along the ring: key `j` of a launch is token `first + j`, in column `(first + j) % cap`. So a sliding-window
-//! slot reads the keys its tokens can see and no others, and a mask is a comparison of positions. All in f32. `tests/inkling_rows.rs` compares it with
-//! `ik_attend`, which `lb-inkling2` checks against the CPU crate.
+//! slot reads the keys its tokens can see and no others, and a mask is a comparison of positions. All in f32. `tests/inkling_rows.rs` compares both with
+//! the kernels of `inkling_ops`, which `lb-inkling2` checks against the CPU crate.
 
 use crate::iq::{IqMat, K_F32};
 use crate::iqgemm::{iq_gemm_grouped_full, Groups};
 use crate::store::Gpu;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 type V4F = Vector<f32, Const<4>>;
 
@@ -33,7 +36,7 @@ fn pack_kernel(x: &[f32], out: &mut [f32], n: u32, stride: u32, m: u32) {
 /// score `sink` whose value is zero.
 #[cube(launch)]
 #[allow(clippy::too_many_arguments)]
-fn weights_kernel(lg: &mut [f32], r: &[f32], rb: &[f32], sink: &[f32], n: u32, first: u32, pos: u32, t0: u32, extent: u32, window: u32, stride: u32, #[comptime] rl: usize) {
+fn weights_kernel(lg: &mut [f32], r: &[f32], rb: &[V4F], sink: &[f32], n: u32, first: u32, pos: u32, t0: u32, extent: u32, window: u32, stride: u32, #[comptime] rl: usize) {
     let mut sm = Shared::<[f32]>::new_slice(256usize);
     let u = UNIT_POS as usize;
     let nn = n as usize;
@@ -43,11 +46,17 @@ fn weights_kernel(lg: &mut [f32], r: &[f32], rb: &[f32], sink: &[f32], n: u32, f
     let b = (t * heads + h) * nn;
     let here = pos + t as u32;
     let s = sink[(t0 as usize + t) * heads + h];
-    let mut rr = Array::<f32>::new(rl);
+    let rw = comptime!(rl / 4usize);
+    let mut rr = Array::<V4F>::new(rw);
     let ro = t * stride as usize + h * rl;
     #[unroll]
-    for j in 0..rl {
-        rr[j] = r[ro + j];
+    for j in 0..rw {
+        let mut v = V4F::new(r[ro + 4usize * j]);
+        #[unroll]
+        for i in 1..4usize {
+            v.insert(i, r[ro + 4usize * j + i]);
+        }
+        rr[j] = v;
     }
     let mut m = 0.0f32;
     let mut i = u;
@@ -59,13 +68,13 @@ fn weights_kernel(lg: &mut [f32], r: &[f32], rb: &[f32], sink: &[f32], n: u32, f
             if d < window {
                 a = lg[b + i] * 0.088_388_35f32 - s;
                 if d < extent {
-                    let ro = d as usize * rl;
-                    let mut e = 0.0f32;
+                    let ro = d as usize * rw;
+                    let mut e = rb[ro] * rr[0usize];
                     #[unroll]
-                    for j in 0..rl {
-                        e += rb[ro + j] * rr[j];
+                    for j in 1..rw {
+                        e = fma(rb[ro + j], rr[j], e);
                     }
-                    a += e;
+                    a += (e.extract(0usize) + e.extract(1usize)) + (e.extract(2usize) + e.extract(3usize));
                 }
             }
         }
@@ -203,17 +212,97 @@ fn values_kernel(wt: &[f32], kv: &[V4F], perm: &[u32], tiles: &[u32], part: &mut
     }
 }
 
+/// `cur[t][h]` and message `m0 + h` of token `t`, each over its rms, side by side in `out[t][h][2][e]`: a cube of 256 a (head x, token y).
+#[cube(launch)]
+fn pair_kernel(cur: &[f32], msg: &[f32], out: &mut [f32], e: u32, m0: u32, c_rows: u32, msg_rows: u32, eps: f32) {
+    let mut sm = Shared::<[f32]>::new_slice(512usize);
+    let u = UNIT_POS as usize;
+    let n = e as usize;
+    let h = CUBE_POS_X as usize;
+    let t = CUBE_POS_Y as usize;
+    let cb = (t * c_rows as usize + h % c_rows as usize) * n;
+    let mb = (t * msg_rows as usize + m0 as usize + h) * n;
+    let ob = (t * CUBE_COUNT_X as usize + h) * 2usize * n;
+    let mut a = 0.0f32;
+    let mut b = 0.0f32;
+    let mut i = u;
+    while i < n {
+        let x = cur[cb + i];
+        let y = msg[mb + i];
+        a += x * x;
+        b += y * y;
+        i += 256usize;
+    }
+    sm[u] = a;
+    sm[256usize + u] = b;
+    sync_cube();
+    let mut st = 128usize;
+    while st > 0usize {
+        if u < st {
+            sm[u] += sm[u + st];
+            sm[256usize + u] += sm[256usize + u + st];
+        }
+        sync_cube();
+        st = st / 2usize;
+    }
+    let ra = 1.0f32 / Sqrt::sqrt(sm[0usize] / (n as f32) + eps);
+    let rb = 1.0f32 / Sqrt::sqrt(sm[256usize] / (n as f32) + eps);
+    let mut i = u;
+    while i < n {
+        out[ob + i] = cur[cb + i] * ra;
+        out[ob + n + i] = msg[mb + i] * rb;
+        i += 256usize;
+    }
+}
+
+/// `out = cur - tanh(forget) cur + tanh(gain) msg`, a unit a (token, head, channel); `gf[t][h]` = gain `[e]`, then forget `[e]`.
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+fn blend_kernel(cur: &[f32], msg: &[f32], gf: &[f32], out: &mut [f32], e: u32, m0: u32, c_rows: u32, msg_rows: u32, heads: u32, m: u32) {
+    let p = ABSOLUTE_POS;
+    let n = e as usize;
+    if p < n * heads as usize * m as usize {
+        let th = p / n;
+        let i = p % n;
+        let t = th / heads as usize;
+        let h = th % heads as usize;
+        let x = cur[(t * c_rows as usize + h % c_rows as usize) * n + i];
+        let g = gf[th * 2usize * n + i];
+        let f = gf[(th * 2usize + 1usize) * n + i];
+        out[p] = x - Tanh::tanh(f) * x + Tanh::tanh(g) * msg[(t * msg_rows as usize + m0 as usize + h) * n + i];
+    }
+}
+
 macro_rules! b {
     ($h:expr, $n:expr) => {
         BufferArg::from_raw_parts($h.clone(), $n)
     };
 }
 
-/// The rows of a round, `tokens * nh` of them, in tiles of one key head: the same for every layer and batch. Kept by the caller, one for each round size.
-pub fn rows_of(gpu: &Gpu, tokens: usize, nh: usize, nkv: usize) -> Groups {
-    let ids: Vec<u32> = (0..tokens * nh).map(|s| (s % nh / (nh / nkv)) as u32).collect();
-    let a_head = tokens * nh / nkv;
-    Groups::tiled(gpu, &ids, nkv, if a_head <= 16 { 16 } else if a_head <= 32 { 32 } else { TILE })
+/// Groups of slots that depend on the size of a batch alone, made once.
+#[derive(Default)]
+pub struct Fixed(Mutex<HashMap<[usize; 4], Arc<Groups>>>);
+
+impl Fixed {
+    /// `tokens * rows` slots, `rows` a token in turn; row `r` of a token uses matrix `r / per`. Tiles of `tt`.
+    pub fn get(&self, gpu: &Gpu, tokens: usize, rows: usize, per: usize, tt: usize) -> Arc<Groups> {
+        let made = || {
+            let ids: Vec<u32> = (0..tokens * rows).map(|s| (s % rows / per) as u32).collect();
+            Arc::new(Groups::tiled(gpu, &ids, rows / per, tt))
+        };
+        self.0.lock().expect("groups").entry([tokens, rows, per, tt]).or_insert_with(made).clone()
+    }
+}
+
+/// The smallest tile that holds `n` rows, 64 beyond.
+fn tile(n: usize) -> usize {
+    if n <= 16 {
+        16
+    } else if n <= 32 {
+        32
+    } else {
+        TILE
+    }
 }
 
 /// Keys a cube of `values_kernel` for `n` keys.
@@ -243,13 +332,14 @@ pub fn part_floats(nh: usize, n: usize) -> usize {
 
 impl Gpu {
     /// Gated attention of `m` tokens from position `pos` into `out[m][nh * 128]`: [`Gpu::ik_attend`] for a prompt batch. Scratch: `qs` `m * nh * 128` floats,
-    /// `lg` at least `nh * keys`, `part` at least [`part_floats`]; the more they hold, the more tokens go in a round. `groups(tokens)` = [`rows_of`].
+    /// `lg` at least `nh * keys`, `part` at least [`part_floats`]; the more they hold, the more tokens go in a round.
     #[allow(clippy::too_many_arguments)]
     pub fn ik_attend_rows(
         &self, tab: &Handle, (q, q_len): (&Handle, usize), (r, r_len): (&Handle, usize), (gate, g_len): (&Handle, usize), stride: usize, sink: &Handle, kv: &Handle, rb: &Handle, qs: &Handle,
         (lg, lg_len): (&Handle, usize), (part, part_len): (&Handle, usize), out: &Handle, (nh, nkv, rl): (usize, usize, usize), (pos, m, cap): (usize, usize, usize), (extent, window): (usize, usize),
-        groups: &mut dyn FnMut(usize) -> std::sync::Arc<Groups>,
+        fixed: &Fixed,
     ) {
+        assert!(rl % 4 == 0 && rl <= 128);
         let (qd, kv_len) = (nh * 128, 2 * nkv * 128 * cap);
         unsafe {
             pack_kernel::launch(&self.client, crate::cube_count(m * qd, 256), CubeDim::new_1d(256), b!(q, q_len), b!(qs, m * qd), qd as u32, stride as u32, m as u32);
@@ -259,7 +349,7 @@ impl Gpu {
         while t0 < m {
             let at = pos + t0;
             let (ms, first, n) = round(at, m - t0, window.min(cap), nh, nkv, lg_len, part_len);
-            let g = groups(ms);
+            let g = fixed.get(self, ms, nh, nh / nkv, tile(ms * nh / nkv));
             // the keys of a head from column `first % cap` on, and what goes on at column 0
             let c0 = first % cap;
             let n1 = n.min(cap - c0);
@@ -275,7 +365,7 @@ impl Gpu {
             let from = |h: &Handle, floats: usize| h.clone().offset_start(4 * floats as u64);
             unsafe {
                 weights_kernel::launch(
-                    &self.client, CubeCount::Static(nh as u32, ms as u32, 1), CubeDim::new_1d(256), b!(lg, lgn), BufferArg::from_raw_parts(from(r, t0 * stride), r_len - t0 * stride), b!(rb, extent * rl), b!(sink, m * nh),
+                    &self.client, CubeCount::Static(nh as u32, ms as u32, 1), CubeDim::new_1d(256), b!(lg, lgn), BufferArg::from_raw_parts(from(r, t0 * stride), r_len - t0 * stride), b!(rb, extent * rl / 4), b!(sink, m * nh),
                     n as u32, first as u32, at as u32, t0 as u32, extent as u32, window as u32, stride as u32, rl,
                 );
                 self.tr("ik_weights", n);
@@ -292,6 +382,32 @@ impl Gpu {
             }
             t0 += ms;
         }
+    }
+
+    /// [`Gpu::ik_control`] for a prompt batch, same arguments; scratch: `pair` = `m * heads * 2 * e` floats, `g` = `m * heads * rank`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ik_control_rows(
+        &self, tab: &Handle, cur: &Handle, c_rows: usize, msg: &Handle, msg_rows: usize, m0: usize, (down, gain, forget): (&Handle, &Handle, &Handle), h0: usize, heads: usize, pair: &Handle, g: &Handle, out: &Handle,
+        m: usize, e: usize, rank: usize, eps: f32, fixed: &Fixed,
+    ) {
+        assert!(rank % 32 == 0 && e % 32 == 0);
+        let slots = m * heads;
+        let (pl, cl, ml) = (2 * slots * e, m * c_rows * e, m * msg_rows * e);
+        unsafe {
+            pair_kernel::launch(&self.client, CubeCount::Static(heads as u32, m as u32, 1), CubeDim::new_1d(256), b!(cur, cl), b!(msg, ml), b!(pair, pl), e as u32, m0 as u32, c_rows as u32, msg_rows as u32, eps);
+        }
+        let mat = |w: &Handle, words: usize, rows: usize, cols: usize| IqMat { w: w.clone(), w_words: words, kind: K_F32, rows, cols, row_bytes: 4 * cols, w_off: 4 * h0 * rows * cols };
+        // few rows, long ones: small tiles, so that more than a few cubes have work
+        let narrow = fixed.get(self, m, heads, 1, 16);
+        iq_gemm_grouped_full(self, tab, &mat(down, 8 * rank * e, rank, 2 * e), &narrow, 8 * rank * e, 1, pair, pl, 0, 2 * e, g, slots * rank, 0, rank);
+        let wide = fixed.get(self, m, heads, 1, tile(m));
+        for (w, off) in [(gain, 0), (forget, e)] {
+            iq_gemm_grouped_full(self, tab, &mat(w, 4 * rank * e, e, rank), &wide, 4 * rank * e, 1, g, slots * rank, 0, rank, pair, pl, off, 2 * e);
+        }
+        unsafe {
+            blend_kernel::launch(&self.client, crate::cube_count(slots * e, 256), CubeDim::new_1d(256), b!(cur, cl), b!(msg, ml), b!(pair, pl), b!(out, slots * e), e as u32, m0 as u32, c_rows as u32, msg_rows as u32, heads as u32, m as u32);
+        }
+        self.tr("ik_control", heads);
     }
 }
 

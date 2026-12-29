@@ -72,7 +72,13 @@ pub fn load(path: &Path, ctx: usize, budget_mb: usize) -> Result<(InkDev, Arc<Te
     let away: Vec<usize> = (0..places.len()).filter(|&i| places[i] != Place::Home).collect();
     eprintln!("inkling2: context {cap}, {} MB on the main card before experts; expert layers {}: {away:?}", trunk >> 20, if far.is_some() { "on the second card" } else { "left to the CPU" });
     let dm = DevModel::new(model, Gpu::open().map_err(|e| anyhow!(e))?, far, cap, &|i| places[i]).map_err(|e| anyhow!(e))?;
-    let seq = RefCell::new(Seq { cache: dm.cache(), toks: Vec::new() });
+    let mut cache = dm.cache();
+    if std::env::var("LB_WARMUP").map_or(true, |v| v.trim() != "0") {
+        let t = std::time::Instant::now();
+        dm.warm(&mut cache).map_err(|e| anyhow!(e))?;
+        eprintln!("inkling2: kernels ready after {:.1} s; prompts go in batches of up to {} tokens, in {} precision", t.elapsed().as_secs_f64(), dm.batch_max(), if dm.gpu().half_read() { "half" } else { "full" });
+    }
+    let seq = RefCell::new(Seq { cache, toks: Vec::new() });
     Ok((InkDev { dm, seq, vocab: model.cfg.n_vocab_unpadded }, codec, cap))
 }
 

@@ -2,11 +2,8 @@
 //! (`Gpu::ik_attend`, checked against the CPU crate by `inkling2-gpu check`), with the time of both.
 //! `CUDA_VISIBLE_DEVICES=GPU-... cargo test --release --features cuda -p lb-q4-gpu --test inkling_rows -- --nocapture`; `LB_SHARED_TIMES=0`: no timing.
 use lb_q4_gpu::inkling_ops::ik_chunks;
-use lb_q4_gpu::inkling_rows::{part_floats, rows_of};
-use lb_q4_gpu::iqgemm::Groups;
+use lb_q4_gpu::inkling_rows::{part_floats, Fixed};
 use lb_q4_gpu::{iq, Gpu};
-use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Instant;
 
 mod common;
@@ -23,6 +20,15 @@ struct Case {
     m: usize,
     /// Floats of the scores' buffer: how many tokens go in a round.
     lg: usize,
+}
+
+fn ms(gpu: &Gpu, go: &dyn Fn()) -> f64 {
+    go();
+    gpu.sync().unwrap();
+    let t = Instant::now();
+    (0..10).for_each(|_| go());
+    gpu.sync().unwrap();
+    t.elapsed().as_secs_f64() * 100.0
 }
 
 #[test]
@@ -47,7 +53,7 @@ fn rows_agree_with_one_at_a_time() {
         Case { name: "global, small scratch", cap: 4000, window: 4000, extent: 1024, pos: 3000, m: 20, lg: nh * 4000 },
     ];
     let mut r = Rng(0x5a17_33c9_0b2d_e841);
-    let mut kept: HashMap<usize, Arc<Groups>> = HashMap::new();
+    let fixed = Fixed::default();
     for c in cases {
         let (cap, m, n) = (c.cap, c.m, (c.pos + c.m).min(c.cap));
         let kvn = 2 * nkv * 128 * cap;
@@ -66,11 +72,10 @@ fn rows_agree_with_one_at_a_time() {
         let want = gpu.read_all(vec![(out0.clone(), m * qd)]).unwrap().remove(0);
         let part_len = part_floats(nh, cap).max(c.lg / 2);
         let (lg1, part1, qs, out1) = (z(c.lg), z(part_len), z(m * qd), z(m * qd));
-        let sizes = std::cell::RefCell::new(&mut kept);
         let new = || {
             gpu.ik_attend_rows(
                 &tab, (&q, ql), (&rel, rel_l), (&g, gl), stride, &sink, &kv, &rb, &qs, (&lg1, c.lg), (&part1, part_len), &out1, (nh, nkv, rl), (c.pos, m, cap), (c.extent, c.window),
-                &mut |t| sizes.borrow_mut().entry(t).or_insert_with(|| Arc::new(rows_of(&gpu, t, nh, nkv))).clone(),
+                &fixed,
             )
         };
         new();
@@ -85,19 +90,52 @@ fn rows_agree_with_one_at_a_time() {
             }
         }
         let took = if times {
-            let ms = |go: &dyn Fn()| {
-                go();
-                gpu.sync().unwrap();
-                let t = Instant::now();
-                (0..10).for_each(|_| go());
-                gpu.sync().unwrap();
-                t.elapsed().as_secs_f64() * 100.0
-            };
-            format!(", {:.2} ms (one at a time {:.2})", ms(&new), ms(&old))
+            format!(", {:.2} ms (one at a time {:.2})", ms(&gpu, &new), ms(&gpu, &old))
         } else {
             String::new()
         };
         println!("{}: {m} tokens from {}, {n} keys: worst {bad:.1e} of rms {rms:.2e} (token {}, channel {}){took}", c.name, c.pos, at / qd, at % qd);
+        if times {
+            gpu.sync().unwrap();
+            gpu.trace_start(true);
+            new();
+            let mut steps: Vec<(&str, f64)> = Vec::new();
+            for r in gpu.trace_take() {
+                match steps.iter_mut().find(|s| s.0 == r.name) {
+                    Some(s) => s.1 += r.dev_us,
+                    None => steps.push((r.name, r.dev_us)),
+                }
+            }
+            println!("    {}", steps.iter().map(|(n, us)| format!("{n} {:.2} ms", us / 1e3)).collect::<Vec<_>>().join(", "));
+        }
         assert!(bad < 2e-4);
+    }
+}
+
+#[test]
+fn control_agrees_with_one_at_a_time() {
+    let gpu = Gpu::open().expect("device");
+    let tab = iq::tables(&gpu);
+    let times = std::env::var("LB_SHARED_TIMES").map_or(true, |v| v != "0");
+    let fixed = Fixed::default();
+    let mut r = Rng(0x2b7e_1516_28ae_d2a6);
+    // tokens, heads, first head, rows of `cur`, first message, messages a token; width, rank
+    for (m, heads, h0, c_rows, m0, msg_rows, e, rank) in [(256usize, 3usize, 0usize, 1usize, 8usize, 48usize, 2304usize, 64usize), (256, 3, 0, 3, 44, 48, 2304, 64), (100, 1, 3, 1, 47, 48, 2304, 64), (5, 3, 0, 3, 0, 4, 96, 32)] {
+        let mut rows = |n: usize, a: f32| -> Vec<f32> { (0..n).map(|_| a * r.unit()).collect() };
+        let (cur, msg) = (gpu.upload_f32(&rows(m * c_rows * e, 5.0)), gpu.upload_f32(&rows(m * msg_rows * e, 2.0)));
+        let (down, gain, forget) = (gpu.upload_f32(&rows(8 * rank * e, 0.03)), gpu.upload_f32(&rows(4 * rank * e, 0.2)), gpu.upload_f32(&rows(4 * rank * e, 0.2)));
+        let z = |n: usize| gpu.upload_f32(&vec![0f32; n]);
+        let (g, pair, a, b) = (z(m * heads * rank), z(m * heads * 2 * e), z(m * heads * e), z(m * heads * e));
+        let old = || gpu.ik_control(&cur, c_rows, &msg, msg_rows, m0, (&down, &gain, &forget), h0, heads, &g, &a, m, e, rank, 1e-6);
+        let new = || gpu.ik_control_rows(&tab, &cur, c_rows, &msg, msg_rows, m0, (&down, &gain, &forget), h0, heads, &pair, &g, &b, m, e, rank, 1e-6, &fixed);
+        old();
+        new();
+        let got = gpu.read_all(vec![(a.clone(), m * heads * e), (b.clone(), m * heads * e)]).unwrap();
+        let rms = (got[0].iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / got[0].len() as f64).sqrt();
+        let bad = got[0].iter().zip(&got[1]).fold(0f64, |w, (x, y)| w.max((*x as f64 - *y as f64).abs() / rms));
+        let moved = got[0].iter().zip(&got[1]).all(|(x, y)| x.is_finite() && y.is_finite());
+        let took = if times { format!(", {:.2} ms (one at a time {:.2})", ms(&gpu, &new), ms(&gpu, &old)) } else { String::new() };
+        println!("control: {m} tokens, {heads} heads from {h0}, {c_rows} rows: worst {bad:.1e} of rms {rms:.2e}{took}");
+        assert!(moved && rms > 0.1 && bad < 2e-5);
     }
 }
