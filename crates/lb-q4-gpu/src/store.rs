@@ -190,6 +190,11 @@ pub fn pick_cube_device() -> Result<cubecl::Device, String> {
         let n: usize = spec.trim().parse().map_err(|_| format!("LB_CUDA_DEVICE {spec:?}: index must be a number"))?;
         return cubecl::Device::cuda(n).map_err(|e| format!("CUDA device {n}: {e} (build lb-q4-gpu with --features cuda; libcuda + libnvrtc on the library path)"));
     }
+    #[cfg(feature = "hip")]
+    if let Ok(spec) = std::env::var("LB_HIP_DEVICE") {
+        let n: usize = spec.trim().parse().map_err(|_| format!("LB_HIP_DEVICE {spec:?}: index must be a number"))?;
+        return cubecl::Device::rocm(n).map_err(|e| format!("HIP device {n}: {e} (libamdhip64 and libhiprtc on the library path?)"));
+    }
     Ok(cubecl::Device::Wgpu(pick_device()?))
 }
 
@@ -361,6 +366,14 @@ impl Gpu {
     pub fn open_cuda(index: usize) -> Result<Self, String> {
         let dev = cubecl::Device::cuda(index).map_err(|e| format!("CUDA device {index}: {e}"))?;
         Self::open_device(dev, None)
+    }
+
+    /// Open HIP device `index` (ROCm's order inside `ROCR_VISIBLE_DEVICES`). `pci`: the card's address when the caller knows it
+    /// (`0000:da:00.0`), so that the card's profile and facts are found as for the Vulkan runtime.
+    #[cfg(feature = "hip")]
+    pub fn open_hip(index: usize, pci: Option<&str>) -> Result<Self, String> {
+        let dev = cubecl::Device::rocm(index).map_err(|e| format!("HIP device {index}: {e}"))?;
+        Self::open_device(dev, pci.map(|p| wgpu_card(&format!("bus:{p}"))))
     }
 
     /// Open a wgpu adapter by spec (`discrete:N`, `name:<text>`, `bus:<pci id>`; see

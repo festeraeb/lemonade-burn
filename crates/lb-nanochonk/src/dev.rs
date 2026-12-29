@@ -56,6 +56,9 @@ const COUNT_EVERY: usize = 512;
 /// The knobs of a run.
 #[derive(Clone, Debug)]
 pub struct Knobs {
+    /// What each card may hold of routed experts, MB, one entry a card; the dense matrices come on top. Empty: what
+    /// `card_mb` leaves after the dense matrices. (The operator's rule of 2026-12-29: half to three quarters of a card.)
+    pub expert_mb: Vec<usize>,
     /// Most tokens on their way through the layers at once when several are given (a prompt); 1: one after the other.
     pub pipe: usize,
     /// What each card may hold in all (dense matrices and experts), MB. One entry a card.
@@ -322,6 +325,8 @@ struct Flight {
     carry: Carry,
     /// its next stage, an index into `HostSide::stages`
     pos: usize,
+    /// its place in the sequence (for the routing scrape)
+    at: usize,
     want_logits: bool,
 }
 
@@ -595,7 +600,10 @@ impl DevEngine {
         }
         // 2. the experts: a layer's on the layer's card with what is left of its budget, then RAM, then the file
         let (layers, expert_bytes) = expert_layers(m);
-        let left: Vec<usize> = (0..cards.len()).map(|i| budget[i].saturating_sub(loaded.dense_bytes[i])).collect();
+        if !k.expert_mb.is_empty() && k.expert_mb.len() != cards.len() {
+            return Err(format!("{} cards, {} expert budgets", cards.len(), k.expert_mb.len()));
+        }
+        let left: Vec<usize> = (0..cards.len()).map(|i| if k.expert_mb.is_empty() { budget[i].saturating_sub(loaded.dense_bytes[i]) } else { k.expert_mb[i] << 20 }).collect();
         let home: HashMap<usize, usize> = layers.iter().map(|&il| (il, layer_card[il])).collect();
         let plan = tiers::plan_at(&layers, c.n_expert, expert_bytes, &left, k.ram_mb << 20, counts, &home);
         let mut ram = HashMap::new();
@@ -839,7 +847,7 @@ impl DevEngine {
         let (mut next, mut logits) = (0usize, None);
         while next < toks.len() || !flights.is_empty() {
             if next < toks.len() && flights.len() < self.pipe {
-                flights.push(Flight { streams: m.embed(toks[next]).map_err(|e| e.to_string())?, carry: Carry { group: Vec::new(), router: None, mixed: false }, pos: 0, want_logits: want_logits && next + 1 == toks.len() });
+                flights.push(Flight { streams: m.embed(toks[next]).map_err(|e| e.to_string())?, carry: Carry { group: Vec::new(), router: None, mixed: false }, pos: 0, at: st.pos + next, want_logits: want_logits && next + 1 == toks.len() });
                 next += 1;
             }
             // ---- the processor's part of every token's stage
@@ -976,11 +984,14 @@ impl HostSide {
     /// The router's choice for layer `il` from its scores (made on the card from the streams before the mixer writes): the
     /// picked experts on the layer's card, and those no card holds (expert, weight, whether it is read from the file).
     #[allow(clippy::type_complexity)]
-    fn moe_route(&self, m: &Model<'_>, il: usize, scores: &[f32]) -> R<(MoePre, Vec<(usize, f32, bool)>)> {
+    fn moe_route(&self, m: &Model<'_>, il: usize, scores: &[f32], at: usize) -> R<(MoePre, Vec<(usize, f32, bool)>)> {
         let FfnW::Moe { moe, .. } = &m.w.layers[il].ffn else { return Err(format!("layer {il} has no experts")) };
         let _t = prof::span(prof::ROUTE);
         let c = &m.cfg;
-        let (ids, w) = host::route(self.simd, scores, &moe.probs_b, c.n_expert_used[il], c.bias_on_logits, c.w_norm, c.w_scale);
+        // with a routing scrape on, the runners-up are recorded too (as many again as are picked)
+        let k = c.n_expert_used[il];
+        let (ids, w, near) = host::route_near(self.simd, scores, &moe.probs_b, k, if m.scraper.is_some() { k } else { 0 }, c.bias_on_logits, c.w_norm, c.w_scale);
+        m.scrape(il, at, &ids, &w, scores, &near);
         if let Some(p) = &m.picks {
             let mut p = p.lock().unwrap();
             ids.iter().for_each(|&e| *p.entry((il, e)).or_insert(0) += 1);
@@ -1068,7 +1079,7 @@ impl HostSide {
         for (i, f) in flights.iter().enumerate() {
             match (stage(f), &f.carry.router) {
                 (Stage::Layer(il), Some((scores, _))) => {
-                    let (p, cold) = self.moe_route(m, il, scores)?;
+                    let (p, cold) = self.moe_route(m, il, scores, f.at)?;
                     jobs.extend(cold.into_iter().map(|(e, we, disk)| (i, il, e, we, disk)));
                     pres.push(Some(p));
                 }
@@ -1273,15 +1284,27 @@ impl HostSide {
 }
 
 /// Open the cards named in `spec`, separated by commas: CUDA device numbers when built with `cuda`, else wgpu specs such as
-/// `discrete:1` (see `LB_WGPU_DEVICE`).
+/// `discrete:1` (see `LB_WGPU_DEVICE`) or PCI addresses (`0000:3d:00.0`); with the `hip` feature also `hip:N` or
+/// `hip:N@<pci address>` for a card on the HIP runtime.
 pub fn open_cards(spec: &str) -> R<Vec<Gpu>> {
     spec.split(',')
         .map(|s| {
             let s = s.trim();
             #[cfg(feature = "cuda")]
             return Gpu::open_cuda(s.parse().map_err(|_| format!("card {s:?}: a CUDA device number"))?);
+            // `hip:N` is HIP device N (ROCm's order inside ROCR_VISIBLE_DEVICES); `hip:N@0000:3d:00.0` also says which card
+            // that is, so that its profile is found
+            #[cfg(feature = "hip")]
+            if let Some(rest) = s.strip_prefix("hip:") {
+                let (n, pci) = match rest.split_once('@') {
+                    Some((n, p)) => (n, Some(p)),
+                    None => (rest, None),
+                };
+                return Gpu::open_hip(n.parse().map_err(|_| format!("card {s:?}: hip:N"))?, pci);
+            }
+            // a bare PCI address (0000:3d:00.0, as the fleet's recipe book names a card) is that card
             #[cfg(not(feature = "cuda"))]
-            return Gpu::open_wgpu(s);
+            return if s.split(':').count() == 3 && s.contains('.') && s.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.') { Gpu::open_wgpu(&format!("bus:{s}")) } else { Gpu::open_wgpu(s) };
         })
         .collect()
 }
@@ -1289,7 +1312,11 @@ pub fn open_cards(spec: &str) -> R<Vec<Gpu>> {
 /// Put `m` on the cards the environment names, for a program without options of its own for it (the server). Nothing is done
 /// without `LB_NC_CARDS`. The knobs:
 /// * `LB_NC_CARDS`: the cards, as [`open_cards`] reads them;
+/// * `LB_NC_RUNTIME=hip` (build with the `hip` feature): the cards run on ROCm's HIP instead of Vulkan; `LB_NC_CARDS` then
+///   lists their addresses in the order of `ROCR_VISIBLE_DEVICES`;
 /// * `LB_NC_CARD_MB`: what each may hold in all, MB, one number a card (default: one number, 14000);
+/// * `LB_NC_EXPERT_MB`: what each card may hold of routed experts, MB (one number for all, or one a card); the dense
+///   matrices come on top and `LB_NC_CARD_MB` then only has to be large enough for them;
 /// * `LB_NC_RAM_MB`: the RAM tier, MB (default 8000);
 /// * `LB_NC_COUNTS`: a file of `layer expert count` lines: the most picked experts go on the cards (default: layer order);
 /// * `LB_NC_COUNT_OUT`: write the counts with the picks of this run added to this file, every 512 tokens; given as
@@ -1303,6 +1330,13 @@ pub fn attach_from_env(m: &mut Model<'_>, g: &GgufSet) -> R<Option<(Loaded, Arc<
     let Ok(cards) = std::env::var("LB_NC_CARDS") else { return Ok(None) };
     let var = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
     let nums = |n: &str, v: &str| -> R<Vec<usize>> { v.split(',').map(|x| x.trim().parse().map_err(|_| format!("{n}={v:?}: numbers separated by commas"))).collect() };
+    // LB_NC_RUNTIME=hip: the cards are given by address in the order ROCm sees them (ROCR_VISIBLE_DEVICES), so the i-th is
+    // HIP device i
+    let cards = match var("LB_NC_RUNTIME").as_deref() {
+        Some("hip") => cards.split(',').enumerate().map(|(i, c)| if c.trim().starts_with("hip:") { c.trim().to_string() } else { format!("hip:{i}@{}", c.trim()) }).collect::<Vec<_>>().join(","),
+        Some(other) if other != "vulkan" && other != "cuda" => return Err(format!("LB_NC_RUNTIME={other:?}: hip, vulkan or cuda")),
+        _ => cards,
+    };
     let gpus = open_cards(&cards)?;
     let mut card_mb = nums("LB_NC_CARD_MB", &var("LB_NC_CARD_MB").unwrap_or_else(|| "14000".into()))?;
     if card_mb.len() == 1 {
@@ -1310,6 +1344,13 @@ pub fn attach_from_env(m: &mut Model<'_>, g: &GgufSet) -> R<Option<(Loaded, Arc<
     }
     let k = Knobs {
         card_mb,
+        expert_mb: match var("LB_NC_EXPERT_MB") {
+            Some(v) => {
+                let e = nums("LB_NC_EXPERT_MB", &v)?;
+                if e.len() == 1 { vec![e[0]; gpus.len()] } else { e }
+            }
+            None => Vec::new(),
+        },
         ram_mb: match var("LB_NC_RAM_MB") {
             Some(v) => v.parse().map_err(|_| format!("LB_NC_RAM_MB={v:?}"))?,
             None => 8000,
