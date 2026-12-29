@@ -1,6 +1,6 @@
 //! The draft model that comes with Muse Glimmer 1.5 (`dflash` with a selector): five layers that fill in a block of masked tokens at once. What
 //! they know of the text is, for every token before the block, the input of five layers of the big model. The big model then checks the tokens in one
-//! pass, so a reply is the same with and without them.
+//! pass: a wrong one costs time and does not get into the reply.
 //!
 //! This file is the CPU reference and the selector; the card side is `flash_dev.rs`. Steps, names and order follow llama.cpp (MIT):
 //! `src/models/dflash.cpp`, `src/models/dflash2.cpp`, and the walk in `common/speculative.cpp`.

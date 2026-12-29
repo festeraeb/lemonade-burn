@@ -861,7 +861,7 @@ struct ChatReq {
     /// arguments in the order they were sent.
     #[serde(default)]
     messages: Vec<minijinja::Value>,
-    /// OpenAI function tools (qwen4exp files; other families do not read them). The model file's chat template lists them in the
+    /// OpenAI function tools (qwen4exp, nemochonk and inkling2_loop files; other families do not read them). The model file's chat template lists them in the
     /// prompt, key order as sent, and the reply's tool calls come back as `tool_calls`.
     #[serde(default)]
     tools: Option<minijinja::Value>,
@@ -920,11 +920,31 @@ fn thinking_on(req: &ChatReq) -> bool {
     std::env::var("LB_THINKING").map(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "true" | "yes")).unwrap_or(false)
 }
 
+/// `reasoning_effort` as the request says it, `chat_template_kwargs` first.
+fn effort_word(req: &ChatReq) -> Option<String> {
+    let k = req.chat_template_kwargs.as_ref().and_then(|k| k.get("reasoning_effort")).and_then(Value::as_str);
+    k.or(req.reasoning_effort.as_deref()).map(str::to_ascii_lowercase)
+}
+
+/// The prompt of a chat with Inkling 2 and the reader of its tool calls; `None`: another model. (A build without the model's crate cannot load
+/// it either.)
+fn inkling2_prompt(st: &AppState, req: &ChatReq, think: bool) -> Option<Result<(String, Option<ToolSplit>), String>> {
+    if st.codec.style != ChatStyle::Inkling2 {
+        return None;
+    }
+    #[cfg(feature = "inkling2")]
+    return Some(inkling2::prompt(&req.messages, req.tools.as_ref(), req.tool_choice.as_ref(), think, effort_word(req).as_deref()));
+    #[cfg(not(feature = "inkling2"))]
+    {
+        let _ = (req, think);
+        None
+    }
+}
+
 /// The reasoning effort of a request in the words of the Mistral v15 template (low, high, max), `chat_template_kwargs` first; `None` (the
 /// template's default, high) for anything else. "medium" and "minimal" of the OpenAI API are read as high and low.
 fn effort(req: &ChatReq) -> Option<String> {
-    let e = req.chat_template_kwargs.as_ref().and_then(|k| k.get("reasoning_effort")).and_then(Value::as_str).map(str::to_string).or_else(|| req.reasoning_effort.clone())?;
-    match e.to_ascii_lowercase().as_str() {
+    match effort_word(req)?.as_str() {
         "low" | "minimal" => Some("low".into()),
         "high" | "medium" => Some("high".into()),
         "max" | "xhigh" => Some("max".into()),
@@ -1087,14 +1107,14 @@ async fn chat(State(st): State<Arc<AppState>>, received: Option<axum::Extension<
         let Some(tmpl) = st.template.as_ref() else {
             return err(StatusCode::NOT_IMPLEMENTED, "the model file has no chat template (tokenizer.chat_template) the server could compile, and this family has no other prompt");
         };
-        let effort = req.chat_template_kwargs.as_ref().and_then(|k| k.get("reasoning_effort")).and_then(Value::as_str).or(req.reasoning_effort.as_deref());
+        let effort = effort_word(&req);
         let ask = glimmer_chat::Ask {
             messages: &req.messages,
             tools: req.tools.as_ref(),
             tool_choice: req.tool_choice.as_ref(),
             parallel: req.parallel_tool_calls != Some(false),
             think: thinking_on(&req),
-            effort,
+            effort: effort.as_deref(),
         };
         return match glimmer_chat::ready(tmpl, &st.codec, &ask) {
             Ok(r) => respond(st, req, r.prompt, true, Split::Turns(r.reader), Some(r.guide), asked).await,
@@ -1110,8 +1130,8 @@ async fn chat(State(st): State<Arc<AppState>>, received: Option<axum::Extension<
         None => req.chat_template_kwargs.as_ref().and_then(|k| k.get("enable_thinking")).and_then(Value::as_bool) == Some(false),
     };
     let t_enc = std::time::Instant::now();
-    // qwen4exp with tools, tool calls or tool results: the model file's own template writes the prompt; Mistral v15: always. Anything else: as
-    // before.
+    // qwen4exp with tools, tool calls or tool results: the model file's own template writes the prompt; Mistral v15: always; Inkling 2: always,
+    // in its Rust port. Anything else: as before.
     let mut tools = None;
     let mistral = st.codec.style == ChatStyle::MistralV15;
     let enc_res = if mistral || st.codec.style == ChatStyle::Qwen4 && uses_tools(&req, &plain) {
@@ -1120,6 +1140,14 @@ async fn chat(State(st): State<Arc<AppState>>, received: Option<axum::Extension<
             return err(StatusCode::NOT_IMPLEMENTED, format!("{what} the model file's chat template (tokenizer.chat_template), and this file has none the server could compile"));
         };
         match tool_prompt(tmpl, &req, !no_think) {
+            Ok((text, split)) => {
+                tools = split;
+                st.codec.tok.encode(text.as_str(), false).map(|e| e.get_ids().to_vec()).map_err(|e| anyhow::anyhow!("encode: {e}"))
+            }
+            Err(e) => return err(StatusCode::BAD_REQUEST, e),
+        }
+    } else if let Some(p) = inkling2_prompt(&st, &req, !no_think) {
+        match p {
             Ok((text, split)) => {
                 tools = split;
                 st.codec.tok.encode(text.as_str(), false).map(|e| e.get_ids().to_vec()).map_err(|e| anyhow::anyhow!("encode: {e}"))
@@ -2735,6 +2763,39 @@ mod tool_tests {
         r.answer(&["It is 144."]);
         let (_, v) = r.ask(json!({"messages": [{"role": "user", "content": "12 x 12?"}]})).await;
         assert_eq!((&v["choices"][0]["message"]["content"], &v["choices"][0]["finish_reason"]), (&json!("It is 144."), &json!("stop")));
+    }
+
+    /// Inkling 2 behind the route: tools in the prompt, calls in the reply (as the codec hands them on), the next turn, and a stream.
+    #[cfg(feature = "inkling2")]
+    #[tokio::test]
+    async fn inkling2_calls_tools() {
+        let r = rig(ChatStyle::Inkling2, false);
+        r.answer(&["<think>Need the wea", "ther.</think>I will", " check.<tool_", "call>{\"name\":\"get_weather\",\"args\":{\"city\":\"Oslo\"", ",\"day\":\"2026-12-24\"}}</tool_call>"]);
+        let (status, v) = r.ask(body(json!({"enable_thinking": true, "reasoning_effort": "low"}))).await;
+        assert_eq!(status, 200, "{v}");
+        let p = r.last_prompt();
+        assert!(p.starts_with("<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Weather in a city for one day.\",\"name\":\"get_weather\",") && p.contains("Thinking effort level: 0.2<|end_message|>") && p.ends_with("<|end_message|>"), "{p}");
+        let msg = &v["choices"][0]["message"];
+        assert_eq!((&msg["content"], &msg["reasoning_content"], &v["choices"][0]["finish_reason"]), (&json!("I will check."), &json!("Need the weather."), &json!("tool_calls")));
+        assert_eq!(msg["tool_calls"][0]["function"], json!({"name": "get_weather", "arguments": "{\"city\": \"Oslo\", \"day\": \"2026-12-24\"}"}));
+        let next = json!({"messages": [{"role": "user", "content": "Weather?"}, msg, {"role": "tool", "tool_call_id": msg["tool_calls"][0]["id"], "content": "snow"}], "tools": tools()});
+        assert_eq!(r.ask(next).await.0, 200);
+        assert!(r.last_prompt().ends_with(concat!("<|message_model|><|content_thinking|>Need the weather.<|end_message|><|message_model|><|content_text|>I will check.<|end_message|>",
+            "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Oslo\",\"day\":\"2026-12-24\"}}<|end_message|><|content_model_end_sampling|>",
+            "<|message_tool|>get_weather<|content_text|>snow<|end_message|>")), "{}", r.last_prompt());
+        let events = r.stream(body(json!({}))).await;
+        let chunks: Vec<Value> = events[..events.len() - 1].iter().map(|e| serde_json::from_str(e).unwrap()).collect();
+        let calls: Vec<&Value> = chunks.iter().filter_map(|c| c["choices"][0]["delta"]["tool_calls"].as_array()).flatten().collect();
+        assert_eq!((calls.len(), &calls[0]["function"]["name"]), (1, &json!("get_weather")));
+        assert_eq!(chunks.iter().filter_map(|c| c["choices"][0]["delta"]["content"].as_str()).collect::<String>(), "I will check.");
+        assert_eq!(chunks.last().unwrap()["choices"][0]["finish_reason"], "tool_calls");
+        // no tools: a plain chat as before
+        r.answer(&["It is 144."]);
+        let (_, v) = r.ask(json!({"messages": [{"role": "user", "content": "12 x 12?"}]})).await;
+        assert_eq!((&v["choices"][0]["message"]["content"], &v["choices"][0]["finish_reason"]), (&json!("It is 144."), &json!("stop")));
+        assert!(r.last_prompt().ends_with("12 x 12?<|end_message|><|message_model|><|content_text|>"));
+        let (status, v) = r.ask(body(json!({"tool_choice": "required"}))).await;
+        assert_eq!(status, 400, "{v}");
     }
 
     /// Other families do not read `tools` (as before): the prompt has none and a block in the reply is text.
