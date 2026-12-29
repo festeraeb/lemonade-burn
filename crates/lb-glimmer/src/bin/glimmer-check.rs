@@ -18,10 +18,15 @@
 //!   with the rounding off, `LB_INK_ACT_EMU=0`, they stay within 5e-5). So the whole pass has no fixed gate. The gate is
 //!   measured in the same run (`--wobble`, default 1e-6): our difference from llama.cpp after the last layer must not be
 //!   more than twice the difference between two of our own runs, and the top token must be llama.cpp's.
-//! - `--logits`: every position's logits against `logits.f32`: same top token (positions where llama.cpp's own top two are
-//!   closer than `--margin` do not count), largest difference.
+//! - `--logits`: every position's logits against `logits.f32` (one batch) and `logits1.f32` (token by token): the same top
+//!   token, and the size of the difference. llama.cpp's two files differ from each other, too (2026-12-29: 1e-1 to 2e-1 at the
+//!   first position, 2e-2 to 3e-2 at the middle one, another top token at 2 of 102 positions of the longest prompt), so that
+//!   difference is printed beside ours as the yardstick. A position does not count where llama.cpp's own top two are closer
+//!   than `--margin`, or where its two files name different top tokens.
 //! - `--greedy N`: N tokens written from each prompt against `greedy.jsonl`; a different token is accepted only where our
 //!   top two are closer than `--margin`.
+//!
+//! - `--tok-dir DIR`: the prompt texts `DIR/<i>.txt` through OUR tokenizer against llama.cpp's ids in `ids.txt`.
 //!
 //! A reference file that is missing is reported as missing and fails the verdict; nothing is skipped silently.
 
@@ -52,6 +57,13 @@ struct Args {
     /// Write this many tokens from each prompt and compare with greedy.jsonl (0 = off).
     #[arg(long, default_value_t = 0)]
     greedy: usize,
+    /// Use this sliding window instead of the file's, for reference files made with llama.cpp's
+    /// `--override-kv muse-glimmer.attention.sliding_window=int:N`: with a small window a short prompt tests the window rule.
+    #[arg(long)]
+    swa: Option<usize>,
+    /// Folder with the prompt texts `<i>.txt` that ids.txt was made from: our tokenizer must give the same ids.
+    #[arg(long)]
+    tok_dir: Option<PathBuf>,
     #[arg(long, default_value_t = 1e-3)]
     iso_max: f64,
     /// The whole pass may differ from llama.cpp by this many times the difference between two of our own runs.
@@ -152,7 +164,12 @@ fn report(t: &mut Tally, mode: &str, prompt: usize, name: &str, per_layer: &[(us
 fn main() -> Result<()> {
     let a = Args::parse();
     let g = GgufSet::open(&a.model)?;
-    let model = Model::load(&g)?;
+    let mut model = Model::load(&g)?;
+    if let Some(n) = a.swa {
+        model.cfg.n_swa = n;
+        model.cfg.check()?;
+        println!("sliding window set to {n} positions for this run");
+    }
     let c = model.cfg.clone();
     let (e, qd, kvd, ff, nl) = (c.n_embd, c.q_dim(), c.kv_dim(), c.n_ff, c.n_layer);
     let ids_all: Vec<Vec<u32>> = std::fs::read_to_string(a.ref_dir.join("ids.txt"))?.lines().map(|l| l.split_whitespace().map(|x| x.parse().unwrap()).collect()).collect();
@@ -162,6 +179,26 @@ fn main() -> Result<()> {
     };
     println!("model {} | {nl} layers, width {e}, {} heads over {} key/value heads of {} | prompts {:?} with {:?} tokens", a.model.display(), c.n_head, c.n_head_kv, c.head_dim, which, which.iter().map(|i| ids_all[i - 1].len()).collect::<Vec<_>>());
     let mut t = Tally { fails: Vec::new(), lines: 0 };
+
+    if let Some(dir) = &a.tok_dir {
+        let tk = lb_glimmer::text::tokenizer(&g)?;
+        for &pi in &which {
+            let text = std::fs::read_to_string(dir.join(format!("{pi}.txt")))?;
+            let ours = lb_glimmer::text::encode(&tk, &text)?;
+            let theirs = &ids_all[pi - 1];
+            t.lines += 1;
+            if &ours == theirs {
+                let back = lb_glimmer::text::decode(&tk, &ours)?;
+                println!("tok   prompt {pi}: {} ids, the same as llama.cpp's; back to text {}", ours.len(), if back == text { "gives the prompt again" } else { "DIFFERS from the prompt" });
+                if back != text {
+                    t.fail(format!("tok prompt {pi}: ids back to text is not the prompt"));
+                }
+            } else {
+                let at = ours.iter().zip(theirs).position(|(a, b)| a != b).unwrap_or(ours.len().min(theirs.len()));
+                t.fail(format!("tok prompt {pi}: {} ids against llama.cpp's {}; first difference at {at}: ours {:?}, theirs {:?}", ours.len(), theirs.len(), ours.get(at), theirs.get(at)));
+            }
+        }
+    }
 
     for &pi in &which {
         let ids = &ids_all[pi - 1];
@@ -321,7 +358,9 @@ fn main() -> Result<()> {
     }
 
     if a.logits {
-        for (file, one_by_one) in [("logits.f32", false), ("logits1.f32", true)] {
+        // llama.cpp's own two answers, to tell a position it is not sure about itself
+        let both: Vec<Option<Vec<u8>>> = ["logits.f32", "logits1.f32"].iter().map(|f| std::fs::read(a.ref_dir.join(f)).ok()).collect();
+        for (fi, (file, one_by_one)) in [("logits.f32", false), ("logits1.f32", true)].into_iter().enumerate() {
             let path = a.ref_dir.join(file);
             let Ok(bytes) = std::fs::read(&path) else {
                 t.fail(format!("logits: no {}", path.display()));
@@ -343,22 +382,44 @@ fn main() -> Result<()> {
                 let mut cache = Cache::new(nl);
                 let ours: Vec<f32> = if one_by_one { ids.iter().flat_map(|id| model.forward(&[*id], &mut cache, None, true)).collect() } else { model.forward(ids, &mut cache, None, true) };
                 let (mut same, mut close, mut worst, mut worst_rel) = (0usize, 0usize, 0f32, 0f64);
+                let row_of = |bytes: &[u8], p: usize| -> Vec<f32> { bytes[p * nv * 4..(p + 1) * nv * 4].chunks_exact(4).take(c.n_vocab).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect() };
+                // the other file's rows of this prompt, when it is there and of the same shape
+                let other: Option<&[u8]> = both[1 - fi].as_deref().filter(|b| b.len() == bytes.len()).map(|b| &b[(off - ids.len()) * nv * 4..off * nv * 4]);
+                let (mut own_rels, mut own_differs) = (Vec::new(), 0usize);
                 for (p, o) in ours.chunks_exact(c.n_vocab).enumerate() {
-                    let r: Vec<f32> = rows[p * nv * 4..(p + 1) * nv * 4].chunks_exact(4).take(c.n_vocab).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                    let r: Vec<f32> = row_of(rows, p);
+                    let unsure = match other {
+                        Some(ob) => {
+                            let r2 = row_of(ob, p);
+                            own_rels.push(rel_l2(&r2, &r, c.n_vocab)?.0);
+                            let d = argmax(&r2) != argmax(&r);
+                            own_differs += d as usize;
+                            d
+                        }
+                        None => false,
+                    };
                     let (to, tr) = (argmax(o), argmax(&r));
                     let second = r.iter().enumerate().filter(|x| x.0 != tr).map(|x| *x.1).fold(f32::NEG_INFINITY, f32::max);
                     if to == tr {
                         same += 1;
-                    } else if r[tr] - second < a.margin {
+                    } else if unsure || r[tr] - second < a.margin {
                         close += 1;
                     } else {
                         t.fail(format!("{file} prompt {} position {p}: top token {to}, llama.cpp has {tr} (its lead over the second is {:.3})", i + 1, r[tr] - second));
                     }
-                    worst = worst.max(o.iter().zip(&r).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max));
-                    worst_rel = worst_rel.max(rel_l2(o, &r, c.n_vocab)?.0);
+                    let (dmax, drel) = (o.iter().zip(&r).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max), rel_l2(o, &r, c.n_vocab)?.0);
+                    if a.verbose {
+                        println!("      {file} prompt {} position {p}: top ours {to} theirs {tr}, their lead {:.3}, top logit ours {:.4} theirs {:.4}, largest difference {dmax:.4}, row {drel:.2e}", i + 1, r[tr] - second, o[to], r[tr]);
+                    }
+                    worst = worst.max(dmax);
+                    worst_rel = worst_rel.max(drel);
                 }
                 t.lines += 1;
-                println!("{file:11} prompt {}: same top token at {same} of {} positions ({close} more where llama.cpp's own top two are closer than {}); largest logit difference {worst:.4}, worst row {worst_rel:.2e}", i + 1, ids.len(), a.margin);
+                println!("{file:11} prompt {}: same top token at {same} of {} positions ({close} more where llama.cpp is not sure itself); largest logit difference {worst:.4}, worst row {worst_rel:.2e}", i + 1, ids.len());
+                if !own_rels.is_empty() {
+                    own_rels.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                    println!("            yardstick, llama.cpp's two files against each other on this prompt: worst row {:.2e}, middle row {:.2e}, another top token at {own_differs} positions", own_rels[own_rels.len() - 1], own_rels[own_rels.len() / 2]);
+                }
             }
         }
     }
