@@ -5,8 +5,11 @@ use crate::dev::{column_blocks, stacked, Mul, DOWN, LONG, R};
 use crate::flash::{Config, Flash, CHANNELS};
 use crate::math::rope_table;
 use crate::Model;
+use lb_gguf::QuantMat;
 use lb_q4_gpu::glimmer_ops::{list_bytes, part_len, Proj, HD};
+use lb_q4_gpu::halves::{self, HalfMat};
 use lb_q4_gpu::iq::IqMat;
+use lb_q4_gpu::nibbles::Job;
 use lb_q4_gpu::store::first_bytes;
 use lb_q4_gpu::{Gpu, Handle};
 use rayon::prelude::*;
@@ -14,10 +17,35 @@ use rayon::prelude::*;
 /// Sees every step of a block: its name, the layer, the rows. For checks: each call reads the card back.
 pub type See<'t> = &'t mut dyn FnMut(&'static str, usize, Vec<f32>);
 
+/// The convolutions' weights are floats in the file.
+enum Floats {
+    Half(HalfMat),
+    AsStored(IqMat),
+}
+
+impl Floats {
+    fn upload(g: &Gpu, w: &QuantMat<'_>) -> R<Self> {
+        if !halves::fits(g, w.cols) {
+            return stacked(g, &[w]).map(Floats::AsStored);
+        }
+        let mut all = vec![0f32; w.rows * w.cols];
+        all.par_chunks_exact_mut(w.cols).enumerate().for_each(|(r, row)| w.dequant_row(r, row));
+        HalfMat::upload(g, w.rows, w.cols, &all).map(Floats::Half)
+    }
+
+    /// `m` rows, one after the other.
+    fn mul(&self, by: &Mul<'_>, m: usize, x: &Handle, out: &Handle) {
+        match self {
+            Floats::Half(w) => halves::mul(by.gpu, w, &Job { x, x_len: m * w.cols, x_off: 0, x_stride: w.cols, out, out_len: m * w.rows, o_off: 0, o_stride: w.rows, toks: m, parts: 1, part_bytes: 0 }),
+            Floats::AsStored(w) => by.mul(w, m, (x, m * w.cols, 0, w.cols), (out, m * w.rows, 0, w.rows)),
+        }
+    }
+}
+
 struct DevLayer {
     attn_norm: Handle,
     attn_base: Handle,
-    attn_conv: IqMat,
+    attn_conv: Floats,
     /// `[q; k; v]`
     qkv: IqMat,
     /// `[q_norm | k_norm]`
@@ -25,7 +53,7 @@ struct DevLayer {
     o: IqMat,
     ffn_norm: Handle,
     ffn_base: Handle,
-    ffn_conv: IqMat,
+    ffn_conv: Floats,
     /// `[gate; up]`
     gu: IqMat,
     /// the first of [`DOWN`] column blocks
@@ -37,13 +65,14 @@ struct DevLayer {
 pub struct DevFlash<'m> {
     pub host: &'m Flash<'m>,
     layers: Vec<DevLayer>,
+    /// the first of its blocks of columns, one for each layer read
     fc: IqMat,
     enc_norm: Handle,
     output_norm: Handle,
     /// `[n_ctx][64][cos, sin]`
     rope: Handle,
     n_ctx: usize,
-    /// `[batch][n_embd]` twice, then `[batch][keys and values]`
+    /// `[batch][layers read][n_embd]`, `[batch][n_embd]`, `[batch][keys and values]`
     c: Handle,
     ctx: Handle,
     kv: Handle,
@@ -64,9 +93,9 @@ pub struct DevFlash<'m> {
 /// Bytes the draft model takes on a card.
 pub fn bytes(f: &Flash<'_>, batch: usize, n_ctx: usize) -> usize {
     let c = &f.cfg;
-    let layers: usize = f.layers.iter().map(|l| [&l.attn_conv, &l.q, &l.k, &l.v, &l.o, &l.ffn_conv, &l.ffn_gate, &l.ffn_up, &l.ffn_down].iter().map(|w| w.bytes.len()).sum::<usize>() + 2 * list_bytes(c.n_head_kv, n_ctx)).sum();
+    let layers: usize = f.layers.iter().map(|l| [&l.attn_conv, &l.q.mat(), &l.k.mat(), &l.v, &l.o, &l.ffn_conv, &l.ffn_gate, &l.ffn_up, &l.ffn_down].iter().map(|w| w.bytes.len()).sum::<usize>() + 2 * list_bytes(c.n_head_kv, n_ctx)).sum();
     // every batch's rows twice more in half precision while they are multiplied
-    let work = batch * (c.width() + 2 * c.n_embd + 2 * c.kv_dim()) + LONG * (3 * c.n_embd + c.dyn_width() + 3 * c.n_ff + c.n_head * HD + 2 * c.kv_dim());
+    let work = batch * (c.width() / 2 + c.width() + c.n_embd + 2 * c.kv_dim()) + LONG * (3 * c.n_embd + c.dyn_width() + 3 * c.n_ff + c.n_head * HD + 2 * c.kv_dim());
     layers + f.fc.bytes.len() + 4 * (work + part_floats(c, n_ctx)) + 4 * n_ctx * HD
 }
 
@@ -88,13 +117,13 @@ impl<'m> DevFlash<'m> {
             layers.push(DevLayer {
                 attn_norm: g.upload_f32(&l.attn_norm),
                 attn_base: g.upload_f32(&l.attn_base),
-                attn_conv: stacked(g, &[&l.attn_conv])?,
-                qkv: stacked(g, &[&l.q, &l.k, &l.v])?,
+                attn_conv: Floats::upload(g, &l.attn_conv)?,
+                qkv: stacked(g, &[&l.q.mat(), &l.k.mat(), &l.v])?,
                 qk_norm: g.upload_f32(&[&l.q_norm[..], &l.k_norm[..]].concat()),
                 o: stacked(g, &[&l.o])?,
                 ffn_norm: g.upload_f32(&l.ffn_norm),
                 ffn_base: g.upload_f32(&l.ffn_base),
-                ffn_conv: stacked(g, &[&l.ffn_conv])?,
+                ffn_conv: Floats::upload(g, &l.ffn_conv)?,
                 gu: stacked(g, &[&l.ffn_gate, &l.ffn_up])?,
                 down,
                 k: g.alloc(list_bytes(c.n_head_kv, n_ctx)),
@@ -105,13 +134,16 @@ impl<'m> DevFlash<'m> {
         let rope: Vec<f32> = (0..n_ctx).into_par_iter().flat_map_iter(|p| rope_table(p, HD, c.rope_base).into_iter().flat_map(|(c, s)| [c, s])).collect();
         let z = |n: usize| g.alloc(4 * n);
         let (e, q) = (c.n_embd, c.n_head * HD);
+        let read = c.layers.len();
+        let mut fc = IqMat::upload(g, host.fc.ty, read * e, e, &column_blocks(&host.fc, read)?)?;
+        fc.rows = e;
         let d = DevFlash {
-            fc: stacked(g, &[&host.fc])?,
+            fc,
             enc_norm: g.upload_f32(&host.enc_norm),
             output_norm: g.upload_f32(&host.output_norm),
             rope: g.upload_f32(&rope),
             n_ctx,
-            c: z(batch * e),
+            c: z(batch * c.width()),
             ctx: z(batch * e),
             kv: z(batch * 2 * c.kv_dim()),
             x: z(LONG * e),
@@ -134,8 +166,13 @@ impl<'m> DevFlash<'m> {
     pub(crate) fn inject(&self, mul: &Mul<'_>, feats: &Handle, pos: usize, m: usize) {
         let (g, c) = (mul.gpu, &self.host.cfg);
         let (e, w, kv) = (c.n_embd, c.width(), Proj { nh: 0, nkv: c.n_head_kv, gated: false });
-        mul.mul(&self.fc, m, (feats, m * w, 0, w), (&self.c, m * e, 0, e));
-        g.q4_rms_rows_b(&self.c, &self.enc_norm, &self.ctx, m, e, e, e, 1, c.eps);
+        // a product a layer read, added up in the norm: rows of 33,280 are more than the product for few tokens is fast with
+        let (fc, read) = (&self.fc, c.layers.len());
+        for b in 0..read {
+            let part = IqMat { w: fc.w.clone(), w_words: fc.w_words, kind: fc.kind, rows: e, cols: e, row_bytes: fc.row_bytes, w_off: b * e * fc.row_bytes };
+            mul.mul(&part, m, (feats, m * w, b * e, w), (&self.c, m * w, b * e, w));
+        }
+        g.gl_norm(&self.c, read, &self.enc_norm, &self.ctx, m, e, c.eps);
         for l in &self.layers {
             let q = c.n_head * HD;
             let part = IqMat { w: l.qkv.w.clone(), w_words: l.qkv.w_words, kind: l.qkv.kind, rows: kv.width(), cols: e, row_bytes: l.qkv.row_bytes, w_off: q * l.qkv.row_bytes };
@@ -183,7 +220,7 @@ impl<'m> DevFlash<'m> {
         };
         for (il, l) in self.layers.iter().enumerate() {
             g.q4_rms_rows_b(&self.x, &l.attn_norm, &self.a, m, e, e, e, 1, c.eps);
-            mul.mul(&l.attn_conv, m, (&self.a, m * e, 0, e), (&self.dy, m * dw, 0, dw));
+            l.attn_conv.mul(mul, m, &self.a, &self.dy);
             g.gl_conv(&self.a, 1, &self.dy, &l.attn_base, 0, &self.b, false, m, e, 1.0);
             show("attn_conv_in", il, &self.b, m * e)?;
             mul.mul(&l.qkv, m, (&self.b, m * e, 0, e), (&self.p, m * pj.width(), 0, pj.width()));
@@ -194,7 +231,7 @@ impl<'m> DevFlash<'m> {
             g.gl_conv(&self.gu, 1, &self.dy, &l.attn_base, 1, &self.x, true, m, e, 1.0);
             show("ffn_inp", il, &self.x, m * e)?;
             g.q4_rms_rows_b(&self.x, &l.ffn_norm, &self.a, m, e, e, e, 1, c.eps);
-            mul.mul(&l.ffn_conv, m, (&self.a, m * e, 0, e), (&self.dy, m * dw, 0, dw));
+            l.ffn_conv.mul(mul, m, &self.a, &self.dy);
             g.gl_conv(&self.a, 1, &self.dy, &l.ffn_base, 0, &self.b, false, m, e, 1.0);
             mul.mul(&l.gu, m, (&self.b, m * e, 0, e), (&self.gu, 2 * m * f, 0, 2 * f));
             g.gl_glu(&self.gu, &self.h, m, f, self.shrink);

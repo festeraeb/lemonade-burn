@@ -8,7 +8,7 @@
 use crate::math::{norm_heads, norm_row, rope, rope_table, silu, softmax};
 use crate::Model;
 use anyhow::{anyhow, bail, Result};
-use lb_gguf::{GgufSet, QuantMat};
+use lb_gguf::{GgmlType, GgufSet, QuantMat};
 use lb_inkling2::mm;
 use lb_inkling2::weights::{qmat, vecf};
 use rayon::prelude::*;
@@ -95,8 +95,9 @@ pub struct Layer<'a> {
     /// `[side][tap][n_embd]`
     pub attn_base: Vec<f32>,
     pub attn_conv: QuantMat<'a>,
-    pub q: QuantMat<'a>,
-    pub k: QuantMat<'a>,
+    /// Queries and keys with their rows, and the weights of their norms, in the order [`paired`] gives them.
+    pub q: Paired,
+    pub k: Paired,
     pub v: QuantMat<'a>,
     pub q_norm: Vec<f32>,
     pub k_norm: Vec<f32>,
@@ -107,6 +108,38 @@ pub struct Layer<'a> {
     pub ffn_gate: QuantMat<'a>,
     pub ffn_up: QuantMat<'a>,
     pub ffn_down: QuantMat<'a>,
+}
+
+/// This model turns the halves of a head against each other, value `i` with `i + head_dim / 2` (ggml's `GGML_ROPE_TYPE_NEOX`), the big one
+/// neighbours. With the rows of the queries and keys, `w` values each, in this order the pairs are neighbours here too; a product of the two does
+/// not notice, as both are in the same order.
+pub fn paired<T: Copy>(x: &[T], head_dim: usize, w: usize) -> Vec<T> {
+    let mut y = Vec::with_capacity(x.len());
+    for head in x.chunks_exact(head_dim * w) {
+        let (a, b) = head.split_at(head_dim / 2 * w);
+        for (a, b) in a.chunks_exact(w).zip(b.chunks_exact(w)) {
+            y.extend_from_slice(a);
+            y.extend_from_slice(b);
+        }
+    }
+    y
+}
+
+/// A matrix with its rows in the order [`paired`] gives them.
+pub struct Paired {
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+    bytes: Vec<u8>,
+}
+
+impl Paired {
+    fn new(m: &QuantMat<'_>, head_dim: usize) -> Self {
+        Paired { ty: m.ty, rows: m.rows, cols: m.cols, bytes: paired(m.bytes, head_dim, m.row_bytes()) }
+    }
+    pub fn mat(&self) -> QuantMat<'_> {
+        QuantMat::new(self.ty, self.rows, self.cols, &self.bytes)
+    }
 }
 
 pub struct Flash<'a> {
@@ -205,11 +238,11 @@ impl<'a> Flash<'a> {
                 attn_norm: vecf(g, &p("attn_norm"), &[e])?,
                 attn_base: b("attn_conv_base")?,
                 attn_conv: qmat(g, &p("attn_conv_proj"), &[e, dw])?,
-                q: qmat(g, &p("attn_q"), &[e, qd])?,
-                k: qmat(g, &p("attn_k"), &[e, kvd])?,
+                q: Paired::new(&qmat(g, &p("attn_q"), &[e, qd])?, hd),
+                k: Paired::new(&qmat(g, &p("attn_k"), &[e, kvd])?, hd),
                 v: qmat(g, &p("attn_v"), &[e, kvd])?,
-                q_norm: vecf(g, &p("attn_q_norm"), &[hd])?,
-                k_norm: vecf(g, &p("attn_k_norm"), &[hd])?,
+                q_norm: paired(&vecf(g, &p("attn_q_norm"), &[hd])?, hd, 1),
+                k_norm: paired(&vecf(g, &p("attn_k_norm"), &[hd])?, hd, 1),
                 o: qmat(g, &p("attn_output"), &[qd, e])?,
                 ffn_norm: vecf(g, &p("ffn_norm"), &[e])?,
                 ffn_base: b("ffn_conv_base")?,
@@ -265,7 +298,7 @@ impl<'a> Flash<'a> {
     pub fn inject(&self, ctx: &[f32], cache: &mut Cache) {
         let (m, pos, kvd) = (ctx.len() / self.cfg.n_embd, cache.len(), self.cfg.kv_dim());
         for (il, l) in self.layers.iter().enumerate() {
-            let mut k = mm(l.k, ctx, m);
+            let mut k = mm(l.k.mat(), ctx, m);
             self.turn(&mut k, &l.k_norm, kvd, pos);
             cache.k[il].extend(k);
             cache.v[il].extend(mm(l.v, ctx, m));
@@ -289,7 +322,7 @@ impl<'a> Flash<'a> {
             let dy = mm(l.attn_conv, &a, m);
             let a = conv(&a, &dy, &l.attn_base, 0, e);
             see("attn_conv_in", il, &a);
-            let (mut q, mut k, v) = (mm(l.q, &a, m), mm(l.k, &a, m), mm(l.v, &a, m));
+            let (mut q, mut k, v) = (mm(l.q.mat(), &a, m), mm(l.k.mat(), &a, m), mm(l.v, &a, m));
             self.turn(&mut q, &l.q_norm, qd, pos);
             self.turn(&mut k, &l.k_norm, kvd, pos);
             let (keys, vals) = ([&cache.k[il][..], &k].concat(), [&cache.v[il][..], &v].concat());
@@ -376,6 +409,25 @@ mod tests {
         let mut all: Vec<(u32, f32)> = x.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
         all.sort_by(|a, b| b.1.total_cmp(&a.1));
         assert_eq!(t, all[..16]);
+    }
+
+    #[test]
+    fn halves_turned_against_each_other_are_neighbours_turned_after_the_change_of_order() {
+        let (hd, pos) = (8, 5);
+        let x: Vec<f32> = (0..2 * hd).map(|i| (i * i) as f32 - 7.0).collect();
+        let table = rope_table(pos, hd, 10000.0);
+        // the definition of the other kind of turn, value by value
+        let mut want = x.clone();
+        for h in 0..2 {
+            for (i, (c, s)) in table.iter().enumerate() {
+                let (a, b) = (h * hd + i, h * hd + i + hd / 2);
+                (want[a], want[b]) = (x[a] * c - x[b] * s, x[a] * s + x[b] * c);
+            }
+        }
+        let mut got = paired(&x, hd, 1);
+        rope(&mut got, hd, &table);
+        assert_eq!(got, paired(&want, hd, 1));
+        assert_eq!(paired(&[0, 1, 2, 3, 4, 5, 6, 7], 4, 2), [0, 1, 4, 5, 2, 3, 6, 7]);
     }
 
     #[test]

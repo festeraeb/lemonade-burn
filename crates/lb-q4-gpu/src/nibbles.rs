@@ -23,9 +23,9 @@ type V2H = Vector<half::f16, Const<2>>;
 type V2F = Vector<f32, Const<2>>;
 
 /// Activations are divided by this before they become f16, and the products multiplied: sums then stay in range for activations up to 4,000.
-const SHRINK: f32 = 8.0;
+pub(crate) const SHRINK: f32 = 8.0;
 /// 16-byte words for 64 activations: 32 pairs and the two sums.
-const PACKED: usize = 9;
+pub(crate) const PACKED: usize = 9;
 
 /// How a product is spread over a card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,7 +268,7 @@ fn nibbles_kernel(w: &[V4U], x: &[V4U], out: &mut [f32], rows: u32, w_off: u32, 
 
 /// Numbers a row takes in shared memory: at least `n`, and so that 32 units, which take `rows` rows and what is left of the 32 in columns, meet 32
 /// different banks.
-fn stride(n: usize, rows: usize) -> usize {
+pub(crate) fn stride(n: usize, rows: usize) -> usize {
     let off = (32 / rows.min(32)).max(1);
     let s = n / 32 * 32 + off;
     if s < n { s + 32 } else { s }
@@ -318,9 +318,9 @@ pub fn parts_at_once(gpu: &Gpu, toks: usize) -> bool {
     toks <= if gpu.compute_capability == Some((6, 0)) { 2 } else { 3 }
 }
 
-/// The activations of `j` in the form the products read them, in the card's one buffer for that: the product comes right after.
-fn pack(gpu: &Gpu, m: &IqMat, j: &Job<'_>) -> (Handle, usize) {
-    let pieces = m.cols / 64 * j.parts;
+/// The activations of `j`, `cols` a part, in the form the products read them, in the card's one buffer for that: the product comes right after.
+pub(crate) fn pack(gpu: &Gpu, cols: usize, j: &Job<'_>) -> (Handle, usize) {
+    let pieces = cols / 64 * j.parts;
     let words = j.toks * pieces * PACKED;
     let to = gpu.half_buf(words * 16);
     unsafe {
@@ -353,7 +353,7 @@ pub fn launch(gpu: &Gpu, m: &IqMat, j: &Job<'_>, s: Shape) {
             && (j.toks == 1 || j.o_stride >= m.rows),
         "nibbles: outside a buffer"
     );
-    let (x, x_words) = pack(gpu, m, j);
+    let (x, x_words) = pack(gpu, m.cols, j);
     let cubes = m.rows.div_ceil(s.rows * s.groups);
     let gx = cubes.clamp(1, 32768);
     let un = units(m, j.parts, s);

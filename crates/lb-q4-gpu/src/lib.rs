@@ -27,6 +27,7 @@ pub mod inkling_ops;
 pub mod glimmer_ops;
 pub mod q8mv;
 pub mod nibbles;
+pub mod halves;
 pub mod spans;
 pub mod iqgemm;
 pub mod iqgemm_half;

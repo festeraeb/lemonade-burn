@@ -439,11 +439,11 @@ fn rows_kernel(p: &[f32], kc: &[u32], vc: &[u32], out: &mut [f32], m: u32, pos: 
     }
 }
 
-/// The end of a block and the beginning of the next: `x[t] += rms(d[t], eps1) * w1`, then with `pre` `a[t] = rms(x[t], eps2) * w2`. `d[t]` comes in
-/// `parts` rows to be added up. Cube = token, 128 units, `per` fours a unit.
+/// The end of a block and the beginning of the next: `x[t] += rms(d[t], eps1) * w1` (`set`: `=`), then with `pre` `a[t] = rms(x[t], eps2) * w2`. `d[t]`
+/// comes in `parts` rows to be added up. Cube = token, 128 units, `per` fours a unit.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn post_kernel(x: &mut [V4F], d: &[V4F], w1: &[V4F], w2: &[V4F], a: &mut [V4F], eps1: f32, eps2: f32, #[comptime] per: usize, #[comptime] parts: usize, #[comptime] pre: bool) {
+fn post_kernel(x: &mut [V4F], d: &[V4F], w1: &[V4F], w2: &[V4F], a: &mut [V4F], eps1: f32, eps2: f32, #[comptime] per: usize, #[comptime] parts: usize, #[comptime] pre: bool, #[comptime] set: bool) {
     let mut sm = Shared::<[f32]>::new_slice(128usize);
     let u = UNIT_POS as usize;
     let n4 = comptime!(per * 128usize);
@@ -467,7 +467,10 @@ fn post_kernel(x: &mut [V4F], d: &[V4F], w1: &[V4F], w2: &[V4F], a: &mut [V4F], 
     #[unroll]
     for i in 0..per {
         let o = i * 128usize;
-        let y = x[xb + o] + v[i] * V4F::new(r) * w1[u + o];
+        let mut y = v[i] * V4F::new(r) * w1[u + o];
+        if !set {
+            y += x[xb + o];
+        }
         x[xb + o] = y;
         v[i] = y;
         s2 = fma(y, y, s2);
@@ -698,9 +701,18 @@ impl Gpu {
         let (w2, a) = next.unwrap_or((w1, d));
         let al = if next.is_some() { m * n / 4 } else { 1 };
         unsafe {
-            post_kernel::launch_unchecked(&self.client, CubeCount::Static(m as u32, 1, 1), CubeDim::new_1d(128), b!(x, m * n / 4), b!(d, m * parts * n / 4), b!(w1, n / 4), b!(w2, n / 4), b!(a, al), eps.0, eps.1, n / 512, parts, next.is_some());
+            post_kernel::launch_unchecked(&self.client, CubeCount::Static(m as u32, 1, 1), CubeDim::new_1d(128), b!(x, m * n / 4), b!(d, m * parts * n / 4), b!(w1, n / 4), b!(w2, n / 4), b!(a, al), eps.0, eps.1, n / 512, parts, next.is_some(), false);
         }
         self.tr("gl_post", m);
+    }
+
+    /// `x[t] = rms(sum of the parts rows of d[t], eps) * w`, `n` values a row.
+    pub fn gl_norm(&self, d: &Handle, parts: usize, w: &Handle, x: &Handle, m: usize, n: usize, eps: f32) {
+        assert!(n % 512 == 0 && m > 0 && parts > 0, "gl_norm: rows of {n}");
+        unsafe {
+            post_kernel::launch_unchecked(&self.client, CubeCount::Static(m as u32, 1, 1), CubeDim::new_1d(128), b!(x, m * n / 4), b!(d, m * parts * n / 4), b!(w, n / 4), b!(w, n / 4), b!(d, 1), eps, eps, n / 512, parts, false, true);
+        }
+        self.tr("gl_norm", m);
     }
 
     /// `h[m][f] = silu(gu[t][..f]) * gu[t][f..] * scale`.

@@ -7,6 +7,9 @@
 //! - `cpu-ref`: the CPU crate's whole pass over a prompt, kept in `--out`: every layer's rows and the logits of the last `--keep` tokens (slow).
 //! - `vs-ref`: the cards against that.
 //! - `flash`: the draft model's steps on the card against `flash.rs`, how many of its words are what the model writes, and what they cost.
+//! - `passes`: the same text with its last tokens given one at a time and several at a time, as a reply is written without and with drafts: the
+//!   scores after each token compared, and every place where the best token is another one, with how close the two best stand there. The layers
+//!   take turns on one card, so a card that holds a part of the model is enough.
 //! - `bench`: reading and writing speed at `--tokens`, memory of each card; `--trace`: time a kind of kernel.
 //!
 //! The CPU side runs without ggml's activation rounding (`LB_INK_ACT_EMU=0` is set here) and with f16 keys and values, as the cards have.
@@ -140,6 +143,31 @@ enum Cmd {
         /// leave out the steps against the processor
         #[arg(long)]
         quick: bool,
+    },
+    Passes {
+        #[command(flatten)]
+        p: Prompt,
+        #[arg(long, default_value_t = 0)]
+        card: usize,
+        /// so many tokens are the prompt
+        #[arg(long)]
+        first: usize,
+        /// tokens a pass after it; `4+1+2` takes turns, `512/4` reads the prompt in pieces of 512 instead of 64. The others are compared with
+        /// the first of these
+        #[arg(long, value_delimiter = ',', default_value = "1,4")]
+        sizes: Vec<String>,
+        /// show the places where the two best are closer than this (and those where the text goes on with another token than the best)
+        #[arg(long, default_value_t = 0.03)]
+        near: f32,
+        /// layers on the card at a time
+        #[arg(long, default_value_t = 26)]
+        layers: usize,
+        /// the CPU crate's scores for the same text (`cpu-ref`, with `--keep` one more than the tokens after the prompt)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// largest relative distance of the scores after a token
+        #[arg(long, default_value_t = 1e-2)]
+        max: f64,
     },
     Bench {
         #[command(flatten)]
@@ -298,6 +326,16 @@ fn drafts(m: &Model<'_>, c: &Cards, draft: &std::path::Path, dir: &std::path::Pa
         }
         println!("the context's rows, {} tokens: {worst:.1e} apart ({:.0} s with the processor's side)", before.len(), t.elapsed().as_secs_f64());
         ok &= worst <= max;
+        // the same a few tokens at a time, as a reply is written; then back
+        for n in [1, 2, 3, 4, 5, 16] {
+            e(p.read_by(c.batch, &before[..n], Want::Each))?;
+            let (feats, got) = e(p.draft_input(n))?;
+            let d = rel(&got, &f.context(&feats, n));
+            let peak = feats.iter().fold(0f32, |a, v| a.max(v.abs()));
+            println!("the context's rows of a pass of {n}: {d:.1e} apart, the largest number a layer had as input {peak:.0}");
+            ok &= d <= max;
+            p.truncate(before.len());
+        }
         for n in [1, 3, 7, f.cfg.block.min(dev::LONG) - 1] {
             let mut steps: Vec<(&'static str, usize, Vec<f32>)> = Vec::new();
             let got = e(p.draft_seen(*known, n, Some(&mut |name, il, v| steps.push((name, il, v)))))?;
@@ -324,8 +362,24 @@ fn drafts(m: &Model<'_>, c: &Cards, draft: &std::path::Path, dir: &std::path::Pa
     let mut by = vec![0usize; n + 1];
     for w in &want {
         let (ids, gen) = (list(&w["ids"]), list(&w["gen"]));
+        // the prompt in one piece and in the pieces two cards share, and the processor's side on what the layers had as input
+        p.truncate(0);
+        e(p.read_by(c.batch, &ids, Want::Nothing))?;
+        let (feats, got) = e(p.draft_input(ids.len().min(c.batch)))?;
+        let one = e(p.draft(gen[0], 7))?;
+        if ids.len() <= c.batch {
+            let mut cache = flash::Cache::new(&f.cfg);
+            let ctx = f.context(&feats, ids.len());
+            f.inject(&ctx, &mut cache);
+            let rows = f.block(f.block_rows(m, gen[0], 7), &cache, &mut |_, _, _| {});
+            let cpu = f.select(gen[0], &rows[ep..], &lb_inkling2::mm(m.output, &rows[ep..], 7));
+            let peak = feats.iter().fold(0f32, |a, v| a.max(v.abs()));
+            println!("prompt {} of {} tokens: context rows {:.1e} apart, largest input {peak:.0}\n  written  {:?}\n  CPU      {:?}", w["prompt"], ids.len(), rel(&got, &ctx), &gen[..8], cpu.iter().map(|x| x.0).collect::<Vec<_>>());
+        }
         p.truncate(0);
         e(p.read(&ids, Want::Nothing))?;
+        let two = e(p.draft(gen[0], 7))?;
+        println!("  1 piece  {:?}\n  {} pieces {:?}", one.iter().map(|x| x.0).collect::<Vec<_>>(), ids.len().div_ceil(64), two.iter().map(|x| x.0).collect::<Vec<_>>());
         let mut line = Vec::new();
         for i in 0..gen.len().saturating_sub(n) {
             let d = e(p.draft(gen[i], n))?;
@@ -513,6 +567,108 @@ fn show_trace(p: &Pipe<'_, '_>, times: usize, what: &str) {
     }
 }
 
+/// The two best tokens of a row of scores, and how far the second is behind.
+fn best_two(l: &[f32]) -> (usize, usize, f32) {
+    let a = argmax(l);
+    let b = l.iter().enumerate().filter(|x| x.0 != a).fold((0, f32::NEG_INFINITY), |m, (i, &v)| if v > m.1 { (i, v) } else { m });
+    (a, b.0, l[a] - b.1)
+}
+
+/// The batches of `n` tokens with a prompt of `first`, by the word of `--sizes`.
+fn cuts(how: &str, first: usize, n: usize) -> Result<Vec<std::ops::Range<usize>>> {
+    let (piece, turns) = how.split_once('/').unwrap_or(("64", how));
+    let piece: usize = piece.parse().with_context(|| how.to_string())?;
+    let turns = turns.split('+').map(|t| t.parse()).collect::<std::result::Result<Vec<usize>, _>>().with_context(|| how.to_string())?;
+    if first == 0 || first >= n || piece == 0 || turns.contains(&0) {
+        bail!("{n} tokens with a prompt of {first}, passes {how:?}");
+    }
+    let mut v: Vec<_> = (0..first).step_by(piece).map(|t| t..(t + piece).min(first)).collect();
+    let (mut at, mut turn) = (first, turns.iter().cycle());
+    while at < n {
+        let to = n.min(at + turn.next().copied().unwrap_or(1));
+        v.push(at..to);
+        at = to;
+    }
+    Ok(v)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn passes(m: &Model<'_>, tok: &tokenizers::Tokenizer, ids: &[u32], card: usize, first: usize, sizes: &[String], layers: usize, near: f32, out: Option<&std::path::Path>, max: f64) -> Result<bool> {
+    let (ep, nv, nl, n) = (m.cfg.n_embd, m.cfg.n_vocab, m.cfg.n_layer, ids.len());
+    let all = sizes.iter().map(|s| cuts(s, first, n)).collect::<Result<Vec<_>>>()?;
+    let gpu = e(Gpu::open_cuda(card))?;
+    gpu.set_half_read(true);
+    let mut gpu = Some(gpu);
+    let mut rows = vec![m.embd_norm(&m.embed(ids)); sizes.len()];
+    // after the prompt and after each token behind it, a list a size
+    let mut scores: Vec<Vec<f32>> = vec![Vec::new(); sizes.len()];
+    let mut wrong = 0;
+    for a in (0..nl).step_by(layers.max(1)) {
+        let (b, t) = ((a + layers.max(1)).min(nl), Instant::now());
+        let s = e(Stage::new(m, gpu.take().expect("card"), a..b, b == nl, n.max(512), dev::BATCH, true, None))?;
+        for (i, cuts) in all.iter().enumerate() {
+            let mut y = Vec::with_capacity(n * ep);
+            for r in cuts {
+                let x = || (rows[i][r.start * ep..r.end * ep].to_vec(), Vec::new());
+                if b < nl || r.end < first {
+                    y.extend(e(s.run(x(), r.start, Want::Nothing, &mut None))?.0);
+                } else if r.start < first {
+                    scores[i].extend(e(s.run(x(), r.start, Want::Last, &mut None))?.0);
+                } else {
+                    let l = e(s.run(x(), r.start, Want::All, &mut None))?.0;
+                    // the server asks for the best tokens only
+                    let top = e(s.run(x(), r.start, Want::Each, &mut None))?.0;
+                    wrong += l.chunks_exact(nv).zip(&top).filter(|(l, t)| argmax(l) != **t as usize).count();
+                    scores[i].extend(l);
+                }
+            }
+            rows[i] = y;
+        }
+        println!("layers {a}..{b}: {:.1} s with the upload", t.elapsed().as_secs_f64());
+        gpu = Some(s.into_gpu());
+    }
+    if let Some(d) = out {
+        scores.push(f32s(&d.join("logits.f32"))?);
+    }
+    let names: Vec<String> = sizes.iter().map(|s| format!("passes of {s}")).chain(out.map(|_| "the processor".into())).collect();
+    println!("{wrong} tokens where the card's own pick is not the best of its scores");
+    let some: Vec<usize> = [0.01, 0.02, 0.05, 0.1].iter().map(|d| scores[0].chunks_exact(nv).filter(|l| best_two(l).2 < *d).count()).collect();
+    println!("{} places; the two best closer than 0.01, 0.02, 0.05, 0.1 at {some:?} of them", scores[0].len() / nv);
+    let word = |t: usize| tok.decode(&[t as u32], false).unwrap_or_default();
+    println!("the first word minus the second with {}", names.join(", "));
+    for (k, l) in scores[0].chunks_exact(nv).enumerate() {
+        let (p, q, d) = best_two(l);
+        if d < near || ids.get(first + k).is_some_and(|&t| t as usize != p) {
+            let each: Vec<String> = scores.iter().filter(|s| s.len() == scores[0].len()).map(|s| format!("{:+.4}", s[k * nv + p] - s[k * nv + q])).collect();
+            println!("  place {k}: {p} {:?} / {q} {:?}: {}; the text goes on with {:?}", word(p), word(q), each.join(" "), ids.get(first + k).map(|&t| word(t as usize)).unwrap_or_default());
+        }
+    }
+    let mut ok = wrong == 0;
+    for (name, l) in names.iter().zip(&scores).skip(1) {
+        if l.len() != scores[0].len() {
+            bail!("{name}: {} scores, {} expected", l.len(), scores[0].len());
+        }
+        let (mut worst, mut most, mut other) = ((0f64, 0), 0f32, 0);
+        for (k, (x, y)) in scores[0].chunks_exact(nv).zip(l.chunks_exact(nv)).enumerate() {
+            let d = rel(y, x);
+            if d > worst.0 {
+                worst = (d, k);
+            }
+            let (p, q) = (best_two(x), best_two(y));
+            // what decides between the two best: how far their distance moves
+            let moved = ((y[p.0] - y[p.1]) - p.2).abs();
+            most = most.max(moved);
+            if p.0 != q.0 {
+                other += 1;
+                println!("  place {k}: {} says {} (by {:.4}), {name} say {} (by {:.4}); the distance of the first two moved by {moved:.4}", names[0], p.0, p.2, q.0, q.2);
+            }
+        }
+        println!("{} against {name}: scores at most {:.1e} apart (place {}), the distance of the two best moves by at most {most:.4}, another best token at {other} places", names[0], worst.0, worst.1);
+        ok &= worst.0 <= max;
+    }
+    Ok(ok)
+}
+
 fn bench(m: &Model<'_>, c: &Cards, ids: &[u32], write: usize, trace: bool) -> Result<()> {
     let mut p = pipe(m, c)?;
     let mem = |p: &Pipe<'_, '_>| p.stages.iter().map(|s| s.gpu().free_memory().map_or(0, |(f, a)| (a - f) >> 20)).collect::<Vec<_>>();
@@ -566,6 +722,7 @@ fn main() -> Result<()> {
             let long = if *quick { None } else { Some(ids_of(&g, p)?) };
             drafts(&m, c, draft, ref_dir, long.as_deref(), *n, *max)?
         }
+        Cmd::Passes { p, card, first, sizes, layers, near, out, max } => passes(&m, &text::tokenizer(&g)?, &ids_of(&g, p)?, *card, *first, sizes, *layers, *near, out.as_deref(), *max)?,
         Cmd::Bench { c, p, write, trace } => {
             bench(&m, c, &ids_of(&g, p)?, *write, *trace)?;
             true

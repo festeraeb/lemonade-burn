@@ -43,7 +43,8 @@ struct On {
 
 /// Drafts for greedy and sampled replies (`lb_qwen4::draft`): copied from the context, or by the draft model where nothing repeats. A pass over the
 /// caller's token and some drafts costs less than a pass for each, and gives what follows each. The caller gets that one by one, for as long as the
-/// tokens it picks ARE the drafts: the text is the same as without them.
+/// tokens it picks ARE the drafts: the text is the same as without them, but where the two best tokens are practically equal (a pass of several
+/// tokens rounds a little otherwise than one of a single token; docs/GLIMMER.md has the numbers).
 struct Copy {
     text: Copied,
     price: Price,
