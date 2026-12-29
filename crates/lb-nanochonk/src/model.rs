@@ -25,6 +25,10 @@ pub struct Model<'a> {
     pub engine: Option<Mutex<Box<dyn Engine>>>,
     /// When set: how often the router picked each expert, `(layer, expert) -> count` (what the tiers are planned from).
     pub picks: Option<Mutex<Counts>>,
+    /// The NautiBurn routing scrape (`lb_capture::scrape`): every token's choice of experts is recorded when it is set; the
+    /// server writes a request's records out. `at` is the position of the token the processor path is working on.
+    pub scraper: Option<std::sync::Arc<lb_capture::scrape::Scraper>>,
+    at: std::sync::atomic::AtomicUsize,
 }
 
 /// What a sequence has built up: nothing but the mixers keep anything.
@@ -82,7 +86,7 @@ impl<'a> Model<'a> {
     pub fn load(g: &'a GgufSet) -> Result<Self> {
         let cfg = Config::from_gguf(g)?;
         let w = Weights::load(g, &cfg)?;
-        Ok(Model { cfg, w, round: std::env::var("LB_NANOCHONK_ROUND").map(|v| v == "1").unwrap_or(false), engine: None, picks: None })
+        Ok(Model { cfg, w, round: std::env::var("LB_NANOCHONK_ROUND").map(|v| v == "1").unwrap_or(false), engine: None, picks: None, scraper: None, at: std::sync::atomic::AtomicUsize::new(0) })
     }
 
     pub fn new_state(&self) -> State {
@@ -265,6 +269,7 @@ impl<'a> Model<'a> {
             let mut p = p.lock().unwrap();
             ids.iter().for_each(|&e| *p.entry((il, e)).or_insert(0) += 1);
         }
+        self.scrape(il, self.at.load(std::sync::atomic::Ordering::Relaxed), &ids, &w, &[], &[]);
         let t = prof::span(prof::NARROW);
         let narrow = self.mm(&m.latent_down, routed);
         drop(t);
@@ -388,6 +393,14 @@ impl<'a> Model<'a> {
         Ok(last)
     }
 
+    /// Hand one token's choice of experts in layer `il` to the routing scrape, when one is on: the picked experts with their
+    /// weights, and (when the caller has them) the router's raw scores of all experts and the runners-up.
+    pub fn scrape(&self, il: usize, pos: usize, ids: &[usize], w: &[f32], scores: &[f32], near: &[usize]) {
+        if let Some(s) = &self.scraper {
+            s.record(il, pos, &[lb_capture::scrape::Route { experts: ids.to_vec(), weights: w.to_vec(), logits: scores.to_vec(), near: near.to_vec() }]);
+        }
+    }
+
     /// Make `st` hold everything of its sequence: an engine that keeps the delta-net layers' state on its cards hands it over.
     /// To be called before a state is copied (a checkpoint); cheap when nothing is out.
     pub fn sync_state(&self, st: &mut State) -> Result<()> {
@@ -413,6 +426,7 @@ impl<'a> Model<'a> {
         // this pass moves the state held here on: fetch it first if an engine has the newest, and the engine's copy is then old
         self.sync_state(st)?;
         st.card = 0;
+        self.at.store(st.pos, std::sync::atomic::Ordering::Relaxed);
         let mut streams = self.embed(tok)?;
         for il in 0..self.cfg.n_layer {
             self.layer(il, &mut streams, st, &mut taps);

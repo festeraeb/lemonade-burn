@@ -19,6 +19,9 @@ pub struct Chonk {
     cap: usize,
     bos: u32,
     kernel: &'static str,
+    /// The NautiBurn routing scrape: on when `NAUTIBURN_SCRAPE_DIR` is set (the model records into it, a request's records
+    /// are written when the request ends).
+    scraper: Arc<lb_capture::scrape::Scraper>,
 }
 
 pub struct ChonkCache {
@@ -70,6 +73,13 @@ pub fn load(path: &Path, ctx: usize) -> Result<Loaded> {
         eprintln!("nanochonk: RAM tier {} experts {:.2} GB, file tier {} experts; loaded in {:.1} s; {}", l.experts_in_ram, l.ram_bytes as f64 / 1e9, l.experts_on_disk, l.load_s, if l.chain { "a layer in one trip to its card" } else { "product by product" });
         kernel = "nemochonk on cards, one token at a time; routed experts on cards, in RAM, in the file";
     }
+    // every model with routed experts gets the routing scrape; the store knows this one under this name
+    let scraper = Arc::new(lb_capture::scrape::Scraper::from_env(&std::env::var("NAUTIBURN_MODEL_ID").unwrap_or_else(|_| "nemochonk-nano-95b-a7b".to_string())));
+    if scraper.enabled() {
+        scraper.set_schema(2);
+        model.scraper = Some(scraper.clone());
+        eprintln!("nanochonk: NautiBurn routing scrape on, writing to {:?} as {}", scraper.dir(), scraper.model_id());
+    }
     let model: &'static Model<'static> = Box::leak(Box::new(model));
     let train = g.meta_u64("nemochonk.context_length").unwrap_or(32768) as usize;
     let cap = if ctx == 0 { train.min(32768) } else { ctx.min(train) };
@@ -79,7 +89,7 @@ pub fn load(path: &Path, ctx: usize) -> Result<Loaded> {
     let text = |id: u32| tok.id_to_token(id).ok_or_else(|| anyhow!("the vocabulary has no token {id}"));
     let family = Family::MistralV15 { bos: text(bos)?, eos: text(eos)? };
     let codec = Arc::new(TextCodec { tok, bos, style: ChatStyle::MistralV15, stops: vec![eos] });
-    Ok(Loaded { model: Chonk { model, cap, bos, kernel }, codec, ctx: cap, template: g.meta_str("tokenizer.chat_template").map(str::to_string), family, kernel })
+    Ok(Loaded { model: Chonk { model, cap, bos, kernel, scraper }, codec, ctx: cap, template: g.meta_str("tokenizer.chat_template").map(str::to_string), family, kernel })
 }
 
 impl Decoder for Chonk {
@@ -115,6 +125,18 @@ impl Decoder for Chonk {
         assert!(!all_logits, "the nemochonk decoder returns the last position's logits only");
         assert!(cache.st.pos + tokens.len() <= self.cap, "{} tokens do not fit the context of {}", cache.st.pos + tokens.len(), self.cap);
         self.model.forward_all(&mut cache.st, tokens, true).expect("forward").expect("at least one token")
+    }
+    fn scraper(&self) -> Option<&lb_capture::scrape::Scraper> {
+        Some(&self.scraper)
+    }
+    fn after_request(&self, prompt: &[u32], generated: &[u32]) {
+        // prefill and decode routes go to separate files, each labelled with its own phase
+        if let Err(e) = self.scraper.flush_request(prompt, generated) {
+            eprintln!("scrape flush failed: {e}");
+        }
+    }
+    fn discard_request(&self) {
+        self.scraper.take();
     }
     fn max_context(&self) -> usize {
         self.cap

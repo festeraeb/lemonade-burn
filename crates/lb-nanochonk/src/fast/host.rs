@@ -158,21 +158,30 @@ pub fn delta_mid(s: Simd, geo: &DeltaGeom, kd: usize, taps: &[f32], six: [&[f32]
 /// `math::route` without sorting all the scores: the `keep` best by the biased score (ties to the lower index), their unbiased
 /// scores divided by their sum and scaled.
 pub fn route(s: Simd, logits: &[f32], bias: &[f32], keep: usize, bias_on_logits: bool, norm: bool, scale: f32) -> (Vec<usize>, Vec<f32>) {
+    let (ids, w, _) = route_near(s, logits, bias, keep, 0, bias_on_logits, norm, scale);
+    (ids, w)
+}
+
+/// [`route`] with the `near` next best by the same biased score behind it (the runners-up the routing scrape records).
+#[allow(clippy::too_many_arguments)]
+pub fn route_near(s: Simd, logits: &[f32], bias: &[f32], keep: usize, near: usize, bias_on_logits: bool, norm: bool, scale: f32) -> (Vec<usize>, Vec<f32>, Vec<usize>) {
+    let all = keep + near;
     let mut probs = logits.to_vec();
     kern::sigmoid(s, &mut probs);
     // the best so far, best first
-    let mut top: Vec<(f32, usize)> = Vec::with_capacity(keep + 1);
+    let mut top: Vec<(f32, usize)> = Vec::with_capacity(all + 1);
     for i in 0..logits.len() {
         let v = if bias_on_logits { logits[i] } else { probs[i] } + bias[i];
-        if top.len() == keep && !(v > top[keep - 1].0) {
+        if top.len() == all && !(v > top[all - 1].0) {
             continue;
         }
         // behind every entry that is at least as good: an equal score keeps the lower index in front
         let at = top.iter().position(|&(t, _)| v > t).unwrap_or(top.len());
         top.insert(at, (v, i));
-        top.truncate(keep);
+        top.truncate(all);
     }
-    let ids: Vec<usize> = top.iter().map(|x| x.1).collect();
+    let ids: Vec<usize> = top.iter().take(keep).map(|x| x.1).collect();
+    let runners: Vec<usize> = top.iter().skip(keep).map(|x| x.1).collect();
     let mut w: Vec<f32> = ids.iter().map(|&i| probs[i]).collect();
     if norm {
         let sum = w.iter().sum::<f32>().max(6.103515625e-5);
@@ -181,7 +190,7 @@ pub fn route(s: Simd, logits: &[f32], bias: &[f32], keep: usize, bias_on_logits:
     if scale != 0.0 && scale != 1.0 {
         w.iter_mut().for_each(|x| *x *= scale);
     }
-    (ids, w)
+    (ids, w, runners)
 }
 
 /// One routed expert from the bytes of its two matrices: `down(relu_sqr(up(x)))`, its rows shared among the pool's threads.

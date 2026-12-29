@@ -69,6 +69,10 @@ struct Args {
     /// The first layer of the second and every further card (default: by the cards' budgets).
     #[arg(long)]
     split: Option<String>,
+    /// What each card may hold of routed experts, MB, one number a card (the dense matrices come on top); default: what
+    /// --card-mb leaves after the dense matrices.
+    #[arg(long)]
+    expert_mb: Option<String>,
     /// The delta-net layers' step and state on the processor instead of on the cards.
     #[arg(long)]
     delta_host: bool,
@@ -81,12 +85,6 @@ struct Args {
     check_state: bool,
 }
 
-fn open(spec: &str) -> Result<Gpu> {
-    #[cfg(feature = "cuda")]
-    return Gpu::open_cuda(spec.trim().parse().map_err(|_| anyhow!("--cards {spec:?}: a CUDA device number"))?).map_err(|e| anyhow!(e));
-    #[cfg(not(feature = "cuda"))]
-    return Gpu::open_wgpu(spec.trim()).map_err(|e| anyhow!(e));
-}
 
 fn rel(ours: &[f32], want: &[f32]) -> f64 {
     if ours.len() != want.len() {
@@ -122,13 +120,17 @@ fn main() -> Result<()> {
             Some(f) => tiers::parse_counts(&std::fs::read_to_string(f)?).map_err(|e| anyhow!("{}: {e}", f.display()))?,
             None => Counts::new(),
         };
-        let gpus: Vec<Gpu> = a.cards.split(',').map(open).collect::<Result<_>>()?;
+        let gpus: Vec<Gpu> = lb_nanochonk::dev::open_cards(&a.cards).map_err(|e| anyhow!(e))?;
         let card_mb: Vec<usize> = a.card_mb.split(',').map(|s| s.trim().parse().map_err(|_| anyhow!("--card-mb {s:?}"))).collect::<Result<_>>()?;
         let split: Vec<usize> = match &a.split {
             Some(t) => t.split(',').map(|s| s.trim().parse().map_err(|_| anyhow!("--split {s:?}"))).collect::<Result<_>>()?,
             None => Vec::new(),
         };
-        let k = Knobs { card_mb, ram_mb: a.ram_mb, dense: !a.no_dense, disk_dir: a.disk_dir.clone(), direct: a.direct, chain: !a.trips && !a.self_check, split, delta_on_card: !a.delta_host, pipe: a.pipe };
+        let expert_mb: Vec<usize> = match &a.expert_mb {
+            Some(t) => t.split(',').map(|s| s.trim().parse().map_err(|_| anyhow!("--expert-mb {s:?}"))).collect::<Result<_>>()?,
+            None => Vec::new(),
+        };
+        let k = Knobs { expert_mb, card_mb, ram_mb: a.ram_mb, dense: !a.no_dense, disk_dir: a.disk_dir.clone(), direct: a.direct, chain: !a.trips && !a.self_check, split, delta_on_card: !a.delta_host, pipe: a.pipe };
         let (e, l, s) = DevEngine::load(&m, &g, gpus, &k, &counts).map_err(|e| anyhow!(e))?;
         println!("loaded in {:.1} s; counts from {}", l.load_s, a.counts.as_ref().map_or("nowhere (layer order)".to_string(), |f| format!("{} ({} experts counted)", f.display(), counts.len())));
         for ci in 0..l.dense_bytes.len() {
