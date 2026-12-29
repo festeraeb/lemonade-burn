@@ -4,6 +4,8 @@
 //! `cb()` name ([`tap`]), and `glimmer-check` compares each one with llama.cpp's dumps (docs/GLIMMER.md).
 
 pub mod config;
+#[cfg(feature = "cuda")]
+pub mod dev;
 pub mod math;
 pub mod model;
 pub mod tap;

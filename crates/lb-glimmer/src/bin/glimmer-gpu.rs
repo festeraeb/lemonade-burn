@@ -1,0 +1,422 @@
+//! glimmer-gpu: the card path (`dev.rs`) against the CPU crate and llama.cpp's tokens, and its speed.
+//!
+//! - `steps`: every layer on a card by itself, fed the CPU crate's own input: every step's output compared (relative L2 over the whole
+//!   prompt), the worst layer printed. Gate `--max`.
+//! - `greedy`: tokens written from the prompts of `--ref-dir` (`ids.txt`, `greedy.jsonl`) against llama.cpp's. A different token counts as a
+//!   near tie only where our top two are closer than `--margin`.
+//! - `cpu-ref`: the CPU crate's whole pass over a prompt, kept in `--out`: every layer's rows and the logits of the last `--keep` tokens (slow).
+//! - `vs-ref`: the cards against that.
+//! - `bench`: reading and writing speed at `--tokens`, memory of each card; `--trace`: time a kind of kernel.
+//!
+//! The CPU side runs without ggml's activation rounding (`LB_INK_ACT_EMU=0` is set here) and with f16 keys and values, as the cards have.
+
+use anyhow::{anyhow, bail, Context, Result};
+use clap::{Args as ClapArgs, Parser, Subcommand};
+use lb_gguf::GgufSet;
+use lb_glimmer::dev::{self, Pipe, Plan, Stage, Want};
+use lb_glimmer::math::{sigmoid, silu};
+use lb_glimmer::model::argmax;
+use lb_glimmer::{tap, text, Cache, Model, Taps};
+use lb_q4_gpu::Gpu;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Instant;
+
+#[derive(Parser)]
+#[command(about = "Muse Glimmer on CUDA cards: proof and speed")]
+struct Cli {
+    #[arg(long, global = true, default_value = "")]
+    model: String,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(ClapArgs, Clone)]
+struct Cards {
+    /// CUDA cards in stage order, numbers inside CUDA_VISIBLE_DEVICES
+    #[arg(long, value_delimiter = ',', default_value = "0,1")]
+    cards: Vec<usize>,
+    /// layers a card; default: by the memory free and `--speed`
+    #[arg(long, value_delimiter = ',')]
+    split: Vec<usize>,
+    /// how fast each card is, for the default split
+    #[arg(long, value_delimiter = ',')]
+    speed: Vec<f64>,
+    #[arg(long, default_value_t = 16384)]
+    ctx: usize,
+    #[arg(long, default_value_t = dev::BATCH)]
+    batch: usize,
+    /// read prompts with half-precision products
+    #[arg(long)]
+    half: bool,
+}
+
+#[derive(ClapArgs, Clone)]
+struct Prompt {
+    /// token ids, a prompt a line
+    #[arg(long)]
+    ids: Option<PathBuf>,
+    /// which line (from 1)
+    #[arg(long, default_value_t = 1)]
+    prompt: usize,
+    /// a text file instead: its first `--take` tokens
+    #[arg(long)]
+    text: Option<PathBuf>,
+    #[arg(long, default_value_t = 2304)]
+    take: usize,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    Steps {
+        #[command(flatten)]
+        p: Prompt,
+        #[arg(long, default_value_t = 0)]
+        card: usize,
+        /// first and last layer
+        #[arg(long, value_delimiter = ',', default_values_t = [0, 51])]
+        layers: Vec<usize>,
+        #[arg(long, default_value_t = 1e-4)]
+        max: f64,
+        #[arg(long)]
+        half: bool,
+        #[arg(long, default_value_t = dev::BATCH)]
+        batch: usize,
+    },
+    Greedy {
+        #[command(flatten)]
+        c: Cards,
+        #[arg(long)]
+        ref_dir: PathBuf,
+        #[arg(long, default_value_t = 24)]
+        n: usize,
+        #[arg(long, default_value_t = 1e-2)]
+        margin: f32,
+    },
+    CpuRef {
+        #[command(flatten)]
+        p: Prompt,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 32)]
+        keep: usize,
+        /// greedy tokens to write after the prompt
+        #[arg(long, default_value_t = 4)]
+        n: usize,
+        /// only the first layers (no logits then)
+        #[arg(long)]
+        layers: Option<usize>,
+    },
+    VsRef {
+        #[command(flatten)]
+        c: Cards,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    Bench {
+        #[command(flatten)]
+        c: Cards,
+        #[command(flatten)]
+        p: Prompt,
+        #[arg(long, default_value_t = 64)]
+        write: usize,
+        #[arg(long)]
+        trace: bool,
+    },
+}
+
+fn e<T>(r: std::result::Result<T, String>) -> Result<T> {
+    r.map_err(|e| anyhow!(e))
+}
+
+fn rel(a: &[f32], b: &[f32]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let (mut n, mut d) = (0f64, 0f64);
+    for (x, y) in a.iter().zip(b) {
+        n += ((*x - *y) as f64).powi(2);
+        d += (*y as f64).powi(2);
+    }
+    (n / d.max(1e-300)).sqrt()
+}
+
+fn ids_of(g: &GgufSet, p: &Prompt) -> Result<Vec<u32>> {
+    if let Some(t) = &p.text {
+        let tok = text::tokenizer(g)?;
+        let mut v = text::encode(&tok, &std::fs::read_to_string(t)?)?;
+        if v.len() < p.take {
+            bail!("{} has {} tokens, {} wanted", t.display(), v.len(), p.take);
+        }
+        v.truncate(p.take);
+        return Ok(v);
+    }
+    let f = p.ids.as_ref().context("--ids or --text")?;
+    let s = std::fs::read_to_string(f)?;
+    let l = s.lines().nth(p.prompt.saturating_sub(1)).context("no such line")?;
+    l.split_whitespace().map(|v| v.parse().map_err(|e| anyhow!("{v}: {e}"))).collect()
+}
+
+fn pipe<'m, 'a>(m: &'m Model<'a>, c: &Cards) -> Result<Pipe<'m, 'a>> {
+    let gpus = c.cards.iter().map(|&i| e(Gpu::open_cuda(i))).collect::<Result<Vec<_>>>()?;
+    let free: Vec<usize> = gpus.iter().map(|g| g.free_memory().map_or(0, |f| f.0)).collect();
+    let speed = if c.speed.len() == gpus.len() { c.speed.clone() } else { vec![1.0; gpus.len()] };
+    let split = if c.split.is_empty() { dev::split_by(m, &free, &speed, c.ctx, c.batch).ok_or_else(|| anyhow!("the model does not fit: {free:?} bytes free"))? } else { c.split.clone() };
+    let t = Instant::now();
+    let p = e(Pipe::new(m, gpus, Plan { n_ctx: c.ctx, batch: c.batch, split: split.clone(), half: c.half }))?;
+    println!("loaded: layers {split:?}, context {}, batch {}, half {} in {:.1} s", c.ctx, c.batch, c.half, t.elapsed().as_secs_f64());
+    for (i, s) in p.stages.iter().enumerate() {
+        let (f, all) = s.gpu().free_memory().unwrap_or((0, 0));
+        println!("  card {i}: layers {:?}, {} MiB of {} used, {} MiB counted", s.range, (free[i].max(f) - f) >> 20, all >> 20, dev::stage_bytes(m, s.range.clone(), i + 1 == p.stages.len(), c.batch, c.ctx) >> 20);
+    }
+    Ok(p)
+}
+
+fn f32s(p: &std::path::Path) -> Result<Vec<f32>> {
+    Ok(std::fs::read(p).with_context(|| p.display().to_string())?.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+}
+
+fn put(p: PathBuf, v: &[f32]) -> Result<()> {
+    std::fs::write(&p, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).with_context(|| p.display().to_string())
+}
+
+/// `gated` and `swiglu` have no tap of their own size on both sides; everything the card shows is looked up by llama.cpp's name.
+fn steps(m: &Model<'_>, ids: &[u32], card: usize, (first, last): (usize, usize), max: f64, half: bool, batch: usize) -> Result<bool> {
+    let gpu = e(Gpu::open_cuda(card))?;
+    let half = gpu.set_half_read(half);
+    let mut gpu = Some(gpu);
+    let n = ids.len();
+    let ep = m.cfg.n_embd;
+    let mut x = m.embd_norm(&m.embed(ids));
+    let mut cache = Cache::new(m.cfg.n_layer);
+    let pos: Vec<usize> = (0..n).collect();
+    cache.pos = pos.clone();
+    let mut worst: BTreeMap<&'static str, (f64, usize)> = BTreeMap::new();
+    let mut peak = 0f32;
+    println!("{n} tokens in batches of {batch}, layers {first}..={last}, half {half}");
+    for il in 0..=last {
+        let mut taps = Taps::new();
+        let t = Instant::now();
+        let y = m.layer(il, &x, &pos, &mut cache, &mut Some(&mut taps));
+        let cpu = t.elapsed().as_secs_f64();
+        if il >= first {
+            let s = e(Stage::new(m, gpu.take().expect("card"), il..il + 1, false, n.max(512), batch))?;
+            let t = Instant::now();
+            let mut got: BTreeMap<&'static str, Vec<f32>> = BTreeMap::new();
+            for a in (0..n).step_by(batch) {
+                let b = (a + batch).min(n);
+                let mut f = |name: &'static str, _: usize, v: Vec<f32>| got.entry(name).or_default().extend(v);
+                e(s.run(x[a * ep..b * ep].to_vec(), a, Want::Nothing, &mut Some(&mut f)))?;
+            }
+            let dt = t.elapsed().as_secs_f64();
+            let mut line = String::new();
+            for (name, v) in &got {
+                let want = taps.get(&tap::key(name, il)).ok_or_else(|| anyhow!("the CPU crate has no tap {name}"))?;
+                let d = rel(v, want);
+                let w = worst.entry(name).or_insert((0.0, il));
+                if !(d <= w.0) {
+                    *w = (d, il);
+                }
+                if *name == tap::L_OUT || !(d <= max) {
+                    line += &format!(" {name} {d:.1e}");
+                }
+            }
+            let sw = &taps[&tap::key(tap::FFN_SWIGLU, il)];
+            let p = sw.iter().fold(0f32, |a, v| a.max(v.abs()));
+            peak = peak.max(p);
+            println!("layer {il}: cpu {cpu:.1} s, card {dt:.2} s with every step read back; largest |silu(gate) * up| {p:.0};{line}");
+            gpu = Some(s.into_gpu());
+        }
+        x = y;
+    }
+    let mut ok = true;
+    for (name, (d, il)) in &worst {
+        println!("{} {name:<16} worst {d:.2e} at layer {il}", if d <= &max { "ok  " } else { ok = false; "FAIL" });
+    }
+    println!("largest |silu(gate) * up| of all layers: {peak:.0} (f16 ends at 65504)");
+    // the two steps the card does inside other kernels
+    let _ = (sigmoid(0.0), silu(0.0));
+    Ok(ok)
+}
+
+fn greedy(m: &Model<'_>, c: &Cards, dir: &std::path::Path, n: usize, margin: f32) -> Result<bool> {
+    let want: Vec<serde_json::Value> = std::fs::read_to_string(dir.join("greedy.jsonl"))?.lines().map(serde_json::from_str).collect::<std::result::Result<_, _>>()?;
+    let list = |v: &serde_json::Value| -> Vec<u32> { v.as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect()).unwrap_or_default() };
+    let mut p = pipe(m, c)?;
+    let (mut same, mut all, mut ties) = (0, 0, 0);
+    for w in &want {
+        let (ids, gen) = (list(&w["ids"]), list(&w["gen"]));
+        p.truncate(0);
+        let mut l = e(p.read(&ids, Want::Last))?;
+        let mut line = Vec::new();
+        for (i, &g) in gen.iter().take(n).enumerate() {
+            let a = argmax(&l) as u32;
+            all += 1;
+            if a == g {
+                same += 1;
+            } else {
+                let gap = l[a as usize] - l[g as usize];
+                ties += usize::from(gap < margin);
+                line.push(format!("token {i}: ours {a}, llama.cpp {g}, {gap:.4} apart"));
+            }
+            // go on with llama.cpp's token, so that every place is compared with the same text before it
+            l = e(p.read(&[g], Want::Last))?;
+        }
+        println!("prompt {} ({} tokens): {}", w["prompt"], ids.len(), if line.is_empty() { "all the same".into() } else { line.join("; ") });
+    }
+    println!("greedy: {same} of {all} tokens as llama.cpp, {ties} of the others are near ties (closer than {margin})");
+    Ok(same + ties == all)
+}
+
+fn cpu_ref(m: &Model<'_>, ids: &[u32], out: &std::path::Path, keep: usize, n: usize, layers: Option<usize>) -> Result<()> {
+    std::fs::create_dir_all(out)?;
+    let ep = m.cfg.n_embd;
+    let nl = layers.unwrap_or(m.cfg.n_layer);
+    std::fs::write(out.join("ids.txt"), ids.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" "))?;
+    let mut cache = Cache::new(m.cfg.n_layer);
+    let pos: Vec<usize> = (0..ids.len()).collect();
+    cache.pos = pos.clone();
+    let mut x = m.embd_norm(&m.embed(ids));
+    let from = (ids.len() - keep.min(ids.len())) * ep;
+    let t = Instant::now();
+    for il in 0..nl {
+        x = m.layer(il, &x, &pos, &mut cache, &mut None);
+        put(out.join(format!("l_out-{il}.f32")), &x[from..])?;
+        println!("layer {il}: {:.0} s", t.elapsed().as_secs_f64());
+    }
+    if layers.is_none() {
+        let (_, mut l) = m.head(&x[from..]);
+        put(out.join("logits.f32"), &l)?;
+        let mut gen = Vec::new();
+        for _ in 0..n {
+            let a = argmax(&l[l.len() - m.cfg.n_vocab..]) as u32;
+            gen.push(a.to_string());
+            std::fs::write(out.join("greedy.txt"), gen.join(" "))?;
+            println!("greedy token {a} after {:.0} s", t.elapsed().as_secs_f64());
+            l = m.forward(&[a], &mut cache, None, false);
+        }
+    }
+    std::fs::write(out.join("done"), "")?;
+    Ok(())
+}
+
+fn vs_ref(m: &Model<'_>, c: &Cards, out: &std::path::Path) -> Result<bool> {
+    let ids: Vec<u32> = std::fs::read_to_string(out.join("ids.txt"))?.split_whitespace().map(|v| v.parse()).collect::<std::result::Result<_, _>>()?;
+    let (ep, nv, n) = (m.cfg.n_embd, m.cfg.n_vocab, ids.len());
+    let mut p = pipe(m, c)?;
+    let keep = f32s(&out.join("l_out-0.f32"))?.len() / ep;
+    // all but the last rows as a prompt is read, then those with every step shown
+    e(p.read(&ids[..n - keep], Want::Nothing))?;
+    let mut rows: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
+    let mut f = |name: &'static str, il: usize, v: Vec<f32>| {
+        if name == tap::L_OUT {
+            rows.insert(il, v);
+        }
+    };
+    let l = e(p.read_tapped(&ids[n - keep..], &mut Some(&mut f)))?;
+    let mut line = String::new();
+    let mut worst = 0f64;
+    for (il, v) in &rows {
+        if let Ok(w) = f32s(&out.join(format!("l_out-{il}.f32"))) {
+            let d = rel(v, &w);
+            worst = worst.max(d);
+            line += &format!(" {il}:{d:.1e}");
+        }
+    }
+    println!("{n} tokens, the last {keep} compared; l_out by layer:{line}");
+    println!("worst layer {worst:.2e}");
+    let mut ok = true;
+    if let Ok(w) = f32s(&out.join("logits.f32")) {
+        if l.len() != w.len() {
+            bail!("{} logits against {}", l.len(), w.len());
+        }
+        let top = l.chunks_exact(nv).zip(w.chunks_exact(nv)).filter(|(a, b)| argmax(a) == argmax(b)).count();
+        println!("logits: relative L2 {:.2e}, largest difference {:.4}, the same top token at {top} of {keep} positions", rel(&l, &w), l.iter().zip(&w).fold(0f32, |a, (x, y)| a.max((x - y).abs())));
+        ok &= top == keep;
+        let gen: Vec<u32> = std::fs::read_to_string(out.join("greedy.txt")).unwrap_or_default().split_whitespace().filter_map(|v| v.parse().ok()).collect();
+        let mut ours = vec![argmax(&l[l.len() - nv..]) as u32];
+        for &g in gen.iter().take(gen.len().saturating_sub(1)) {
+            ours.push(e(p.step(g))?);
+        }
+        println!("greedy after it: cards {ours:?}, CPU {gen:?}");
+        ok &= ours[..gen.len().min(ours.len())] == gen[..];
+        // the same from a prompt read as the server reads it, all of it in batches
+        p.truncate(0);
+        let one = e(p.read(&ids, Want::Last))?;
+        println!("the whole prompt in batches: last position's logits differ from the CPU's by {:.2e}, top token {}", rel(&one, &w[w.len() - nv..]), argmax(&one));
+        ok &= argmax(&one) == argmax(&w[w.len() - nv..]);
+        // and cut back to an earlier token, then the rest again
+        p.truncate(n / 3);
+        let two = e(p.read(&ids[n / 3..], Want::Last))?;
+        println!("cut back to token {} and read on: {:.2e} from the run without the cut", n / 3, rel(&two, &one));
+        ok &= argmax(&two) == argmax(&one);
+    }
+    Ok(ok)
+}
+
+fn bench(m: &Model<'_>, c: &Cards, ids: &[u32], write: usize, trace: bool) -> Result<()> {
+    let mut p = pipe(m, c)?;
+    let mem = |p: &Pipe<'_, '_>| p.stages.iter().map(|s| s.gpu().free_memory().map_or(0, |(f, a)| (a - f) >> 20)).collect::<Vec<_>>();
+    // the kernels are built at first use: once through with a full batch, a short one and single tokens
+    let t = Instant::now();
+    let warm = ids.len().min(c.batch + 40);
+    e(p.read(&ids[..warm], Want::Best))?;
+    for m in [2, 3, 4, 1, 1] {
+        e(p.read(&ids[..m], Want::Best))?;
+    }
+    println!("first run {:.1} s; memory in use {:?} MiB", t.elapsed().as_secs_f64(), mem(&p));
+    for round in 0..2 {
+        p.truncate(0);
+        let t = Instant::now();
+        let mut x = e(p.read(ids, Want::Best))?[0] as u32;
+        let s = t.elapsed().as_secs_f64();
+        println!("read {} tokens in {s:.2} s = {:.0} tokens/s; cards busy {:?} s", ids.len(), ids.len() as f64 / s, p.busy.iter().map(|b| (b * 100.0).round() / 100.0).collect::<Vec<_>>());
+        if trace && round == 1 {
+            p.stages.iter().for_each(|s| s.gpu().trace_start(true));
+        }
+        let t = Instant::now();
+        let mut busy = vec![0.0; p.stages.len()];
+        for _ in 0..write {
+            x = e(p.step(x))?;
+            busy.iter_mut().zip(&p.busy).for_each(|(a, b)| *a += b);
+        }
+        let s = t.elapsed().as_secs_f64();
+        println!("wrote {write} tokens in {s:.2} s = {:.1} tokens/s; cards busy {:?} ms a token; memory {:?} MiB", write as f64 / s, busy.iter().map(|b| (b / write as f64 * 1e5).round() / 100.0).collect::<Vec<_>>(), mem(&p));
+    }
+    if trace {
+        for (i, s) in p.stages.iter().enumerate() {
+            let mut by: BTreeMap<(&'static str, usize), (usize, f64)> = BTreeMap::new();
+            for r in s.gpu().trace_take() {
+                let k = by.entry((r.name, if r.name.starts_with("gl_") { 0 } else { r.tag })).or_default();
+                k.0 += 1;
+                k.1 += r.dev_us;
+            }
+            println!("card {i}, {write} tokens written, time on the card (each launch waited for):");
+            for ((name, tag), (n, us)) in by {
+                println!("  {name:<12} {tag:>6} x {n:>6}: {:>8.1} us each, {:>8.2} ms a token", us / n as f64, us / 1000.0 / write as f64);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    std::env::set_var("LB_INK_ACT_EMU", "0");
+    std::env::set_var("LB_GLIMMER_KV_F16", "1");
+    let a = Cli::parse();
+    let g = GgufSet::open(std::path::Path::new(&a.model)).map_err(|e| anyhow!("{}: {e}", a.model))?;
+    let m = Model::load(&g)?;
+    let ok = match &a.cmd {
+        Cmd::Steps { p, card, layers, max, half, batch } => steps(&m, &ids_of(&g, p)?, *card, (layers[0], layers[1].min(m.cfg.n_layer - 1)), *max, *half, *batch)?,
+        Cmd::Greedy { c, ref_dir, n, margin } => greedy(&m, c, ref_dir, *n, *margin)?,
+        Cmd::CpuRef { p, out, keep, n, layers } => {
+            cpu_ref(&m, &ids_of(&g, p)?, out, *keep, *n, *layers)?;
+            true
+        }
+        Cmd::VsRef { c, out } => vs_ref(&m, c, out)?,
+        Cmd::Bench { c, p, write, trace } => {
+            bench(&m, c, &ids_of(&g, p)?, *write, *trace)?;
+            true
+        }
+    };
+    println!("{}", if ok { "PASS" } else { "FAIL" });
+    std::process::exit(if ok { 0 } else { 1 })
+}
