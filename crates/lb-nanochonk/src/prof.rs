@@ -18,7 +18,10 @@ pub const SMALL: usize = 9;
 pub const HOST: usize = 10;
 pub const TRIP: usize = 11;
 pub const COLD: usize = 12;
-const N: usize = 13;
+pub const QUEUE: usize = 13;
+pub const WAIT: usize = 14;
+pub const ALGEBRA: usize = 15;
+const N: usize = 16;
 const NAMES: [&str; N] = [
     "stream reads and norms",
     "stream writes",
@@ -33,6 +36,9 @@ const NAMES: [&str; N] = [
     "card path: processor work between trips",
     "card path: trips (launches and the wait for their results)",
     "card path: experts of the RAM and file tiers on the processor",
+    "card path: a trip's launches being queued (processor)",
+    "card path: the wait for a trip's results",
+    "card path: the reads' bases and the streams' update (processor)",
 ];
 static NS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static CALLS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];

@@ -607,6 +607,84 @@ vectorised! {
     }
 }
 
+vectorised! {
+    /// `y = b * y + a * x`.
+    pub fn scale_axpy(a: f32, x: &[f32], b: f32, y: &mut [f32]) {
+        for (y, x) in y.iter_mut().zip(x) {
+            *y = a.mul_add(*x, b * *y);
+        }
+    }
+}
+
+vectorised! {
+    /// `y += x * w`, element by element.
+    pub fn add_mul(x: &[f32], w: &[f32], y: &mut [f32]) {
+        for ((y, x), w) in y.iter_mut().zip(x).zip(w) {
+            *y = x.mul_add(*w, *y);
+        }
+    }
+}
+
+/// The sum of 32 running sums, pairwise (a chain of 5 additions instead of 31).
+#[inline(always)]
+fn fold32(a: &[f32; 32]) -> f32 {
+    let mut b = [0f32; 16];
+    for i in 0..16 {
+        b[i] = a[i] + a[i + 16];
+    }
+    let mut c = [0f32; 8];
+    for i in 0..8 {
+        c[i] = b[i] + b[i + 8];
+    }
+    let mut d = [0f32; 4];
+    for i in 0..4 {
+        d[i] = c[i] + c[i + 4];
+    }
+    (d[0] + d[2]) + (d[1] + d[3])
+}
+
+/// `x . y` with 32 running sums folded pairwise: short rows (a hundred values) are bound by the chain of additions, not by the products.
+#[inline(always)]
+fn dot32(x: &[f32], y: &[f32]) -> f32 {
+    let mut acc = [0f32; 32];
+    let (cx, cy) = (x.chunks_exact(32), y.chunks_exact(32));
+    let rest: f32 = cx.remainder().iter().zip(cy.remainder()).map(|(a, b)| a * b).sum();
+    for (a, b) in cx.zip(cy) {
+        for i in 0..32 {
+            acc[i] = a[i].mul_add(b[i], acc[i]);
+        }
+    }
+    fold32(&acc) + rest
+}
+
+vectorised! {
+    /// One head of a gated delta-net step (`math::delta_token`): the state `sh` (`[v][d]`) takes `r` updates with the keys `ks[u]`,
+    /// values `vs[u]` and gates `beta[u]`; the decay applies on the first update only; after the last one the state is read with
+    /// `qh` into `oh` (`[v]`). `t` is room for `v` values. An update is two sweeps over the rows (all the products with the key,
+    /// then all the rows' changes): the rows do not wait for each other.
+    pub fn delta_head(sh: &mut [f32], qh: &[f32], ks: &[&[f32]], vs: &[&[f32]], beta: &[f32], decay: f32, scale: f32, oh: &mut [f32], t: &mut [f32]) {
+        let d = qh.len();
+        let r = ks.len();
+        for u in 0..r {
+            let (kh, vv, b) = (ks[u], vs[u], beta[u]);
+            let dec = if u == 0 { decay } else { 1.0 };
+            for (row, tj) in sh.chunks_exact(d).zip(t.iter_mut()) {
+                *tj = dot32(row, kh);
+            }
+            // (decay * row) . k = decay * (row . k)
+            for (j, row) in sh.chunks_exact_mut(d).enumerate() {
+                let delta = (vv[j] - dec * t[j]) * b;
+                for (x, kk) in row.iter_mut().zip(kh) {
+                    *x = delta.mul_add(*kk, dec * *x);
+                }
+            }
+        }
+        for (row, o) in sh.chunks_exact(d).zip(oh.iter_mut()) {
+            *o = dot32(row, qh) * scale;
+        }
+    }
+}
+
 /// The RMS norm of `x` in place, then the weight.
 pub fn rms_norm_w(s: Simd, x: &mut [f32], w: &[f32], eps: f32) {
     let scale = 1.0 / (sum_sq(s, x) / x.len() as f32 + eps).sqrt();

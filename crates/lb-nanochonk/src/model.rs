@@ -33,14 +33,14 @@ pub struct State {
     /// tokens taken in
     pub pos: usize,
     /// per delta layer: the last `d_conv - 1` columns before the convolution
-    conv: Vec<Vec<f32>>,
+    pub(crate) conv: Vec<Vec<f32>>,
     /// per delta layer: `[head][value][key]`
-    s: Vec<Vec<f32>>,
+    pub(crate) s: Vec<Vec<f32>>,
     /// per attention layer: keys and values of every cell
-    kc: Vec<Vec<f32>>,
-    vc: Vec<Vec<f32>>,
+    pub(crate) kc: Vec<Vec<f32>>,
+    pub(crate) vc: Vec<Vec<f32>>,
     /// per attention layer: the indexer's key of every cell
-    ik: Vec<Vec<f32>>,
+    pub(crate) ik: Vec<Vec<f32>>,
 }
 
 impl State {
@@ -178,10 +178,15 @@ impl<'a> Model<'a> {
     /// this token may attend to (ascending). NOT compared with llama.cpp yet: that needs a reference run of more than
     /// `idx_top_k` tokens.
     fn indexer(&self, ix: &Indexer<'_>, x: &[f32], keys: &mut Vec<f32>) -> Option<Vec<usize>> {
+        self.indexer_with(ix, x, keys, self.round, &|w, x| self.mm(w, x))
+    }
+
+    /// [`Model::indexer`] with the products done by `mm` (the card path does them in exact f32 with vector code).
+    pub(crate) fn indexer_with(&self, ix: &Indexer<'_>, x: &[f32], keys: &mut Vec<f32>, round: bool, mm: &dyn Fn(&QuantMat<'_>, &[f32]) -> Vec<f32>) -> Option<Vec<usize>> {
         let c = &self.cfg;
         let (dim, heads) = (c.idx_dim, c.idx_heads);
-        let mut k = math::layer_norm(&self.mm(&ix.attn_k, x), &ix.k_norm, &ix.k_norm_b, c.eps_ln);
-        if self.round {
+        let mut k = math::layer_norm(&mm(&ix.attn_k, x), &ix.k_norm, &ix.k_norm_b, c.eps_ln);
+        if round {
             f16r(&mut k);
         }
         keys.extend_from_slice(&k);
@@ -189,9 +194,9 @@ impl<'a> Model<'a> {
         if cells <= c.idx_top_k {
             return None;
         }
-        let q = self.mm(&ix.attn_q, &math::layer_norm(x, &ix.q_norm, &ix.q_norm_b, c.eps_ln));
+        let q = mm(&ix.attn_q, &math::layer_norm(x, &ix.q_norm, &ix.q_norm_b, c.eps_ln));
         let scale = 1.0 / ((dim * heads) as f32).sqrt();
-        let w: Vec<f32> = self.mm(&ix.proj, x).into_iter().map(|v| v * scale).collect();
+        let w: Vec<f32> = mm(&ix.proj, x).into_iter().map(|v| v * scale).collect();
         let scores: Vec<f32> = keys.par_chunks(dim).map(|kc| (0..heads).map(|h| math::dot(&q[h * dim..(h + 1) * dim], kc).max(0.0) * w[h]).sum()).collect();
         let mut ids: Vec<usize> = (0..cells).collect();
         ids.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
@@ -362,6 +367,13 @@ impl<'a> Model<'a> {
 
     /// One token. Returns the logits when asked for them (the head costs a product with the whole vocabulary).
     pub fn forward(&self, st: &mut State, tok: u32, want_logits: bool, mut taps: Option<&mut Taps>) -> Result<Option<Vec<f32>>> {
+        // an engine that runs whole layers takes the token (nothing can be tapped inside it)
+        if let (Some(e), true) = (self.on_engine(), taps.is_none()) {
+            if let Some(r) = e.lock().unwrap().token(self, st, tok, want_logits) {
+                st.pos += 1;
+                return r.map_err(|e| anyhow!("the engine failed in a token: {e}"));
+            }
+        }
         let mut streams = self.embed(tok)?;
         for il in 0..self.cfg.n_layer {
             self.layer(il, &mut streams, st, &mut taps);

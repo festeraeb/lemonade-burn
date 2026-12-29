@@ -61,6 +61,13 @@ pub struct Plan {
 /// on experts; `ram_bytes`: what host memory may hold. An expert that was never counted ranks after every counted one, in
 /// layer and expert order, so the plan is the same each time.
 pub fn plan(layers: &[usize], n_expert: usize, expert_bytes: usize, card_bytes: &[usize], ram_bytes: usize, counts: &Counts) -> Plan {
+    plan_at(layers, n_expert, expert_bytes, card_bytes, ram_bytes, counts, &HashMap::new())
+}
+
+/// [`plan`] where a layer's experts may only go on the card that holds the layer (`home`: layer -> card), so that the layer runs
+/// on that card without a trip to another: an expert that finds its card full goes to RAM or stays in the file even when
+/// another card has room. A layer without a home takes any card, in order.
+pub fn plan_at(layers: &[usize], n_expert: usize, expert_bytes: usize, card_bytes: &[usize], ram_bytes: usize, counts: &Counts, home: &HashMap<usize, usize>) -> Plan {
     let mut all: Vec<(u64, usize, usize)> = layers.iter().flat_map(|&l| (0..n_expert).map(move |e| (l, e))).map(|(l, e)| (counts.get(&(l, e)).copied().unwrap_or(0), l, e)).collect();
     all.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     let mut place: HashMap<usize, Vec<Place>> = layers.iter().map(|&l| (l, vec![Place::Disk; n_expert])).collect();
@@ -70,7 +77,11 @@ pub fn plan(layers: &[usize], n_expert: usize, expert_bytes: usize, card_bytes: 
     let mut slots: HashMap<(usize, usize), usize> = HashMap::new();
     let (mut on_card, mut in_ram, mut on_disk) = (vec![0usize; card_bytes.len()], 0usize, 0usize);
     for (_, l, e) in all {
-        let p = if let Some(card) = room.iter().position(|r| *r > 0) {
+        let card = match home.get(&l) {
+            Some(&c) => (room[c] > 0).then_some(c),
+            None => room.iter().position(|r| *r > 0),
+        };
+        let p = if let Some(card) = card {
             room[card] -= 1;
             on_card[card] += 1;
             let s = slots.entry((l, card)).or_insert(0);
@@ -167,5 +178,20 @@ mod tests {
         let s = Served { card: 812, ram: 150, disk: 38, disk_bytes: 0, disk_s: 0.0 };
         assert_eq!(s.total(), 1000);
         assert_eq!(s.line(), "card 812 (81.2 %), RAM 150 (15.0 %), file 38 (3.8 %)");
+    }
+
+    #[test]
+    fn a_layer_with_a_home_card_never_spills_onto_another_card() {
+        // two layers of 4 experts of 10 bytes; card 0 has room for 2, card 1 for 8; layer 0 lives on card 0, layer 1 on card 1
+        let home: HashMap<usize, usize> = [(0, 0), (1, 1)].into_iter().collect();
+        let counts: Counts = [((0, 0), 9), ((0, 1), 8), ((0, 2), 7), ((1, 3), 1)].into_iter().collect();
+        let p = plan_at(&[0, 1], 4, 10, &[20, 80], 10, &counts, &home);
+        assert_eq!(p.place[&0][0], Place::Card { card: 0, slot: 0 });
+        assert_eq!(p.place[&0][1], Place::Card { card: 0, slot: 1 });
+        // the third of layer 0 finds card 0 full: RAM, although card 1 has room
+        assert_eq!(p.place[&0][2], Place::Ram);
+        assert_eq!(p.place[&0][3], Place::Disk);
+        assert!(p.place[&1].iter().all(|x| matches!(x, Place::Card { card: 1, .. })));
+        assert_eq!((p.on_card.clone(), p.in_ram, p.on_disk), (vec![2, 4], 1, 1));
     }
 }

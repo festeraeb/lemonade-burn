@@ -63,6 +63,12 @@ struct Args {
     expect: Option<String>,
     #[arg(long)]
     self_check: bool,
+    /// Product by product (about 145 trips a token) instead of a layer in one trip.
+    #[arg(long)]
+    trips: bool,
+    /// The first layer of the second and every further card (default: by the cards' budgets).
+    #[arg(long)]
+    split: Option<String>,
 }
 
 fn open(spec: &str) -> Result<Gpu> {
@@ -108,12 +114,18 @@ fn main() -> Result<()> {
         };
         let gpus: Vec<Gpu> = a.cards.split(',').map(open).collect::<Result<_>>()?;
         let card_mb: Vec<usize> = a.card_mb.split(',').map(|s| s.trim().parse().map_err(|_| anyhow!("--card-mb {s:?}"))).collect::<Result<_>>()?;
-        let k = Knobs { card_mb, ram_mb: a.ram_mb, dense: !a.no_dense, disk_dir: a.disk_dir.clone(), direct: a.direct };
+        let split: Vec<usize> = match &a.split {
+            Some(t) => t.split(',').map(|s| s.trim().parse().map_err(|_| anyhow!("--split {s:?}"))).collect::<Result<_>>()?,
+            None => Vec::new(),
+        };
+        let k = Knobs { card_mb, ram_mb: a.ram_mb, dense: !a.no_dense, disk_dir: a.disk_dir.clone(), direct: a.direct, chain: !a.trips && !a.self_check, split };
         let (e, l, s) = DevEngine::load(&m, &g, gpus, &k, &counts).map_err(|e| anyhow!(e))?;
         println!("loaded in {:.1} s; counts from {}", l.load_s, a.counts.as_ref().map_or("nowhere (layer order)".to_string(), |f| format!("{} ({} experts counted)", f.display(), counts.len())));
         for ci in 0..l.dense_bytes.len() {
-            println!("  card {ci} ({}): dense {:.2} GB, {} experts {:.2} GB", a.cards.split(',').nth(ci).unwrap_or("?"), l.dense_bytes[ci] as f64 / 1e9, l.experts_on_card[ci], l.expert_bytes[ci] as f64 / 1e9);
+            let last = l.first_layer.get(ci + 1).copied().unwrap_or(c.n_layer) - 1;
+            println!("  card {ci} ({}): layers {} to {last}, dense {:.2} GB, {} experts {:.2} GB", a.cards.split(',').nth(ci).unwrap_or("?"), l.first_layer[ci], l.dense_bytes[ci] as f64 / 1e9, l.experts_on_card[ci], l.expert_bytes[ci] as f64 / 1e9);
         }
+        println!("  pass: {}", if l.chain { "a layer in one trip to its card" } else { "product by product" });
         println!("  RAM tier: {} experts {:.2} GB; file tier: {} experts{}", l.experts_in_ram, l.ram_bytes as f64 / 1e9, l.experts_on_disk, if a.direct { " (read past the page cache)" } else { "" });
         stats = Some(s);
         eng = Some(e);
@@ -187,6 +199,9 @@ fn main() -> Result<()> {
     }
     let read_s = t0.elapsed().as_secs_f64();
     let after_prompt = logits.clone();
+    // the times by part are those of the written tokens: the prompt's first token also builds every kernel
+    lb_nanochonk::prof::reset();
+    let trips_prompt = stats.as_ref().map(|s| *s.lock().unwrap());
     let t1 = Instant::now();
     let mut gen: Vec<u32> = Vec::new();
     for _ in 0..a.n {
@@ -198,13 +213,16 @@ fn main() -> Result<()> {
     println!("read {} tokens in {read_s:.2} s ({:.2} a second); wrote {} tokens in {write_s:.2} s ({:.2} a second)", ids.len(), ids.len() as f64 / read_s, gen.len(), gen.len() as f64 / write_s.max(1e-9));
     println!("written: {}", gen.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "));
     if lb_nanochonk::prof::on() {
-        print!("where the time went (prompt and written tokens together):\n{}", lb_nanochonk::prof::report(ids.len() + gen.len()));
+        print!("where the time went (written tokens):\n{}", lb_nanochonk::prof::report(gen.len()));
     }
     if let Some(s) = &stats {
         let s = *s.lock().unwrap();
         let tokens = (ids.len() + gen.len()) as f64;
         println!("expert look-ups: {}", s.served.line());
-        println!("trips to cards: {} ({:.0} a token), waiting in them {:.2} s ({:.1} ms a token); processor on RAM and file experts {:.2} s", s.trips, s.trips as f64 / tokens, s.trip_s, 1e3 * s.trip_s / tokens, s.cpu_expert_s);
+        println!("trips to cards: {} ({:.0} a token), in them {:.2} s; processor on RAM and file experts {:.2} s", s.trips, s.trips as f64 / tokens, s.trip_s, s.cpu_expert_s);
+        if let (Some(p), true) = (trips_prompt, !gen.is_empty()) {
+            println!("written tokens alone: {:.1} ms a token in trips, {:.1} ms a token on RAM and file experts", 1e3 * (s.trip_s - p.trip_s) / gen.len() as f64, 1e3 * (s.cpu_expert_s - p.cpu_expert_s) / gen.len() as f64);
+        }
         if s.served.disk > 0 {
             println!("file tier: {:.1} MB read in {:.2} s ({:.0} MB/s)", s.served.disk_bytes as f64 / 1e6, s.served.disk_s, s.served.disk_bytes as f64 / 1e6 / s.served.disk_s.max(1e-9));
         }
