@@ -82,6 +82,12 @@ struct Args {
     /// Most tokens of the prompt on their way through the layers at once (1: one after the other).
     #[arg(long, default_value_t = 64)]
     pipe: usize,
+    /// Another machine's expert host (`rdma://10.0.0.1:7412`) for the experts of the file tier.
+    #[arg(long)]
+    far: Option<String>,
+    /// How long a step waits for it before the file is used, milliseconds.
+    #[arg(long, default_value_t = 50)]
+    far_ms: u64,
     /// After the prompt: keep a copy of the state, write the tokens, go back to the copy and write them again. They must be the
     /// same (a kept state must hold everything, also what lives on the cards).
     #[arg(long)]
@@ -133,7 +139,7 @@ fn main() -> Result<()> {
             Some(t) => t.split(',').map(|s| s.trim().parse().map_err(|_| anyhow!("--expert-mb {s:?}"))).collect::<Result<_>>()?,
             None => Vec::new(),
         };
-        let k = Knobs { cold_threads: a.cold_threads, expert_mb, card_mb, ram_mb: a.ram_mb, dense: !a.no_dense, disk_dir: a.disk_dir.clone(), direct: a.direct, chain: !a.trips && !a.self_check, split, delta_on_card: !a.delta_host, pipe: a.pipe };
+        let k = Knobs { cold_threads: a.cold_threads, expert_mb, card_mb, ram_mb: a.ram_mb, dense: !a.no_dense, disk_dir: a.disk_dir.clone(), direct: a.direct, chain: !a.trips && !a.self_check, split, delta_on_card: !a.delta_host, pipe: a.pipe, far: a.far.as_deref().map(|f| lb_nanochonk::far::FarKnobs { deadline: std::time::Duration::from_millis(a.far_ms), ..lb_nanochonk::far::FarKnobs::new(f) }) };
         let (e, l, s) = DevEngine::load(&m, &g, gpus, &k, &counts).map_err(|e| anyhow!(e))?;
         println!("loaded in {:.1} s; counts from {}", l.load_s, a.counts.as_ref().map_or("nowhere (layer order)".to_string(), |f| format!("{} ({} experts counted)", f.display(), counts.len())));
         for ci in 0..l.dense_bytes.len() {
@@ -142,6 +148,9 @@ fn main() -> Result<()> {
         }
         println!("  pass: {}{}", if l.chain { "a layer in one trip to its card" } else { "product by product" }, if l.delta_on_card { ", the delta-net layers' step and state on the cards" } else { "" });
         println!("  RAM tier: {} experts {:.2} GB; file tier: {} experts{}", l.experts_in_ram, l.ram_bytes as f64 / 1e9, l.experts_on_disk, if a.direct { " (read past the page cache)" } else { "" });
+        if !l.far.is_empty() {
+            println!("  far RAM: {}", l.far);
+        }
         stats = Some(s);
         eng = Some(e);
     }

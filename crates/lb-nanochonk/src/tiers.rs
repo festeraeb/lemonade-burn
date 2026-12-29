@@ -116,17 +116,31 @@ pub struct Served {
     /// bytes read from the weight file for the disk tier, and the seconds those reads took
     pub disk_bytes: u64,
     pub disk_s: f64,
+    /// computed by another machine out of its RAM (`far`)
+    pub far: u64,
+    /// asked there without an answer in time: these were computed from the file and count there
+    pub far_missed: u64,
 }
 
 impl Served {
     pub fn total(&self) -> u64 {
-        self.card + self.ram + self.disk
+        self.card + self.ram + self.far + self.disk
     }
-    /// "card 812 (81.2 %), RAM 150 (15.0 %), file 38 (3.8 %)"
+    pub fn add(&mut self, o: &Served) {
+        self.card += o.card;
+        self.ram += o.ram;
+        self.disk += o.disk;
+        self.disk_bytes += o.disk_bytes;
+        self.disk_s += o.disk_s;
+        self.far += o.far;
+        self.far_missed += o.far_missed;
+    }
+    /// "card 812 (81.2 %), RAM 150 (15.0 %), file 38 (3.8 %)"; with a far machine its share stands before the file's
     pub fn line(&self) -> String {
         let t = self.total().max(1) as f64;
         let pct = |n: u64| 100.0 * n as f64 / t;
-        format!("card {} ({:.1} %), RAM {} ({:.1} %), file {} ({:.1} %)", self.card, pct(self.card), self.ram, pct(self.ram), self.disk, pct(self.disk))
+        let far = if self.far + self.far_missed > 0 { format!(", far RAM {} ({:.1} %, {} more came too late)", self.far, pct(self.far), self.far_missed) } else { String::new() };
+        format!("card {} ({:.1} %), RAM {} ({:.1} %){far}, file {} ({:.1} %)", self.card, pct(self.card), self.ram, pct(self.ram), self.disk, pct(self.disk))
     }
 }
 
@@ -175,9 +189,12 @@ mod tests {
 
     #[test]
     fn the_counters_say_which_share_each_tier_served() {
-        let s = Served { card: 812, ram: 150, disk: 38, disk_bytes: 0, disk_s: 0.0 };
+        let s = Served { card: 812, ram: 150, disk: 38, ..Served::default() };
         assert_eq!(s.total(), 1000);
         assert_eq!(s.line(), "card 812 (81.2 %), RAM 150 (15.0 %), file 38 (3.8 %)");
+        let mut t = Served { far: 1000, far_missed: 2, ..Served::default() };
+        t.add(&s);
+        assert_eq!(t.line(), "card 812 (40.6 %), RAM 150 (7.5 %), far RAM 1000 (50.0 %, 2 more came too late), file 38 (1.9 %)");
     }
 
     #[test]

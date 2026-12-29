@@ -26,6 +26,7 @@
 //! Numbers: the same as the processor path with llama.cpp's rounding off, up to the order of f32 sums in the kernels.
 
 use crate::engine::Engine;
+use crate::far::{Ask, Far, FarKnobs};
 use crate::fast::host;
 use crate::fast::kern::{self, Simd};
 use crate::math::DeltaGeom;
@@ -83,6 +84,8 @@ pub struct Knobs {
     pub split: Vec<usize>,
     /// The delta-net layers' own step and state on the cards (needs `chain`). Off: on the processor, state in `State`.
     pub delta_on_card: bool,
+    /// Another machine that computes experts of the file tier out of its RAM; the file stays the net below it.
+    pub far: Option<FarKnobs>,
 }
 
 /// What the cards and tiers hold after loading.
@@ -93,6 +96,8 @@ pub struct Loaded {
     pub experts_on_card: Vec<usize>,
     pub experts_in_ram: usize,
     pub experts_on_disk: usize,
+    /// the far machine: what it holds, or why it is not there (empty: none was asked for)
+    pub far: String,
     pub ram_bytes: usize,
     pub load_s: f64,
     /// the first layer of each card
@@ -339,6 +344,8 @@ struct HostSide {
     /// of the file tier, from wherever their bytes are.
     bank: HostBank,
     shards: Vec<Shard>,
+    /// asked for the experts of the file tier first
+    far: Option<Far>,
     direct: bool,
     /// The file tier computes straight from the mapped file (what is in the page cache costs no copy; the rest the kernel reads
     /// from the disk when touched). Off with `direct` or another folder: then an expert is read into memory first.
@@ -750,7 +757,9 @@ impl DevEngine {
             stages.push(Stage::Layer(il));
         }
         let net_on_card: Vec<bool> = (0..nl).map(|il| cards[layer_card[il]].nets.contains_key(&il)).collect();
-        let host = HostSide { simd: kern::simd(), plan, bank, shards, direct: k.direct, mapped: !k.direct && k.disk_dir.is_none(), layer_card, taps, stages, net_on_card };
+        let far = k.far.clone().map(|f| Far::new(f, lb_expert_host::model::fingerprint_of(g), lat));
+        loaded.far = far.as_ref().map_or(String::new(), |f| f.line());
+        let host = HostSide { simd: kern::simd(), plan, bank, shards, far, direct: k.direct, mapped: !k.direct && k.disk_dir.is_none(), layer_card, taps, stages, net_on_card };
         Ok((DevEngine { cards, host, chain: loaded.chain, owner: 0, stamp: 0, owner_saved: false, stash: Vec::new(), delta_on_card, pipe: k.pipe.max(1), count_out: None, since_write: 0, latent: lat, stats: stats.clone() }, loaded, stats))
     }
 
@@ -1067,11 +1076,7 @@ impl DevEngine {
                     if let Some(p) = &w.pre {
                         let mut s = self.stats.lock().unwrap();
                         s.cpu_expert_s += p.cpu_s;
-                        s.served.card += p.served.card;
-                        s.served.ram += p.served.ram;
-                        s.served.disk += p.served.disk;
-                        s.served.disk_bytes += p.served.disk_bytes;
-                        s.served.disk_s += p.served.disk_s;
+                        s.served.add(&p.served);
                     }
                 }
                 self.host.finish(m, work, part, (n, b.r_at, b.nar_at), f);
@@ -1173,16 +1178,92 @@ impl HostSide {
         let lat = m.cfg.latent;
         let t0 = Instant::now();
         let _t = prof::span(prof::COLD);
+        let mut done: Vec<Option<Vec<f32>>> = vec![None; jobs.len()];
+        let mut from_far = vec![false; jobs.len()];
+        // 1. what the far machine holds of the file tier: one request a token, on its way while the rest is computed here
+        let mut asks: Vec<Ask<'_>> = Vec::new();
+        let mut asked: Vec<Vec<usize>> = Vec::new();
+        let turn = if jobs.iter().any(|j| j.4) { self.far.as_ref().and_then(|f| f.turn()) } else { None };
+        if let Some(t) = &turn {
+            let mut last = usize::MAX;
+            for (k, &(i, il, e, _, disk)) in jobs.iter().enumerate() {
+                if !disk || !t.holds(il, e) {
+                    continue;
+                }
+                if i != last {
+                    asks.push(Ask { layer: il as u16, ids: Vec::new(), x: narrows[i] });
+                    asked.push(Vec::new());
+                    last = i;
+                }
+                asks.last_mut().unwrap().ids.push(e as u16);
+                asked.last_mut().unwrap().push(k);
+                from_far[k] = true;
+            }
+        }
+        let here: Vec<usize> = (0..jobs.len()).filter(|&k| !from_far[k]).collect();
+        let mut read_s = vec![0f64; jobs.len()];
+        let mut late: Vec<usize> = Vec::new();
+        let ours = match turn {
+            Some(t) if !asks.is_empty() => {
+                let (ours, got) = t.ask(&asks, || self.compute_here(m, jobs, &here, narrows));
+                for (ks, y) in asked.iter().zip(got) {
+                    match y {
+                        Some(y) => ks.iter().zip(y.chunks_exact(lat)).for_each(|(&k, y)| done[k] = Some(y.to_vec())),
+                        None => late.extend(ks),
+                    }
+                }
+                ours
+            }
+            _ => self.compute_here(m, jobs, &here, narrows),
+        }?;
+        // 2. what it did not answer in time: from the file after all
+        let after = if late.is_empty() { Vec::new() } else { self.compute_here(m, jobs, &late, narrows)? };
+        for (&k, (y, t)) in here.iter().zip(ours).chain(late.iter().zip(after)) {
+            done[k] = Some(y);
+            read_s[k] = t;
+        }
+        late.iter().for_each(|&k| from_far[k] = false);
+        let cpu_s = t0.elapsed().as_secs_f64();
+        // 3. the sums, in the order the routers picked
+        for (k, (y, &(i, _, _, we, disk))) in done.into_iter().zip(jobs).enumerate() {
+            let pre = pres[i].as_mut().ok_or("an expert for a token without experts")?;
+            kern::axpy(s, we, &y.ok_or("an expert without an output")?, &mut pre.cold_sum);
+            if from_far[k] {
+                pre.served.far += 1;
+            } else if disk {
+                pre.served.disk += 1;
+                pre.served.disk_bytes += self.bank.shape().bytes() as u64;
+                pre.served.disk_s += read_s[k];
+            } else {
+                pre.served.ram += 1;
+            }
+            // the step's time on these experts, shared out by expert
+            pre.cpu_s += cpu_s / jobs.len() as f64;
+        }
+        for &k in &late {
+            pres[jobs[k].0].as_mut().ok_or("an expert for a token without experts")?.served.far_missed += 1;
+        }
+        Ok(())
+    }
+
+    /// The jobs `which` on this machine's processors, from RAM or the file: their outputs, and the seconds the file took.
+    fn compute_here(&self, m: &Model<'_>, jobs: &[(usize, usize, usize, f32, bool)], which: &[usize], narrows: &[&[f32]]) -> R<Vec<(Vec<f32>, f64)>> {
+        if which.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lat = m.cfg.latent;
         // where an expert of the file tier lies: in the mapping, or read into memory first (past the page cache, or from another folder)
         let views = |il: usize, e: usize| -> R<(QuantMat<'_>, QuantMat<'_>)> {
             let FfnW::Moe { moe, .. } = &m.w.layers[il].ffn else { return Err(format!("layer {il} has no experts")) };
             Ok((sub(&moe.up_exps, e * moe.ff, moe.ff), sub(&moe.down_exps, e * lat, lat)))
         };
-        let read: Vec<Option<(Vec<u8>, Vec<u8>, f64)>> = if self.mapped || !jobs.iter().any(|j| j.4) {
-            jobs.iter().map(|_| None).collect()
+        let read: Vec<Option<(Vec<u8>, Vec<u8>, f64)>> = if self.mapped || !which.iter().any(|&k| jobs[k].4) {
+            which.iter().map(|_| None).collect()
         } else {
-            jobs.par_iter()
-                .map(|&(_, il, e, _, disk)| {
+            which
+                .par_iter()
+                .map(|&k| {
+                    let (_, il, e, _, disk) = jobs[k];
                     if !disk {
                         return Ok(None);
                     }
@@ -1193,10 +1274,11 @@ impl HostSide {
                 })
                 .collect::<R<Vec<_>>>()?
         };
-        let work: Vec<Job<'_>> = jobs
+        let work: Vec<Job<'_>> = which
             .iter()
             .zip(&read)
-            .map(|(&(i, il, e, _, disk), r)| {
+            .map(|(&k, r)| {
+                let (i, il, e, _, disk) = jobs[k];
                 let bytes = match (disk, r) {
                     (false, _) => None,
                     (true, Some((up, down, _))) => Some([&[][..], &up[..], &down[..]]),
@@ -1208,22 +1290,7 @@ impl HostSide {
                 Ok(Job { key: (il as u16, e as u16), x: narrows[i], bytes })
             })
             .collect::<R<Vec<_>>>()?;
-        let done = self.bank.run(&work)?;
-        let cpu_s = t0.elapsed().as_secs_f64();
-        for ((y, &(i, _, _, we, disk)), r) in done.into_iter().zip(jobs).zip(&read) {
-            let pre = pres[i].as_mut().ok_or("an expert for a token without experts")?;
-            kern::axpy(s, we, &y, &mut pre.cold_sum);
-            if disk {
-                pre.served.disk += 1;
-                pre.served.disk_bytes += self.bank.shape().bytes() as u64;
-                pre.served.disk_s += r.as_ref().map_or(0.0, |r| r.2);
-            } else {
-                pre.served.ram += 1;
-            }
-            // the step's time on these experts, shared out by expert
-            pre.cpu_s += cpu_s / jobs.len() as f64;
-        }
-        Ok(())
+        Ok(self.bank.run(&work)?.into_iter().zip(&read).map(|(y, r)| (y, r.as_ref().map_or(0.0, |r| r.2))).collect())
     }
 
     /// The processor's part of every token's next stage, before the trip: the routers' choices, then side by side the experts
@@ -1486,6 +1553,9 @@ pub fn open_cards(spec: &str) -> R<Vec<Gpu>> {
 ///   `LB_NC_COUNTS` at the next start, the experts are placed by real use;
 /// * `LB_NC_SPLIT`: the first layer of the second and every further card (default: by the cards' budgets);
 /// * `LB_NC_DISK_DIR`: read the file tier from the same file names in this folder; `LB_NC_DIRECT=1`: past the page cache;
+/// * `LB_NC_FAR`: another machine's expert host (`rdma://10.0.0.1:7412`, `tcp://...`) that computes experts of the file tier
+///   out of its RAM; `LB_NC_FAR_MS`: how long a step waits for it before the file is used (default 50); `LB_NC_FAR_WAIT`:
+///   `spin:<us>` (default `spin:500`), `busy` or `block`;
 /// * `LB_NC_TRIPS=1`: product by product instead of a layer a trip;
 /// * `LB_NC_DELTA_HOST=1`: the delta-net layers' step and state on the processor instead of on the cards;
 /// * `LB_NC_PIPE`: most tokens of a prompt on their way through the layers at once (default 64; 1: one after the other).
@@ -1534,6 +1604,19 @@ pub fn attach_from_env(m: &mut Model<'_>, g: &GgufSet) -> R<Option<(Loaded, Arc<
         split: match var("LB_NC_SPLIT") {
             Some(v) => nums("LB_NC_SPLIT", &v)?,
             None => Vec::new(),
+        },
+        far: match var("LB_NC_FAR") {
+            Some(addr) => {
+                let mut f = FarKnobs::new(&addr);
+                if let Some(v) = var("LB_NC_FAR_MS") {
+                    f.deadline = std::time::Duration::from_millis(v.parse().map_err(|_| format!("LB_NC_FAR_MS={v:?}"))?);
+                }
+                if let Some(v) = var("LB_NC_FAR_WAIT") {
+                    f.wait = lb_expert_host::placement::Wait::parse(&v).map_err(|e| format!("LB_NC_FAR_WAIT: {e}"))?;
+                }
+                Some(f)
+            }
+            None => None,
         },
     };
     let counts = match var("LB_NC_COUNTS") {
@@ -1790,11 +1873,7 @@ impl Engine for DevEngine {
         st.trips += trips;
         st.trip_s += trip_s;
         st.cpu_expert_s += cpu_s;
-        st.served.card += served.card;
-        st.served.ram += served.ram;
-        st.served.disk += served.disk;
-        st.served.disk_bytes += served.disk_bytes;
-        st.served.disk_s += served.disk_s;
+        st.served.add(&served);
         let ys: Vec<Vec<f32>> = ys.into_iter().enumerate().map(|(k, y)| y.ok_or_else(|| format!("layer {il}: picked expert {} got no result", ids[k]))).collect::<R<_>>()?;
         Ok((ys, shared_out.ok_or("no shared expert output")?))
     }

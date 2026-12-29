@@ -14,6 +14,8 @@ cuda = ["gpu", "lb-q4-gpu/cuda"]
 vulkan = ["gpu", "lb-q4-gpu/vulkan"]
 # the same engine on the cubecl-hip runtime (AMD cards through ROCm): cards named `hip:N` or `hip:N@<pci address>`
 hip = ["gpu", "lb-q4-gpu/hip"]
+# the far tier (`far.rs`) over RoCE; needs libibverbs. Without it: TCP
+rdma = ["gpu", "lb-expert-host/rdma"]
 
 [dependencies]
 lb-q4-gpu = { workspace = true, optional = true }

@@ -21,6 +21,8 @@ pub mod config;
 #[cfg(feature = "gpu")]
 pub mod dev;
 pub mod engine;
+#[cfg(feature = "gpu")]
+pub mod far;
 pub mod fast;
 pub mod math;
 pub mod model;

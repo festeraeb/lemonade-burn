@@ -48,6 +48,8 @@ nanochonk-vulkan = ["nanochonk-gpu", "lb-nanochonk/vulkan"]
 # AMD cards through ROCm's HIP (LB_NC_RUNTIME=hip); libamdhip64, libhiprtc and the device libraries are found at run time
 # through ROCM_PATH, LD_LIBRARY_PATH and HIP_DEVICE_LIB_PATH.
 nanochonk-hip = ["nanochonk-gpu", "lb-nanochonk/hip"]
+# another machine's RAM as a tier (LB_NC_FAR) over RoCE; needs libibverbs. Without it: TCP
+nanochonk-rdma = ["nanochonk-gpu", "lb-nanochonk/rdma"]
 
 # DeepSeek V4.1 Flash (`deepseek41`): CPU reference + multi-GPU CubeCL MoE/Engram runner.
 deepseek4 = ["dep:lb-deepseek4", "dep:lb-gguf"]
