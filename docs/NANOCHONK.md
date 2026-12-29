@@ -2,18 +2,17 @@
 
 ## Start the server
 
-On cesarops4 (binary on the share of t440, model on the Optane), port 18432:
+Processor only, the slow reference decoder. On cesarops4 (binary on the share of t440, model on the Optane), port 18432:
 
     cd /mnt/t440/fast/burn-nanochonk-1229
-    setsid nohup ./bin/lemonade-burn-server-v1 \
-      --model /mnt/optane/weights/nemochonk-nano-95b-a7b/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
-      --host 0.0.0.0 --port 18432 --ctx 16384 --threads 40 --model-id nanochonk > server-v1.log 2>&1 < /dev/null &
+    setsid nohup ./bin/lemonade-burn-server-v2 --model /mnt/optane/weights/nemochonk-nano-95b-a7b/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --host 0.0.0.0 --port 18432 --ctx 16384 --threads 40 --model-id nanochonk > server-v2.log 2>&1 < /dev/null &
 
-    curl http://10.44.0.14:18432/v1/chat/completions -H 'content-type: application/json' \
-      -d '{"messages": [{"role": "user", "content": "What is 17 times 23?"}], "max_tokens": 200}'
+Build: `cargo build --release -p lb-server --features nanochonk` (from the folder named in `NANOCHONK-HANDOVER.md`). It is not running now.
+Measured there on 2026-12-29 (40 threads): reads 2.3 to 2.4 tok/s, writes 2.2 tok/s; what it answered is in `NANOCHONK-HANDOVER.md`. Whether the
+llama.cpp server on the same machine was answering somebody at the time was not checked.
 
-Build: `cargo build --release -p lb-server --features nanochonk` (binary `lemonade-burn-server`). This first version runs the reference
-decoder, one token at a time: 31 prompt tokens in 13.4 s (2.3 tok/s), right answer (2026-12-29 10:10 UTC, llama.cpp's server idle beside it).
+Thinking is off unless asked for (`enable_thinking`, `reasoning_effort` low/high/max). Set by the server for this model unless given:
+`LB_PROMPT_CACHE_TAIL=4` (a state is kept that many tokens before the prompt's end), `LB_WARMUP=2`.
 
 Branch `cesarops/nanochonk-2026-12-29` (from master 1fdca14), work copy `/data/builds/lb-nanochonk-20261229`.
 Reference: llama.cpp tree `/data/builds/llama-glimmer-20261219` (b76274a5e, 2026-12-22), `src/models/nemochonk.cpp`, run on the processor.
@@ -28,7 +27,8 @@ experts MXFP4, every other matrix Q8_0, norms and hyper-connection weights F32).
 | 2. crate `lb-nanochonk` | done: processor reference decoder, 14 unit tests |
 | 3. `nanochonk-check` | done; every limit holds (numbers below) |
 | 4. tokenizer `tekken-num3` | done: 24 of 24 test lines give llama.cpp's ids (`nanochonk-tok`) |
-| chat format, server | NOT done. The file's template is Mistral's v15 (10 k characters, tools, thinking, model settings); `lb-server` can render a file's own template (`chat_template.rs`), a `Decoder` for this crate is not written |
+| chat format, server | done on the reference decoder, so slow: `lb-server` feature `nanochonk` (prompts from the file's own template, tool calls, streaming, state kept between turns) |
+| faster processor path | UNFINISHED: `src/fast/kern.rs` has the vector products, nothing uses them |
 | card path | NOT done. Nothing in `lb-q4-gpu` was touched |
 | the indexer beyond 2048 cells | written (`Model::indexer`), NOT compared with llama.cpp: that needs a reference run of more than 2048 tokens |
 | draft (MTP) block | not in this file; a file that holds one is refused |
@@ -123,6 +123,6 @@ Not measured as a benchmark. The second whole-pass run of the day (96 tokens wit
 ## Not done, in the order it would be done
 
 1. A reference run of more than 2048 tokens for the indexer's choice of cells.
-2. `Decoder` in `lb-server` with the file's chat template, and a served request compared with llama.cpp's server.
+2. A usable speed (the server runs the reference decoder), and answers compared with llama.cpp's server.
 3. A card path. The device ops for Q8_0 and MXFP4 products exist in `lb-q4-gpu`; the delta-net with three updates a token and
    the hyper-connection write are not there in this form (the Qwen 4 ones differ).
