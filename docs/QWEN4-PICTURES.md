@@ -42,7 +42,9 @@ Card memory of the process with the picture part alone, highest seen on a Quadro
 | `LB_VISION_KEEP=0` | 0.41 to 0.50 GB | 1.96 GB |
 
 Time on that card, warm: 160 x 96 pixels 0.8 s, 480 x 320 4.9 s, 640 x 480 9.5 s, 1792 x 1184 182 s; streamed weights add about 1.6 s. The first
-picture compiles kernels (about 5 s more).
+picture compiles kernels (about 5 s more). (These are times with Burn's matrix products. With our own, `lb-vision/src/card.rs`, NemoChonk's tower on
+the same card: the products of 480 x 320 pixels 1.6 s instead of 5.9, and it fits the card with streamed weights, where Burn's ran out of memory.
+The Qwen towers were not timed again.)
 
 ## How it works
 

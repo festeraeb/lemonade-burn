@@ -14,7 +14,6 @@
 //! form everywhere, also between the last two layers, as in llama.cpp (the Hugging Face code has the erf form at that one place).
 
 use crate::pic::{Prepared, SizeRule};
-use std::borrow::Cow;
 use burn::tensor::activation::{sigmoid, softmax};
 use burn::tensor::{DType, Device, FloatDType, Tensor, TensorData};
 use lb_gguf::reader::Gguf;
@@ -264,11 +263,16 @@ impl Tower {
         let cpu = self.dev == Device::flex();
         if t.ty == GgmlType::F16 && !cpu {
             let bytes = self.g.tensor_bytes(t);
-            let bytes = match order {
-                Some(o) => Cow::Owned(o.iter().flat_map(|&r| &bytes[r * 2 * t.dims[0]..][..2 * t.dims[0]]).copied().collect::<Vec<u8>>()),
-                None => Cow::Borrowed(&bytes[..]),
-            };
-            let v: Vec<half::f16> = bytes.par_chunks_exact(2).map(|b| half::f16::from_le_bytes([b[0], b[1]])).collect();
+            // whole rows as they lie in the file (little end first, like every machine this runs on): value by value this was most of the time
+            // a block took to load
+            let (n, row) = (t.dims[1], t.dims[0]);
+            assert!(cfg!(target_endian = "little") && bytes.len() == 2 * n * row, "{name}: {} bytes", bytes.len());
+            let mut v = vec![half::f16::ZERO; n * row];
+            v.par_chunks_mut(row).enumerate().with_min_len(64).for_each(|(r, to)| {
+                let from = &bytes[2 * row * order.map_or(r, |o| o[r])..][..2 * row];
+                // SAFETY: `to` has `row` values of two bytes, `from` as many bytes, and every pair of bytes is a value
+                unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.as_mut_ptr().cast::<u8>(), 2 * row) };
+            });
             Mat(Tensor::from_data(TensorData::new(v, shape), (&self.dev, DType::F16)))
         } else {
             let v = self.g.tensor_f32(t);
