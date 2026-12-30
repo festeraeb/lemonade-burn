@@ -136,6 +136,12 @@ pub struct FarSide {
     /// by expert size: milliseconds for 0..=k experts as timed at load (shorter: it holds only so many), and now
     timed: Vec<Vec<f64>>,
     now: Vec<Vec<f64>>,
+    /// a request for many uses at once (a batch of a prompt): milliseconds for the visit and for each use; `None`: not asked for batches
+    batch: Option<(f64, f64)>,
+    live_batch: Live,
+    /// uses computed for batches, and the visits
+    pub n_batch: u64,
+    pub visits_batch: u64,
     /// what this processor spends on one request
     send: f64,
     live: Live,
@@ -307,7 +313,7 @@ impl Lane {
         let x: Vec<f32> = (0..n_embd).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
         let (mut timed, mut sends) = (Vec::new(), Vec::new());
         for &il in layers {
-            let held: Vec<u16> = link.turn().map_or(Vec::new(), |t| (0..n_expert).filter(|&e| t.holds(il, e)).map(|e| e as u16).collect());
+            let held: Vec<u16> = link.turn().map_or(Vec::new(), |t| t.held(il, n_expert));
             let mut next = 0;
             let mut visits: Vec<Vec<f64>> = vec![Vec::new()];
             for j in 1..=k.min(held.len()) {
@@ -332,7 +338,39 @@ impl Lane {
             eprintln!("measured: expert of {:.2} MB on the other machine, slow visits included: 1/2/4/{k} = {} ms (computed here {} ms)", c.stride as f64 / 1e6, show(far), show(&c.cpu_ms));
         }
         let send = if sends.is_empty() { 0.0 } else { median(sends) };
-        self.far = Some(FarSide { link, now: timed.clone(), timed, send, live: Live::default(), used: false, n: 0, visits: 0, failed: 0, s: 0.0 });
+        // many uses at once, as a batch of a prompt has them: a small visit and a large one give the visit's own cost and that of a use
+        let batch = layers.first().filter(|_| std::env::var_os("LB_Q4_FAR_READ").is_none_or(|v| v != "0")).and_then(|&il| {
+            let held: Vec<u16> = link.turn()?.held(il, n_expert);
+            let rows = 32usize;
+            let xs: Vec<f32> = (0..rows).flat_map(|r| x.iter().map(move |v| v + r as f32 * 1e-3)).collect();
+            let mut next = 0;
+            let mut visit = |experts: usize, each: usize| -> Option<f64> {
+                let experts = experts.min(held.len());
+                let (mut sum, rounds) = (0.0, 12);
+                for i in 0..=rounds {
+                    let ids: Vec<u16> = (0..experts).map(|i| held[(next + i) % held.len()]).collect();
+                    next += experts;
+                    let group: Vec<u32> = (0..each as u32).collect();
+                    let (y, took) = link.turn()?.within(Duration::from_secs(1)).send_rows(il as u16, &ids, &vec![&group[..]; experts], &xs, rows)?.collect();
+                    y?;
+                    // the first one makes room for the numbers
+                    sum += if i == 0 { 0.0 } else { took.all };
+                }
+                Some(sum / rounds as f64)
+            };
+            if held.is_empty() {
+                return None;
+            }
+            let (few, many) = (visit(8, 2)?, visit(16, 16)?);
+            let (u, v) = (8.min(held.len()) * 2, 16.min(held.len()) * 16);
+            let one = ((many - few) / (v - u) as f64).max(1e-6);
+            eprintln!("measured: a batch on the other machine: {u} uses {few:.2} ms, {v} uses {many:.2} ms (here about {:.3} ms a use)", self.use_ms(0));
+            Some(((few - one * u as f64).max(0.0), one))
+        });
+        if batch.is_none() {
+            eprintln!("measured: the other machine is not asked for batches ({})", link.line());
+        }
+        self.far = Some(FarSide { batch, live_batch: Live::default(), n_batch: 0, visits_batch: 0, link, now: timed.clone(), timed, send, live: Live::default(), used: false, n: 0, visits: 0, failed: 0, s: 0.0 });
     }
 
     /// How to share out `n` misses of size `ci`, of which `absent` are not in RAM and the other machine could take `far`.
@@ -355,6 +393,23 @@ impl Lane {
         f.failed += !answered as u64;
         f.s += took.all / 1e3;
         f.live.took(took.all / f.timed[ci][n].max(1e-6), took.waited || !answered);
+    }
+
+    /// Milliseconds the other machine takes for `uses` uses of a batch; `None`: it is not asked for batches.
+    pub fn far_batch_ms(&self) -> Option<impl Fn(usize) -> f64> {
+        let f = self.far.as_ref()?;
+        let ((visit, one), by) = (f.batch?, f.live_batch.factor());
+        Some(move |uses: usize| (visit + one * uses as f64) * by)
+    }
+
+    /// `uses` uses of a batch were asked from the other machine.
+    pub fn far_batch_took(&mut self, uses: usize, took: Took, answered: bool) {
+        let Some(f) = &mut self.far else { return };
+        let Some((visit, one)) = f.batch else { return };
+        f.visits_batch += 1;
+        f.n_batch += if answered { uses as u64 } else { 0 };
+        f.failed += !answered as u64;
+        f.live_batch.took(took.all / (visit + one * uses as f64).max(1e-6), took.waited || !answered);
     }
 
     /// `n` experts that were not in RAM kept the CPU waiting for the disk for `ms`, all together.
@@ -511,7 +566,7 @@ impl Lane {
         let disk = if self.wait_ms < 0.001 { String::new() } else { format!(", a miss waits {:.2} ms for the disk", self.wait_ms) };
         let of = |i: usize| format!("{:.1} of {:.2} ms", self.layers[i].0 as f64 / t, self.layers[i].1 * 1e3 / self.layers[i].0.max(1) as f64);
         let layers = if self.layers[0].0 + self.layers[1].0 == 0 { String::new() } else { format!("; layers without a miss {}, with {}", of(0), of(1)) };
-        let far = self.far.as_ref().map_or(String::new(), |f| format!("; the other machine computed {:.2} a token in {:.2} visits of {:.2} ms ({:.2} x the time measured at load, {} without an answer), an expert not in RAM waits {:.2} ms for the disk", f.n as f64 / t, f.visits as f64 / t, f.s * 1e3 / f.visits.max(1) as f64, f.live.factor(), f.failed, self.disk_ms));
+        let far = self.far.as_ref().map_or(String::new(), |f| format!("; the other machine computed {:.2} a token in {:.2} visits of {:.2} ms ({:.2} x the time measured at load, {} without an answer), {} uses of batches in {} visits ({:.2} x), an expert not in RAM waits {:.2} ms for the disk", f.n as f64 / t, f.visits as f64 / t, f.s * 1e3 / f.visits.max(1) as f64, f.live.factor(), f.failed, f.n_batch, f.visits_batch, f.live_batch.factor(), self.disk_ms));
         let shifts = if self.gears.shifts == 0 { String::new() } else { format!(" (changed {} times)", self.gears.shifts) };
         format!("measured misses: {} threads{shifts}, the CPU takes {:.2} x the time measured at load{disk}; a token {:.2} experts on the CPU ({:.2} ms), {:.2} copied and used at once, {:.2} swapped in for later ({:.2} ms){far}{layers}{ahead}", self.gears.threads(), self.gears.factor(), self.n_cpu as f64 / t, self.cpu_s * 1e3 / t, self.n_copy as f64 / t, self.n_swap as f64 / t, self.swap_s * 1e3 / t)
     }
@@ -676,7 +731,7 @@ mod tests {
         let flat = |ms: f64| (0..=8).map(|j| j as f64 * ms).collect::<Vec<_>>();
         let costs = vec![Costs::new(4, flat(here), flat(copy))];
         let link = Arc::new(Far::new(lb_expert_host::far::FarKnobs::new("tcp://127.0.0.1:1"), [0; 16], 4));
-        Lane { far: Some(FarSide { link, timed: vec![flat(far)], now: vec![flat(far)], send: 0.01, live: Live::default(), used: false, n: 0, visits: 0, failed: 0, s: 0.0 }), ..Lane::plain(costs, Gears::new(vec![(1, here)]), SpinPool::new(1, Duration::ZERO), 8) }
+        Lane { far: Some(FarSide { batch: Some((0.1, far)), live_batch: Live::default(), n_batch: 0, visits_batch: 0, link, timed: vec![flat(far)], now: vec![flat(far)], send: 0.01, live: Live::default(), used: false, n: 0, visits: 0, failed: 0, s: 0.0 }), ..Lane::plain(costs, Gears::new(vec![(1, here)]), SpinPool::new(1, Duration::ZERO), 8) }
     }
 
     #[test]

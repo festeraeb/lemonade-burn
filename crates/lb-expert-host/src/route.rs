@@ -57,6 +57,14 @@ pub fn best(w: &Ways<'_>, n: usize, absent: usize, copies: bool) -> Split {
     if with.ms < own.ms * (1.0 - WORTH) { with } else { own }
 }
 
+/// For a batch of tokens, where one expert is wanted by several of them: how many of `n` experts the other machine takes, the first of the
+/// caller's order. `far(f)` = its time for the first `f` (at least 1), `own(f)` = this machine's for the rest; both work at the same time.
+pub fn share(n: usize, far: impl Fn(usize) -> f64, own: impl Fn(usize) -> f64) -> usize {
+    let alone = own(0);
+    let (f, ms) = (1..=n).map(|f| (f, far(f).max(own(f)))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or((0, f64::INFINITY));
+    if ms < alone * (1.0 - WORTH) { f } else { 0 }
+}
+
 /// A cost for 0..=k experts as timed at load, from `visits[j]` = the times of visits of `j` experts: what a visit of that size usually takes,
 /// plus what all visits together were slower than usual, on average. (The slow ones are rare and come at any size: with 40 visits a size, the
 /// mean of one size alone says more about luck.)
@@ -156,6 +164,16 @@ mod tests {
         let w = Ways { here: &here[..3], copy: &copy[..3], far: &far, send: 0.0, disk: 0.0 };
         assert_eq!(split(&w, 1, 0), (0, 1, 0));
         assert_eq!(split(&w, 2, 0), (1, 1, 0));
+    }
+
+    #[test]
+    fn a_batch_is_shared_by_what_its_experts_are_used() {
+        let uses = [1usize, 1, 2, 4, 8, 16];
+        let sum = |v: &[usize]| v.iter().sum::<usize>() as f64;
+        let f = share(6, |f| 0.2 + 0.1 * sum(&uses[..f]), |f| 0.1 * sum(&uses[f..]));
+        assert_eq!(f, 5, "16 uses each");
+        assert_eq!(share(6, |f| 9.0 + 0.1 * sum(&uses[..f]), |f| 0.1 * sum(&uses[f..])), 0, "a far machine that takes 9 ms to answer");
+        assert_eq!(share(0, |_| 0.0, |_| 1.0), 0);
     }
 
     #[test]

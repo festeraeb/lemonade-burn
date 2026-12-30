@@ -9,7 +9,7 @@
 use crate::lane::{Bank, Lane};
 use crate::{Config, Hc, Layer, Mixer, Model, PleW};
 use anyhow::{bail, Result};
-use lb_expert_host::far::{Ask, Far, FarKnobs};
+use lb_expert_host::far::{Ask, Far, FarKnobs, Sent, Turn};
 use lb_gguf::{GgmlType, QuantMat};
 use lb_q4_gpu::bar::{BarWriter, HostBuf, Mail, Place, Put};
 use lb_q4_gpu::iq::{qmv, qmv_multi, qmv_pairs, qmv_silu, qmvn, qmvn_silu, qmvn_spans, tables, IqMat, NO_EXPERT};
@@ -205,6 +205,41 @@ fn experts_on_card(m: &Model<'_>, (g, w, tab): (&Gpu, &Ws, &Handle), (h, words, 
 
 /// Where the bytes of one expert of one layer live on the host: gate, up, down.
 type ExpertSrc<'q> = [&'q [u8]; 3];
+
+/// Rows of `ey` from the host (`rows` ascending): they lie one after another ([token][rank][n_embd]), neighbours go in one write.
+fn put_rows<'y>(g: &Gpu, ey: &Handle, ne: usize, rows: &[usize], y: &dyn Fn(usize) -> &'y [f32]) {
+    let mut i = 0;
+    while i < rows.len() {
+        let mut j = i + 1;
+        while j < rows.len() && rows[j] == rows[j - 1] + 1 { j += 1 }
+        g.write_f32(&ey.clone().offset_start((rows[i] * ne * 4) as u64), &(i..j).map(|k| y(k)).collect::<Vec<_>>().concat());
+        i = j;
+    }
+}
+
+/// The most uses the other machine is asked for at once: 4 MB of numbers come back.
+const FAR_USES: usize = 512;
+
+/// Ask the other machine for `experts` of layer `il`, each for all the tokens of a batch that picked it (`ids[token * kk + rank]`; `act` = the
+/// tokens' inputs). With the request: which of the batch's picks the rows of the answer are for.
+fn ask_batch<'t>(turn: Turn<'t>, il: usize, experts: &[usize], ids: &[u32], kk: usize, act: &[f32], ne: usize) -> Option<(Sent<'t>, Vec<usize>)> {
+    let picks: Vec<Vec<usize>> = experts.iter().map(|&e| (0..ids.len()).filter(|&s| ids[s] as usize == e).collect()).collect();
+    // only the inputs somebody needs travel
+    let mut row = vec![u32::MAX; act.len() / ne];
+    let mut x: Vec<f32> = Vec::new();
+    let groups: Vec<Vec<u32>> = picks.iter().map(|p| p.iter().map(|&s| {
+        let t = s / kk;
+        if row[t] == u32::MAX {
+            row[t] = (x.len() / ne) as u32;
+            x.extend_from_slice(&act[t * ne..(t + 1) * ne]);
+        }
+        row[t]
+    }).collect()).collect();
+    let to: Vec<u16> = experts.iter().map(|&e| e as u16).collect();
+    let g: Vec<&[u32]> = groups.iter().map(|g| &g[..]).collect();
+    let m = x.len() / ne;
+    turn.send_rows(il as u16, &to, &g, &x, m).map(|s| (s, picks.concat()))
+}
 
 /// How much an expert was used lately, for the store in RAM: less than 0 when the card has it.
 fn heat_of(p: &Option<PinLayer>, e: usize) -> f32 {
@@ -3470,6 +3505,36 @@ impl<'m, 'a> DevModel<'m, 'a> {
                             let mut gone: Vec<usize> = gone.iter().map(|&e| e as usize).collect();
                             gone.sort_by_key(|&e| std::cmp::Reverse(uses[e]));
                             let (write_ms, use_ms) = (w.ms(pstride), lane.use_ms(*ci));
+                            // the other machine's share leaves first: what would wait for the disk, then what is used least
+                            let link = lane.far.as_ref().map(|f| f.link.clone());
+                            let mut far_part: Vec<usize> = Vec::new();
+                            let mut asked = None;
+                            if let (Some(turn), Some(far_ms)) = (link.as_ref().filter(|_| !act.is_empty()).and_then(|l| l.turn()), lane.far_batch_ms()) {
+                                let disk = self.disk.as_ref();
+                                let absent = |e: usize| disk.is_some_and(|d| d.ram.ready(il, e).is_none());
+                                let mut order: Vec<(bool, usize)> = gone.iter().rev().filter(|&&e| turn.holds(il, e)).map(|&e| (absent(e), e)).collect();
+                                order.sort_by_key(|x| !x.0);
+                                let sums: Vec<usize> = std::iter::once(0).chain(order.iter().scan(0, |s, x| { *s += uses[x.1]; Some(*s) })).collect();
+                                let most = (0..sums.len()).rev().find(|&f| sums[f] <= FAR_USES).unwrap_or(0);
+                                let all: usize = gone.iter().map(|&e| uses[e]).sum();
+                                let n_absent = order.iter().filter(|x| x.0).count();
+                                let f = lb_expert_host::route::share(most, |f| far_ms(sums[f]), |f| {
+                                    // the writer and the CPU work towards each other
+                                    let (mut spent, mut left) = (0.0, use_ms * (all - sums[f]) as f64);
+                                    for &e in gone.iter().filter(|&&e| !order[..f].iter().any(|x| x.1 == e)) {
+                                        if spent + write_ms >= left { break }
+                                        spent += write_ms;
+                                        left -= use_ms * uses[e] as f64;
+                                    }
+                                    left.max(spent) + n_absent.saturating_sub(f) as f64 * lane.disk_ms
+                                });
+                                if f > 0 {
+                                    far_part = order[..f].iter().map(|x| x.1).collect();
+                                    asked = ask_batch(turn.within(std::time::Duration::from_secs_f64(far_ms(sums[f]) * 4e-3)), il, &far_part, &ids, kk, &act, ne);
+                                    if asked.is_none() { far_part.clear() }
+                                    gone.retain(|e| !far_part.contains(e));
+                                }
+                            }
                             let (mut spent, mut left) = (0.0, use_ms * gone.iter().map(|&e| uses[e]).sum::<usize>() as f64);
                             let mut staged: Vec<(usize, Put)> = Vec::new();
                             let mut k = 0;
@@ -3495,28 +3560,41 @@ impl<'m, 'a> DevModel<'m, 'a> {
                             lane.n_copy += k as u64;
                             self.slots.misses += k as u64;
                             self.slots.bytes_in += (k * pstride) as u64;
-                            let mut todo: Vec<usize> = gone.split_off(k);
+                            let todo: Vec<usize> = gone.split_off(k);
                             let mut hot = todo.clone();
+                            hot.extend(&far_part);
                             let xs: Vec<&[f32]> = act.chunks_exact(ne).collect();
                             let mat = |q: &QuantMat<'a>| (q.ty, q.rows / c.n_expert, q.cols);
                             let kinds = [mat(&hl.gate_exps), mat(&hl.up_exps), mat(&hl.down_exps)];
-                            while !todo.is_empty() {
-                                // what is in RAM first; the rest is on its way from the disk meanwhile
-                                let (now, _, ms) = crate::stage::Stage::next(self.disk.as_ref(), il, &mut todo, |e| e);
-                                if self.disk.is_some() {
-                                    lane.waited(now.len(), ms);
+                            let on_cpu = |lane: &mut Lane, mut todo: Vec<usize>| {
+                                while !todo.is_empty() {
+                                    // what is in RAM first; the rest is on its way from the disk meanwhile
+                                    let (now, _, ms) = crate::stage::Stage::next(self.disk.as_ref(), il, &mut todo, |e| e);
+                                    if self.disk.is_some() {
+                                        lane.waited(now.len(), ms);
+                                    }
+                                    let rows: Vec<usize> = (0..n * kk).filter(|&s| now.contains(&(ids[s] as usize))).collect();
+                                    let jobs: Vec<_> = rows.iter().map(|&s| {
+                                        let b = expert_bytes(m, self.disk.as_ref(), il, ids[s] as usize);
+                                        let [x, y, z] = [0, 1, 2].map(|i| { let (ty, rows, cols) = kinds[i]; QuantMat { ty, rows, cols, bytes: b[i] } });
+                                        ((x, y, z), s / kk)
+                                    }).collect();
+                                    lane.compute_jobs(&jobs, &xs);
+                                    for (j, &s) in rows.iter().enumerate() {
+                                        // SAFETY: the launches queued above leave the rows of experts the card does not have alone, those of the layers before
+                                        // have ended, and what reads the rows is submitted after this
+                                        unsafe { rows_at.write(s * ne, &lane.out[j][..ne]) };
+                                    }
                                 }
-                                let rows: Vec<usize> = (0..n * kk).filter(|&s| now.contains(&(ids[s] as usize))).collect();
-                                let jobs: Vec<_> = rows.iter().map(|&s| {
-                                    let b = expert_bytes(m, self.disk.as_ref(), il, ids[s] as usize);
-                                    let [x, y, z] = [0, 1, 2].map(|i| { let (ty, rows, cols) = kinds[i]; QuantMat { ty, rows, cols, bytes: b[i] } });
-                                    ((x, y, z), s / kk)
-                                }).collect();
-                                lane.compute_jobs(&jobs, &xs);
-                                for (j, &s) in rows.iter().enumerate() {
-                                    // SAFETY: the launches queued above leave the rows of experts the card does not have alone, those of the layers before
-                                    // have ended, and what reads the rows is submitted after this
-                                    unsafe { rows_at.write(s * ne, &lane.out[j][..ne]) };
+                            };
+                            on_cpu(lane, todo);
+                            if let Some((sent, picks)) = asked {
+                                let (y, took) = sent.collect();
+                                lane.far_batch_took(picks.len(), took, y.is_some());
+                                match y {
+                                    // SAFETY: as above
+                                    Some(y) => picks.iter().zip(y.chunks_exact(ne)).for_each(|(&s, y)| unsafe { rows_at.write(s * ne, y) }),
+                                    None => on_cpu(lane, far_part.clone()),
                                 }
                             }
                             if k > 0 {
@@ -3537,6 +3615,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                                 if lane.swapped_now >= lane.swaps * n { break }
                                 let Some((s, cold)) = bk.victim(&uniq) else { break };
                                 if bk.heat[e] < cold + margin { break }
+                                if far_part.contains(&e) && self.disk.as_ref().is_some_and(|d| d.ram.ready(il, e).is_none()) { continue }
                                 swap_in(m, g, Some(w), (&ph, pstride, place, coming), bk, self.disk.as_mut(), il, e, s);
                                 self.slots.bytes_in += pstride as u64;
                                 lane.swapped_now += 1;
@@ -3634,31 +3713,60 @@ impl<'m, 'a> DevModel<'m, 'a> {
                             }
                         }
                         }
+                        let mut far_part: Vec<usize> = Vec::new();
                         if !cpu.is_empty() {
+                            // the other machine's share leaves first: what would wait for the disk, then what is used least
+                            let link = lane.far.as_ref().map(|f| f.link.clone());
+                            let mut asked = None;
+                            if let (Some(turn), Some(far_ms)) = (link.as_ref().and_then(|l| l.turn()), lane.far_batch_ms()) {
+                                let disk = self.disk.as_ref();
+                                let mut order: Vec<(bool, usize)> = by_cpu.iter().map(|&e| e as usize).filter(|&e| turn.holds(il, e)).map(|e| (disk.is_some_and(|d| d.ram.ready(il, e).is_none()), e)).collect();
+                                order.sort_by_key(|x| (!x.0, uses[x.1]));
+                                let sums: Vec<usize> = std::iter::once(0).chain(order.iter().scan(0, |s, x| { *s += uses[x.1]; Some(*s) })).collect();
+                                let most = (0..sums.len()).rev().find(|&f| sums[f] <= FAR_USES).unwrap_or(0);
+                                let (n_absent, use_ms) = (order.iter().filter(|x| x.0).count(), lane.use_ms(*ci));
+                                let f = lb_expert_host::route::share(most, |f| far_ms(sums[f]), |f| use_ms * (cpu.len() - sums[f]) as f64 + n_absent.saturating_sub(f) as f64 * lane.disk_ms);
+                                if f > 0 {
+                                    far_part = order[..f].iter().map(|x| x.1).collect();
+                                    asked = ask_batch(turn.within(std::time::Duration::from_secs_f64(far_ms(sums[f]) * 4e-3)), il, &far_part, &ids, kk, &act, ne);
+                                    if asked.is_none() { far_part.clear() }
+                                }
+                            }
+                            // the card starts on its part while this machine and the other one do theirs
+                            if asked.is_some() {
+                                g.submit_now();
+                            }
                             let xs: Vec<&[f32]> = act.chunks_exact(ne).collect();
                             let mat = |q: &QuantMat<'a>| (q.ty, q.rows / c.n_expert, q.cols);
                             let kinds = [mat(&hl.gate_exps), mat(&hl.up_exps), mat(&hl.down_exps)];
-                            let mut todo = by_cpu.clone();
-                            while !todo.is_empty() {
-                                // what is in RAM first; the rest is on its way from the disk meanwhile
-                                let (now, _, ms) = crate::stage::Stage::next(self.disk.as_ref(), il, &mut todo, |e| e as usize);
-                                if self.disk.is_some() {
-                                    lane.waited(now.len(), ms);
+                            let on_cpu = |lane: &mut Lane, mut todo: Vec<u32>| {
+                                while !todo.is_empty() {
+                                    // what is in RAM first; the rest is on its way from the disk meanwhile
+                                    let (now, _, ms) = crate::stage::Stage::next(self.disk.as_ref(), il, &mut todo, |e| e as usize);
+                                    if self.disk.is_some() {
+                                        lane.waited(now.len(), ms);
+                                    }
+                                    let rows: Vec<usize> = cpu.iter().copied().filter(|&s| now.contains(&ids[s])).collect();
+                                    let jobs: Vec<_> = rows.iter().map(|&s| {
+                                        let b = expert_bytes(m, self.disk.as_ref(), il, ids[s] as usize);
+                                        let [x, y, z] = [0, 1, 2].map(|i| { let (ty, rows, cols) = kinds[i]; QuantMat { ty, rows, cols, bytes: b[i] } });
+                                        ((x, y, z), s / kk)
+                                    }).collect();
+                                    lane.compute_jobs(&jobs, &xs);
+                                    put_rows(g, &wb.ey, ne, &rows, &|j| &lane.out[j][..ne]);
                                 }
-                                let rows: Vec<usize> = cpu.iter().copied().filter(|&s| now.contains(&ids[s])).collect();
-                                let jobs: Vec<_> = rows.iter().map(|&s| {
-                                    let b = expert_bytes(m, self.disk.as_ref(), il, ids[s] as usize);
-                                    let [x, y, z] = [0, 1, 2].map(|i| { let (ty, rows, cols) = kinds[i]; QuantMat { ty, rows, cols, bytes: b[i] } });
-                                    ((x, y, z), s / kk)
-                                }).collect();
-                                lane.compute_jobs(&jobs, &xs);
-                                // the rows lie one after another ([token][rank][n_embd]): neighbours go in one write
-                                let mut i = 0;
-                                while i < rows.len() {
-                                    let mut j = i + 1;
-                                    while j < rows.len() && rows[j] == rows[j - 1] + 1 { j += 1 }
-                                    g.write_f32(&wb.ey.clone().offset_start((rows[i] * ne * 4) as u64), &lane.out[i..j].concat());
-                                    i = j;
+                            };
+                            on_cpu(lane, by_cpu.iter().copied().filter(|&e| !far_part.contains(&(e as usize))).collect());
+                            if let Some((sent, picks)) = asked {
+                                let (y, took) = sent.collect();
+                                lane.far_batch_took(picks.len(), took, y.is_some());
+                                match y {
+                                    Some(y) => {
+                                        let mut at: Vec<(usize, usize)> = picks.iter().copied().enumerate().map(|(i, s)| (s, i)).collect();
+                                        at.sort_unstable();
+                                        put_rows(g, &wb.ey, ne, &at.iter().map(|x| x.0).collect::<Vec<_>>(), &|j| &y[at[j].1 * ne..(at[j].1 + 1) * ne]);
+                                    }
+                                    None => on_cpu(lane, far_part.iter().map(|&e| e as u32).collect()),
                                 }
                             }
                         }
@@ -3671,6 +3779,7 @@ impl<'m, 'a> DevModel<'m, 'a> {
                             if coming.iter().any(|c| c.0 == e) { continue }
                             let Some((s, cold)) = bk.victim(&uniq) else { break };
                             if bk.heat[e] < cold + margin { break }
+                            if far_part.contains(&e) && self.disk.as_ref().is_some_and(|d| d.ram.ready(il, e).is_none()) { continue }
                             let t = std::time::Instant::now();
                             swap_in(m, g, self.writer.as_ref(), (&ph, pstride, place, coming), bk, self.disk.as_mut(), il, e, s);
                             self.slots.bytes_in += pstride as u64;

@@ -149,8 +149,19 @@ pub struct Turn<'a> {
 }
 
 impl<'a> Turn<'a> {
+    /// Wait up to `d` for this request, when that is longer than the knob says: a batch of tokens takes longer than one.
+    pub fn within(mut self, d: Duration) -> Self {
+        self.deadline = self.deadline.max(d);
+        self
+    }
+
     pub fn holds(&self, layer: usize, expert: usize) -> bool {
         self.l.client.as_ref().is_some_and(|c| c.info.holds(layer, expert))
+    }
+
+    /// The experts of `layer` it holds, of `n`.
+    pub fn held(&self, layer: usize, n: usize) -> Vec<u16> {
+        (0..n).filter(|&e| self.holds(layer, e)).map(|e| e as u16).collect()
     }
 
     /// Send the requests, do `local` meanwhile, collect. For each request its experts' outputs one after the other, or
@@ -199,15 +210,22 @@ impl<'a> Turn<'a> {
     }
 
     /// One request for one layer: it leaves now, and the caller does its own share until it comes for the answer. Nothing: it could not be sent.
-    pub fn send(mut self, a: &Ask<'_>) -> Option<Sent<'a>> {
-        let began = Instant::now();
+    pub fn send(self, a: &Ask<'_>) -> Option<Sent<'a>> {
         let groups = vec![&[0u32][..]; a.ids.len()];
+        self.send_rows(a.layer, &a.ids, &groups, a.x, 1)
+    }
+
+    /// [`Self::send`] for `m` tokens at once, whose inputs lie one after the other in `x`: `groups[i]` = the tokens expert `ids[i]` is for. The
+    /// answer has an output for each of them, in that order. (An answer over 8 MB fills the receive buffers of an RDMA connection.)
+    pub fn send_rows(mut self, layer: u16, ids: &[u16], groups: &[&[u32]], x: &[f32], m: usize) -> Option<Sent<'a>> {
+        let (began, d) = (Instant::now(), x.len() / m);
         let c = self.l.client.as_mut().expect("a turn has a connection");
-        if let Err(e) = c.send_run(a.layer, &a.ids, &groups, a.x, 1, a.x.len()) {
+        if let Err(e) = c.send_run(layer, ids, groups, x, m, d) {
             down(&mut self.l, e.to_string());
             return None;
         }
-        Some(Sent { until: began + self.deadline, send: began.elapsed().as_secs_f64() * 1e3, began, want: a.ids.len() * a.x.len(), turn: self })
+        let want = d * groups.iter().map(|g| g.len()).sum::<usize>();
+        Some(Sent { until: began + self.deadline, send: began.elapsed().as_secs_f64() * 1e3, began, want, turn: self })
     }
 
     /// The oldest answer: outputs, or nothing when the host refused (it gave an expert away: the connection stays good and
