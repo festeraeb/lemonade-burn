@@ -459,7 +459,9 @@ step waited for:
 | small picture (96 patches) | 8.7 | 13.6 | 1.5 |
 
 The vectors are those of Burn's kernels to the printed digit (1.475e-4 from the reference on the MI25). With `LB_VISION_KEEP=0` the weights add about
-5 s a picture. Our kernel does about 2.3 of the card's 12 TFLOPS: there is more to get.
+6 s a picture (78.1 against 72.3 with Burn's kernels). Our kernel does about 2.3 of the card's 12 TFLOPS: there is more to get.
+Through the server with streamed weights (`LB_VISION_KEEP=0`), picture part alone: 30.4 s for the photo, 6.3 s for 480 x 320 pixels, most of that the
+weights; the very first picture 14.3 s (kernels are compiled, the file is read). The card held at most 10,354 MB (8,934 without a picture).
 
 **Save points.** The delta-net state cannot be taken back, so a conversation goes on from a saved copy of the whole state, and of a text of 110,000
 tokens that copy was 2.2 GB. Measured on a seat of the second build (cesarops4 busy with other work): 109,940 tokens read at 79.8 a second, the three
