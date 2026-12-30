@@ -1362,18 +1362,22 @@ impl DevEngine {
             }
             match &b.quick {
                 Some(q) => {
-                    for (k, &i) in mine.iter().enumerate() {
-                        // SAFETY: the card's trip before is over (its seal was seen), this one's launches are handed over below
-                        unsafe {
-                            q.hin.write(k * b.hin_len, works[i].hin());
-                            if let (false, Work::Layer(w)) = (block, &works[i]) {
-                                q.ids.write(k * 2 * MAX_K, &w.ids);
-                            }
-                        }
-                    }
+                    // SAFETY: the card's trip before is over (its seal was seen), this one's launches are handed over below; every token has
+                    // a place of its own
+                    let put = |(k, &i): (usize, &usize)| unsafe { q.hin.write(k * b.hin_len, works[i].hin()) };
                     if block {
+                        // 100 KB a token, and the card has nothing to do meanwhile: one thread fills an eighth of the link
+                        mine.par_iter().with_min_len(4).enumerate().for_each(put);
                         // SAFETY: as above
                         unsafe { q.ids.write(0, &block_ids(&of(mine))) };
+                    } else {
+                        mine.iter().enumerate().for_each(put);
+                        for (k, &i) in mine.iter().enumerate() {
+                            if let Work::Layer(w) = &works[i] {
+                                // SAFETY: as above
+                                unsafe { q.ids.write(k * 2 * MAX_K, &w.ids) };
+                            }
+                        }
                     }
                 }
                 None => {
