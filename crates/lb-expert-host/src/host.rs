@@ -5,7 +5,8 @@
 //! stale placement shows up as a counted refusal at the trunk (which then runs the expert
 //! itself), not as a wrong token.
 
-use crate::bank::{Act, Bank, Job, Shape};
+use crate::bank::{Act, Job, Shape};
+use crate::rowbank::Store;
 use crate::expert::{relu_sqr, swiglu};
 use crate::model::ModelExperts;
 use crate::placement::HeldSet;
@@ -85,7 +86,7 @@ pub struct NearBackend {
     threads: usize,
     spin: std::time::Duration,
     /// one for every shape the held layers keep their experts in; all compute with the same threads
-    banks: Vec<Bank>,
+    banks: Vec<Store>,
 }
 
 impl NearBackend {
@@ -94,7 +95,7 @@ impl NearBackend {
         NearBackend { threads, spin, banks: Vec::new() }
     }
 
-    fn bank(&self, model: &ModelExperts, layer: usize) -> Result<&Bank, String> {
+    fn bank(&self, model: &ModelExperts, layer: usize) -> Result<&Store, String> {
         let shape = model.shape_of(layer).ok_or_else(|| format!("layer {layer} has no experts"))?;
         self.banks.iter().find(|b| *b.shape() == shape).ok_or_else(|| format!("nothing of layer {layer} is loaded"))
     }
@@ -116,18 +117,16 @@ impl Backend for NearBackend {
                 None => shapes.push((s, vec![(l, e)])),
             }
         }
-        let mut banks: Vec<Bank> = Vec::new();
+        let pool = crate::bank::pool(self.threads, self.spin);
+        let mut banks: Vec<Store> = Vec::new();
         for (shape, experts) in &shapes {
-            let mut bank = Bank::new(*shape, experts.len(), if banks.is_empty() { self.threads } else { 1 }, self.spin)?;
-            if let Some(first) = banks.first() {
-                bank = bank.sharing(first);
-            }
+            let mut bank = Store::new(*shape, experts.len(), &pool)?;
             bank.fill(experts.iter().filter_map(|&(l, e)| model.parts(l, e).map(|p| ((l as u16, e as u16), p))))?;
             banks.push(bank);
         }
-        let bytes = banks.iter().map(Bank::bytes).sum::<usize>();
+        let bytes = banks.iter().map(Store::bytes).sum::<usize>();
         for b in &banks {
-            eprintln!("lb-expert-host near: {} experts of {:.2} MB, {:.1} GB, {} threads{}", b.len(), b.shape().bytes() as f64 / 1e6, b.bytes() as f64 / 1e9, b.threads(), b.near_percent(64).map_or(String::new(), |p| format!(", {p:.0} % of the memory beside its socket")));
+            eprintln!("lb-expert-host near: {} experts of {:.2} MB, {:.1} GB, {} threads, cut by {}{}", b.len(), b.shape().bytes() as f64 / 1e6, b.bytes() as f64 / 1e9, pool.threads(), if matches!(b, Store::Rows(_)) { "rows" } else { "hidden units" }, b.near_percent(64).map_or(String::new(), |p| format!(", {p:.0} % of the memory beside its socket")));
         }
         self.banks = banks;
         Ok(bytes)
