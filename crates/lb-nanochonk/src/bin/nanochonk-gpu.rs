@@ -83,6 +83,12 @@ struct Args {
     /// The delta-net layers' step and state on the processor instead of on the cards.
     #[arg(long)]
     delta_host: bool,
+    /// Only the attention layers and their cache on the processor.
+    #[arg(long)]
+    attn_host: bool,
+    /// Tokens of context the cards have room for from the start.
+    #[arg(long, default_value_t = 8192)]
+    cells: usize,
     /// Most tokens of the prompt on their way through the layers at once (1: one after the other).
     #[arg(long, default_value_t = 64)]
     pipe: usize,
@@ -239,14 +245,14 @@ fn main() -> Result<()> {
             Some(t) => t.split(',').map(|s| s.trim().parse().map_err(|_| anyhow!("--expert-mb {s:?}"))).collect::<Result<_>>()?,
             None => Vec::new(),
         };
-        let k = Knobs { cold_threads: a.cold_threads, expert_mb, card_mb, ram_mb: a.ram_mb, dense: !a.no_dense, share: a.share.clone(), disk_dir: a.disk_dir.clone(), direct: a.direct, chain: !a.trips && !a.self_check, split, delta_on_card: !a.delta_host, pipe: a.pipe, block: a.block, far: a.far.as_deref().map(|f| lb_nanochonk::far::FarKnobs { deadline: std::time::Duration::from_millis(a.far_ms), ..lb_nanochonk::far::FarKnobs::new(f) }) };
+        let k = Knobs { cold_threads: a.cold_threads, expert_mb, card_mb, ram_mb: a.ram_mb, dense: !a.no_dense, share: a.share.clone(), disk_dir: a.disk_dir.clone(), direct: a.direct, chain: !a.trips && !a.self_check, split, delta_on_card: !a.delta_host, attn_on_card: !a.attn_host, cells: a.cells, pipe: a.pipe, block: a.block, far: a.far.as_deref().map(|f| lb_nanochonk::far::FarKnobs { deadline: std::time::Duration::from_millis(a.far_ms), ..lb_nanochonk::far::FarKnobs::new(f) }) };
         let (e, l, s) = DevEngine::load(&m, &g, gpus, &k, &counts).map_err(|e| anyhow!(e))?;
         println!("loaded in {:.1} s; counts from {}", l.load_s, a.counts.as_ref().map_or("nowhere (layer order)".to_string(), |f| format!("{} ({} experts counted)", f.display(), counts.len())));
         for ci in 0..l.dense_bytes.len() {
             let last = l.first_layer.get(ci + 1).copied().unwrap_or(c.n_layer) - 1;
             println!("  card {ci} ({}): layers {} to {last}, dense {:.2} GB, {} experts {:.2} GB, trips {}", a.cards.split(',').nth(ci).unwrap_or("?"), l.first_layer[ci], l.dense_bytes[ci] as f64 / 1e9, l.experts_on_card[ci], l.expert_bytes[ci] as f64 / 1e9, if l.quick[ci] { "straight into its memory and out of RAM" } else { "through the queue" });
         }
-        println!("  pass: {}{}", if l.chain { "a layer in one trip to its card" } else { "product by product" }, if l.delta_on_card { ", the delta-net layers' step and state on the cards" } else { "" });
+        println!("  pass: {}{}", if l.chain { "a layer in one trip to its card" } else { "product by product" }, match (l.delta_on_card, l.attn_on_card) { (true, true) => ", the mixers and what they build up on the cards", (true, false) => ", the delta-net layers' step and state on the cards", _ => "" });
         println!("  RAM tier: {} experts {:.2} GB; file tier: {} experts{}", l.experts_in_ram, l.ram_bytes as f64 / 1e9, l.experts_on_disk, if a.direct { " (read past the page cache)" } else { "" });
         if let Some(f) = &a.file_list {
             std::fs::write(f, l.file_tier.iter().map(|(il, e)| format!("{il} {e}\n")).collect::<String>())?;

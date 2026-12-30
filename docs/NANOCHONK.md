@@ -404,12 +404,39 @@ time; such programs (30 threads, nice 19) halve the speed, because the experts i
 A trap: `--features gpu` alone builds the generic path (no launches straight into the card's memory, "trips through the queue" at the start):
 half the speed. The build for these cards is `--features vulkan` (server: `nanochonk-vulkan`).
 
+### Attention and the context on the card, and a card that does not wait (30 December, second build)
+
+* The trunk's eight attention layers run on their card with their cache (`lb-q4-gpu/src/mqa_ops.rs`): keys, values and the indexer's keys of every
+  token (20 kB a token), the indexer's scores and its choice of 2,048 cells, softmax and sum. The processor keeps a copy of the cells (it gets the
+  640 numbers a token and layer back with the trip): checkpoints, other conversations and a larger place on the card are filled from it. There is
+  room for `LB_NC_CELLS` tokens at the start (8192); more is made when a text needs it (28,672 tokens: 645 MB with the working room).
+  `LB_NC_ATTN_HOST=1`: as before. The draft block's own cache stays with the processor.
+* A written token's layer goes to the card in two parts: the mixer's output, the shared feed-forward and the hot experts at once, the rest when the
+  processor has its experts (the second part's commands are written meanwhile and kept back: `Gpu::hold`, `ready`, `go`).
+  `LB_NC_SPLIT_TRIP=0`: as before. Prompts in several blocks do not need it: there two sets take turns.
+
+Checked: `tests/mqa_ops.rs` against plain numbers on the host (Quadro P1000 and MI25: 1.1e-6 at most; the choice of cells exactly, equal scores
+too, across the 2,048th cell and with 9,100 cells); in the model the same words as with attention on the processor (2,628 and 10,509 tokens read,
+64 and 32 written), after going back to a checkpoint, and with drafts taken back.
+
+The steps of one attention layer alone on an MI25 (us; one token / 256 tokens): 1,000 cells 117 / 5,249; 4,000 cells 220 / 11,113; 32,000 cells
+441 / 27,380; 120,000 cells 956 / 68,404.
+
+One MI25 (da:00), 3,400 MB of experts, block 256, 20 threads, no drafts, tokens a second read / written:
+
+| text | attention on the processor | on the card | and the trip in two parts |
+|---|---|---|---|
+| 2,628 tokens | 132.3 / 16.8 | 130.8 to 135.5 / 17.8 to 18.5 | 133.9 / 22.2 |
+| 10,509 tokens | 128.2 / 15.1 | 137.2 / 16.9 | |
+| 26,271 tokens (9.8 GB of the card in use) | | | 138.5 / 19.7 |
+
+(One run of the last kind gave 14.3 while another program had c4's processors.)
+
 ### Open, in the order it would be done
 
-1. Reading: 135 to 144 tok/s with ONE card. The processor's part is now the longer one (8 of 9 ms a token, 5 of them experts in RAM); the card
-   needs about 7 ms, the delta-net layers' first products 1.9 of them.
-2. Writing: 18 to 20 tok/s against 19 to 21, less after a long text. Next: the experts no card holds overlapped with the card's work, the
-   streams on the card so that layers without a decision for the host share a trip, the attention's cache on the card (23 KB a token: 0.75 GB for 32k, 3 GB for 128k; that is what the open half of a card is for).
+1. Reading: 134 to 144 tok/s with ONE card. The processor needs about 6 ms a token (5 of them experts in RAM), the card about 7, the delta-net
+   layers' first products 1.9 of them.
+2. Writing: the streams on the card, so that layers without a decision for the host share a trip; the draft block's attention on the card.
 3. The third card of cesarops4 (it runs the llama.cpp seat): with it 84 % of the experts would fit on cards.
 4. NVIDIA: only the kernels ran (Quadro P1000, 4 GB, CUDA and Vulkan). The whole model on an NVIDIA card: no free card with room today.
 5. `--disk-dir` (the SSD copy as a tier of its own) never ran: cesarops4 has no second copy of the file. `LB_NC_COUNT_OUT` never ran.

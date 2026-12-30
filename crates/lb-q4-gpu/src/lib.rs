@@ -31,6 +31,7 @@ pub mod q8mv;
 pub mod nibbles;
 pub mod halves;
 pub mod mxmv;
+pub mod mqa_ops;
 pub mod nanochonk_ops;
 pub mod spans;
 pub mod iqgemm;
