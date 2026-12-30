@@ -52,6 +52,12 @@ int main(int argc, char ** argv) {
     if (argc > 4) {
         auto mp = llama_model_default_params();
         mp.n_gpu_layers = 0; mp.use_extra_bufts = false;
+        // MM_TOPK: a smaller cell budget of the sparse attention, so that a short prompt reaches it (LB_Q4_QSA_TOPK on our side)
+        static llama_model_kv_override ov[2] = {};
+        if (getenv("MM_TOPK")) {
+            ov[0].tag = LLAMA_KV_OVERRIDE_TYPE_INT; ov[0].val_i64 = atoi(getenv("MM_TOPK")); strcpy(ov[0].key, "qwen4exp.attention.indexer.top_k");
+            mp.kv_overrides = ov;
+        }
         model = llama_model_load_from_file(argv[4], mp);
         if (!model) return 3;
     }

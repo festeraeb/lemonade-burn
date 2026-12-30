@@ -106,7 +106,10 @@ fn compare_layers(m: &Model, taps: &Taps, reference: &std::path::Path, first: us
             (d / s.max(1e-300)).sqrt()
         };
         let worst = (0..n).max_by(|&i, &j| (cell[i].0 / cell[i].1).total_cmp(&(cell[j].0 / cell[j].1))).unwrap_or(0);
-        println!("{name}: before {:.2e}, picture {:.2e}, after {:.2e}; worst cell {worst} {:.2e}", part(0..first), part(first..first + cells), part(first + cells..n), (cell[worst].0 / cell[worst].1).sqrt());
+        // a cell where the two sides chose differently (an expert, a block of the sparse attention) stands out from the rounding
+        let far: Vec<usize> = (0..n).filter(|&i| cell[i].0 > cell[i].1 * 1e-8).collect();
+        let off = far.first().map_or(String::new(), |f| format!("; {} cells off by more than 1e-4, the first {f}", far.len()));
+        println!("{name}: before {:.2e}, picture {:.2e}, after {:.2e}; worst cell {worst} {:.2e}{off}", part(0..first), part(first..first + cells), part(first + cells..n), (cell[worst].0 / cell[worst].1).sqrt());
     }
 }
 
