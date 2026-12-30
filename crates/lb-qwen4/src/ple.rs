@@ -13,6 +13,8 @@ pub struct PleConfig {
     pub per_gram: usize,
     pub conv_kernel: usize,
     pub eos: u32,
+    /// what a picture's cell is for the hash (`ple.image_token_id`; the EOS where the file does not say)
+    pub image: u32,
     pub dim: usize,
     pub multipliers: Vec<u64>,
     pub offsets: Vec<u64>,
@@ -39,6 +41,7 @@ impl PleConfig {
             per_gram,
             conv_kernel: u("ple.conv_kernel")?,
             eos: u("ple.eos_token_id")? as u32,
+            image: u("ple.image_token_id").or_else(|_| u("ple.eos_token_id"))? as u32,
             dim: u("embedding_length_per_layer_input")?,
             multipliers: arr("ple.layer_multipliers")?,
             offsets: arr("ple.head_offsets")?,
@@ -64,11 +67,12 @@ impl PleConfig {
 /// Table rows for the newest token of `toks` (all tokens of the sequence so far, newest last).
 pub fn rows(p: &PleConfig, toks: &[u32]) -> Vec<usize> {
     let n = toks.len();
+    let word = |i: usize| if crate::pics::is_pic(toks[i]) { p.image } else { toks[i] };
     let mut ctx = vec![p.eos as u64; p.ngram];
-    ctx[0] = toks[n - 1] as u64;
+    ctx[0] = word(n - 1) as u64;
     let mut cut = false;
     for s in 1..p.ngram {
-        let t = if cut || s > n - 1 { None } else { Some(toks[n - 1 - s]) };
+        let t = if cut || s > n - 1 { None } else { Some(word(n - 1 - s)) };
         cut = cut || t.map_or(true, |t| t == p.eos);
         ctx[s] = if cut { p.eos as u64 } else { t.unwrap() as u64 };
     }
@@ -170,7 +174,7 @@ pub fn read_file(table: &QuantMat<'_>, want: &[usize], out: &mut [f32]) {
 mod tests {
     use super::*;
     fn cfg() -> PleConfig {
-        PleConfig { layer: 1, ngram: 3, per_gram: 2, conv_kernel: 4, eos: 9, dim: 4, multipliers: vec![3, 5, 7], offsets: vec![0, 100, 200, 300], vocabs: vec![11, 13, 17, 19] }
+        PleConfig { layer: 1, ngram: 3, per_gram: 2, conv_kernel: 4, eos: 9, image: 8, dim: 4, multipliers: vec![3, 5, 7], offsets: vec![0, 100, 200, 300], vocabs: vec![11, 13, 17, 19] }
     }
     #[test]
     fn missing_predecessors_read_as_eos() {
@@ -190,5 +194,20 @@ mod tests {
         // the token's own EOS does not cut its predecessors
         assert_ne!(rows(&p, &[1, 2, 9]), rows(&p, &[5, 6, 9]));
         assert_eq!(rows(&p, &[1, 2, 9]), rows(&p, &[1, 2, 9]));
+    }
+
+    #[test]
+    fn a_picture_is_the_picture_token_for_the_hash() {
+        let p = cfg();
+        let b = crate::pics::Book::default();
+        let ids: Vec<u32> = b.add(&[3; 32], 3, 2).unwrap().ids().collect();
+        let (mut with, mut plain) = (vec![1, 2], vec![1, 2]);
+        with.extend(&ids);
+        plain.extend([8; 6]);
+        for t in [&mut with, &mut plain] {
+            t.extend([4, 5]);
+        }
+        assert!((1..=with.len()).all(|n| rows(&p, &with[..n]) == rows(&p, &plain[..n])));
+        assert_ne!(rows(&p, &with[..5]), rows(&p, &[1, 2, 7, 7, 7]));
     }
 }

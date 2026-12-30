@@ -119,11 +119,11 @@ impl ChatTemplate {
     ///
     /// Mistral v15: the same three, the opened call is `[TOOL_CALLS]` or `[TOOL_CALLS]NAME[ARGS]` (each tag is one token).
     pub fn chat_prompt(&self, messages: &[Value], tools: Option<&Value>, tool_choice: Option<&Json>, think: bool) -> Result<Prompt, String> {
-        self.chat_prompt_effort(messages, tools, tool_choice, think, None)
+        self.chat_prompt_effort(messages, tools, tool_choice, think, None, false)
     }
 
     /// [`ChatTemplate::chat_prompt`] with a reasoning effort for the templates that read one.
-    pub fn chat_prompt_effort(&self, messages: &[Value], tools: Option<&Value>, tool_choice: Option<&Json>, think: bool, effort: Option<&str>) -> Result<Prompt, String> {
+    pub fn chat_prompt_effort(&self, messages: &[Value], tools: Option<&Value>, tool_choice: Option<&Json>, think: bool, effort: Option<&str>, pictures: bool) -> Result<Prompt, String> {
         let mistral = self.is_mistral();
         let choice = parse_tool_choice(tool_choice)?;
         let names = tool_names(tools)?;
@@ -138,7 +138,7 @@ impl ChatTemplate {
             ToolChoice::Named(n) if names.contains(n) => Some(format!("<tool_call>\n<function={n}>\n")),
             ToolChoice::Named(n) => return Err(format!("tool_choice names the function {n:?}, which is not in tools")),
         };
-        let mut text = self.render_effort(&messages_for(messages, mistral)?, tools.filter(|_| listed), think, effort)?;
+        let mut text = self.render_effort(&messages_for(messages, mistral, pictures)?, tools.filter(|_| listed), think, effort)?;
         if let Some(f) = &forced {
             text.push_str(f);
         }
@@ -215,13 +215,13 @@ pub fn tool_names(tools: Option<&Value>) -> Result<Vec<String>, String> {
 ///
 /// The rest stays as sent.
 pub fn template_messages(messages: &[Value]) -> Result<Vec<Value>, String> {
-    messages_for(messages, false)
+    messages_for(messages, false, false)
 }
 
 /// [`template_messages`]; `mistral`: arguments sent as a string stay one (that template writes a string as it is, so the prompt repeats a call
 /// with the tokens the model wrote; another spacing would end the prefix the next turn can reuse), and the role "developer", which it refuses,
-/// is read as "system".
-fn messages_for(messages: &[Value], mistral: bool) -> Result<Vec<Value>, String> {
+/// is read as "system". `pictures`: picture parts stay, the template writes a picture token for each.
+fn messages_for(messages: &[Value], mistral: bool, pictures: bool) -> Result<Vec<Value>, String> {
     let mut out = Vec::with_capacity(messages.len());
     for (i, m) in messages.iter().enumerate() {
         if m.kind() != ValueKind::Map {
@@ -230,7 +230,11 @@ fn messages_for(messages: &[Value], mistral: bool) -> Result<Vec<Value>, String>
         let mut m = m.clone();
         let content = attr(&m, "content");
         if content.kind() == ValueKind::Seq {
-            let text: Vec<Value> = content.try_iter().map_err(|e| e.to_string())?.filter(|p| p.as_str().is_some() || attr(p, "type").as_str() == Some("text")).collect();
+            let text: Vec<Value> = content.try_iter().map_err(|e| e.to_string())?.filter(|p| p.as_str().is_some() || match attr(p, "type").as_str() {
+                Some("text") => true,
+                Some("image_url" | "image") => pictures,
+                _ => false,
+            }).collect();
             if Some(text.len()) != content.len() {
                 m = with_key(&m, "content", Value::from(text));
             }

@@ -1,0 +1,25 @@
+[package]
+name = "lb-vision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Picture towers for the language models: PNG/JPEG to pixels as llama.cpp prepares them, and the qwen3vl_merger tower (GGUF mmproj) in Burn on the processors or a card"
+
+[features]
+default = []
+cuda = ["burn/cuda"]
+wgpu = ["burn/wgpu"]
+
+[dependencies]
+# the processors: threads and SIMD (the workspace itself asks for neither)
+burn = { workspace = true, features = ["rayon", "simd", "x86-v4"] }
+lb-gguf.workspace = true
+half = "2"
+rayon.workspace = true
+# PNG and JPEG only: what a chat request may carry
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[[bin]]
+name = "vision-check"
+path = "src/bin/vision-check.rs"

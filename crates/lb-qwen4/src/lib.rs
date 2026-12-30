@@ -18,6 +18,7 @@
 pub mod ahead;
 pub mod draft;
 pub mod fit;
+pub mod pics;
 pub mod ple;
 pub mod qsa;
 #[cfg(feature = "gpu")]
@@ -31,7 +32,7 @@ pub mod pipe;
 use anyhow::{anyhow, bail, Result};
 use lb_gguf::{GgmlType, GgufSet, QuantMat};
 pub use lb_qwen35::tokenizer;
-use lb_qwen35::{delta_net_core, dot, matvec, rms_norm, rope_neox_raw, sigmoid, silu, softplus, DeltaGeom};
+use lb_qwen35::{delta_net_core, dot, matvec, rms_norm, sigmoid, silu, softplus, DeltaGeom};
 use rayon::prelude::*;
 
 pub use lb_capture::Taps;
@@ -291,6 +292,8 @@ pub struct Model<'a> {
     layers: Vec<Layer<'a>>,
     /// the model's own multi-token-prediction (nextn) block, when the file has it
     pub mtp: Option<Mtp<'a>>,
+    /// the pictures of the sequences: whoever makes a token list with picture cells announces them here first
+    pub pics: std::sync::Arc<pics::Book>,
 }
 
 /// The nextn / MTP block (`blk.<n_layer>.*`): one attention + MoE layer fed by `eh_proj([enorm(emb) ; hnorm(h_s)])` per stream, with its own
@@ -371,7 +374,21 @@ impl<'a> Model<'a> {
         } else {
             None
         };
-        Ok(Model { cfg, tok_embd, output, head, ple_table, layers, mtp })
+        Ok(Model { cfg, tok_embd, output, head, ple_table, layers, mtp, pics: Default::default() })
+    }
+
+    /// The embedding of the token in a cell: a row of the table, or for a picture's cell the tower's vector out of `places`. A picture without
+    /// vectors (the draft layer may meet one: old cells it catches up on) reads as the picture token.
+    pub(crate) fn embed(&self, tok: u32, cell: usize, places: Option<&pics::Places>, out: &mut [f32]) {
+        match places.filter(|_| pics::is_pic(tok)).and_then(|p| p.emb(cell)) {
+            Some(v) => out.copy_from_slice(v),
+            None => self.tok_embd.dequant_row(self.word(tok) as usize, out),
+        }
+    }
+
+    /// A token of the table for `tok`: the picture token for a picture's cell.
+    pub(crate) fn word(&self, tok: u32) -> u32 {
+        if pics::is_pic(tok) { self.cfg.ple.as_ref().map_or(0, |p| p.image) } else { tok }
     }
 
     pub fn new_state(&self) -> State {
@@ -411,14 +428,19 @@ impl<'a> Model<'a> {
                 }
             }
         };
+        st.tokens.push(tok);
+        let places = self.pics.places(&st.tokens);
+        if let Some(p) = &places {
+            assert!(p.missing(pos).is_none(), "a picture whose vectors were not worked out");
+        }
+        let place = |cell: usize| places.as_ref().map_or([cell as u32; 3], |p| p.at(cell));
         let mut emb = vec![0f32; ne];
-        self.tok_embd.dequant_row(tok as usize, &mut emb);
+        self.embed(tok, pos, places.as_ref(), &mut emb);
         tap(&mut taps, "model.input_embed", -1, &emb);
         let mut res = vec![0f32; hcd];
         for s in 0..hc {
             res[s * ne..(s + 1) * ne].copy_from_slice(&emb);
         }
-        st.tokens.push(tok);
         let ple_emb = self.ple_table.as_ref().map(|t| ple::gather(c.ple.as_ref().unwrap(), t, &st.tokens));
         if let Some(e) = &ple_emb {
             tap(&mut taps, "ple_embd", -1, e);
@@ -430,7 +452,7 @@ impl<'a> Model<'a> {
             let (cur, inj) = hc_mix(c, &l.hc_attn, &res);
             tap(&mut taps, "hc_mixed", il as i32, &cur);
             let a = match (&l.mixer, &mut st.layers[il]) {
-                (Mixer::Attn(w), LayerState::Attn { k, v, idx_raw, idx_pool }) => self.attention(il, w, &cur, st.pos, k, v, idx_raw, idx_pool),
+                (Mixer::Attn(w), LayerState::Attn { k, v, idx_raw, idx_pool }) => self.attention(il, w, &cur, st.pos, &place, k, v, idx_raw, idx_pool),
                 (Mixer::Lin(w), LayerState::Lin { conv, s }) => self.delta_net(w, &cur, conv, s),
                 _ => unreachable!(),
             };
@@ -490,7 +512,7 @@ impl<'a> Model<'a> {
         ms.v.truncate(pos * cell);
         assert_eq!(ms.k.len(), pos * cell, "MTP cache must hold every earlier position");
         let mut emb = vec![0f32; ne];
-        self.tok_embd.dequant_row(tok as usize, &mut emb);
+        self.embed(tok, pos, None, &mut emb);
         let en = rms_norm(&emb, &m.enorm, c.eps);
         let mut res = vec![0f32; hcd];
         let zeros = vec![0f32; hcd];
@@ -506,7 +528,7 @@ impl<'a> Model<'a> {
         let (cur, inj) = hc_mix(c, &l.hc_attn, &res);
         let (mut idx_raw, mut idx_pool) = (Vec::new(), Vec::new());
         let a = match &l.mixer {
-            Mixer::Attn(w) => self.attention(c.n_layer, w, &cur, pos, &mut ms.k, &mut ms.v, &mut idx_raw, &mut idx_pool),
+            Mixer::Attn(w) => self.attention(c.n_layer, w, &cur, pos, &|cell| [cell as u32; 3], &mut ms.k, &mut ms.v, &mut idx_raw, &mut idx_pool),
             Mixer::Lin(_) => unreachable!("the MTP block is an attention layer"),
         };
         hc_combine(c, &mut res, &a, &inj);
@@ -573,7 +595,7 @@ impl<'a> Model<'a> {
         }
     }
 
-    fn attention(&self, il: usize, w: &AttnW<'_>, h: &[f32], pos: usize, kc: &mut Vec<f32>, vc: &mut Vec<f32>, idx_raw: &mut Vec<f32>, idx_pool: &mut Vec<f32>) -> Vec<f32> {
+    fn attention(&self, il: usize, w: &AttnW<'_>, h: &[f32], pos: usize, place: &dyn Fn(usize) -> pics::At, kc: &mut Vec<f32>, vc: &mut Vec<f32>, idx_raw: &mut Vec<f32>, idx_pool: &mut Vec<f32>) -> Vec<f32> {
         let c = &self.cfg;
         let (nh, nkv, hd) = (c.n_head, c.n_head_kv, c.head_dim);
         let mut qf = vec![0f32; nh * hd * 2];
@@ -592,13 +614,13 @@ impl<'a> Model<'a> {
             let s = &mut q[hh * hd..(hh + 1) * hd];
             let n = rms_norm(s, &w.q_norm, c.eps);
             s.copy_from_slice(&n);
-            rope_neox_raw(s, pos, c.n_rot, c.rope_base);
+            pics::rope(s, place(pos), c.n_rot, c.rope_base);
         }
         for hh in 0..nkv {
             let s = &mut k[hh * hd..(hh + 1) * hd];
             let n = rms_norm(s, &w.k_norm, c.eps);
             s.copy_from_slice(&n);
-            rope_neox_raw(s, pos, c.n_rot, c.rope_base);
+            pics::rope(s, place(pos), c.n_rot, c.rope_base);
         }
         // llama.cpp's default K/V cache is F16 and its CPU flash attention rounds Q to F16 too (emulated with LB_QWEN_ACTQ=1)
         if lb_qwen35::act_quant_enabled() {
@@ -611,7 +633,7 @@ impl<'a> Model<'a> {
         let n = kc.len() / (nkv * hd);
         // QSA: which cells this token attends to (None = all of them)
         let sel: Option<Vec<usize>> = match &w.idx {
-            Some(iw) if c.ratios[il] > 0 => qsa::select(c, iw, h, pos, idx_raw, idx_pool),
+            Some(iw) if c.ratios[il] > 0 => qsa::select(c, iw, h, pos, place, idx_raw, idx_pool),
             _ => None,
         };
         let scale = 1.0 / (hd as f32).sqrt();

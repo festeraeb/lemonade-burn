@@ -356,7 +356,7 @@ fn qp_gnorm_rows_kernel(raw: &[f32], z: &[f32], nw: &[f32], out: &mut [f32], eps
 fn qp_attn_prep_rows_kernel(
     qf: &[f32], kraw: &[f32], vraw: &[f32], qn: &[f32], kn: &[f32],
     qo: &mut [f32], gate: &mut [f32], kc: &mut [f32], vc: &mut [f32], pp: &[u32], pf: &[f32],
-    #[comptime] nh: usize, #[comptime] nkv: usize, #[comptime] hd: usize, #[comptime] half: usize,
+    #[comptime] nh: usize, #[comptime] nkv: usize, #[comptime] hd: usize, #[comptime] half: usize, #[comptime] mrope: bool,
 ) {
     let c = CUBE_POS_X as usize;
     let tok = CUBE_POS_Y as usize;
@@ -384,6 +384,9 @@ fn qp_attn_prep_rows_kernel(
     if d < 2usize * half {
         let i = d % half;
         let mut theta = pos as f32;
+        if mrope {
+            theta = pf[3usize + (pos - pf[2] as usize) * 3usize + i % 3usize];
+        }
         let mut tt = 0usize;
         while tt < i {
             theta = theta * pf[1];
@@ -668,7 +671,7 @@ impl Gpu {
     pub fn qp_attn_prep_rows(&self, qf: &Handle, kraw: &Handle, vraw: &Handle, qn: &Handle, kn: &Handle, kc: &Handle, vc: &Handle, pp: &Handle, m: usize, (nh, nkv, hd, half, cap): (usize, usize, usize, usize, usize), eps: f32, theta_scale: f32) -> (Handle, Handle) {
         let qo = self.scratch(m * nh * hd * 4);
         let gate = self.scratch(m * nh * hd * 4);
-        let pf = self.const_f32(&[eps, theta_scale]);
+        let (pf, n_pf, mrope) = self.rope_args(eps, theta_scale);
         unsafe {
             qp_attn_prep_rows_kernel::launch(
                 &self.client, CubeCount::Static((nh + nkv) as u32, m as u32, 1), CubeDim::new_1d(hd as u32),
@@ -676,7 +679,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(qn.clone(), hd), BufferArg::from_raw_parts(kn.clone(), hd),
                 BufferArg::from_raw_parts(qo.clone(), m * nh * hd), BufferArg::from_raw_parts(gate.clone(), m * nh * hd),
                 BufferArg::from_raw_parts(kc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(vc.clone(), cap * nkv * hd),
-                BufferArg::from_raw_parts(pp.clone(), 1), BufferArg::from_raw_parts(pf, 2), nh, nkv, hd, half,
+                BufferArg::from_raw_parts(pp.clone(), 1), BufferArg::from_raw_parts(pf, n_pf), nh, nkv, hd, half, mrope,
             );
             self.tr("qp_attn_prep", m);
         }

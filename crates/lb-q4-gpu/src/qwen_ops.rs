@@ -389,14 +389,14 @@ fn qw_dn_gnorm_kernel(o: &[f32], z: &[f32], w: &[f32], out: &mut [f32], outp: &m
     }
 }
 
-/// Per-head RMS norm + partial NEOX rotary (`2*half` of `hd` values, pairs `(i, i + half)`, `theta_i = pos * ts^i` accumulated in f32)
+/// Per-head RMS norm + partial NEOX rotary (`2*half` of `hd` values, pairs `(i, i + half)`, `theta_i = pos * ts^i` accumulated in f32; with `mrope` pair `i` starts from part `i % 3` of the cell's place, see [`Gpu::set_places`])
 /// for `nh` query heads (cubes `0..nh`, `qf` = `[head][q | gate]`) and `nkv` key heads (cubes `nh..`), and the KV-cache append
 /// (`[pos][kv head][hd]`). `hd` units a cube. `pp` = [pos]; `pf` = [eps, ts].
 #[cube(launch)]
 fn qw_attn_prep_kernel(
     qf: &[f32], kraw: &[f32], vraw: &[f32], qn: &[f32], kn: &[f32],
     qo: &mut [f32], gate: &mut [f32], kc: &mut [f32], vc: &mut [f32], pp: &[u32], pf: &[f32],
-    #[comptime] nh: usize, #[comptime] nkv: usize, #[comptime] hd: usize, #[comptime] half: usize,
+    #[comptime] nh: usize, #[comptime] nkv: usize, #[comptime] hd: usize, #[comptime] half: usize, #[comptime] mrope: bool,
 ) {
     let c = CUBE_POS as usize;
     let d = UNIT_POS as usize;
@@ -423,6 +423,9 @@ fn qw_attn_prep_kernel(
     if d < 2usize * half {
         let i = d % half;
         let mut theta = pos as f32;
+        if mrope {
+            theta = pf[3usize + (pos - pf[2] as usize) * 3usize + i % 3usize];
+        }
         let mut t = 0usize;
         while t < i {
             theta = theta * pf[1];
@@ -828,7 +831,7 @@ fn q8_store(sk: &mut Shared<[f32]>, sinv: &mut Shared<[f32]>, qw: &mut [u32], qs
 fn qw_attn_prep_q8_kernel(
     qf: &[f32], kraw: &[f32], vraw: &[f32], qn: &[f32], kn: &[f32],
     qo: &mut [f32], gate: &mut [f32], kq: &mut [u32], ks: &mut [f32], vq: &mut [u32], vs: &mut [f32], pp: &[u32], pf: &[f32],
-    #[comptime] nh: usize, #[comptime] nkv: usize, #[comptime] hd: usize, #[comptime] half: usize,
+    #[comptime] nh: usize, #[comptime] nkv: usize, #[comptime] hd: usize, #[comptime] half: usize, #[comptime] mrope: bool,
 ) {
     let c = CUBE_POS as usize;
     let d = UNIT_POS as usize;
@@ -855,6 +858,9 @@ fn qw_attn_prep_q8_kernel(
     if d < 2usize * half {
         let i = d % half;
         let mut theta = pos as f32;
+        if mrope {
+            theta = pf[3usize + (pos - pf[2] as usize) * 3usize + i % 3usize];
+        }
         let mut t = 0usize;
         while t < i {
             theta = theta * pf[1];
@@ -1414,7 +1420,7 @@ impl Gpu {
         let gate = self.scratch(nh * hd * 4);
         let scores = self.scratch(nh * cap * 4);
         let out = self.scratch(nh * hd * 4);
-        let pf = self.const_f32(&[eps, theta_scale]);
+        let (pf, n_pf, mrope) = self.rope_args(eps, theta_scale);
         unsafe {
             qw_attn_prep_kernel::launch(
                 &self.client, CubeCount::Static((nh + nkv) as u32, 1, 1), CubeDim::new_1d(hd as u32),
@@ -1422,7 +1428,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(qn.clone(), hd), BufferArg::from_raw_parts(kn.clone(), hd),
                 BufferArg::from_raw_parts(qo.clone(), nh * hd), BufferArg::from_raw_parts(gate.clone(), nh * hd),
                 BufferArg::from_raw_parts(kc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(vc.clone(), cap * nkv * hd),
-                BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, 2), nh, nkv, hd, half,
+                BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, n_pf), nh, nkv, hd, half, mrope,
             );
             self.tr("qw_attn_prep", 0);
             let wide = self.use_plane && matches!(self.plane_size, (32, 32) | (64, 64)) && hd == 256 && std::env::var("LB_QW_ATTN_OLD").is_err();
@@ -1479,7 +1485,7 @@ impl Gpu {
         let gate = self.scratch(nh * hd * 4);
         let scores = self.scratch(nh * cap * 4);
         let out = self.scratch(nh * hd * 4);
-        let pf = self.const_f32(&[eps, theta_scale]);
+        let (pf, n_pf, mrope) = self.rope_args(eps, theta_scale);
         let (nw, ns) = (cap * nkv * hd / 4, cap * nkv * hd / 32);
         unsafe {
             qw_attn_prep_q8_kernel::launch(
@@ -1488,7 +1494,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(qn.clone(), hd), BufferArg::from_raw_parts(kn.clone(), hd),
                 BufferArg::from_raw_parts(qo.clone(), nh * hd), BufferArg::from_raw_parts(gate.clone(), nh * hd),
                 BufferArg::from_raw_parts(kq.clone(), nw), BufferArg::from_raw_parts(ks.clone(), ns), BufferArg::from_raw_parts(vq.clone(), nw), BufferArg::from_raw_parts(vs.clone(), ns),
-                BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, 2), nh, nkv, hd, half,
+                BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, n_pf), nh, nkv, hd, half, mrope,
             );
             self.tr("qw_attn_prep_q8", 0);
             let wide = self.use_plane && self.plane_size.1 == 32 && nh % nkv == 0 && nh / nkv <= 8;
@@ -1668,7 +1674,7 @@ pub(crate) fn qsa_sum128(sm: &mut Shared<[f32]>, v: f32) -> f32 {
 /// block's FIRST position. One cube of 128 units. `pp` = [pos]; `pf` = [eps, theta_scale]. The barriers run for every token; only the
 /// last write depends on the slot.
 #[cube(launch)]
-fn qsa_key_kernel(kraw: &[f32], kn: &[f32], ring: &mut [f32], pool: &mut [f32], pp: &[u32], pf: &[f32], #[comptime] kp: usize, #[comptime] half: usize) {
+fn qsa_key_kernel(kraw: &[f32], kn: &[f32], ring: &mut [f32], pool: &mut [f32], pp: &[u32], pf: &[f32], #[comptime] kp: usize, #[comptime] half: usize, #[comptime] mrope: bool) {
     let u = UNIT_POS as usize;
     let d = 128usize;
     let pos = pp[0] as usize;
@@ -1695,6 +1701,9 @@ fn qsa_key_kernel(kraw: &[f32], kn: &[f32], ring: &mut [f32], pool: &mut [f32], 
     if u < 2usize * half {
         let i = u % half;
         let mut theta = (pos - slot) as f32;
+        if mrope {
+            theta = pf[3usize + ((pos - slot) - pf[2] as usize) * 3usize + i % 3usize];
+        }
         let mut t2 = 0usize;
         while t2 < i {
             theta = theta * pf[1];
@@ -1718,7 +1727,7 @@ fn qsa_key_kernel(kraw: &[f32], kn: &[f32], ring: &mut [f32], pool: &mut [f32], 
 /// The token's indexer queries: `iq` `[nq][128]` = `index_q_proj` of the layer input; per head RMS norm with `qn` and NEOX rotation to
 /// the token's position, into `qo` `[nq][128]`. One cube of 128 units per head.
 #[cube(launch)]
-fn qsa_query_kernel(iq: &[f32], qn: &[f32], qo: &mut [f32], pp: &[u32], pf: &[f32], #[comptime] half: usize) {
+fn qsa_query_kernel(iq: &[f32], qn: &[f32], qo: &mut [f32], pp: &[u32], pf: &[f32], #[comptime] half: usize, #[comptime] mrope: bool) {
     let h = CUBE_POS as usize;
     let u = UNIT_POS as usize;
     let d = 128usize;
@@ -1734,6 +1743,9 @@ fn qsa_query_kernel(iq: &[f32], qn: &[f32], qo: &mut [f32], pp: &[u32], pf: &[f3
     if u < 2usize * half {
         let i = u % half;
         let mut theta = pos as f32;
+        if mrope {
+            theta = pf[3usize + (pos - pf[2] as usize) * 3usize + i % 3usize];
+        }
         let mut t2 = 0usize;
         while t2 < i {
             theta = theta * pf[1];
@@ -2473,7 +2485,7 @@ impl Gpu {
         assert!(hd == 256, "q8_0 KV: head_dim 256 only");
         let qo = self.scratch(nh * hd * 4);
         let gate = self.scratch(nh * hd * 4);
-        let pf = self.const_f32(&[eps, theta_scale]);
+        let (pf, n_pf, mrope) = self.rope_args(eps, theta_scale);
         let (nw, ns) = (cap * nkv * hd / 4, cap * nkv * hd / 32);
         unsafe {
             qw_attn_prep_q8_kernel::launch(
@@ -2482,7 +2494,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(qn.clone(), hd), BufferArg::from_raw_parts(kn.clone(), hd),
                 BufferArg::from_raw_parts(qo.clone(), nh * hd), BufferArg::from_raw_parts(gate.clone(), nh * hd),
                 BufferArg::from_raw_parts(kq.clone(), nw), BufferArg::from_raw_parts(ks.clone(), ns), BufferArg::from_raw_parts(vq.clone(), nw), BufferArg::from_raw_parts(vs.clone(), ns),
-                BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, 2), nh, nkv, hd, half,
+                BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, n_pf), nh, nkv, hd, half, mrope,
             );
             self.tr("qw_attn_prep_q8", 0);
         }
@@ -2511,12 +2523,12 @@ impl Gpu {
     /// One token's indexer key into `ring` / `pool` (see [`qsa_key_kernel`]). `kraw` `[128]`, `ring` `[kp][128]`, `pool` `[blocks][128]`.
     #[allow(clippy::too_many_arguments)]
     pub fn qsa_key(&self, kraw: &Handle, kn: &Handle, ring: &Handle, pool: &Handle, pos_h: &Handle, (kp, half, blocks): (usize, usize, usize), eps: f32, theta_scale: f32) {
-        let pf = self.const_f32(&[eps, theta_scale]);
+        let (pf, n_pf, mrope) = self.rope_args(eps, theta_scale);
         unsafe {
             qsa_key_kernel::launch(
                 &self.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(128),
                 BufferArg::from_raw_parts(kraw.clone(), 128), BufferArg::from_raw_parts(kn.clone(), 128), BufferArg::from_raw_parts(ring.clone(), kp * 128),
-                BufferArg::from_raw_parts(pool.clone(), blocks * 128), BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, 2), kp, half,
+                BufferArg::from_raw_parts(pool.clone(), blocks * 128), BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, n_pf), kp, half, mrope,
             );
             self.tr("qsa_key", 0);
         }
@@ -2526,14 +2538,14 @@ impl Gpu {
     /// `iq` `[nq][128]`, `cnt` = [complete blocks, selected cells] (u32, written by the caller).
     #[allow(clippy::too_many_arguments)]
     pub fn qsa_scores(&self, iq: &Handle, qn: &Handle, pool: &Handle, pos_h: &Handle, cnt: &Handle, n_blocks: usize, (nq, half, blocks): (usize, usize, usize), eps: f32, theta_scale: f32) -> Handle {
-        let pf = self.const_f32(&[eps, theta_scale]);
+        let (pf, n_pf, mrope) = self.rope_args(eps, theta_scale);
         let qo = self.scratch(nq * 128 * 4);
         let scores = self.scratch(blocks * 4);
         unsafe {
             qsa_query_kernel::launch(
                 &self.client, CubeCount::Static(nq as u32, 1, 1), CubeDim::new_1d(128),
                 BufferArg::from_raw_parts(iq.clone(), nq * 128), BufferArg::from_raw_parts(qn.clone(), 128), BufferArg::from_raw_parts(qo.clone(), nq * 128),
-                BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, 2), half,
+                BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, n_pf), half, mrope,
             );
             self.tr("qsa_query", 0);
             qsa_score_kernel::launch(
@@ -2552,7 +2564,7 @@ impl Gpu {
     pub fn qsa_attn_prep(&self, qf: &Handle, kraw: &Handle, vraw: &Handle, qn: &Handle, kn: &Handle, kc: &Handle, vc: &Handle, pos_h: &Handle, (nh, nkv, hd, half, cap): (usize, usize, usize, usize, usize), eps: f32, theta_scale: f32) -> (Handle, Handle) {
         let qo = self.scratch(nh * hd * 4);
         let gate = self.scratch(nh * hd * 4);
-        let pf = self.const_f32(&[eps, theta_scale]);
+        let (pf, n_pf, mrope) = self.rope_args(eps, theta_scale);
         unsafe {
             qw_attn_prep_kernel::launch(
                 &self.client, CubeCount::Static((nh + nkv) as u32, 1, 1), CubeDim::new_1d(hd as u32),
@@ -2560,7 +2572,7 @@ impl Gpu {
                 BufferArg::from_raw_parts(qn.clone(), hd), BufferArg::from_raw_parts(kn.clone(), hd),
                 BufferArg::from_raw_parts(qo.clone(), nh * hd), BufferArg::from_raw_parts(gate.clone(), nh * hd),
                 BufferArg::from_raw_parts(kc.clone(), cap * nkv * hd), BufferArg::from_raw_parts(vc.clone(), cap * nkv * hd),
-                BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, 2), nh, nkv, hd, half,
+                BufferArg::from_raw_parts(pos_h.clone(), 1), BufferArg::from_raw_parts(pf, n_pf), nh, nkv, hd, half, mrope,
             );
             self.tr("qw_attn_prep", 0);
         }

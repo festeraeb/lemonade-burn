@@ -46,6 +46,7 @@ mod qwen;
 mod embed;
 #[cfg(feature = "inkling2")]
 mod inkling2;
+mod pictures;
 #[cfg(feature = "qwen4")]
 mod qwen4;
 #[cfg(feature = "deepseek4")]
@@ -104,6 +105,11 @@ struct Args {
     /// the device decode (one read and one upload a layer).
     #[arg(long, env = "LB_W2W_PLACEMENT")]
     w2w_placement: Option<PathBuf>,
+    /// qwen4exp only: the picture part of the model (a GGUF `mmproj` file, qwen3vl_merger). Chat requests may then carry PNG and JPEG pictures
+    /// as `image_url` parts with a `data:` URL. It runs on the model's card (LB_VISION_CUDA_DEVICE=N another one, =cpu the processors; see
+    /// docs/QWEN4-PICTURES.md for the memory it needs).
+    #[arg(long, env = "LB_MMPROJ")]
+    mmproj: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
     #[arg(long, default_value_t = 8000)]
@@ -124,6 +130,8 @@ struct Args {
 
 struct Job {
     prompt: Vec<u32>,
+    /// The pictures of the prompt; their cells in `prompt` have ids no tokenizer knows.
+    looks: Vec<pictures::Placed>,
     max_tokens: usize,
     params: SamplingParams,
     stop: Vec<String>,
@@ -200,6 +208,8 @@ struct AppState {
     /// The model file's own chat template (qwen4exp): it writes the prompt of a request with tools, tool calls or tool results.
     /// `None`: the family has none here, or the file's template could not be compiled; such requests are then refused.
     template: Option<Arc<ChatTemplate>>,
+    /// The picture part of the model (`--mmproj`); without it a request with a picture is refused.
+    eyes: Option<Arc<dyn pictures::Eyes>>,
     jobs: std_mpsc::Sender<Job>,
     started: u64,
     kernel: &'static str,
@@ -636,6 +646,13 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, mut prev: Option
         }
     }
     let cached_tokens = seq.len();
+    // the pictures the kept state does not cover go through the picture part first
+    for (_, l) in job.looks.iter().filter(|(end, _)| *end > cached_tokens) {
+        if let Err(e) = l.see() {
+            let _ = job.tx.send(Gen::Error(format!("picture: {e}")));
+            return Some(Session { cache, asked: seq.len(), seq, cps });
+        }
+    }
     // The end of a chat prompt (the assistant header, a closed reasoning block) is often not
     // repeated verbatim in the next turn's history, so a checkpoint is also kept a little before
     // the end: the prompt runs in two passes, all but the last `tail` tokens, then the tail.
@@ -902,6 +919,9 @@ struct ChatReq {
     reasoning_budget: Option<i64>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    /// The pictures of the prompt, once the chat route has put them into it.
+    #[serde(skip)]
+    looks: Vec<pictures::Placed>,
 }
 
 /// Whether a Qwen3.x chat request wants the model to think: `chat_template_kwargs.enable_thinking`, then the top-level `enable_thinking`,
@@ -1036,6 +1056,8 @@ fn message_text(content: &Value) -> String {
 
 impl AppState {
     fn submit(&self, req: &ChatReq, prompt: Vec<u32>, guide: Option<glimmer_chat::Guide>, asked: Option<Arc<Received>>) -> Result<(mpsc::UnboundedReceiver<Gen>, usize), Response> {
+        // no record of a request with pictures: it would hold the pictures, and the ids of their cells are no text
+        let asked = asked.filter(|_| req.looks.is_empty());
         if prompt.len() >= self.ctx {
             return Err(err(StatusCode::BAD_REQUEST, format!("prompt has {} tokens; context is {}", prompt.len(), self.ctx)));
         }
@@ -1052,6 +1074,9 @@ impl AppState {
             seed: req.seed.unwrap_or_else(|| now() ^ 0x9e37_79b9),
         };
         if let Some(spec) = &req.capture {
+            if !req.looks.is_empty() {
+                return Err(err(StatusCode::BAD_REQUEST, "capture: not with pictures in the request"));
+            }
             if !self.capture_ok.load(Ordering::Acquire) {
                 return Err(err(StatusCode::BAD_REQUEST, "capture: the loaded model family has no capture taps in this build"));
             }
@@ -1062,7 +1087,7 @@ impl AppState {
         let (tx, rx) = mpsc::unbounded_channel();
         let n = prompt.len();
         self.jobs
-            .send(Job { prompt, max_tokens, params, stop, capture: req.capture.clone(), guide, tx, asked, told: std::sync::Mutex::new(lb_capture::scrape::Told { finish: "unfinished".into(), ..Default::default() }) })
+            .send(Job { prompt, looks: req.looks.clone(), max_tokens, params, stop, capture: req.capture.clone(), guide, tx, asked, told: std::sync::Mutex::new(lb_capture::scrape::Told { finish: "unfinished".into(), ..Default::default() }) })
             .map_err(|_| err(StatusCode::SERVICE_UNAVAILABLE, "model worker stopped"))?;
         Ok((rx, n))
     }
@@ -1078,9 +1103,9 @@ fn uses_tools(req: &ChatReq, plain: &[Value]) -> bool {
 
 /// The prompt of a request with tools ([`uses_tools`]) and the reader of its reply's tool calls (`None`: the reply is not searched,
 /// there are no tools or `tool_choice` is "none").
-fn tool_prompt(tmpl: &ChatTemplate, req: &ChatReq, think: bool) -> Result<(String, Option<ToolSplit>), String> {
+fn tool_prompt(tmpl: &ChatTemplate, req: &ChatReq, think: bool, pictures: bool) -> Result<(String, Option<ToolSplit>), String> {
     let effort = effort(req);
-    let p = tmpl.chat_prompt_effort(&req.messages, req.tools.as_ref(), req.tool_choice.as_ref(), think, effort.as_deref())?;
+    let p = tmpl.chat_prompt_effort(&req.messages, req.tools.as_ref(), req.tool_choice.as_ref(), think, effort.as_deref(), pictures)?;
     let split = p.tools_on.then(|| {
         let mut sp = if tmpl.is_mistral() { ToolSplit::mistral() } else { ToolSplit::new(req.tools.as_ref().and_then(|t| serde_json::to_value(t).ok()).as_ref()) };
         // a call the prompt already opened: the reply goes on inside it
@@ -1092,7 +1117,23 @@ fn tool_prompt(tmpl: &ChatTemplate, req: &ChatReq, think: bool) -> Result<(Strin
     Ok((p.text, split))
 }
 
-async fn chat(State(st): State<Arc<AppState>>, received: Option<axum::Extension<Arc<Received>>>, Json(req): Json<ChatReq>) -> Response {
+/// The pictures of a request, decoded and resized off the threads that serve the sockets.
+async fn take_pictures(st: &AppState, messages: &[Value]) -> Result<Vec<Arc<dyn pictures::Look>>, String> {
+    let urls = pictures::urls(messages)?;
+    if urls.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(eyes) = st.eyes.clone() else {
+        return Err("this server reads no pictures: the loaded model has no picture part (start it with --mmproj FILE)".into());
+    };
+    if urls.len() > eyes.most() {
+        return Err(format!("{} pictures in one request; at most {} are taken", urls.len(), eyes.most()));
+    }
+    let files = urls.into_iter().map(|u| pictures::file_of(u, eyes.max_bytes())).collect::<Result<Vec<_>, _>>()?;
+    tokio::task::spawn_blocking(move || files.iter().map(|f| eyes.take(f)).collect()).await.map_err(|e| format!("the picture cannot be read: {e}"))?
+}
+
+async fn chat(State(st): State<Arc<AppState>>, received: Option<axum::Extension<Arc<Received>>>, Json(mut req): Json<ChatReq>) -> Response {
     let asked = received.map(|r| r.0);
     // the messages as plain JSON (key order does not matter for role and content)
     let plain: Vec<Value> = req.messages.iter().map(|m| serde_json::to_value(m).unwrap_or(Value::Null)).collect();
@@ -1103,6 +1144,11 @@ async fn chat(State(st): State<Arc<AppState>>, received: Option<axum::Extension<
     if msgs.is_empty() {
         return err(StatusCode::BAD_REQUEST, "messages must not be empty");
     }
+    // (the other families leave a picture out of the prompt, as before)
+    let looks = match if st.codec.style == ChatStyle::Qwen4 { take_pictures(&st, &plain).await } else { Ok(Vec::new()) } {
+        Ok(l) => l,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
     if st.codec.style == ChatStyle::Glimmer {
         let Some(tmpl) = st.template.as_ref() else {
             return err(StatusCode::NOT_IMPLEMENTED, "the model file has no chat template (tokenizer.chat_template) the server could compile, and this family has no other prompt");
@@ -1134,12 +1180,13 @@ async fn chat(State(st): State<Arc<AppState>>, received: Option<axum::Extension<
     // in its Rust port. Anything else: as before.
     let mut tools = None;
     let mistral = st.codec.style == ChatStyle::MistralV15;
-    let enc_res = if mistral || st.codec.style == ChatStyle::Qwen4 && uses_tools(&req, &plain) {
+    // (and with pictures the file's template too: it knows how one is written)
+    let enc_res = if mistral || st.codec.style == ChatStyle::Qwen4 && (uses_tools(&req, &plain) || !looks.is_empty()) {
         let Some(tmpl) = st.template.as_ref() else {
-            let what = if mistral { "a chat prompt needs" } else { "tools need" };
+            let what = if mistral { "a chat prompt needs" } else if looks.is_empty() { "tools need" } else { "pictures need" };
             return err(StatusCode::NOT_IMPLEMENTED, format!("{what} the model file's chat template (tokenizer.chat_template), and this file has none the server could compile"));
         };
-        match tool_prompt(tmpl, &req, !no_think) {
+        match tool_prompt(tmpl, &req, !no_think, !looks.is_empty()) {
             Ok((text, split)) => {
                 tools = split;
                 st.codec.tok.encode(text.as_str(), false).map(|e| e.get_ids().to_vec()).map_err(|e| anyhow::anyhow!("encode: {e}"))
@@ -1160,10 +1207,16 @@ async fn chat(State(st): State<Arc<AppState>>, received: Option<axum::Extension<
     if std::env::var("LB_TRACE_REQ").is_ok() {
         eprintln!("lb-server: tokenisation of the chat prompt took {:.0} ms", t_enc.elapsed().as_secs_f64() * 1e3);
     }
-    let prompt = match enc_res {
+    let mut prompt = match enc_res {
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
+    if let (false, Some(eyes)) = (looks.is_empty(), &st.eyes) {
+        (prompt, req.looks) = match pictures::place(&prompt, eyes.pad(), looks) {
+            Ok(p) => p,
+            Err(e) => return err(StatusCode::BAD_REQUEST, e),
+        };
+    }
     // Inkling 2 and Mistral v15 open their reasoning block themselves, so the reply starts outside one
     let opened = think.map(|t| t && !matches!(st.codec.style, ChatStyle::Inkling2 | ChatStyle::MistralV15));
     respond(st, req, prompt, true, Split::Tags { think: opened.map(ThinkSplit::new), tools }, None, asked).await
@@ -1444,6 +1497,9 @@ async fn models(State(st): State<Arc<AppState>>) -> Response {
     Json(json!({"object": "list", "data": [{
         "id": st.model_id, "object": "model", "created": st.started, "owned_by": RUNTIME_NAME,
         "context_length": st.ctx,
+        // as llama-server says it: "multimodal" for a model that reads pictures
+        "capabilities": if st.eyes.is_some() { json!(["completion", "multimodal"]) } else { json!(["completion"]) },
+        "modalities": {"vision": st.eyes.is_some()},
         "lb_capture": st.capture.dir().is_some() && st.capture_ok.load(Ordering::Acquire)
     }]})).into_response()
 }
@@ -1470,7 +1526,7 @@ async fn health(State(st): State<Arc<AppState>>) -> Response {
         let detail = if word == "loading" { "warming up".to_string() } else { fault.unwrap_or_default() };
         return (code, Json(json!({"status": word, "runtime": RUNTIME_NAME, "model": st.model_id, "detail": detail}))).into_response();
     }
-    let mut v = json!({"status": "ok", "runtime": RUNTIME_NAME, "version": env!("CARGO_PKG_VERSION"), "model": st.model_id, "model_loaded": st.model_id});
+    let mut v = json!({"status": "ok", "runtime": RUNTIME_NAME, "version": env!("CARGO_PKG_VERSION"), "model": st.model_id, "model_loaded": st.model_id, "modalities": {"vision": st.eyes.is_some()}});
     if let Some(n) = NOTE.get() {
         v["note"] = json!(n);
     }
@@ -1597,6 +1653,9 @@ fn main() -> Result<()> {
     // the chat template of the model file, for requests with tools (qwen4exp)
     #[allow(unused_mut)]
     let mut template: Option<Arc<ChatTemplate>> = None;
+    // the picture part (qwen4exp with --mmproj)
+    #[allow(unused_mut)]
+    let mut eyes: Option<Arc<dyn pictures::Eyes>> = None;
     #[cfg(feature = "qwen")]
     let is_qwen = is_gguf && qwen::is_qwen(&args.model);
     #[cfg(not(feature = "qwen"))]
@@ -1605,6 +1664,7 @@ fn main() -> Result<()> {
     let is_qwen4 = is_gguf && qwen4::is_qwen4(&args.model);
     #[cfg(not(feature = "qwen4"))]
     let is_qwen4 = false;
+    anyhow::ensure!(args.mmproj.is_none() || is_qwen4, "--mmproj: only the qwen4exp family reads pictures (and the server must be built with it)");
     #[cfg(feature = "inkling2")]
     let is_inkling2 = is_gguf && inkling2::is_inkling2(&args.model);
     #[cfg(not(feature = "inkling2"))]
@@ -1729,19 +1789,21 @@ fn main() -> Result<()> {
         {
             // the CPU reference decoder: loaded on the model thread like the qwen35 path
             let (ltx, lrx) = std_mpsc::channel();
-            let (path, ctx_arg) = (args.model.clone(), args.ctx);
+            let (path, mmproj, ctx_arg) = (args.model.clone(), args.mmproj.clone(), args.ctx);
             let (gpu_flag, budget_mb) = (args.gpu, args.gpu_budget_mb);
             let (whub, wok) = (hub.clone(), capture_ok.clone());
-            std::thread::Builder::new().name("lb-model".into()).spawn(move || match qwen4::load(&path, ctx_arg, gpu_flag, budget_mb) {
-                Ok((model, codec, ctx, chat_template)) => {
-                    let _ = ltx.send(Ok((codec.clone(), ctx, chat_template)));
+            std::thread::Builder::new().name("lb-model".into()).spawn(move || match qwen4::load(&path, mmproj.as_deref(), ctx_arg, gpu_flag, budget_mb) {
+                Ok((model, codec, ctx, chat_template, eyes)) => {
+                    let _ = ltx.send(Ok((codec.clone(), ctx, chat_template, eyes)));
                     worker(model, codec, jrx, whub, wok)
                 }
                 Err(e) => {
                     let _ = ltx.send(Err(e.to_string()));
                 }
             })?;
-            let (codec, ctx, chat_template): (Arc<TextCodec>, usize, Option<String>) = lrx.recv()?.map_err(|e| anyhow::anyhow!("qwen4exp load: {e}"))?;
+            type Ready = (Arc<TextCodec>, usize, Option<String>, Option<Arc<dyn pictures::Eyes>>);
+            let (codec, ctx, chat_template, seeing): Ready = lrx.recv()?.map_err(|e: String| anyhow::anyhow!("qwen4exp load: {e}"))?;
+            eyes = seeing;
             template = qwen4::compile_template(chat_template.as_deref()).map(Arc::new);
             let model_id = args.model_id.clone().unwrap_or_else(|| args.model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "qwen4exp".into()));
             let kernel: &'static str = if gpu_flag { "qwen4exp device forward (CubeCL), experts cached from the host" } else { "qwen4exp CPU reference (f32 activations, quantised weights from the mmap)" };
@@ -1965,6 +2027,7 @@ fn main() -> Result<()> {
         default_max_tokens,
         codec,
         template,
+        eyes,
         jobs: jtx,
         started: now(),
         kernel,
@@ -1975,12 +2038,14 @@ fn main() -> Result<()> {
         capture: hub,
         capture_ok,
     });
+    // axum takes 2 MB; a chat request with pictures is larger (what `keep_asked` takes is the limit then)
+    let chat_body = axum::extract::DefaultBodyLimit::max(if state.eyes.is_some() { 64 << 20 } else { 2 << 20 });
     let app = Router::new()
         .route("/health", get(health))
         .route("/v1/placement", get(placement_stats))
         .route("/v1/health", get(health))
         .route("/v1/models", get(models))
-        .route("/v1/chat/completions", post(chat).layer(axum::middleware::from_fn(keep_asked)))
+        .route("/v1/chat/completions", post(chat).layer::<_, Infallible>(axum::middleware::from_fn(keep_asked)).layer(chat_body))
         .route("/v1/completions", post(completions).layer(axum::middleware::from_fn(keep_asked)))
         .route("/v1/capture", post(capture))
         .route("/api/v1/topology", get(topology))
@@ -2181,7 +2246,7 @@ mod tests {
     /// One request, as `worker` runs it: (the answer, tokens of the prompt that did not have to run).
     fn ask(m: &Toy, c: &TextCodec, live: &mut Option<Session<Toy>>, shelf: &mut kept::Shelf<Vec<u32>>, prompt: &[u32], n: usize) -> (String, usize) {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let job = Job { prompt: prompt.to_vec(), max_tokens: n, params: SamplingParams::default(), stop: vec![], capture: None, guide: None, tx, asked: None, told: Default::default() };
+        let job = Job { prompt: prompt.to_vec(), looks: vec![], max_tokens: n, params: SamplingParams::default(), stop: vec![], capture: None, guide: None, tx, asked: None, told: Default::default() };
         let hub = lb_capture::Hub::new(None, 0, "toy", "toy");
         *live = run_job(m, c, &job, live.take(), shelf, &hub, None);
         let (mut text, mut kept) = (String::new(), 0);
@@ -2423,7 +2488,10 @@ mod tool_tests {
     }
 
     fn rig(style: ChatStyle, template: bool) -> Rig {
-        let codec = byte_codec(style);
+        rig_with(byte_codec(style), style, template, None)
+    }
+
+    fn rig_with(codec: Arc<TextCodec>, style: ChatStyle, template: bool, eyes: Option<Arc<dyn pictures::Eyes>>) -> Rig {
         let (jtx, jrx) = std_mpsc::channel::<Job>();
         let prompts = Arc::new(Mutex::new(Vec::new()));
         let reply = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -2452,6 +2520,7 @@ mod tool_tests {
                     _ => ChatTemplate::new(TEMPLATE),
                 }.unwrap())
             }),
+            eyes,
             jobs: jtx,
             started: 0,
             kernel: "none",
@@ -2527,6 +2596,11 @@ mod tool_tests {
             plain += !uses_tools(&req, &msgs) as usize;
             let before = r.prompts.lock().unwrap().len();
             let (status, text) = r.post(sent).await;
+            // the template leaves pictures out (`chat_template.rs` holds it to that); the route does not get that far with one
+            if c.name == "media_parts_left_out" {
+                assert!(status == 400 && r.prompts.lock().unwrap().len() == before, "case {}: {text}", c.name);
+                continue;
+            }
             match (&c.expected, &c.error) {
                 (Some(want), _) => {
                     assert_eq!(status, 200, "case {}: {text}", c.name);
@@ -2554,6 +2628,78 @@ mod tool_tests {
         assert!(needs(json!({"messages": [{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{}"}}]}]})));
         assert!(needs(json!({"messages": [{"role": "user", "content": "hi"}], "tool_choice": "required"})));
         assert!(needs(json!({"messages": [{"role": "user", "content": "hi"}], "tools": "x"})));
+    }
+
+    /// Eyes that take any file: its first byte says how many cells it has.
+    struct Fake;
+    struct FakeLook(u32);
+    impl pictures::Look for FakeLook {
+        fn ids(&self) -> Vec<u32> {
+            // the byte codec's '#'
+            vec![2; self.0 as usize]
+        }
+        fn see(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    impl pictures::Eyes for Fake {
+        fn pad(&self) -> u32 {
+            300
+        }
+        fn take(&self, file: &[u8]) -> Result<Arc<dyn pictures::Look>, String> {
+            if file[0] == 0 { Err("broken picture".into()) } else { Ok(Arc::new(FakeLook(file[0] as u32))) }
+        }
+        fn max_bytes(&self) -> usize {
+            100
+        }
+        fn most(&self) -> usize {
+            2
+        }
+    }
+
+    #[tokio::test]
+    async fn pictures_take_their_place_in_the_prompt() {
+        let codec = |pad: bool| {
+            let mut c = Arc::into_inner(byte_codec(ChatStyle::Qwen4)).unwrap();
+            if pad {
+                // ids go on after the 256 bytes: fill up to 300
+                let fill: Vec<_> = (256..300).map(|i| tokenizers::AddedToken::from(format!("<|fill{i}|>"), true)).chain([tokenizers::AddedToken::from("<|image_pad|>", true)]).collect();
+                c.tok.add_special_tokens(fill).unwrap();
+                assert_eq!(c.tok.token_to_id("<|image_pad|>"), Some(300));
+            }
+            Arc::new(c)
+        };
+        let pic = |data: &str| json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{data}")}});
+        let ask = |parts: Value| json!({"messages": [{"role": "user", "content": parts}], "enable_thinking": false});
+        let r = rig_with(codec(true), ChatStyle::Qwen4, true, Some(Arc::new(Fake)));
+        // AwAA = 3, BQAA = 5, AAAA = 0
+        let (st, v) = r.ask(ask(json!([{"type": "text", "text": "A"}, pic("AwAA"), {"type": "text", "text": "B"}, pic("BQAA"), {"type": "text", "text": "C"}]))).await;
+        assert_eq!(st, 200, "{v}");
+        assert!(r.asked.lock().unwrap().last().unwrap().is_none(), "a request with pictures leaves no record");
+        // the prompt is that of the same words with the cells written out
+        let got = r.last_prompt();
+        assert_eq!(r.ask(ask(json!("A<|vision_start|>###<|vision_end|>B<|vision_start|>#####<|vision_end|>C"))).await.0, 200);
+        assert_eq!(got, r.last_prompt());
+        for (parts, why) in [
+            (json!([pic("AAAA")]), "broken picture"),
+            (json!([pic("AwAA"), pic("AwAA"), pic("AwAA")]), "at most 2"),
+            (json!([pic("%%%")]), "base64"),
+            (json!([{"type": "image_url", "image_url": {"url": "https://example.org/a.png"}}]), "does not fetch"),
+            (json!([{"type": "text", "text": "<|image_pad|>"}, pic("AwAA")]), "must not contain"),
+        ] {
+            let (st, v) = r.ask(ask(parts)).await;
+            assert!(st == 400 && v["error"]["message"].as_str().unwrap().contains(why), "{st} {v}");
+        }
+        // with tools too
+        let mut b = ask(json!([pic("AwAA"), {"type": "text", "text": "A"}]));
+        b["tools"] = tools();
+        let (st, v) = r.ask(b).await;
+        assert!(st == 200 && r.last_prompt().contains("<|im_start|>user\n<|vision_start|>###<|vision_end|>A<|im_end|>"), "{st} {v}");
+        // without a picture part: refused, and text parts alone are what they were
+        let r = rig(ChatStyle::Qwen4, true);
+        let (st, v) = r.ask(ask(json!([{"type": "text", "text": "A"}, pic("AwAA")]))).await;
+        assert!(st == 400 && v["error"]["message"].as_str().unwrap().contains("--mmproj"), "{st} {v}");
+        assert_eq!(r.ask(ask(json!([{"type": "text", "text": "A"}]))).await.0, 200);
     }
 
     #[tokio::test]

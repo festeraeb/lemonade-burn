@@ -44,6 +44,14 @@ const OUTGROWN: usize = 128 << 20;
 const NEARLY_FULL: usize = 192 << 20;
 const POOL_PER_SIZE: usize = 1024; // a recorded verify pass holds a whole stage of same-size temporaries (17 layers x several)
 
+/// See [`Gpu::set_places`].
+struct Places {
+    args: Handle,
+    len: usize,
+    eps: f32,
+    theta_scale: f32,
+}
+
 pub struct Gpu {
     pub client: Client,
     pub name: String,
@@ -99,6 +107,8 @@ pub struct Gpu {
     /// Small constant buffers (`dims`, kernel counts) keyed by their words. Every matrix of a
     /// shape shares one, so a miss uploads no tiny buffers (three per expert before).
     consts: Mutex<HashMap<Vec<u32>, Handle>>,
+    /// Rotary places of a sequence with pictures: see [`Gpu::set_places`].
+    places: Mutex<Option<Places>>,
     /// Output rows per plane for the Q4_0 kernels (D2): 4 (default since the 2026-11-07 P100
     /// measurement) or 8 = `q4_0_*_rows_kernel`, 1 = the one-row kernels. `LB_Q4_ROWS`; live
     /// through `set_q4_rows` for A/Bs.
@@ -483,6 +493,7 @@ impl Gpu {
             host_repack: AtomicBool::new(std::env::var_os("LB_HOST_REPACK").is_some()),
             batch_miss: AtomicBool::new(std::env::var_os("LB_NO_BATCH_MISS").is_none()),
             consts: Mutex::new(HashMap::new()),
+            places: Mutex::new(None),
             q4_rows: AtomicUsize::new(q4_rows_from(profile_rows)),
             q4_xshared: AtomicBool::new(std::env::var("LB_Q4_XSHARED").map(|v| v == "1").unwrap_or(false)),
             xshared_max_cols: std::env::var("LB_Q4_XSHARED_MAX_COLS").ok().and_then(|v| v.parse().ok()).unwrap_or(4096),
@@ -741,6 +752,27 @@ impl Gpu {
         let h = self.upload_u32(words.to_vec());
         c.insert(words.to_vec(), h.clone());
         h
+    }
+
+    /// The rotary places (time, row, column) of the cells `first ..`, for a sequence with pictures: until it is taken back with `None` every
+    /// kernel that rotates starts pair `i` of cell `c` from part `i % 3` of that cell's place instead of from `c`. Without it (all text)
+    /// the kernels are compiled as if this did not exist. `first` lies at or before the block of the first token's indexer key.
+    pub fn set_places(&self, p: Option<(usize, &[[u32; 3]], f32, f32)>) {
+        *self.places.lock().expect("places") = p.map(|(first, at, eps, theta_scale)| {
+            let mut v = Vec::with_capacity(3 + at.len() * 3);
+            v.extend([eps, theta_scale, first as f32]);
+            v.extend(at.iter().flatten().map(|&x| x as f32));
+            Places { len: v.len(), args: self.upload_u32(v.iter().map(|x| x.to_bits()).collect()), eps, theta_scale }
+        });
+    }
+
+    /// The float arguments of a rotating kernel, their number, and whether they carry places.
+    pub(crate) fn rope_args(&self, eps: f32, theta_scale: f32) -> (Handle, usize, bool) {
+        if let Some(p) = &*self.places.lock().expect("places") {
+            assert!(p.eps == eps && p.theta_scale == theta_scale, "places were set for another rotation");
+            return (p.args.clone(), p.len, true);
+        }
+        (self.const_f32(&[eps, theta_scale]), 2, false)
     }
 
     /// Repack Q4_0 on the host even for registered bytes (A/B switch; see `host_repack`).
