@@ -35,7 +35,7 @@ experts MXFP4, every other matrix Q8_0, norms and hyper-connection weights F32).
 | faster processor path | partly: `src/fast/kern.rs` (vector products; its AVX-512 code first ran on cesarops4, tests pass) and `src/fast/host.rs` (stream reads and writes, delta-net between its products, router choice, one expert) are what the card path runs on the processor. A processor-only pass on them is not written |
 | card path | done on AMD cards (Vulkan), equal to the processor decoder: section "On cards". On an NVIDIA card only the kernels ran (Quadro P1000), not the model |
 | the indexer's choice of cells | compared with llama.cpp with the limit set to 8 cells on both sides (`scripts/nanochonk/make_ref_topk.sh`, `nanochonk-check --idx-top-k 8`): the 8 attention layers alone on llama.cpp's input, three prompts of 12 to 22 tokens, 7e-6 to 6.3e-4, the same as without the indexer; all 120 layer runs within 1e-3 (`proof-indexer-topk8.log`). With 7 cells on our side the same check fails (attention output off by 1.7e-2 to 2.2e-2). At the file's own size (2,048 of more cells) there is no step-by-step reference; a text of 2,628 tokens gives the same first 34 characters as llama.cpp's server and then other words with the same content (`long_check.py`), and a mission conversation of about 10,000 tokens ran to its end on our server |
-| draft (MTP) block | not in this file; a file that holds one is refused |
+| draft (MTP) block | runs from a file of its own (`LB_NC_DRAFT`, `--draft`): section "Drafts" |
 
 ## What the pass is (all of it from nemochonk.cpp and the ggml ops it calls)
 
@@ -153,7 +153,7 @@ behind each other whatever their number a token. A card has one block of a set i
 cards work on two blocks. Two such sets take turns (`DevEngine::run`; `LB_NC_OVERLAP=0`: one set): while the cards make the trip of one, the
 processor prepares the other's (the experts no card holds, attention, the reads). A trip is sent only after the one before it has landed, so
 the sets share all buffers but the delta-net's output, which waits on the card for the block's next trip. The delta-net's steps stay in order inside their launch; attention adds all keys first and lets every token see the
-cells up to its own. Fewer than 4 tokens, or a delta-net on the processor: as below.
+cells up to its own. A single token, or a delta-net on the processor: as below.
 
 With `--block 0` the tokens are in flight one by one: each is one stage (a layer, or a card's entry) behind the one before it, and a step is
 one trip to each card with every token's work, oldest token first (`--pipe`, `LB_NC_PIPE`, default 64; 1 = one token after the other). A
@@ -324,6 +324,41 @@ Two sets of blocks taking turns (the build after; blocks of 64, the same tokens 
 Writing is not touched by it (19.6 to 20.8; one run gave 15.1, not explained, not seen again).
 
 A token in a block of 64, one set (11.7 ms): 5.9 waiting for the cards, 4.3 experts from RAM, 0.5 each for attention, queueing and the streams.
+
+### Drafts (30 December)
+
+`mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (3.5 GB, ggml-org) holds the model's own draft block: one more layer (attention and 512 routed
+experts, no hyper-connections) that takes a token and what the trunk's head read of the token before, and guesses the token after. It is kept
+as layer 40 of the model with ports that read and write one stream (`weights.rs`, `Draft`), on the last card; its experts go into the same
+tiers by the same counts. `Model::draft` guesses, `Model::check` runs a token and its guesses in one pass with the logits after each,
+`Model::take_back` forgets those that were wrong: before a checking pass every delta-net layer keeps its window, its state and its products on
+the card and goes over the tokens that stay once more; attention cuts its cells.
+
+The server (`LB_NC_DRAFT=FILE`; `LB_NC_DRAFT=0`: no drafts of any kind) checks what a reply repeats from the context, and asks the block where
+nothing repeats, up to `LB_NC_DRAFTS` (4) words. How many are guessed and checked follows from measured times (`lb_qwen4::draft`). A reply is
+drawn from the same logits as without drafts, up to rounding.
+
+Both MI25s, 200 tokens of unseen text read, then written with and without drafts from the same state (`nanochonk-gpu --draft F --drafts 3`):
+
+| | Without | With | The same tokens |
+|---|---|---|---|
+| 32 tokens, always three guesses | 18.67 tok/s | 16.63 | 32 of 32 (and the processor yardstick's) |
+| 128 tokens, guesses while all are right with 0.3 | 18.94 | 20.93 | 128 of 128 |
+| 160 tokens, 0.5, own hot experts on the card, guesses from a quarter of the vocabulary | 18.71 | 24.40 | 160 of 160 |
+
+The first guess was right 50 of 63 times, the second 30 of 38, the third 17 of 22. A round of guesses took 15.9 ms before the last step and
+8.4 after it: the head over all 262,144 words is most of a guess, and a guess need not be exact (`LB_NC_DRAFT_VOCAB`). (One text, and
+the written part repeats itself: other texts give other numbers.)
+
+A pass of a few tokens took as long as one of sixteen, because the tiled product works in tiles of at least 16. `few.rs` picks a kernel for
+2 to 8 tokens by the matrix (`--few-check` measures all of them against the processor, all within 2e-5; `LB_NC_FEW=0`: tiles):
+
+| Tokens in a pass | 1 | 2 | 3 | 4 | 6 | 8 |
+|---|---|---|---|---|---|---|
+| tiles, ms | 52.2 | 175.3 | 191.1 | 206.2 | 228.4 | 250.0 |
+| `few`, ms | 51.2 | 68.3 | 84.9 | 102.1 | 144.2 | 162.1 |
+
+The indexer's choice of 2,048 cells sorted all cells of the text in 8 layers a token; it now only separates the best ones.
 
 ### Open, in the order it would be done
 
