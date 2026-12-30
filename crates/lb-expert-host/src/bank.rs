@@ -20,6 +20,7 @@
 //! (vector code for Q8_0 and MXFP4 in `lb_gguf::kern`, for the K-quants in `lb_gguf::kernels_k`). The same inputs give the same bits
 //! whatever the number of threads and sockets: the pieces depend on the expert's shape alone, and they are added in their order.
 
+use crate::shared;
 use crate::spin::SpinPool;
 use lb_gguf::kern::{self, Rows, Simd};
 use lb_gguf::kernels_k::{dot_row, k_level, ActF32};
@@ -133,6 +134,8 @@ pub fn sockets() -> Vec<(usize, Vec<usize>)> {
 struct Arena {
     ptr: *mut u8,
     len: usize,
+    /// the memory several processes share, kept open while this one uses it
+    _file: Option<std::sync::Arc<std::fs::File>>,
 }
 // SAFETY: written only by `fill` (disjoint places, `&mut self`), read afterwards
 unsafe impl Send for Arena {}
@@ -140,15 +143,18 @@ unsafe impl Sync for Arena {}
 
 impl Arena {
     /// `node`: bind the pages to this node; `None`: wherever the system puts them (a machine with one node, a test).
-    fn new(len: usize, node: Option<usize>) -> Result<Self, String> {
-        let len = len.max(1).next_multiple_of(2 << 20);
-        // SAFETY: a fresh anonymous mapping, given back in `drop`
+    fn new(len: usize, node: Option<usize>, shared: Option<&shared::Part>) -> Result<Self, String> {
+        let len = whole(len);
+        // SAFETY: a fresh mapping, given back in `drop`; of shared memory only the process that made it writes, before others know of it
         unsafe {
-            let p = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0);
+            let p = match shared {
+                None => libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0),
+                Some(s) => libc::mmap(std::ptr::null_mut(), len, if s.mine { libc::PROT_READ | libc::PROT_WRITE } else { libc::PROT_READ }, libc::MAP_SHARED | libc::MAP_NORESERVE, std::os::fd::AsRawFd::as_raw_fd(&*s.file), s.at as libc::off_t),
+            };
             if p == libc::MAP_FAILED {
                 return Err(format!("{} MB of memory: {}", len >> 20, std::io::Error::last_os_error()));
             }
-            if let Some(n) = node {
+            if let Some(n) = node.filter(|_| shared.map_or(true, |s| s.mine)) {
                 // MPOL_BIND = 2: these pages come from this node, also when file pages have to leave it first
                 let mask = [1u64 << n, 0u64];
                 if libc::syscall(libc::SYS_mbind, p, len, 2, mask.as_ptr(), 128usize, 0) != 0 {
@@ -157,7 +163,7 @@ impl Arena {
             }
             // rows are read from one end to the other: large pages spare the look-ups, and the prefetchers stop at every small one
             libc::madvise(p, len, libc::MADV_HUGEPAGE);
-            Ok(Arena { ptr: p as *mut u8, len })
+            Ok(Arena { ptr: p as *mut u8, len, _file: shared.map(|s| s.file.clone()) })
         }
     }
 }
@@ -167,6 +173,11 @@ impl Drop for Arena {
         // SAFETY: the mapping made in `new`
         unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
     }
+}
+
+/// Whole large pages.
+fn whole(len: usize) -> usize {
+    len.max(1).next_multiple_of(2 << 20)
 }
 
 /// A socket's share of every expert: pieces `from .. to`.
@@ -238,17 +249,18 @@ unsafe fn rows(s: Simd, m: &Rows, x: *const f32, a: &ActF32<'_>, out: *mut f32) 
     });
 }
 
-impl Bank {
-    /// Room for `cap` experts, `threads` threads (the caller of [`Self::run`] is one of them) shared among the sockets this process may
-    /// use. The threads look for work for `spin` after the last job, then sleep.
-    pub fn new(shape: Shape, cap: usize, threads: usize, spin: Duration) -> Result<Self, String> {
-        Self::on(shape, cap, threads, spin, sockets(), true, BITE)
-    }
+/// How an expert is cut into pieces and shared out over `k` sockets.
+#[derive(Clone, Copy)]
+struct Cut {
+    k: usize,
+    units: usize,
+    pieces: usize,
+    piece_stride: usize,
+}
 
-    /// [`Self::new`] on the sockets given; `bind`: ask for each one's own memory; `bite`: bytes of a piece.
-    fn on(shape: Shape, cap: usize, threads: usize, spin: Duration, sockets: Vec<(usize, Vec<usize>)>, bind: bool, bite: usize) -> Result<Self, String> {
+impl Cut {
+    fn of(shape: &Shape, k: usize, bite: usize) -> Result<Self, String> {
         shape.check()?;
-        let k = sockets.len();
         let n_ff = shape.up.rows;
         // whole blocks of `down` in every piece
         let (bv, _) = shape.down.ty.block().ok_or("a type without a row reader")?;
@@ -257,13 +269,68 @@ impl Bank {
         if units == 0 {
             return Err(format!("blocks of {bv} values"));
         }
-        let pieces = n_ff.div_ceil(units);
         let piece_stride = (units * (shape.up.row_bytes() + shape.gate.map_or(0, |g| g.row_bytes())) + shape.down.rows * shape.down.ty.row_bytes(units).expect("whole blocks")).next_multiple_of(64);
+        Ok(Cut { k, units, pieces: n_ff.div_ceil(units), piece_stride })
+    }
+    /// Pieces of socket `i`.
+    fn range(&self, i: usize) -> (usize, usize) {
+        (self.pieces * i / self.k, self.pieces * (i + 1) / self.k)
+    }
+    fn stride(&self, i: usize) -> usize {
+        let (from, to) = self.range(i);
+        (to - from) * self.piece_stride
+    }
+}
+
+impl Bank {
+    /// Room for `cap` experts, `threads` threads (the caller of [`Self::run`] is one of them) shared among the sockets this process may
+    /// use. The threads look for work for `spin` after the last job, then sleep.
+    pub fn new(shape: Shape, cap: usize, threads: usize, spin: Duration) -> Result<Self, String> {
+        Self::on(shape, cap, threads, spin, sockets(), true, BITE)
+    }
+
+    /// One copy of `keys` in this machine's memory for all processes that name the same `file`: whoever comes first makes and fills it
+    /// (`parts` gives an expert's bytes), the others use it as it is. `model` tells one model's experts from another's. Returns the bank and
+    /// how many other processes had it when this one came. The memory goes back to the system when the last of them ends, however it ends.
+    pub fn shared<'a>(shape: Shape, keys: &[(u16, u16)], threads: usize, spin: Duration, file: &std::path::Path, model: &[u8], parts: impl Fn((u16, u16)) -> Option<Parts<'a>>) -> Result<(Self, usize), String> {
+        Self::shared_on(shape, keys, threads, spin, (sockets(), true, BITE), file, model, parts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shared_on<'a>(shape: Shape, keys: &[(u16, u16)], threads: usize, spin: Duration, (sockets, bind, bite): (Vec<(usize, Vec<usize>)>, bool, usize), file: &std::path::Path, model: &[u8], parts: impl Fn((u16, u16)) -> Option<Parts<'a>>) -> Result<(Self, usize), String> {
+        let cut = Cut::of(&shape, sockets.len(), bite)?;
+        let lens: Vec<usize> = (0..sockets.len()).map(|i| whole(cut.stride(i) * keys.len())).collect();
+        // everything that decides which byte lies where
+        let nodes: Vec<usize> = sockets.iter().map(|s| s.0).collect();
+        let said = format!("{shape:?} {} {} {} {nodes:?} {model:02x?} {keys:?}", cut.units, cut.pieces, cut.piece_stride);
+        let mut door = shared::Door::open(file, said.as_bytes(), shared::HEAD + lens.iter().sum::<usize>())?;
+        let mut at = shared::HEAD;
+        let places: Vec<shared::Part> = lens.iter().map(|len| { let p = shared::Part { file: door.memory.clone(), at, mine: door.mine }; at += len; p }).collect();
+        let mut bank = Self::made(shape, cut, keys.len(), threads, spin, sockets, bind, Some(&places))?;
+        if door.mine {
+            let all: Vec<_> = keys.iter().map(|&k| parts(k).map(|p| (k, p)).ok_or_else(|| format!("expert {k:?} is not in the model"))).collect::<Result<_, _>>()?;
+            bank.fill(all)?;
+        } else {
+            bank.slots = keys.iter().enumerate().map(|(i, &k)| (k, i as u32)).collect();
+        }
+        door.ready()?;
+        Ok((bank, door.others))
+    }
+
+    /// [`Self::new`] on the sockets given; `bind`: ask for each one's own memory; `bite`: bytes of a piece.
+    fn on(shape: Shape, cap: usize, threads: usize, spin: Duration, sockets: Vec<(usize, Vec<usize>)>, bind: bool, bite: usize) -> Result<Self, String> {
+        let cut = Cut::of(&shape, sockets.len(), bite)?;
+        Self::made(shape, cut, cap, threads, spin, sockets, bind, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn made(shape: Shape, cut: Cut, cap: usize, threads: usize, spin: Duration, sockets: Vec<(usize, Vec<usize>)>, bind: bool, places: Option<&[shared::Part]>) -> Result<Self, String> {
+        let k = sockets.len();
+        let Cut { units, pieces, piece_stride, .. } = cut;
         let mut shares = Vec::new();
         for (i, (node, _)) in sockets.iter().enumerate() {
-            let (from, to) = (pieces * i / k, pieces * (i + 1) / k);
-            let stride = (to - from) * piece_stride;
-            shares.push(Share { node: *node, from, to, stride, mem: Arena::new(stride * cap, (bind && k > 1).then_some(*node))? });
+            let ((from, to), stride) = (cut.range(i), cut.stride(i));
+            shares.push(Share { node: *node, from, to, stride, mem: Arena::new(stride * cap, (bind && k > 1).then_some(*node), places.map(|p| &p[i]))? });
         }
         let mut share_of = vec![0u8; sockets.iter().flat_map(|s| s.1.iter()).max().map_or(1, |m| m + 1)];
         for (i, (_, cpus)) in sockets.iter().enumerate() {
@@ -625,6 +692,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_shared_bank_is_filled_once_and_gives_what_a_bank_of_its_own_gives() {
+        let mut r = rng(31);
+        let shape = shapes()[0];
+        let bytes: Vec<[Vec<u8>; 3]> = (0..5).map(|_| [Vec::new(), weights(&shape.up, &mut r), weights(&shape.down, &mut r)]).collect();
+        let keys: Vec<(u16, u16)> = (0..5).map(|i| (2u16, i as u16)).collect();
+        let file = std::env::temp_dir().join(format!("lb-shared-bank-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let asked = AtomicUsize::new(0);
+        let parts = |k: (u16, u16)| -> Option<Parts<'_>> { asked.fetch_add(1, Ordering::Relaxed); bytes.get(k.1 as usize).map(|b| [&b[0][..], &b[1][..], &b[2][..]]) };
+        let open = |model: &[u8]| Bank::shared(shape, &keys, 3, Duration::from_millis(1), &file, model, parts);
+        let (a, n) = open(b"one").unwrap();
+        assert_eq!((n, asked.load(Ordering::Relaxed)), (0, 5), "the first one fills");
+        let (b, n) = open(b"one").unwrap();
+        assert_eq!((n, asked.load(Ordering::Relaxed)), (1, 5), "the second one copies nothing");
+        let x: Vec<f32> = (0..shape.up.cols).map(|_| (r() >> 40) as f32 / (1u64 << 23) as f32 - 1.0).collect();
+        let mut own = Bank::new(shape, 5, 3, Duration::from_millis(1)).unwrap();
+        own.fill(keys.iter().map(|&k| (k, parts(k).unwrap()))).unwrap();
+        let all = |b: &Bank| b.run(&keys.iter().map(|&key| Job { key, x: &x, bytes: None }).collect::<Vec<_>>()).unwrap();
+        let want = all(&own);
+        assert!(all(&a) == want && all(&b) == want);
+        assert!(open(b"two").is_err(), "another model under the same name while this one is in use");
+        // the one that made it goes; the other still has it, and so has a third one
+        drop(a);
+        asked.store(0, Ordering::Relaxed);
+        let (c, _) = open(b"one").unwrap();
+        assert!(asked.load(Ordering::Relaxed) == 0 && all(&b) == want && all(&c) == want);
+        // all gone: the next one fills again, and may be another model
+        drop((b, c));
+        let (d, n) = open(b"two").unwrap();
+        assert!(n == 0 && asked.load(Ordering::Relaxed) == 5 && all(&d) == want);
+        drop(d);
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

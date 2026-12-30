@@ -23,6 +23,7 @@ pub mod host;
 pub mod model;
 pub mod placement;
 pub mod ram;
+pub mod shared;
 pub mod spin;
 #[cfg(feature = "rdma")]
 pub mod rdma;

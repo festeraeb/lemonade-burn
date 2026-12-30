@@ -231,7 +231,7 @@ pub fn load(path: &Path, ctx: usize) -> Result<Loaded> {
             let last = l.first_layer.get(ci + 1).copied().unwrap_or(model.cfg.n_layer) - 1;
             eprintln!("nanochonk: card {ci}: layers {} to {last}, dense {:.2} GB, {} experts {:.2} GB, trips {}", l.first_layer[ci], l.dense_bytes[ci] as f64 / 1e9, l.experts_on_card[ci], l.expert_bytes[ci] as f64 / 1e9, if l.quick[ci] { "straight into its memory and out of RAM" } else { "through the queue" });
         }
-        eprintln!("nanochonk: RAM tier {} experts {:.2} GB, file tier {} experts; loaded in {:.1} s; {}", l.experts_in_ram, l.ram_bytes as f64 / 1e9, l.experts_on_disk, l.load_s, if l.chain { "a layer in one trip to its card" } else { "product by product" });
+        eprintln!("nanochonk: RAM tier {} experts {:.2} GB{}, file tier {} experts; loaded in {:.1} s; {}", l.experts_in_ram, l.ram_bytes as f64 / 1e9, l.shared_with.map_or(String::new(), |n| format!(" (one copy of all experts, {})", if n == 0 { "filled here".to_string() } else { format!("shared with {n} other engine(s)") })), l.experts_on_disk, l.load_s, if l.chain { "a layer in one trip to its card" } else { "product by product" });
         if !l.far.is_empty() {
             eprintln!("nanochonk: far RAM {}", l.far);
         }
