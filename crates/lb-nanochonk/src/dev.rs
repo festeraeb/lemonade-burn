@@ -93,6 +93,9 @@ pub struct Knobs {
     pub split: Vec<usize>,
     /// The delta-net layers' own step and state on the cards (needs `chain`). Off: on the processor, state in `State`.
     pub delta_on_card: bool,
+    /// One copy of ALL experts in RAM for every engine on this machine that names this file (`lb_expert_host::shared`): one engine a card, each
+    /// with its own hot experts on it. `ram_mb` and the file tier do not count then.
+    pub share: Option<PathBuf>,
     /// Another machine that computes experts of the file tier out of its RAM; the file stays the net below it.
     pub far: Option<FarKnobs>,
 }
@@ -110,6 +113,8 @@ pub struct Loaded {
     /// the far machine: what it holds, or why it is not there (empty: none was asked for)
     pub far: String,
     pub ram_bytes: usize,
+    /// the RAM tier is one copy for several engines: how many others had it when this one came
+    pub shared_with: Option<usize>,
     pub load_s: f64,
     /// the first layer of each card
     pub first_layer: Vec<usize>,
@@ -829,7 +834,7 @@ impl DevEngine {
         }
         let left: Vec<usize> = (0..cards.len()).map(|i| if k.expert_mb.is_empty() { budget[i].saturating_sub(loaded.dense_bytes[i]) } else { k.expert_mb[i] << 20 }).collect();
         let home: HashMap<usize, usize> = layers.iter().map(|&il| (il, layer_card[il])).collect();
-        let plan = tiers::plan_at(&layers, c.n_expert, expert_bytes, &left, k.ram_mb << 20, counts, &home);
+        let plan = tiers::plan_at(&layers, c.n_expert, expert_bytes, &left, if k.share.is_some() { usize::MAX } else { k.ram_mb << 20 }, counts, &home);
         // the RAM tier's experts, by the plan
         let mut in_ram: Vec<(usize, usize)> = Vec::new();
         for &il in &layers {
@@ -873,8 +878,21 @@ impl DevEngine {
             .and_then(|&il| if let FfnW::Moe { moe, .. } = &m.w.layers[il].ffn { Some(Shape { gate: None, up: Mat { ty: moe.up_exps.ty, rows: moe.ff, cols: lat }, down: Mat { ty: moe.down_exps.ty, rows: lat, cols: moe.ff }, act: Act::ReluSqr(c.relu_clamp) }) } else { None })
             .ok_or("no expert layers")?;
         let cold_threads = if k.cold_threads > 0 { k.cold_threads } else { (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).max(1) };
-        let mut bank = HostBank::new(expert_shape, in_ram.len(), cold_threads, std::time::Duration::from_millis(5))?;
-        bank.fill(in_ram.iter().filter_map(|&(il, e)| expert(il, e).map(|p| ((il as u16, e as u16), p))))?;
+        let spin = std::time::Duration::from_millis(5);
+        let bank = if let Some(file) = &k.share {
+            // all experts in the model's order, also those on this card: another engine has others on its card
+            let keys: Vec<(u16, u16)> = layers.iter().flat_map(|&il| (0..c.n_expert).map(move |e| (il as u16, e as u16))).collect();
+            let mut model = lb_expert_host::model::fingerprint_of(g).to_vec();
+            m.draft.iter().for_each(|d| model.extend(lb_expert_host::model::fingerprint_of(d.file)));
+            let (bank, others) = HostBank::shared(expert_shape, &keys, cold_threads, spin, file, &model, |(il, e)| expert(il as usize, e as usize))?;
+            loaded.shared_with = Some(others);
+            loaded.ram_bytes = bank.bytes();
+            bank
+        } else {
+            let mut bank = HostBank::new(expert_shape, in_ram.len(), cold_threads, spin)?;
+            bank.fill(in_ram.iter().filter_map(|&(il, e)| expert(il, e).map(|p| ((il as u16, e as u16), p))))?;
+            bank
+        };
         // 3. the file tier: the shards of the weight file, opened for reading at an offset
         let mut shards = Vec::new();
         let draft = m.draft.as_ref().map(|d| d.file);
@@ -2015,6 +2033,7 @@ pub fn open_cards(spec: &str) -> R<Vec<Gpu>> {
 /// * `LB_NC_EXPERT_MB`: what each card may hold of routed experts, MB (one number for all, or one a card); the dense
 ///   matrices come on top and `LB_NC_CARD_MB` then only has to be large enough for them;
 /// * `LB_NC_RAM_MB`: the RAM tier, MB (default 8000);
+/// * `LB_NC_SHARE`: a file name; all engines on this machine that give the same one use one copy of all experts in RAM (the first fills it);
 /// * `LB_NC_COLD_THREADS`: threads that compute the experts no card holds, on all sockets together (default: half the cores);
 /// * `LB_NC_COUNTS`: a file of `layer expert count` lines: the most picked experts go on the cards (default: layer order);
 /// * `LB_NC_COUNT_OUT`: write the counts with the picks of this run added to this file, every 512 tokens; given as
@@ -2059,6 +2078,7 @@ pub fn attach_from_env(m: &mut Model<'_>, g: &GgufSet) -> R<Option<(Loaded, Arc<
             None => 8000,
         },
         dense: true,
+        share: var("LB_NC_SHARE").map(PathBuf::from),
         disk_dir: var("LB_NC_DISK_DIR").map(PathBuf::from),
         direct: var("LB_NC_DIRECT").is_some_and(|v| v != "0"),
         chain: !var("LB_NC_TRIPS").is_some_and(|v| v != "0"),

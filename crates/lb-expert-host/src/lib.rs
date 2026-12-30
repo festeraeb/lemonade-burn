@@ -29,6 +29,7 @@ pub mod placement;
 pub mod ram;
 pub mod route;
 pub mod rowbank;
+pub mod shared;
 pub mod spin;
 #[cfg(feature = "rdma")]
 pub mod rdma;

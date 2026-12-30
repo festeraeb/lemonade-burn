@@ -67,7 +67,7 @@ impl RowBank {
         for (i, (node, _)) in sockets.iter().enumerate() {
             let (hidden, down) = (cut(shape.up.rows, UNITS, i), cut(shape.down.rows, ROWS, i));
             let stride = (hidden.len() * (rb(&gate) + rb(&shape.up)) + down.len() * rb(&shape.down)).next_multiple_of(64);
-            shares.push(Share { node: *node, hidden, down, stride, mem: Arena::new(stride * cap, (bind && k > 1).then_some(*node))? });
+            shares.push(Share { node: *node, hidden, down, stride, mem: Arena::new(stride * cap, (bind && k > 1).then_some(*node), None)? });
         }
         let mut share_of = vec![0u8; sockets.iter().flat_map(|s| s.1.iter()).max().map_or(1, |m| m + 1)];
         for (i, (_, cpus)) in sockets.iter().enumerate() {
