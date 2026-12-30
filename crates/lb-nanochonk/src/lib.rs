@@ -22,7 +22,7 @@ pub mod config;
 pub mod dev;
 pub mod engine;
 #[cfg(feature = "gpu")]
-pub mod far;
+pub use lb_expert_host::far;
 pub mod fast;
 #[cfg(feature = "gpu")]
 pub mod few;

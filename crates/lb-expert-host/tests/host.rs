@@ -2,7 +2,7 @@
 //! CPU kernel returns, and an expert the host does not hold is refused by name.
 
 use lb_expert_host::expert::swiglu;
-use lb_expert_host::host::{self, CpuBackend, Host};
+use lb_expert_host::host::{self, CpuBackend, Host, NearBackend};
 use lb_expert_host::placement::{HeldSet, PlacementMap, Wait};
 use lb_expert_host::wire::RunReply;
 use lb_expert_host::{testgguf, transport, HostClient, ModelExperts};
@@ -169,5 +169,32 @@ fn a_bad_client_does_not_take_the_listener_down() {
     // the three failed accepts are behind the listener; the next client is served
     let c = HostClient::connect("inproc://flaky-f", Wait::Block, Duration::from_secs(5)).unwrap();
     assert_eq!(c.info.name, "f");
+    let _ = std::fs::remove_file(p);
+}
+
+#[test]
+fn copies_in_ram_serve_a_file_whose_layers_keep_their_experts_in_different_types() {
+    let p = std::env::temp_dir().join(format!("w2w-tiny-{}-shapes.gguf", std::process::id()));
+    testgguf::write(&p, &testgguf::Tiny { plain_experts: vec![2, 4], ..Default::default() }, 7).unwrap();
+    let reference = ModelExperts::open(&p).unwrap();
+    assert!(reference.shape().is_err() && reference.shape_of(0).is_none());
+    assert_ne!(reference.shape_of(1), reference.shape_of(2));
+    let m = ModelExperts::open(&p).unwrap();
+    let mut held = HeldSet::all(m.n_layer(), m.n_expert);
+    held.retain_layers(|l| l != 0 && l != 3);
+    let h = Arc::new(Host::new("t", m, held, Box::new(NearBackend::new(3, Duration::from_millis(1)))).unwrap());
+    let l = transport::listen("inproc://host-shapes", Wait::Block).unwrap();
+    let addr = l.local();
+    host::spawn(h, l);
+    let mut c = HostClient::connect(&addr, Wait::Block, Duration::from_secs(5)).unwrap();
+    let x = x_rows(1, reference.d);
+    for layer in [1, 2, 4, 1] {
+        let RunReply::Ok { y, .. } = c.run(layer as u16, &[6, 1], &[&[0], &[0]], &x, 1, reference.d, None).unwrap() else { panic!("layer {layer}: no answer") };
+        for (i, e) in [6, 1].into_iter().enumerate() {
+            let want = local(&reference, layer, e, &x, &[0]);
+            let far = want.iter().zip(&y[i * reference.d..]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(far < 1e-5, "layer {layer} expert {e}: {far}");
+        }
+    }
     let _ = std::fs::remove_file(p);
 }

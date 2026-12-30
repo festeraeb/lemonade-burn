@@ -13,6 +13,8 @@ gpu = ["dep:lb-q4-gpu"]
 cuda = ["gpu", "lb-q4-gpu/cuda"]
 # wgpu on Vulkan with the SPIR-V compiler (the AMD cards of c1)
 vulkan = ["gpu", "lb-q4-gpu/vulkan"]
+# another machine's RAM as a tier (LB_Q4_FAR) over RoCE; needs libibverbs. Without it: TCP
+rdma = ["lb-expert-host/rdma"]
 
 [dependencies]
 lb-q4-gpu = { workspace = true, optional = true }

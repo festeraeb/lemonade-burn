@@ -14,15 +14,21 @@
 //! * [`client`]: the trunk's end of a connection.
 //! * [`ram`]: RAM as a cache of the experts on a disk, with experts read ahead.
 //! * [`bank`]: experts in RAM, every expert's rows shared out over the sockets and computed there.
+//! * [`far`]: another machine's memory as a tier behind this one's, with a deadline and the weight file below it.
+//! * [`route`]: the rule that says where an expert no card holds is computed, from what each way costs on this machine.
+//! * [`rowbank`]: the same for the K-quants, cut by rows, and which of the two suits a shape.
 //! * [`testgguf`]: a tiny synthetic MoE GGUF for tests.
 
 pub mod bank;
 pub mod client;
 pub mod expert;
+pub mod far;
 pub mod host;
 pub mod model;
 pub mod placement;
 pub mod ram;
+pub mod route;
+pub mod rowbank;
 pub mod shared;
 pub mod spin;
 #[cfg(feature = "rdma")]

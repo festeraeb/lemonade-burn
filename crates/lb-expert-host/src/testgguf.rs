@@ -22,12 +22,14 @@ pub struct Tiny {
     pub n_ff_exp: usize,
     pub n_vocab: usize,
     pub l_cache: usize,
+    /// layers that keep their experts as plain numbers, not in Q4_0: a file with more than one shape of expert
+    pub plain_experts: Vec<usize>,
 }
 
 impl Default for Tiny {
     /// Five layers: one dense lead, four MoE (one of them attention), 8 experts top-3, d = 64.
     fn default() -> Self {
-        Self { n_layer: 5, n_embd: 64, n_head: 2, kv_heads: vec![0, 0, 1, 0, 0], n_ff: 96, n_dense_lead: 1, n_expert: 8, n_expert_used: 3, n_ff_exp: 32, n_vocab: 96, l_cache: 3 }
+        Self { n_layer: 5, n_embd: 64, n_head: 2, kv_heads: vec![0, 0, 1, 0, 0], n_ff: 96, n_dense_lead: 1, n_expert: 8, n_expert_used: 3, n_ff_exp: 32, n_vocab: 96, l_cache: 3, plain_experts: Vec::new() }
     }
 }
 
@@ -190,7 +192,8 @@ pub fn write(path: &Path, t: &Tiny, seed: u64) -> std::io::Result<()> {
             w.f32(format!("{p}.exp_probs_b.bias"), vec![t.n_expert], &v);
             for (name, cols, rows) in [("ffn_gate_exps", e, t.n_ff_exp), ("ffn_up_exps", e, t.n_ff_exp), ("ffn_down_exps", t.n_ff_exp, e)] {
                 let v = r.vec(t.n_expert * rows * cols, 0.2);
-                w.q4(format!("{p}.{name}.weight"), vec![cols, rows, t.n_expert], cols, &v);
+                let (name, dims) = (format!("{p}.{name}.weight"), vec![cols, rows, t.n_expert]);
+                if t.plain_experts.contains(&i) { w.f32(name, dims, &v) } else { w.q4(name, dims, cols, &v) }
             }
         }
     }

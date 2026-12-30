@@ -30,7 +30,7 @@ use lb_gguf::kernels_k::{dot_row, k_level, ActF32};
 use lb_gguf::{GgmlType, QuantMat};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// What stands between the two products of an expert.
@@ -74,7 +74,7 @@ impl Shape {
     pub fn bytes(&self) -> usize {
         self.gate.map_or(0, |g| g.bytes()) + self.up.bytes() + self.down.bytes()
     }
-    fn check(&self) -> Result<(), String> {
+    pub(crate) fn check(&self) -> Result<(), String> {
         let ok = self.up.rows == self.down.cols && self.gate.map_or(true, |g| g.rows == self.up.rows && g.cols == self.up.cols) && (self.gate.is_some() == (self.act == Act::SwiGlu));
         ok.then_some(()).ok_or_else(|| format!("not an expert: {self:?}"))
     }
@@ -134,8 +134,8 @@ pub fn sockets() -> Vec<(usize, Vec<usize>)> {
 }
 
 /// Memory of one node, whole pages, zero until written.
-struct Arena {
-    ptr: *mut u8,
+pub(crate) struct Arena {
+    pub(crate) ptr: *mut u8,
     len: usize,
     /// the memory several processes share, kept open while this one uses it
     _file: Option<std::sync::Arc<std::fs::File>>,
@@ -146,7 +146,7 @@ unsafe impl Sync for Arena {}
 
 impl Arena {
     /// `node`: bind the pages to this node; `None`: wherever the system puts them (a machine with one node, a test).
-    fn new(len: usize, node: Option<usize>, shared: Option<&shared::Part>) -> Result<Self, String> {
+    pub(crate) fn new(len: usize, node: Option<usize>, shared: Option<&shared::Part>) -> Result<Self, String> {
         let len = whole(len);
         // SAFETY: a fresh mapping, given back in `drop`; of shared memory only the process that made it writes, before others know of it
         unsafe {
@@ -213,7 +213,7 @@ pub struct Bank {
     share_of: Vec<u8>,
     slots: HashMap<(u16, u16), u32>,
     cap: usize,
-    pool: SpinPool,
+    pool: Arc<SpinPool>,
     simd: Simd,
     /// what every piece of the visit gave
     sums: Mutex<Vec<f32>>,
@@ -260,6 +260,59 @@ unsafe fn rows(s: Simd, m: &Rows, xs: &[*const f32], a: &[&ActF32<'_>], outs: &[
             }
         }
     });
+}
+
+/// Threads for one or several banks: the workers take turns over the sockets; a worker may run on any processor of its socket, so that it can
+/// step aside for a driver or another program, but never leaves the memory it reads.
+pub fn pool(threads: usize, spin: Duration) -> Arc<SpinPool> {
+    let s = sockets();
+    Arc::new(SpinPool::placed((1..threads.max(1)).map(|i| s[i % s.len()].1.clone()).collect(), spin))
+}
+
+/// Hand `lists[i]` pieces of work of socket `i` (and `lists[k]` that belong to nobody) to the pool. A thread takes its own
+/// socket's pieces first, then nobody's, then those of the other sockets. `share_of`: processor number -> socket's index.
+pub(crate) fn spread(pool: &SpinPool, share_of: &[u8], lists: &[usize], f: &(dyn Fn(usize, usize) + Sync)) {
+    let k = lists.len() - 1;
+    let next: Vec<AtomicUsize> = lists.iter().map(|_| AtomicUsize::new(0)).collect();
+    pool.run(lists.iter().sum(), &|_| {
+        // SAFETY: no arguments
+        let c = unsafe { libc::sched_getcpu() };
+        let me = share_of.get(c.max(0) as usize).copied().unwrap_or(0) as usize;
+        // every call does exactly one piece: there are as many calls as pieces
+        for l in [me, k].into_iter().chain((1..k).map(|i| (me + i) % k)) {
+            if next[l].load(Ordering::Relaxed) < lists[l] {
+                let i = next[l].fetch_add(1, Ordering::Relaxed);
+                if i < lists[l] {
+                    return f(l, i);
+                }
+            }
+        }
+    });
+}
+
+/// Of memory in use, (node it should lie on, address, bytes) for each socket: how much lies there, percent (Linux `move_pages`, a sample of
+/// `n` pages a socket); `None` when there is one socket or the system does not say.
+pub(crate) fn near_percent(shares: impl Iterator<Item = (usize, *mut u8, usize)>, n: usize) -> Option<f64> {
+    let shares: Vec<_> = shares.collect();
+    if shares.len() < 2 {
+        return None;
+    }
+    let (mut right, mut asked) = (0usize, 0usize);
+    for (node, ptr, len) in shares {
+        if len < n {
+            return None;
+        }
+        // SAFETY: addresses inside the filled part of the arena; the call only reads where the pages are
+        let pages: Vec<*mut libc::c_void> = (0..n).map(|i| unsafe { ptr.add(len / n * i) } as *mut libc::c_void).collect();
+        let mut status = vec![-1i32; n];
+        let r = unsafe { libc::syscall(libc::SYS_move_pages, 0, n, pages.as_ptr(), std::ptr::null::<i32>(), status.as_mut_ptr(), 0) };
+        if r != 0 {
+            return None;
+        }
+        asked += n;
+        right += status.iter().filter(|&&s| s == node as i32).count();
+    }
+    Some(100.0 * right as f64 / asked as f64)
 }
 
 /// How an expert is cut into pieces and shared out over `k` sockets.
@@ -352,7 +405,14 @@ impl Bank {
         // the workers take turns over the sockets; a worker may run on any processor of its socket, so that it can step aside for a
         // driver or another program, but never leaves the memory it reads
         let places: Vec<Vec<usize>> = (1..threads.max(1)).map(|i| sockets[i % k].1.clone()).collect();
-        Ok(Bank { shape, units, pieces, piece_stride, shares, share_of, slots: HashMap::new(), cap, pool: SpinPool::placed(places, spin), simd: kern::simd(), sums: Mutex::new(Vec::new()) })
+        Ok(Bank { shape, units, pieces, piece_stride, shares, share_of, slots: HashMap::new(), cap, pool: Arc::new(SpinPool::placed(places, spin)), simd: kern::simd(), sums: Mutex::new(Vec::new()) })
+    }
+
+    /// These threads compute the bank's experts: for a model that keeps its experts in more than one shape. (Threads of its own for each
+    /// shape would look for work on the same processors at the same time.)
+    pub fn with_pool(mut self, pool: Arc<SpinPool>) -> Self {
+        self.pool = pool;
+        self
     }
 
     pub fn threads(&self) -> usize {
@@ -457,30 +517,8 @@ impl Bank {
         Ok(self.slots.len())
     }
 
-    /// The share of the socket the calling thread runs on.
-    fn here(&self) -> usize {
-        // SAFETY: no arguments
-        let c = unsafe { libc::sched_getcpu() };
-        self.share_of.get(c.max(0) as usize).copied().unwrap_or(0) as usize
-    }
-
-    /// Hand `lists[i]` pieces of work of socket `i` (and `lists[k]` that belong to nobody) to the pool. A thread takes its own
-    /// socket's pieces first, then nobody's, then those of the other sockets.
     fn spread(&self, lists: &[usize], f: &(dyn Fn(usize, usize) + Sync)) {
-        let k = self.shares.len();
-        let next: Vec<AtomicUsize> = lists.iter().map(|_| AtomicUsize::new(0)).collect();
-        self.pool.run(lists.iter().sum(), &|_| {
-            let me = self.here();
-            // every call does exactly one piece: there are as many calls as pieces
-            for l in [me, k].into_iter().chain((1..k).map(|i| (me + i) % k)) {
-                if next[l].load(Ordering::Relaxed) < lists[l] {
-                    let i = next[l].fetch_add(1, Ordering::Relaxed);
-                    if i < lists[l] {
-                        return f(l, i);
-                    }
-                }
-            }
-        });
+        spread(&self.pool, &self.share_of, lists, f)
     }
 
     /// The outputs of `jobs`, in their order.
@@ -634,27 +672,9 @@ impl Bank {
         Ok(y)
     }
 
-    /// How many of the bank's pages lie where they should, in percent (Linux `move_pages`, a sample of `n` pages a socket); `None` when the
-    /// system does not say.
+    /// How many of the bank's pages lie where they should, in percent; `None` when the system does not say.
     pub fn near_percent(&self, n: usize) -> Option<f64> {
-        let used = self.slots.len();
-        if used == 0 || self.shares.len() < 2 {
-            return None;
-        }
-        let (mut right, mut asked) = (0usize, 0usize);
-        for sh in &self.shares {
-            let len = used * sh.stride;
-            // SAFETY: addresses inside the filled part of the arena; the call only reads where the pages are
-            let pages: Vec<*mut libc::c_void> = (0..n).map(|i| unsafe { sh.mem.ptr.add(len / n * i) } as *mut libc::c_void).collect();
-            let mut status = vec![-1i32; n];
-            let r = unsafe { libc::syscall(libc::SYS_move_pages, 0, n, pages.as_ptr(), std::ptr::null::<i32>(), status.as_mut_ptr(), 0) };
-            if r != 0 {
-                return None;
-            }
-            asked += n;
-            right += status.iter().filter(|&&s| s == sh.node as i32).count();
-        }
-        Some(100.0 * right as f64 / asked as f64)
+        near_percent(self.shares.iter().map(|sh| (sh.node, sh.mem.ptr, self.slots.len() * sh.stride)), n)
     }
 }
 

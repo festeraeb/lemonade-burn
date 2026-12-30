@@ -4,16 +4,18 @@
 //! 2. on this machine's disk, read past the page cache by several readers at once, computed here;
 //! 3. in another machine's RAM (`--far`, an `lb-expert-host`), computed there: a few kilobytes go each way;
 //! 4. in the other machine's RAM, the weights fetched over the link, computed here.
+//! 5. half of the experts here, half in the other machine's RAM, both at the same time.
 //!
 //! ```text
 //! lb-far-bench --model M-00001-of-00002.gguf --threads 24 --far tcp://10.0.10.61:7411 --far rdma://10.0.10.61:7412
 //! ```
 //! A cell is the time of one layer's visit: `k` experts for one token, another random choice every time. Printed: the median and the
-//! 90th of 100, microseconds. Every way's answers are compared with way 1's.
+//! 90th of 100, and the average (what a token pays), microseconds. Every way's answers are compared with way 1's.
 
 use anyhow::{anyhow, bail, Result};
 use clap::Parser;
-use lb_expert_host::bank::{Bank, Job, Parts};
+use lb_expert_host::bank::{Job, Parts};
+use lb_expert_host::rowbank::Store;
 use lb_expert_host::placement::Wait;
 use lb_expert_host::wire::RunReply;
 use lb_expert_host::{HostClient, ModelExperts};
@@ -155,15 +157,17 @@ fn main() -> Result<()> {
     let ks: Vec<usize> = a.k.split(',').map(|v| v.trim().parse().map_err(|_| anyhow!("--k {v:?}"))).collect::<Result<_>>()?;
     let kmax = *ks.iter().max().ok_or_else(|| anyhow!("--k is empty"))?;
     let m = ModelExperts::open(&a.model)?;
-    let shape = m.shape()?;
-    let layers: Vec<usize> = (0..m.n_layer()).filter(|&l| m.layers[l].is_some()).collect();
+    // a file may keep the experts of its layers in several types: the one most layers have
+    let of = |l: usize| m.shape_of(l);
+    let shape = (0..m.n_layer()).filter_map(of).max_by_key(|s| (0..m.n_layer()).filter(|&l| of(l) == Some(*s)).count()).ok_or_else(|| anyhow!("no expert layers"))?;
+    let layers: Vec<usize> = (0..m.n_layer()).filter(|&l| of(l) == Some(shape)).collect();
     println!("{} expert layers of {}, an expert {:.2} MB ({} -> {} -> {}); {} threads here on {} sockets; vector code {:?}", layers.len(), m.n_expert, shape.bytes() as f64 / 1e6, m.d, m.n_ff, m.d, a.threads, lb_expert_host::bank::sockets().len(), lb_gguf::kern::simd());
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let input = |rng: &mut Rng| -> Vec<f32> { (0..m.d).map(|_| rng.below(2000) as f32 / 1000.0 - 1.0).collect() };
 
     // ---- way 1's experts
     let per = (a.near / layers.len()).clamp(kmax, m.n_expert);
-    let mut bank = Bank::new(shape, per * layers.len(), a.threads, Duration::from_millis(5)).map_err(|e| anyhow!(e))?;
+    let mut bank = Store::new(shape, per * layers.len(), &lb_expert_host::bank::pool(a.threads, Duration::from_millis(5))).map_err(|e| anyhow!(e))?;
     let t = Instant::now();
     bank.fill(layers.iter().flat_map(|&l| (0..per).map(move |e| (l, e))).map(|(l, e)| ((l as u16, e as u16), m.parts(l, e).unwrap()))).map_err(|e| anyhow!(e))?;
     println!("{} experts copied into RAM in {:.1} s{}", bank.len(), t.elapsed().as_secs_f64(), bank.near_percent(64).map_or(String::new(), |p| format!(", {p:.0} % beside their socket")));
@@ -176,6 +180,7 @@ fn main() -> Result<()> {
             println!("{name:<58}(no layer with {kmax} experts there)");
             return Ok(());
         }
+        let mut means: Vec<f64> = Vec::new();
         let (mut cells, mut worst) = (Vec::new(), 0f32);
         for &k in &ks {
             let mut us = Vec::with_capacity(a.rounds);
@@ -207,8 +212,10 @@ fn main() -> Result<()> {
             }
             us.sort_by(|a, b| a.total_cmp(b));
             cells.push((us[us.len() / 2], us[us.len() * 9 / 10]));
+            means.push(us.iter().sum::<f64>() / us.len() as f64);
         }
         line(name, &cells);
+        println!("   on average: {}", means.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join(" / "));
         if worst > 1e-5 {
             bail!("{name}: answers differ by {worst:e}");
         }
@@ -272,6 +279,23 @@ fn main() -> Result<()> {
             }
             let jobs: Vec<Job<'_>> = b.chunks_exact(one).zip(ids).map(|(b, &e)| Job { key: (u16::MAX, e), x, bytes: Some([&b[..g], &b[g..g + u], &b[g + u..]]) }).collect();
             Ok(bank.run(&jobs).map_err(|e| anyhow!(e))?.concat())
+        })?;
+        time(&format!("5. half here, half in the RAM of {host}, at once ({kind})"), &|l, e| e < per && held.holds(l, e), &mut |l, ids, x| {
+            let (there, own) = ids.split_at(ids.len() / 2);
+            if !there.is_empty() {
+                c.send_run(l as u16, there, &vec![&[0u32][..]; there.len()], x, 1, m.d)?;
+            }
+            let jobs: Vec<Job<'_>> = own.iter().map(|&e| Job { key: (l as u16, e), x, bytes: None }).collect();
+            let mine = bank.run(&jobs).map_err(|e| anyhow!(e))?.concat();
+            let mut all = match there.is_empty() {
+                true => Vec::new(),
+                false => match c.recv_run(late())? {
+                    RunReply::Ok { y, .. } => y,
+                    other => bail!("{other:?}"),
+                },
+            };
+            all.extend(mine);
+            Ok(all)
         })?;
     }
     println!("\nevery way gave way 1's answers (within 1e-5)");

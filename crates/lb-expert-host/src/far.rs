@@ -8,9 +8,9 @@
 //! waits up to the deadline once. The sums are made by the caller in the order the router picked, so it makes no
 //! difference to them which answer came first.
 
-use lb_expert_host::client::HostClient;
-use lb_expert_host::placement::Wait;
-use lb_expert_host::wire::RunReply;
+use crate::client::HostClient;
+use crate::placement::Wait;
+use crate::wire::RunReply;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -56,6 +56,17 @@ pub struct Far {
     fingerprint: [u8; 16],
     d: usize,
     link: Arc<Mutex<Link>>,
+}
+
+/// How long one request took ([`Sent::collect`]), in milliseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Took {
+    /// handing the request over: the caller can do nothing else in this time
+    pub send: f64,
+    /// from the request to the answer in hand
+    pub all: f64,
+    /// the answer was not there yet when the caller came for it: then `all` is what the far machine took, else only a limit to it
+    pub waited: bool,
 }
 
 /// One request: experts of one layer for one token.
@@ -137,9 +148,20 @@ pub struct Turn<'a> {
     deadline: Duration,
 }
 
-impl Turn<'_> {
+impl<'a> Turn<'a> {
+    /// Wait up to `d` for this request, when that is longer than the knob says: a batch of tokens takes longer than one.
+    pub fn within(mut self, d: Duration) -> Self {
+        self.deadline = self.deadline.max(d);
+        self
+    }
+
     pub fn holds(&self, layer: usize, expert: usize) -> bool {
         self.l.client.as_ref().is_some_and(|c| c.info.holds(layer, expert))
+    }
+
+    /// The experts of `layer` it holds, of `n`.
+    pub fn held(&self, layer: usize, n: usize) -> Vec<u16> {
+        (0..n).filter(|&e| self.holds(layer, e)).map(|e| e as u16).collect()
     }
 
     /// Send the requests, do `local` meanwhile, collect. For each request its experts' outputs one after the other, or
@@ -152,7 +174,7 @@ impl Turn<'_> {
         let mut read = 0;
         for (i, a) in asks.iter().enumerate() {
             if i - read == UNDER_WAY {
-                match self.collect(&asks[read], until) {
+                match self.collect(asks[read].ids.len() * asks[read].x.len(), until) {
                     Ok(y) => got[read] = y,
                     Err(e) => fault = Some(e),
                 }
@@ -170,7 +192,7 @@ impl Turn<'_> {
         }
         let t = local();
         while fault.is_none() && read < asks.len() {
-            match self.collect(&asks[read], until) {
+            match self.collect(asks[read].ids.len() * asks[read].x.len(), until) {
                 Ok(y) => got[read] = y,
                 Err(e) => fault = Some(e),
             }
@@ -187,12 +209,31 @@ impl Turn<'_> {
         (t, got)
     }
 
+    /// One request for one layer: it leaves now, and the caller does its own share until it comes for the answer. Nothing: it could not be sent.
+    pub fn send(self, a: &Ask<'_>) -> Option<Sent<'a>> {
+        let groups = vec![&[0u32][..]; a.ids.len()];
+        self.send_rows(a.layer, &a.ids, &groups, a.x, 1)
+    }
+
+    /// [`Self::send`] for `m` tokens at once, whose inputs lie one after the other in `x`: `groups[i]` = the tokens expert `ids[i]` is for. The
+    /// answer has an output for each of them, in that order. (An answer over 8 MB fills the receive buffers of an RDMA connection.)
+    pub fn send_rows(mut self, layer: u16, ids: &[u16], groups: &[&[u32]], x: &[f32], m: usize) -> Option<Sent<'a>> {
+        let (began, d) = (Instant::now(), x.len() / m);
+        let c = self.l.client.as_mut().expect("a turn has a connection");
+        if let Err(e) = c.send_run(layer, ids, groups, x, m, d) {
+            down(&mut self.l, e.to_string());
+            return None;
+        }
+        let want = d * groups.iter().map(|g| g.len()).sum::<usize>();
+        Some(Sent { until: began + self.deadline, send: began.elapsed().as_secs_f64() * 1e3, began, want, turn: self })
+    }
+
     /// The oldest answer: outputs, or nothing when the host refused (it gave an expert away: the connection stays good and
     /// its list is asked for again by the next connection). `Err`: the connection is no good any more.
-    fn collect(&mut self, a: &Ask<'_>, until: Instant) -> R<Option<Vec<f32>>> {
+    fn collect(&mut self, want: usize, until: Instant) -> R<Option<Vec<f32>>> {
         match self.l.client.as_mut().expect("a turn has a connection").recv_run(Some(until)) {
-            Ok(RunReply::Ok { y, .. }) if y.len() == a.ids.len() * a.x.len() => Ok(Some(y)),
-            Ok(RunReply::Ok { y, .. }) => Err(format!("{} numbers for {} experts", y.len(), a.ids.len())),
+            Ok(RunReply::Ok { y, .. }) if y.len() == want => Ok(Some(y)),
+            Ok(RunReply::Ok { y, .. }) => Err(format!("{} numbers, {want} were asked for", y.len())),
             Ok(RunReply::Refused { .. }) => Ok(None),
             Ok(RunReply::Error(e)) => Err(e),
             Err(e) => Err(e.to_string()),
@@ -200,11 +241,43 @@ impl Turn<'_> {
     }
 }
 
+/// A request that is on its way ([`Turn::send`]).
+pub struct Sent<'a> {
+    turn: Turn<'a>,
+    began: Instant,
+    until: Instant,
+    send: f64,
+    want: usize,
+}
+
+impl Sent<'_> {
+    /// The experts' outputs one after the other, or nothing (late, refused, broken: the caller computes them itself), and how long it took.
+    pub fn collect(mut self) -> (Option<Vec<f32>>, Took) {
+        let came = Instant::now();
+        let r = self.turn.collect(self.want, self.until);
+        let (left, all) = (came.elapsed().as_secs_f64() * 1e3, self.began.elapsed().as_secs_f64() * 1e3);
+        // an answer that was there already takes a moment to read, too
+        let took = Took { send: self.send, all, waited: left > (0.1 * all).max(0.02) };
+        let y = match r {
+            Ok(y) => {
+                self.turn.l.pause = PAUSE_MIN;
+                self.turn.l.why.clear();
+                y
+            }
+            Err(e) => {
+                down(&mut self.turn.l, e);
+                None
+            }
+        };
+        (y, took)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lb_expert_host::transport::{self, Conn};
-    use lb_expert_host::wire::{self, HostInfo, Kind, Run};
+    use crate::transport::{self, Conn};
+    use crate::wire::{self, HostInfo, Kind, Run};
 
     const D: usize = 4;
     const F: [u8; 16] = [7; 16];
@@ -332,5 +405,23 @@ mod tests {
         assert!(f.line().contains("another model file"), "{}", f.line());
         let f = far("tcp://127.0.0.1:1", 1000);
         assert!(f.turn().is_none());
+    }
+
+    #[test]
+    fn a_request_is_sent_and_collected_and_says_how_long_it_took() {
+        let f = far(&host(F, |n| match n { 1 => Do::Late(30), 2 => Do::Late(400), _ => Do::Answer }), 150);
+        let x = [1f32, 2.0, 3.0, 4.0];
+        let ask = Ask { layer: 1, ids: vec![5, 7], x: &x };
+        let s = f.turn().unwrap().send(&ask).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        let (y, t) = s.collect();
+        assert_eq!(y.unwrap(), want(1, &[5, 7], &x));
+        assert!(!t.waited && t.all >= 60.0 && t.send < t.all, "it was there before it was wanted: {t:?}");
+        let (y, t) = f.turn().unwrap().send(&ask).unwrap().collect();
+        assert_eq!(y.unwrap(), want(1, &[5, 7], &x));
+        assert!(t.waited && (30.0..150.0).contains(&t.all), "{t:?}");
+        let (y, t) = f.turn().unwrap().send(&ask).unwrap().collect();
+        assert!(y.is_none() && t.all < 300.0, "past the deadline: {t:?}");
+        assert!(f.turn().is_none(), "the late answer must not be taken for the next one");
     }
 }
