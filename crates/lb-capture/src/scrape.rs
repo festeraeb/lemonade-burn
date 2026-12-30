@@ -380,7 +380,9 @@ impl Scraper {
     /// positions as `decode` (`token_ids` = prompt plus the generated tokens that were fed
     /// back, so every row's `token_pos` is below `n_tokens`). Returns the paths written.
     pub fn flush_request(&self, prompt: &[u32], generated: &[u32]) -> std::io::Result<Vec<PathBuf>> {
-        let acts = self.take();
+        // drafts checked behind the last token of the reply are nobody's tokens
+        let end = prompt.len() + generated.len();
+        let acts: Vec<Activation> = self.take().into_iter().filter(|a| (a.token_pos as usize) < end).collect();
         let n_prompt = prompt.len() as u32;
         let (pre, dec): (Vec<Activation>, Vec<Activation>) = acts.into_iter().partition(|a| a.token_pos < n_prompt);
         let mut out = Vec::new();

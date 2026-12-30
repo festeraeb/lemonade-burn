@@ -11,6 +11,10 @@ use burn::tensor::{Device, Tensor, TensorData};
 use lb_gguf::GgufSet;
 use lb_model::text::{ChatStyle, TextCodec};
 use lb_nanochonk::{Model, State};
+#[cfg(feature = "nanochonk-gpu")]
+use lb_qwen4::draft::{Copied, Guess, Price};
+#[cfg(feature = "nanochonk-gpu")]
+use std::{cell::RefCell, collections::VecDeque, time::Instant};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -22,10 +26,157 @@ pub struct Chonk {
     /// The NautiBurn routing scrape: on when `NAUTIBURN_SCRAPE_DIR` is set (the model records into it, a request's records
     /// are written when the request ends).
     scraper: Arc<lb_capture::scrape::Scraper>,
+    #[cfg(feature = "nanochonk-gpu")]
+    drafts: Option<RefCell<Drafts>>,
 }
 
+// created and used by the single model worker thread
+#[cfg(feature = "nanochonk-gpu")]
+unsafe impl Send for Chonk {}
+
 pub struct ChonkCache {
+    /// the sequence as the model has it: the caller's tokens, and behind them drafts it has not reached yet
     st: State,
+    /// the caller's tokens
+    len: usize,
+}
+
+/// Drafts for greedy and sampled replies (`lb_qwen4::draft`, docs/NANOCHONK.md): copied from the context, or where nothing repeats guessed by the
+/// model's own draft block (`LB_NC_DRAFT=FILE`). A pass over the caller's token and some drafts gives the logits after each; the caller gets
+/// them one by one for as long as the tokens it picks ARE the drafts. When it goes another way the rest is taken back.
+#[cfg(feature = "nanochonk-gpu")]
+struct Drafts {
+    text: Copied,
+    price: Price,
+    guess: Guess,
+    /// most guesses of the draft block a round; 0: there is none
+    most: usize,
+    /// the drafts the caller has not reached yet, each with the logits after it
+    next: VecDeque<(u32, Vec<f32>)>,
+    /// the pass `next` is from: whose drafts they are, how many, and those the caller reached
+    open: Option<(By, usize, usize)>,
+    /// of one request: passes; passes over copied drafts, the drafts, the right ones; the same for the draft block's
+    passes: usize,
+    copied: [usize; 3],
+    guessed: [usize; 3],
+}
+
+#[cfg(feature = "nanochonk-gpu")]
+enum By {
+    /// copied after a match of this length
+    Copied(usize),
+    /// the draft block: how sure it was of each word, its ms, and those of the whole step
+    Block { said: Vec<f32>, draft_ms: f64, ms: f64 },
+}
+
+#[cfg(feature = "nanochonk-gpu")]
+impl Drafts {
+    /// `None`: this engine does not check drafts, or `LB_NC_DRAFT=0`.
+    fn new(model: &mut Model<'_>) -> Result<Option<Self>> {
+        let longest = model.check_most();
+        if longest < 2 || std::env::var("LB_NC_DRAFT").is_ok_and(|v| v == "0") {
+            return Ok(None);
+        }
+        let number = |n: &str, d: usize| std::env::var(n).ok().filter(|v| !v.is_empty()).map_or(Ok(d), |v| v.parse().map_err(|_| anyhow!("{n}={v:?}: a number")));
+        let most = if model.draft.is_some() { number("LB_NC_DRAFTS", 4)?.min(longest - 1) } else { 0 };
+        let sizes: Vec<usize> = [1, 2, 3, 4, 6, 8].into_iter().filter(|&n| n <= longest).collect();
+        let (ms, one) = model.time_passes(&sizes)?;
+        let mut price = Price::new(0.3, 0.03).up_to(longest);
+        for (&n, &ms) in sizes.iter().zip(&ms) {
+            (0..3).for_each(|_| price.took(n, ms));
+        }
+        eprintln!("nanochonk: passes of {sizes:?} tokens take {ms:.1?} ms: tokens the reply repeats from the context are checked together{}", if most > 0 { format!("; where nothing repeats the draft block guesses up to {most} words, {one:.1} ms each") } else { String::new() });
+        Ok(Some(Drafts { text: Copied::new(), price, guess: Guess::new(), most, next: VecDeque::new(), open: None, passes: 0, copied: [0; 3], guessed: [0; 3] }))
+    }
+
+    /// The pass `next` is from is over; `missed`: the caller went on with another token than the draft.
+    fn close(&mut self, missed: bool) {
+        self.next.clear();
+        if let Some((by, drafts, right)) = self.open.take() {
+            // a reply that ended inside a draft says nothing about the rest of it
+            let tested = if missed { drafts } else { right };
+            match by {
+                By::Copied(matched) => {
+                    self.price.was(matched, tested, right);
+                    self.copied[2] += right;
+                }
+                By::Block { said, draft_ms, ms } => {
+                    self.guess.was(&self.price, &said, draft_ms, tested, right, ms);
+                    self.guessed[2] += right;
+                }
+            }
+        }
+    }
+
+    /// The logits after the caller's next token `t`: from the last pass when `t` is its next draft, else from a new one.
+    fn after(&mut self, m: &Model<'_>, cache: &mut ChonkCache, t: u32, cap: usize) -> Result<Vec<f32>> {
+        let ahead = cache.st.pos > cache.len;
+        if ahead && self.next.front().is_some_and(|n| n.0 == t) {
+            if let Some(o) = self.open.as_mut() {
+                o.2 += 1;
+            }
+            cache.len += 1;
+            return Ok(self.next.pop_front().expect("a draft").1);
+        }
+        self.close(ahead);
+        settle(m, cache)?;
+        let st = &mut cache.st;
+        self.text.sync(&st.toks, Some(t));
+        let room = (m.check_most() - 1).min(cap - st.pos - 1);
+        let start = Instant::now();
+        let (mut drafts, mut by) = match self.text.find(room) {
+            Some((f, n)) => (f[..self.price.drafts(f.len(), n, None)].to_vec(), By::Copied(n)),
+            None => (Vec::new(), By::Copied(0)),
+        };
+        // nothing to copy: ask the draft block, while that pays
+        let most = self.most.min(room);
+        if drafts.is_empty() && most > 0 && self.guess.ask(&self.price) {
+            let (guess, price) = (&self.guess, &self.price);
+            let (toks, said) = m.draft(st, t, most, &mut |said| guess.more(price, said))?;
+            let k = guess.check(price, &said);
+            self.guessed[0] += 1;
+            self.guessed[1] += k;
+            drafts = toks[..k].to_vec();
+            by = By::Block { said, draft_ms: start.elapsed().as_secs_f64() * 1e3, ms: 0.0 };
+        }
+        let pass = Instant::now();
+        let mut rows = if drafts.is_empty() {
+            m.forward(st, t, true, None)?.ok_or_else(|| anyhow!("no logits"))?
+        } else {
+            m.check(st, &[&[t], &drafts[..]].concat())?.ok_or_else(|| anyhow!("the engine does not check drafts"))?
+        };
+        self.price.took(1 + drafts.len(), pass.elapsed().as_secs_f64() * 1e3);
+        self.passes += 1;
+        cache.len += 1;
+        match &mut by {
+            By::Copied(_) if drafts.is_empty() => return Ok(rows),
+            By::Copied(_) => {
+                self.copied[0] += 1;
+                self.copied[1] += drafts.len();
+            }
+            By::Block { ms, .. } => *ms = start.elapsed().as_secs_f64() * 1e3,
+        }
+        let nv = m.cfg.n_vocab;
+        self.open = Some((by, drafts.len(), 0));
+        self.next = drafts.into_iter().zip(rows[nv..].chunks_exact(nv).map(<[f32]>::to_vec)).collect();
+        rows.truncate(nv);
+        Ok(rows)
+    }
+
+    fn after_request(&mut self, written: usize) {
+        self.close(false);
+        self.price.next_request();
+        self.guess.next_request();
+        let (passes, c, g) = (std::mem::take(&mut self.passes), std::mem::take(&mut self.copied), std::mem::take(&mut self.guessed));
+        if c[0] + g[0] > 0 {
+            eprintln!("nanochonk: {written} tokens in {passes} passes; copied {} of {} right in {}, guessed {} of {} right in {}; a pass of 1 / 2 / 4 tokens {:.1} / {:.1} / {:.1} ms", c[2], c[1], c[0], g[2], g[1], g[0], self.price.ms(1), self.price.ms(2), self.price.ms(4));
+        }
+    }
+}
+
+/// Only the caller's tokens stay in the sequence.
+fn settle(m: &Model<'_>, cache: &mut ChonkCache) -> Result<()> {
+    m.take_back(&mut cache.st, cache.len)
 }
 
 pub fn is_nanochonk(p: &Path) -> bool {
@@ -65,6 +216,16 @@ pub fn load(path: &Path, ctx: usize) -> Result<Loaded> {
     #[allow(unused_mut)]
     let mut kernel = "nemochonk on the processor, one token at a time (reference decoder)";
     #[cfg(feature = "nanochonk-gpu")]
+    let mut drafts = None;
+    #[cfg(feature = "nanochonk-gpu")]
+    if let Some(p) = std::env::var("LB_NC_DRAFT").ok().filter(|v| !v.trim().is_empty() && v != "0" && std::env::var("LB_NC_CARDS").is_ok()) {
+        // a draft block that cannot be used costs speed, not answers
+        let g: std::result::Result<&'static GgufSet, String> = GgufSet::open(Path::new(&p)).map(|g| &*Box::leak(Box::new(g))).map_err(|e| e.to_string());
+        if let Err(e) = g.and_then(|g| model.add_draft(g).map_err(|e| e.to_string())) {
+            eprintln!("nanochonk: no draft block from {p}: {e}");
+        }
+    }
+    #[cfg(feature = "nanochonk-gpu")]
     if let Some((l, _stats)) = lb_nanochonk::dev::attach_from_env(&mut model, g).map_err(|e| anyhow!("nanochonk on cards: {e}"))? {
         for ci in 0..l.dense_bytes.len() {
             let last = l.first_layer.get(ci + 1).copied().unwrap_or(model.cfg.n_layer) - 1;
@@ -77,6 +238,7 @@ pub fn load(path: &Path, ctx: usize) -> Result<Loaded> {
         let t = std::time::Instant::now();
         model.warm_up()?;
         eprintln!("nanochonk: the cards' kernels built by a warm-up in {:.1} s", t.elapsed().as_secs_f64());
+        drafts = Drafts::new(&mut model)?.map(RefCell::new);
         kernel = "nemochonk on cards; routed experts on cards, in RAM, in the file";
     }
     // every model with routed experts gets the routing scrape; the store knows this one under this name
@@ -95,25 +257,33 @@ pub fn load(path: &Path, ctx: usize) -> Result<Loaded> {
     let text = |id: u32| tok.id_to_token(id).ok_or_else(|| anyhow!("the vocabulary has no token {id}"));
     let family = Family::MistralV15 { bos: text(bos)?, eos: text(eos)? };
     let codec = Arc::new(TextCodec { tok, bos, style: ChatStyle::MistralV15, stops: vec![eos] });
-    Ok(Loaded { model: Chonk { model, cap, bos, kernel, scraper }, codec, ctx: cap, template: g.meta_str("tokenizer.chat_template").map(str::to_string), family, kernel })
+    Ok(Loaded { model: Chonk {
+            model,
+            cap,
+            bos,
+            kernel,
+            scraper,
+            #[cfg(feature = "nanochonk-gpu")]
+            drafts,
+        }, codec, ctx: cap, template: g.meta_str("tokenizer.chat_template").map(str::to_string), family, kernel })
 }
 
 impl Decoder for Chonk {
     type Cache = ChonkCache;
     type Checkpoint = State;
     fn new_cache(&self) -> ChonkCache {
-        ChonkCache { st: self.model.new_state() }
+        ChonkCache { st: self.model.new_state(), len: 0 }
     }
     fn checkpoint(&self, cache: &mut ChonkCache, _base: Option<&State>) -> Option<State> {
         // on cards the delta-net layers' state lives there: fetch it, or the copy would be an old one
-        if let Err(e) = self.model.sync_state(&mut cache.st) {
+        if let Err(e) = settle(self.model, cache).and_then(|()| self.model.sync_state(&mut cache.st)) {
             eprintln!("nanochonk: no checkpoint ({e})");
             return None;
         }
         Some(cache.st.clone())
     }
     fn rewind(&self, cache: &mut ChonkCache, cp: &State) -> bool {
-        cache.st = cp.clone();
+        (cache.st, cache.len) = (cp.clone(), cp.pos);
         true
     }
     fn checkpoint_bytes(&self, cp: &State) -> usize {
@@ -129,13 +299,29 @@ impl Decoder for Chonk {
     }
     fn forward_vec(&self, tokens: &[u32], cache: &mut ChonkCache, all_logits: bool) -> Vec<f32> {
         assert!(!all_logits, "the nemochonk decoder returns the last position's logits only");
-        assert!(cache.st.pos + tokens.len() <= self.cap, "{} tokens do not fit the context of {}", cache.st.pos + tokens.len(), self.cap);
+        assert!(cache.len + tokens.len() <= self.cap, "{} tokens do not fit the context of {}", cache.len + tokens.len(), self.cap);
+        #[cfg(feature = "nanochonk-gpu")]
+        if let Some(d) = &self.drafts {
+            let mut d = d.borrow_mut();
+            if let (&[t], true) = (tokens, cache.len > 0) {
+                return d.after(self.model, cache, t, self.cap).expect("forward");
+            }
+            d.close(false);
+        }
+        settle(self.model, cache).expect("forward");
+        cache.len += tokens.len();
         self.model.forward_all(&mut cache.st, tokens, true).expect("forward").expect("at least one token")
     }
     fn scraper(&self) -> Option<&lb_capture::scrape::Scraper> {
         Some(&self.scraper)
     }
     fn after_request(&self, prompt: &[u32], generated: &[u32]) {
+        #[cfg(feature = "nanochonk-gpu")]
+        if let Some(d) = &self.drafts {
+            d.borrow_mut().after_request(generated.len());
+            // a draft that was taken back was recorded at the place of the right word after it
+            self.scraper.keep_last_per_position();
+        }
         // prefill and decode routes go to separate files, each labelled with its own phase
         if let Err(e) = self.scraper.flush_request(prompt, generated) {
             eprintln!("scrape flush failed: {e}");
@@ -143,6 +329,11 @@ impl Decoder for Chonk {
     }
     fn discard_request(&self) {
         self.scraper.take();
+        // (a pass that failed inside may hold it)
+        #[cfg(feature = "nanochonk-gpu")]
+        if let Some(mut d) = self.drafts.as_ref().and_then(|d| d.try_borrow_mut().ok()) {
+            d.close(false);
+        }
     }
     fn max_context(&self) -> usize {
         self.cap

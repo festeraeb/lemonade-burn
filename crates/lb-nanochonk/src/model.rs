@@ -575,8 +575,55 @@ impl<'a> Model<'a> {
         if self.on_engine().is_none() {
             return Ok(());
         }
+        self.unseen(|m| m.warm_up_run())
+    }
+
+    /// `f` with neither the pick counts nor the scraper seeing it.
+    fn unseen<T>(&mut self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         let (picks, scraper) = (self.picks.take(), self.scraper.take());
-        let run = || -> Result<()> {
+        let done = f(self);
+        (self.picks, self.scraper) = (picks, scraper);
+        done
+    }
+
+    /// Milliseconds of passes of these numbers of tokens (each checked and taken back to its first; the middle one of three) behind a text of
+    /// some length, and of a draft of the draft block (0: there is none): what a server starts from when it weighs drafts.
+    pub fn time_passes(&mut self, sizes: &[usize]) -> Result<(Vec<f64>, f64)> {
+        self.unseen(|m| {
+            let mut st = m.new_state();
+            let tok = |i: usize| (i as u32 * 7919 + 13) % m.cfg.n_vocab as u32;
+            m.forward_all(&mut st, &(0..128).map(tok).collect::<Vec<_>>(), true)?;
+            let middle = |mut v: Vec<f64>| {
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            };
+            let mut out = Vec::new();
+            for &n in sizes {
+                let mut ms = Vec::new();
+                for _ in 0..3 {
+                    let (at, t) = (st.pos, std::time::Instant::now());
+                    let toks: Vec<u32> = (at..at + n).map(tok).collect();
+                    if n == 1 {
+                        m.forward(&mut st, toks[0], true, None)?;
+                    } else {
+                        m.check(&mut st, &toks)?.ok_or_else(|| anyhow!("a pass of {n} tokens to check: the engine takes {}", m.check_most()))?;
+                        m.take_back(&mut st, at + 1)?;
+                    }
+                    ms.push(1e3 * t.elapsed().as_secs_f64());
+                }
+                out.push(middle(ms));
+            }
+            let mut ms = Vec::new();
+            for i in 0..if m.draft.is_some() { 5 } else { 0 } {
+                let t = std::time::Instant::now();
+                m.draft(&mut st, tok(i), 1, &mut |_| false)?;
+                ms.push(1e3 * t.elapsed().as_secs_f64());
+            }
+            Ok((out, if ms.is_empty() { 0.0 } else { middle(ms) }))
+        })
+    }
+
+    fn warm_up_run(&self) -> Result<()> {
             let mut st = self.new_state();
             let mut next = 0u32;
             // a prime step through the vocabulary: other tokens pick other experts, also in other numbers
@@ -597,10 +644,6 @@ impl<'a> Model<'a> {
                 self.draft(&mut st, toks[0], 2, &mut |_| true)?;
             }
             Ok(())
-        };
-        let done = run();
-        (self.picks, self.scraper) = (picks, scraper);
-        done
     }
 
     /// Make `st` hold everything of its sequence: an engine that keeps the delta-net layers' state on its cards hands it over.

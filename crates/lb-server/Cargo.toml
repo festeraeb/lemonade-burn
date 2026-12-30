@@ -42,7 +42,7 @@ glimmer-cuda = ["dep:lb-glimmer", "dep:lb-qwen4", "dep:lb-gguf", "dep:lb-q4-gpu"
 nanochonk = ["dep:lb-nanochonk", "dep:lb-gguf"]
 # ... with its big products on cards and its routed experts in tiers (cards, RAM, the weight file): LB_NC_CARDS and the
 # other LB_NC_* knobs (`lb_nanochonk::dev::attach_from_env`). Without LB_NC_CARDS the processors, as above.
-nanochonk-gpu = ["nanochonk", "lb-nanochonk/gpu"]
+nanochonk-gpu = ["nanochonk", "lb-nanochonk/gpu", "dep:lb-qwen4"]
 nanochonk-cuda = ["nanochonk-gpu", "lb-nanochonk/cuda"]
 nanochonk-vulkan = ["nanochonk-gpu", "lb-nanochonk/vulkan"]
 # AMD cards through ROCm's HIP (LB_NC_RUNTIME=hip); libamdhip64, libhiprtc and the device libraries are found at run time

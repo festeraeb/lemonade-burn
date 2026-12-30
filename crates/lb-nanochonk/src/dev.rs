@@ -212,6 +212,8 @@ struct Card {
     nets: HashMap<usize, DeltaNet>,
     /// what undoes the last checking pass in each of them
     kept: HashMap<usize, Kept>,
+    /// the first rows of the head: what the draft block's guesses are taken from ([`draft_vocab`])
+    guess: Option<Dense>,
     banks: HashMap<usize, Bank>,
     bufs: Bufs,
 }
@@ -323,11 +325,15 @@ impl Card {
     /// Launch `out[o_off ..] = W . x[x_off ..]`; `x_len` and `out_len` are the buffers' lengths in floats. Returns the rows.
     #[allow(clippy::too_many_arguments)]
     fn mv_at(&self, k: usize, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize) -> usize {
-        match &self.dense[&k] {
+        self.mv_of(&self.dense[&k], x, x_len, x_off, out, out_len, o_off)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn mv_of(&self, w: &Dense, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize) -> usize {
+        match w {
             Dense::Iq(m) => self.iq_mv(m, x, x_len, x_off, out, out_len, o_off),
             Dense::Q8(m) => m.go(&self.gpu, x, x_len, (x_off, 0, 1), out, out_len, (o_off, 0), 1, &self.zero, 2, self.tune.q8_lanes),
         }
-        self.dense[&k].rows()
+        w.rows()
     }
     /// [`Self::mv_at`] for `m` tokens, a row every `x_stride` and `o_stride` floats: the weights are read and unpacked once for all of them.
     #[allow(clippy::too_many_arguments)]
@@ -667,6 +673,12 @@ pub fn dense_kinds<'r>(m: &'r Model<'_>, room: &'r mut Vec<Vec<u8>>) -> Vec<(Str
     kinds.into_iter().zip(room.iter()).map(|((name, n, ty, rows, cols), b)| (name, n, QuantMat::new(ty, rows, cols, b))).collect()
 }
 
+/// Words of the vocabulary the draft block guesses from, the first ones: a tokenizer gives the common pieces the low numbers, and a guess need
+/// not be exact (the trunk's own head, over all words, decides). `LB_NC_DRAFT_VOCAB`; default a quarter.
+pub fn draft_vocab(n_vocab: usize) -> usize {
+    std::env::var("LB_NC_DRAFT_VOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(n_vocab / 4).clamp(1, n_vocab)
+}
+
 /// The expert layers and the bytes of one routed expert (its `up` and its `down`).
 pub fn expert_layers(m: &Model<'_>) -> (Vec<usize>, usize) {
     let mut layers = Vec::new();
@@ -753,7 +765,7 @@ impl DevEngine {
                 loaded.quick.push(quick.is_some());
                 let (hin, sent) = quick.as_ref().map_or_else(|| (z(parts * hin_len), gpu.upload_u32(vec![0u32; parts * IDS])), |q| (q.hin.h.clone(), q.ids.h.clone()));
                 let bufs = Bufs { parts, quick, hin, hin_len, ids: sent, out: z(parts * out_len), out_len, r_at, nar_at, logits: z(heads * c.n_vocab), heads, h_len, hx_len, ys_len, mx_len, y_len, lb, blk };
-                Card { no: ci, tune: Tune::of(&gpu), gpu, tab, inputs: HashMap::new(), ids, zero, hbuf: HashMap::new(), dense: HashMap::new(), stacks: HashMap::new(), nets: HashMap::new(), kept: HashMap::new(), banks: HashMap::new(), bufs }
+                Card { no: ci, tune: Tune::of(&gpu), gpu, tab, inputs: HashMap::new(), ids, zero, hbuf: HashMap::new(), dense: HashMap::new(), stacks: HashMap::new(), nets: HashMap::new(), kept: HashMap::new(), guess: None, banks: HashMap::new(), bufs }
             })
             .collect();
         // 1. the dense matrices: a layer's on the layer's card, the head on the last layer's
@@ -801,6 +813,10 @@ impl DevEngine {
                 if il + 1 == nl {
                     put(&m.w.output, "the head")?;
                 }
+            }
+            if all > nl {
+                let card = &mut cards[layer_card[nl]];
+                card.guess = card.dense.get(&key(&m.w.output)).map(|d| d.view(0, draft_vocab(c.n_vocab)));
             }
             for (ci, card) in cards.iter().enumerate() {
                 card.gpu.sync().map_err(|e| format!("card {ci} after the dense matrices: {e}"))?;
@@ -1010,7 +1026,10 @@ impl DevEngine {
                     done("delta-net step");
                 }
             }
-            if w.head {
+            if let (true, Some(guess)) = (w.head && il >= c.n_layer, &card.guess) {
+                card.mv_of(guess, &lb.nxt, n, 0, &b.logits, b.heads * c.n_vocab, 0);
+                done("the draft block's head");
+            } else if w.head {
                 card.mv_at(key(&m.w.output), &lb.nxt, n, 0, &b.logits, b.heads * c.n_vocab, 0);
                 done("head");
             }
@@ -1367,7 +1386,7 @@ impl DevEngine {
                 ops::tell(&card.gpu, &b.out, b.parts * b.out_len, b.out_len, mine.len(), [(0, 3 * n), (b.r_at, b.out_len - b.r_at), (3 * n, g_n)], &q.mail, 0);
                 let heads = mine.iter().filter(|&&i| matches!(&works[i], Work::Layer(w) if w.head)).count();
                 if heads > 0 {
-                    ops::tell(&card.gpu, &b.logits, b.heads * m.cfg.n_vocab, m.cfg.n_vocab, heads, [(0, m.cfg.n_vocab), (0, 0), (0, 0)], &q.mail, b.parts * b.out_len);
+                    ops::tell(&card.gpu, &b.logits, b.heads * m.cfg.n_vocab, m.cfg.n_vocab, heads, [(0, self.words(m, card, &works[mine[0]])), (0, 0), (0, 0)], &q.mail, b.parts * b.out_len);
                 }
                 ops::seal(&card.gpu, &q.mail);
                 card.gpu.submit_now();
@@ -1402,7 +1421,7 @@ impl DevEngine {
                 unsafe {
                     outs[ci] = Cow::Borrowed(q.mail.f32s(0, mine.len() * b.out_len));
                     if heads > 0 {
-                        logits = Some(q.mail.f32s(b.parts * b.out_len, heads * m.cfg.n_vocab).to_vec());
+                        logits = Some(q.mail.f32s(b.parts * b.out_len, heads * self.words(m, card, &works[mine[0]])).to_vec());
                     }
                 }
                 // the library frees what a launch used when somebody waits for the queue
@@ -1412,7 +1431,7 @@ impl DevEngine {
             } else {
                 let mut want = vec![(b.out.clone(), mine.len() * b.out_len)];
                 if heads > 0 {
-                    want.push((b.logits.clone(), heads * m.cfg.n_vocab));
+                    want.push((b.logits.clone(), heads * self.words(m, card, &works[mine[0]])));
                 }
                 let mut vals = card.gpu.read_all(want)?.into_iter();
                 outs[ci] = Cow::Owned(vals.next().unwrap());
@@ -1472,6 +1491,11 @@ impl DevEngine {
             on
         });
         Ok((logits, ended))
+    }
+
+    /// Words of the vocabulary a head behind this layer looks at.
+    fn words(&self, m: &Model<'_>, card: &Card, work: &Work) -> usize {
+        card.guess.as_ref().filter(|_| work.layer() >= m.cfg.n_layer).map_or(m.cfg.n_vocab, |g| g.rows())
     }
 
     /// The tokens of `st` changed what the cards hold: a new number for it, which the sequence carries.
