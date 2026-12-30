@@ -6,9 +6,15 @@ license = "MIT OR Apache-2.0"
 publish = false
 description = "Burn layers on an Intel Movidius stick: matrix product and 2-D convolution on ordinary Burn tensors."
 
+[features]
+# `lb-steps` also measures graphics cards: vulkan for any maker, cuda for NVIDIA
+vulkan = ["burn/vulkan"]
+cuda = ["burn/cuda"]
+
 [dependencies]
 burn = { version = "=0.22.1", default-features = false, features = ["std", "flex"] }
 anyhow.workspace = true
+serde_json.workspace = true
 clap = { version = "4", features = ["derive"] }
 # our pure-Rust host for the stick (a sibling checkout)
 movidius-rust = { path = "../../../../../codebase/repos/movidius-rust" }
@@ -16,3 +22,7 @@ movidius-rust = { path = "../../../../../codebase/repos/movidius-rust" }
 [[bin]]
 name = "lb-myriad-check"
 path = "src/bin/lb-myriad-check.rs"
+
+[[bin]]
+name = "lb-steps"
+path = "src/bin/lb-steps.rs"
