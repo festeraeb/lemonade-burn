@@ -234,6 +234,14 @@ pub fn attend(q: &[f32], kc: &[f32], vc: &[f32], n_head: usize, n_kv: usize, dim
     o
 }
 
+/// The largest of `v` and its share under softmax.
+pub fn top_share(v: &[f32]) -> (usize, f32) {
+    let best = argmax(v);
+    let top = v[best];
+    let sum: f64 = v.par_chunks(16384).map(|c| c.iter().map(|x| (x - top).exp() as f64).sum::<f64>()).sum();
+    (best, (1.0 / sum) as f32)
+}
+
 pub fn argmax(v: &[f32]) -> usize {
     let mut best = 0;
     for (i, x) in v.iter().enumerate() {

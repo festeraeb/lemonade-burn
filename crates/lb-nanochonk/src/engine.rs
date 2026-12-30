@@ -29,6 +29,29 @@ pub trait Engine: Send {
         None
     }
 
+    /// Most tokens [`Engine::check`] takes; 0: it cannot.
+    fn check_most(&self) -> usize {
+        0
+    }
+
+    /// Several tokens with the logits after each (`[token][vocabulary]`), so that [`Engine::take_back`] can undo all but the first.
+    /// `None` as for [`Engine::token`].
+    fn check(&mut self, _m: &Model<'_>, _st: &mut State, _toks: &[u32]) -> Option<Result<Vec<f32>, String>> {
+        None
+    }
+
+    /// Bring what the engine holds of the sequence, and `State::seen`, back to its first `keep` tokens (the caller cuts the rest of `st`).
+    fn take_back(&mut self, _m: &Model<'_>, _st: &mut State, _keep: usize) -> Result<(), String> {
+        Err("this engine cannot take tokens back".into())
+    }
+
+    /// One pass of the draft block on `streams` ([`Model::draft`]): the logits and the streams behind it. It adds a cell to the block's
+    /// attention in `st`. `None`: the engine has no such block.
+    #[allow(clippy::type_complexity)]
+    fn draft(&mut self, _m: &Model<'_>, _st: &mut State, _streams: &[f32]) -> Option<Result<(Vec<f32>, Vec<f32>), String>> {
+        None
+    }
+
     /// Copy into `st` what the engine holds of its sequence beyond `st` itself (the delta-net layers' state when it lives on
     /// the cards), so that `st` can be copied and used again later.
     fn save_state(&mut self, _st: &mut State) -> Result<(), String> {

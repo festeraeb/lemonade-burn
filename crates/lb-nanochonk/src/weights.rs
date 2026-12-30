@@ -128,78 +128,118 @@ fn port(g: &GgufSet, il: usize, which: &str, ns: usize) -> Result<Port> {
     })
 }
 
+/// How a sub-layer of the draft block meets the streams: there is one, in the place of the first; it is read as it is and added to.
+fn plain_port(ns: usize) -> Port {
+    let one = |i: usize| (i == 0) as u32 as f32;
+    Port { read: (0..ns).map(one).collect(), write: (0..ns).map(one).collect(), mix: (0..ns * ns).map(|i| (i % (ns + 1) == 0) as u32 as f32).collect() }
+}
+
+/// Layer `il` of the file. `draft`: the draft block, which has no hyper-connections (`build_mtp`): a layer whose ports are [`plain_port`]s.
+fn layer<'a>(g: &'a GgufSet, c: &Config, il: usize, draft: bool) -> Result<Layer<'a>> {
+    let (e, ns) = (c.n_embd, c.n_stream);
+    let port = |g: &GgufSet, il: usize, which: &str, ns: usize| if draft { Ok(plain_port(ns)) } else { port(g, il, which, ns) };
+    let n = |s: &str| format!("blk.{il}.{s}");
+    let mixer = match c.mixer[il] {
+        Mixer::Delta => {
+            let (h, d, v, r, k) = (c.groups, c.d_state, c.d_value, c.updates, c.d_conv);
+            let ch = c.conv_channels();
+            MixerW::Delta(Delta {
+                wq: qmat_shape(g, &n("attn_q.weight"), h * d, e)?,
+                wk: qmat_shape(g, &n("attn_k.weight"), h * d * r, e)?,
+                wv: qmat_shape(g, &n("attn_v.weight"), h * v * r, e)?,
+                wo: qmat_shape(g, &n("attn_output.weight"), e, h * v)?,
+                wg: qmat_shape(g, &n("attn_gate.weight"), h * v, e)?,
+                conv: vecf(g, &n("ssm_conv1d.weight"), k * ch)?,
+                alpha: qmat_shape(g, &n("ssm_alpha.weight"), h, e)?,
+                beta: qmat_shape(g, &n("ssm_beta.weight"), h * r, e)?,
+                a: vecf(g, &n("ssm_a.weight"), h)?,
+                dt_b: vecf(g, &n("ssm_dt.bias"), h)?,
+                norm: vecf(g, &n("ssm_norm.weight"), h * v)?,
+            })
+        }
+        Mixer::Attn => {
+            let (nh, hd) = (c.n_head, c.head_dim);
+            MixerW::Attn(Attn {
+                wq: qmat_shape(g, &n("attn_q.weight"), nh * hd, e)?,
+                wk: qmat_shape(g, &n("attn_k.weight"), hd, e)?,
+                wv: qmat_shape(g, &n("attn_v.weight"), hd, e)?,
+                wo: qmat_shape(g, &n("attn_output.weight"), e, nh * hd)?,
+                idx: Indexer {
+                    q_norm: vecf(g, &n("indexer.q_norm.weight"), e)?,
+                    q_norm_b: vecf(g, &n("indexer.q_norm.bias"), e)?,
+                    k_norm: vecf(g, &n("indexer.k_norm.weight"), c.idx_dim)?,
+                    k_norm_b: vecf(g, &n("indexer.k_norm.bias"), c.idx_dim)?,
+                    attn_q: qmat_shape(g, &n("indexer.attn_q_b.weight"), c.idx_dim * c.idx_heads, e)?,
+                    attn_k: qmat_shape(g, &n("indexer.attn_k.weight"), c.idx_dim, e)?,
+                    proj: qmat_shape(g, &n("indexer.proj.weight"), c.idx_heads, e)?,
+                },
+            })
+        }
+    };
+    let ffn = match c.ffn[il] {
+        FfnKind::None => FfnW::None,
+        FfnKind::Dense(ff) => FfnW::Dense {
+            norm: vecf(g, &n("ffn_norm.weight"), e)?,
+            port: port(g, il, "ffn", ns)?,
+            up: qmat_shape(g, &n("ffn_up.weight"), ff, e)?,
+            down: qmat_shape(g, &n("ffn_down.weight"), e, ff)?,
+        },
+        FfnKind::Moe(ff) => FfnW::Moe {
+            norm: vecf(g, &n("ffn_norm.weight"), e)?,
+            port: port(g, il, "ffn", ns)?,
+            moe: Box::new(Moe {
+                read: if draft { plain_port(ns).read } else { vecf(g, &n("hc_moe_read.weight"), ns)? },
+                pre_exp_norm: vecf(g, &n("ffn_pre_exp_norm.weight"), e)?,
+                gate_inp: qmat_shape(g, &n("ffn_gate_inp.weight"), c.n_expert, e)?,
+                probs_b: vecf(g, &n("exp_probs_b.bias"), c.n_expert)?,
+                latent_down: qmat_shape(g, &n("ffn_latent_down.weight"), c.latent, e)?,
+                latent_up: qmat_shape(g, &n("ffn_latent_up.weight"), e, c.latent)?,
+                routed_norm: vecf(g, &n("ffn_routed_norm.weight"), c.latent)?,
+                up_exps: qmat_shape(g, &n("ffn_up_exps.weight"), c.n_expert * ff, c.latent)?,
+                down_exps: qmat_shape(g, &n("ffn_down_exps.weight"), c.n_expert * c.latent, ff)?,
+                up_shexp: qmat_shape(g, &n("ffn_up_shexp.weight"), ff, e)?,
+                down_shexp: qmat_shape(g, &n("ffn_down_shexp.weight"), e, ff)?,
+                ff,
+            }),
+        },
+    };
+    Ok(Layer { attn_norm: vecf(g, &n("attn_norm.weight"), e)?, attn_port: port(g, il, "attn", ns)?, mixer, ffn })
+}
+
+/// The model's own draft block (`build_mtp`), from a file of its own: attention and routed experts as in a layer of the trunk (it is kept as one,
+/// behind the trunk's: `Weights::layers[n_layer]`), on `eh_proj . [norm(embedding of the token), norm(what the trunk's head read of the
+/// token before)]`. Its own head read guesses the token after; the embedding and the output matrix are the trunk's.
+pub struct Draft<'a> {
+    pub eh_proj: QuantMat<'a>,
+    pub enorm: Vec<f32>,
+    pub hnorm: Vec<f32>,
+    pub head_norm: Vec<f32>,
+    pub head_read: Vec<f32>,
+    pub file: &'a GgufSet,
+}
+
+impl<'a> Draft<'a> {
+    /// The block of `g`, layer `il` = the trunk's number of layers.
+    pub fn load(g: &'a GgufSet, c: &Config) -> Result<(Self, Layer<'a>)> {
+        let il = c.n_layer;
+        let n = |s: &str| format!("blk.{il}.nextn.{s}.weight");
+        let e = c.n_embd;
+        let d = Draft {
+            eh_proj: qmat_shape(g, &n("eh_proj"), e, 2 * e)?,
+            enorm: vecf(g, &n("enorm"), e)?,
+            hnorm: vecf(g, &n("hnorm"), e)?,
+            head_norm: vecf(g, &n("shared_head_norm"), e)?,
+            head_read: plain_port(c.n_stream).read,
+            file: g,
+        };
+        Ok((d, layer(g, c, il, true)?))
+    }
+}
+
 impl<'a> Weights<'a> {
     pub fn load(g: &'a GgufSet, c: &Config) -> Result<Self> {
         let (e, ns) = (c.n_embd, c.n_stream);
-        let mut layers = Vec::with_capacity(c.n_layer);
-        for il in 0..c.n_layer {
-            let n = |s: &str| format!("blk.{il}.{s}");
-            let mixer = match c.mixer[il] {
-                Mixer::Delta => {
-                    let (h, d, v, r, k) = (c.groups, c.d_state, c.d_value, c.updates, c.d_conv);
-                    let ch = c.conv_channels();
-                    MixerW::Delta(Delta {
-                        wq: qmat_shape(g, &n("attn_q.weight"), h * d, e)?,
-                        wk: qmat_shape(g, &n("attn_k.weight"), h * d * r, e)?,
-                        wv: qmat_shape(g, &n("attn_v.weight"), h * v * r, e)?,
-                        wo: qmat_shape(g, &n("attn_output.weight"), e, h * v)?,
-                        wg: qmat_shape(g, &n("attn_gate.weight"), h * v, e)?,
-                        conv: vecf(g, &n("ssm_conv1d.weight"), k * ch)?,
-                        alpha: qmat_shape(g, &n("ssm_alpha.weight"), h, e)?,
-                        beta: qmat_shape(g, &n("ssm_beta.weight"), h * r, e)?,
-                        a: vecf(g, &n("ssm_a.weight"), h)?,
-                        dt_b: vecf(g, &n("ssm_dt.bias"), h)?,
-                        norm: vecf(g, &n("ssm_norm.weight"), h * v)?,
-                    })
-                }
-                Mixer::Attn => {
-                    let (nh, hd) = (c.n_head, c.head_dim);
-                    MixerW::Attn(Attn {
-                        wq: qmat_shape(g, &n("attn_q.weight"), nh * hd, e)?,
-                        wk: qmat_shape(g, &n("attn_k.weight"), hd, e)?,
-                        wv: qmat_shape(g, &n("attn_v.weight"), hd, e)?,
-                        wo: qmat_shape(g, &n("attn_output.weight"), e, nh * hd)?,
-                        idx: Indexer {
-                            q_norm: vecf(g, &n("indexer.q_norm.weight"), e)?,
-                            q_norm_b: vecf(g, &n("indexer.q_norm.bias"), e)?,
-                            k_norm: vecf(g, &n("indexer.k_norm.weight"), c.idx_dim)?,
-                            k_norm_b: vecf(g, &n("indexer.k_norm.bias"), c.idx_dim)?,
-                            attn_q: qmat_shape(g, &n("indexer.attn_q_b.weight"), c.idx_dim * c.idx_heads, e)?,
-                            attn_k: qmat_shape(g, &n("indexer.attn_k.weight"), c.idx_dim, e)?,
-                            proj: qmat_shape(g, &n("indexer.proj.weight"), c.idx_heads, e)?,
-                        },
-                    })
-                }
-            };
-            let ffn = match c.ffn[il] {
-                FfnKind::None => FfnW::None,
-                FfnKind::Dense(ff) => FfnW::Dense {
-                    norm: vecf(g, &n("ffn_norm.weight"), e)?,
-                    port: port(g, il, "ffn", ns)?,
-                    up: qmat_shape(g, &n("ffn_up.weight"), ff, e)?,
-                    down: qmat_shape(g, &n("ffn_down.weight"), e, ff)?,
-                },
-                FfnKind::Moe(ff) => FfnW::Moe {
-                    norm: vecf(g, &n("ffn_norm.weight"), e)?,
-                    port: port(g, il, "ffn", ns)?,
-                    moe: Box::new(Moe {
-                        read: vecf(g, &n("hc_moe_read.weight"), ns)?,
-                        pre_exp_norm: vecf(g, &n("ffn_pre_exp_norm.weight"), e)?,
-                        gate_inp: qmat_shape(g, &n("ffn_gate_inp.weight"), c.n_expert, e)?,
-                        probs_b: vecf(g, &n("exp_probs_b.bias"), c.n_expert)?,
-                        latent_down: qmat_shape(g, &n("ffn_latent_down.weight"), c.latent, e)?,
-                        latent_up: qmat_shape(g, &n("ffn_latent_up.weight"), e, c.latent)?,
-                        routed_norm: vecf(g, &n("ffn_routed_norm.weight"), c.latent)?,
-                        up_exps: qmat_shape(g, &n("ffn_up_exps.weight"), c.n_expert * ff, c.latent)?,
-                        down_exps: qmat_shape(g, &n("ffn_down_exps.weight"), c.n_expert * c.latent, ff)?,
-                        up_shexp: qmat_shape(g, &n("ffn_up_shexp.weight"), ff, e)?,
-                        down_shexp: qmat_shape(g, &n("ffn_down_shexp.weight"), e, ff)?,
-                        ff,
-                    }),
-                },
-            };
-            layers.push(Layer { attn_norm: vecf(g, &n("attn_norm.weight"), e)?, attn_port: port(g, il, "attn", ns)?, mixer, ffn });
-        }
+        let layers = (0..c.n_layer).map(|il| layer(g, c, il, false)).collect::<Result<Vec<_>>>()?;
         Ok(Weights {
             tok_embd: qmat_shape(g, "token_embd.weight", c.n_vocab, e)?,
             output: qmat_shape(g, "output.weight", c.n_vocab, e)?,

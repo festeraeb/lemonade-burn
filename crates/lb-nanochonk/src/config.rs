@@ -159,6 +159,23 @@ impl Config {
         Ok(c)
     }
 
+    /// Take in the layer of the draft file `g` as layer `n_layer`, behind the trunk's (`n_layer` stays the trunk's number).
+    pub fn add_draft(&mut self, g: &GgufSet) -> Result<()> {
+        if g.meta_str("general.architecture") != Some("nemochonk") || g.meta_u64("nemochonk.nextn_predict_layers") != Some(1) {
+            bail!("not a file with the draft (MTP) block of a nemochonk model");
+        }
+        let n = g.meta_u64("nemochonk.block_count").unwrap_or(0) as usize;
+        let same = |k: &str, v: usize| g.meta_u64(&format!("nemochonk.{k}")) == Some(v as u64);
+        if n != self.n_layer + 1 || !same("embedding_length", self.n_embd) || !same("expert_count", self.n_expert) || !same("moe_latent_size", self.latent) || !same("attention.head_count", self.n_head) || !same("attention.indexer.top_k", self.idx_top_k) {
+            bail!("the draft block belongs to another model ({n} blocks, this one has {} and the draft)", self.n_layer);
+        }
+        let ff = per_layer(g, "nemochonk.expert_feed_forward_length", n)?[self.n_layer];
+        self.mixer.push(Mixer::Attn);
+        self.ffn.push(FfnKind::Moe(ff));
+        self.n_expert_used.push(per_layer(g, "nemochonk.expert_used_count", n)?[self.n_layer]);
+        Ok(())
+    }
+
     /// channels of the delta-net's convolution: q, then `updates` keys, then `updates` values, each for every head
     pub fn conv_channels(&self) -> usize {
         self.groups * (self.d_state + self.updates * (self.d_state + self.d_value))

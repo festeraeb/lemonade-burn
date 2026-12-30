@@ -4,7 +4,7 @@ use crate::prof;
 use crate::config::{Config, FfnKind, Mixer};
 use crate::math::{self, DeltaGeom};
 use crate::tap::{self, Taps};
-use crate::weights::{sub, Attn, Delta, FfnW, Indexer, Layer, MixerW, Moe, Weights};
+use crate::weights::{sub, Attn, Delta, Draft, FfnW, Indexer, Layer, MixerW, Moe, Weights};
 use crate::engine::Engine;
 use crate::tiers::Counts;
 use anyhow::{anyhow, Result};
@@ -15,6 +15,8 @@ use std::sync::Mutex;
 pub struct Model<'a> {
     pub cfg: Config,
     pub w: Weights<'a>,
+    /// The model's own draft block, when its file was given ([`Model::add_draft`]).
+    pub draft: Option<Draft<'a>>,
     /// Reproduce what llama.cpp's processor path does to the numbers on the way: the input of every product with a quantised
     /// matrix is rounded to that matrix's dot type (Q8_0 here), and the keys, values and queries of attention are rounded
     /// to half precision (its cache type). Off = exact f32 products.
@@ -45,6 +47,10 @@ pub struct State {
     pub(crate) vc: Vec<Vec<f32>>,
     /// per attention layer: the indexer's key of every cell
     pub(crate) ik: Vec<Vec<f32>>,
+    /// the tokens themselves
+    pub toks: Vec<u32>,
+    /// with a draft block: what the head read of the last token (`result_norm`), which the block meets together with the token after it
+    pub(crate) seen: Vec<f32>,
     /// An engine that keeps the delta-net layers' state on its cards marks here which of its states this sequence is (0: none)
     /// and whether `conv` and `s` above are still the newest (`Model::sync_state` fetches them). Copy a state only after a sync.
     pub(crate) card: u64,
@@ -70,6 +76,9 @@ pub struct Feed<'f> {
     pub moe_out: Option<&'f [f32]>,
 }
 
+/// Cells of a sequence that one task of the indexer scores.
+const CELLS_A_TASK: usize = 256;
+
 /// `out[r] = W[r, :] . x`.
 fn matvec_raw(w: &QuantMat<'_>, x: &[f32]) -> Vec<f32> {
     debug_assert_eq!(x.len(), w.cols);
@@ -86,12 +95,21 @@ impl<'a> Model<'a> {
     pub fn load(g: &'a GgufSet) -> Result<Self> {
         let cfg = Config::from_gguf(g)?;
         let w = Weights::load(g, &cfg)?;
-        Ok(Model { cfg, w, round: std::env::var("LB_NANOCHONK_ROUND").map(|v| v == "1").unwrap_or(false), engine: None, picks: None, scraper: None, at: std::sync::atomic::AtomicUsize::new(0) })
+        Ok(Model { cfg, w, draft: None, round: std::env::var("LB_NANOCHONK_ROUND").map(|v| v == "1").unwrap_or(false), engine: None, picks: None, scraper: None, at: std::sync::atomic::AtomicUsize::new(0) })
+    }
+
+    /// Take the draft block of the file `g` in (before an engine is attached). Every sequence then keeps the block's attention cells too.
+    pub fn add_draft(&mut self, g: &'a GgufSet) -> Result<()> {
+        self.cfg.add_draft(g)?;
+        let (d, l) = Draft::load(g, &self.cfg)?;
+        self.w.layers.push(l);
+        self.draft = Some(d);
+        Ok(())
     }
 
     pub fn new_state(&self) -> State {
         let c = &self.cfg;
-        let n = c.n_layer;
+        let n = self.w.layers.len();
         let delta = |il: usize| c.mixer[il] == Mixer::Delta;
         State {
             pos: 0,
@@ -100,6 +118,8 @@ impl<'a> Model<'a> {
             kc: vec![Vec::new(); n],
             vc: vec![Vec::new(); n],
             ik: vec![Vec::new(); n],
+            toks: Vec::new(),
+            seen: self.draft.as_ref().map_or(Vec::new(), |_| vec![0f32; c.n_embd]),
             card: 0,
             host_fresh: true,
         }
@@ -217,9 +237,17 @@ impl<'a> Model<'a> {
         let q = mm(&ix.attn_q, &math::layer_norm(x, &ix.q_norm, &ix.q_norm_b, c.eps_ln));
         let scale = 1.0 / ((dim * heads) as f32).sqrt();
         let w: Vec<f32> = mm(&ix.proj, x).into_iter().map(|v| v * scale).collect();
-        let scores: Vec<f32> = keys.par_chunks(dim).map(|kc| (0..heads).map(|h| math::dot(&q[h * dim..(h + 1) * dim], kc).max(0.0) * w[h]).sum()).collect();
+        let s = crate::fast::kern::simd();
+        let mut scores = vec![0f32; cells];
+        scores.par_chunks_mut(CELLS_A_TASK).zip(keys.par_chunks(CELLS_A_TASK * dim)).for_each(|(o, ks)| {
+            for (o, kc) in o.iter_mut().zip(ks.chunks_exact(dim)) {
+                *o = (0..heads).map(|h| crate::fast::kern::dot(s, &q[h * dim..(h + 1) * dim], kc).max(0.0) * w[h]).sum();
+            }
+        });
         let mut ids: Vec<usize> = (0..cells).collect();
-        ids.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+        // which cells are the best is all that matters, not their order (sorting all of them, eight layers a token, was what made long
+        // texts slow to write)
+        ids.select_nth_unstable_by(c.idx_top_k - 1, |&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
         ids.truncate(c.idx_top_k);
         ids.sort_unstable();
         Some(ids)
@@ -382,6 +410,134 @@ impl<'a> Model<'a> {
         self.read(streams, &self.w.head_read, &self.w.output_norm)
     }
 
+    /// The read a head makes after layer `il`: the trunk's after its last, the draft block's after its own.
+    pub(crate) fn head_of(&self, il: usize) -> (&[f32], &[f32]) {
+        match &self.draft {
+            Some(d) if il >= self.cfg.n_layer => (&d.head_read, &d.head_norm),
+            _ => (&self.w.head_read, &self.w.output_norm),
+        }
+    }
+
+    /// What the draft block works on (`build_mtp`): the token `tok` and `seen`, what the head read of the token before it. As the streams of a
+    /// layer, the first of which is the block's.
+    pub(crate) fn draft_streams(&self, d: &Draft<'_>, tok: u32, seen: &[f32]) -> Result<Vec<f32>> {
+        let n = self.cfg.n_embd;
+        let e = self.embed(tok)?;
+        let mut eh = math::rms_norm_w(&e[..n], &d.enorm, self.cfg.eps);
+        eh.extend(math::rms_norm_w(seen, &d.hnorm, self.cfg.eps));
+        let mut x = if self.round { self.mm(&d.eh_proj, &eh) } else { crate::fast::host::mv(crate::fast::kern::simd(), &d.eh_proj, &eh) };
+        x.resize(n * self.cfg.n_stream, 0.0);
+        Ok(x)
+    }
+
+    /// The trunk went over the tokens `toks` and its head read `hs` of them: the draft block's attention takes the same tokens in (its cells only; its
+    /// experts matter to nobody but the token it guesses from).
+    pub(crate) fn follow(&self, st: &mut State, toks: &[u32], hs: Vec<Vec<f32>>) {
+        let (Some(d), il) = (&self.draft, self.cfg.n_layer) else { return };
+        let MixerW::Attn(a) = &self.w.layers[il].mixer else { return };
+        assert_eq!(toks.len(), hs.len(), "the draft block follows every token");
+        let s = crate::fast::kern::simd();
+        let mm = |w: &QuantMat<'_>, x: &[f32]| if self.round { self.mm(w, x) } else { crate::fast::host::mv(s, w, x) };
+        let first = std::mem::take(&mut st.seen);
+        let cell = |i: usize| -> [Vec<f32>; 3] {
+            let x = self.draft_streams(d, toks[i], if i == 0 { &first } else { &hs[i - 1] }).expect("a token the trunk has taken");
+            let cur = math::rms_norm_w(&x[..self.cfg.n_embd], &self.w.layers[il].attn_norm, self.cfg.eps);
+            let (mut k, mut v) = (mm(&a.wk, &cur), mm(&a.wv, &cur));
+            if self.round {
+                f16r(&mut k);
+                f16r(&mut v);
+            }
+            [k, v, self.indexer_key(&a.idx, &cur, self.round, &mm)]
+        };
+        let cells: Vec<[Vec<f32>; 3]> = if toks.len() > 1 { (0..toks.len()).into_par_iter().map(cell).collect() } else { vec![cell(0)] };
+        for [k, v, ik] in cells {
+            st.kc[il].extend(k);
+            st.vc[il].extend(v);
+            st.ik[il].extend(ik);
+        }
+        st.seen = hs.into_iter().next_back().unwrap_or(first);
+    }
+
+    /// Forget the draft block's cells beyond the first `n`.
+    pub(crate) fn unfollow(&self, st: &mut State, n: usize) {
+        let il = self.cfg.n_layer;
+        st.kc[il].truncate(n * self.cfg.head_dim);
+        st.vc[il].truncate(n * self.cfg.head_dim);
+        st.ik[il].truncate(n * self.cfg.idx_dim);
+    }
+
+    /// What the draft block expects behind `tok`, the token that comes next in `st`, and behind its own guesses: at most `most` tokens, each with
+    /// how likely the block says it is, as long as `more` (given those so far) wants another. `st` is as it was afterwards. Empty without a block.
+    pub fn draft(&self, st: &mut State, tok: u32, most: usize, more: &mut dyn FnMut(&[f32]) -> bool) -> Result<(Vec<u32>, Vec<f32>)> {
+        let (mut toks, mut said) = (Vec::new(), Vec::new());
+        let (Some(d), il) = (&self.draft, self.cfg.n_layer) else { return Ok((toks, said)) };
+        let cells = st.kc[il].len() / self.cfg.head_dim;
+        let (mut tok, mut seen) = (tok, st.seen.clone());
+        let mut run = || -> Result<()> {
+            while toks.len() < most && (toks.is_empty() || more(&said)) {
+                let mut streams = self.draft_streams(d, tok, &seen)?;
+                let on_cards = self.on_engine().and_then(|e| e.lock().unwrap().draft(self, st, &streams));
+                let logits = match on_cards {
+                    Some(r) => {
+                        let (logits, after) = r.map_err(|e| anyhow!("the engine failed in the draft block: {e}"))?;
+                        streams = after;
+                        logits
+                    }
+                    None => {
+                        self.layer(il, &mut streams, st, &mut None);
+                        let (r, n) = self.head_of(il);
+                        self.logits(&self.read(&streams, r, n))
+                    }
+                };
+                let (r, n) = self.head_of(il);
+                seen = self.read(&streams, r, n);
+                let (t, p) = math::top_share(&logits);
+                (tok, _) = (t as u32, toks.push(t as u32));
+                said.push(p);
+            }
+            Ok(())
+        };
+        let done = run();
+        self.unfollow(st, cells);
+        done.map(|()| (toks, said))
+    }
+
+    /// The tokens `toks` with the logits after EACH, `[token][vocabulary]`: a token and its drafts. Up to `Engine::check_most` tokens; afterwards
+    /// [`Model::take_back`] may forget the last ones. `None`: the engine cannot (or there is none), nothing was run.
+    pub fn check(&self, st: &mut State, toks: &[u32]) -> Result<Option<Vec<f32>>> {
+        let Some(e) = self.on_engine() else { return Ok(None) };
+        let Some(r) = e.lock().unwrap().check(self, st, toks) else { return Ok(None) };
+        let out = r.map_err(|e| anyhow!("the engine failed in {} tokens to check: {e}", toks.len()))?;
+        st.pos += toks.len();
+        st.toks.extend_from_slice(toks);
+        Ok(Some(out))
+    }
+
+    /// Most tokens [`Model::check`] takes; 0: none.
+    pub fn check_most(&self) -> usize {
+        self.on_engine().map_or(0, |e| e.lock().unwrap().check_most())
+    }
+
+    /// Make `st` hold its first `keep` tokens only. The ones to go are among those of the last [`Model::check`], its first token stays.
+    pub fn take_back(&self, st: &mut State, keep: usize) -> Result<()> {
+        if keep == st.pos {
+            return Ok(());
+        }
+        let e = self.on_engine().ok_or_else(|| anyhow!("nothing to take back without an engine"))?;
+        e.lock().unwrap().take_back(self, st, keep).map_err(|e| anyhow!("taking tokens back: {e}"))?;
+        let c = &self.cfg;
+        for il in 0..self.w.layers.len() {
+            if c.mixer[il] == Mixer::Attn {
+                st.kc[il].truncate(keep * c.head_dim);
+                st.vc[il].truncate(keep * c.head_dim);
+                st.ik[il].truncate(keep * c.idx_dim);
+            }
+        }
+        st.toks.truncate(keep);
+        st.pos = keep;
+        Ok(())
+    }
+
     pub fn logits(&self, h: &[f32]) -> Vec<f32> {
         self.mm1(&self.w.output, h)
     }
@@ -393,6 +549,7 @@ impl<'a> Model<'a> {
             if let Some(r) = e.lock().unwrap().tokens(self, st, toks, want_logits) {
                 let out = r.map_err(|e| anyhow!("the engine failed in {} tokens: {e}", toks.len()))?;
                 st.pos += toks.len();
+                st.toks.extend_from_slice(toks);
                 return Ok(out);
             }
         }
@@ -432,6 +589,13 @@ impl<'a> Model<'a> {
                     .collect();
                 self.forward_all(&mut st, &toks, true)?;
             }
+            for n in 2..=self.check_most() {
+                let toks: Vec<u32> = (0..n as u32).map(|i| (next + 7919 * (i + 1)) % self.cfg.n_vocab as u32).collect();
+                let at = st.pos;
+                self.check(&mut st, &toks)?;
+                self.take_back(&mut st, at + n / 2)?;
+                self.draft(&mut st, toks[0], 2, &mut |_| true)?;
+            }
             Ok(())
         };
         let done = run();
@@ -458,6 +622,7 @@ impl<'a> Model<'a> {
             if let Some(r) = e.lock().unwrap().token(self, st, tok, want_logits) {
                 let out = r.map_err(|e| anyhow!("the engine failed in a token: {e}"))?;
                 st.pos += 1;
+                st.toks.push(tok);
                 return Ok(out);
             }
         }
@@ -470,6 +635,11 @@ impl<'a> Model<'a> {
             self.layer(il, &mut streams, st, &mut taps);
         }
         st.pos += 1;
+        st.toks.push(tok);
+        if self.draft.is_some() {
+            let h = self.head_norm(&streams);
+            self.follow(st, &[tok], vec![h]);
+        }
         let done = |m: &Self| -> Result<()> {
             match m.on_engine() {
                 Some(e) => e.lock().unwrap().token_done().map_err(|e| anyhow!("the engine at the end of a token: {e}")),

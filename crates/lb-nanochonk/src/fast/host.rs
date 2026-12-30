@@ -155,6 +155,60 @@ pub fn delta_mid(s: Simd, geo: &DeltaGeom, kd: usize, taps: &[f32], six: [&[f32]
     out
 }
 
+/// Cells a task of [`attend`] takes: their keys (or values) stay in a core's own cache while every head reads them.
+const CELLS: usize = 64;
+
+/// `math::attend` for one key/value head shared by all query heads (this family), its sums in another order: every cell is fetched once for
+/// all heads, not once a head.
+pub fn attend(s: Simd, q: &[f32], kc: &[f32], vc: &[f32], n_head: usize, dim: usize, cells: Option<&[usize]>) -> Vec<f32> {
+    let m = cells.map_or(kc.len() / dim, |c| c.len());
+    let cell = |i: usize| cells.map_or(i, |c| c[i]);
+    let scale = 1.0 / (dim as f32).sqrt();
+    // [cell][head]
+    let mut p = vec![0f32; m * n_head];
+    let score = |(t, o): (usize, &mut [f32])| {
+        for (i, o) in o.chunks_exact_mut(n_head).enumerate() {
+            let k = &kc[cell(t * CELLS + i) * dim..][..dim];
+            for (o, qh) in o.iter_mut().zip(q.chunks_exact(dim)) {
+                *o = kern::dot(s, qh, k) * scale;
+            }
+        }
+    };
+    let many = m > 2 * CELLS;
+    if many {
+        p.par_chunks_mut(CELLS * n_head).enumerate().for_each(score);
+    } else {
+        p.chunks_mut(CELLS * n_head).enumerate().for_each(score);
+    }
+    let mut top = vec![f32::NEG_INFINITY; n_head];
+    p.chunks_exact(n_head).for_each(|r| top.iter_mut().zip(r).for_each(|(t, v)| *t = t.max(*v)));
+    p.chunks_exact_mut(n_head).for_each(|r| r.iter_mut().zip(&top).for_each(|(v, t)| *v -= t));
+    if many {
+        p.par_chunks_mut(CELLS * n_head).for_each(|r| kern::exp(s, r));
+    } else {
+        kern::exp(s, &mut p);
+    }
+    let mut sum = vec![0f32; n_head];
+    p.chunks_exact(n_head).for_each(|r| sum.iter_mut().zip(r).for_each(|(t, v)| *t += v));
+    let gather = |(t, r): (usize, &[f32])| {
+        let mut o = vec![0f32; n_head * dim];
+        for (i, r) in r.chunks_exact(n_head).enumerate() {
+            let v = &vc[cell(t * CELLS + i) * dim..][..dim];
+            for ((oh, p), z) in o.chunks_exact_mut(dim).zip(r).zip(&sum) {
+                kern::axpy(s, p / z, v, oh);
+            }
+        }
+        o
+    };
+    let add = |mut a: Vec<f32>, b: Vec<f32>| {
+        a.iter_mut().zip(&b).for_each(|(a, b)| *a += b);
+        a
+    };
+    // the parts are added in their order, so that a text is the same every time
+    let parts: Vec<Vec<f32>> = if many { p.par_chunks(CELLS * n_head).enumerate().map(gather).collect() } else { p.chunks(CELLS * n_head).enumerate().map(gather).collect() };
+    parts.into_iter().reduce(add).unwrap_or_else(|| vec![0f32; n_head * dim])
+}
+
 /// `math::route` without sorting all the scores: the `keep` best by the biased score (ties to the lower index), their unbiased
 /// scores divided by their sum and scaled.
 pub fn route(s: Simd, logits: &[f32], bias: &[f32], keep: usize, bias_on_logits: bool, norm: bool, scale: f32) -> (Vec<usize>, Vec<f32>) {
@@ -234,6 +288,22 @@ mod tests {
         let top = b.iter().fold(1e-30f32, |m, v| m.max(v.abs()));
         let d = a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs())) / top;
         assert!(d < tol, "differs by {d:e}");
+    }
+
+    #[test]
+    fn attention_is_that_of_math_with_and_without_chosen_cells() {
+        let mut r = rng(91);
+        let (heads, dim) = (4usize, 32usize);
+        for n in [1usize, 5, 130, 700] {
+            let q: Vec<f32> = (0..heads * dim).map(|_| r() * 2.0).collect();
+            let kc: Vec<f32> = (0..n * dim).map(|_| r()).collect();
+            let vc: Vec<f32> = (0..n * dim).map(|_| r()).collect();
+            let some: Vec<usize> = (0..n).filter(|i| i % 3 != 1).collect();
+            for s in levels() {
+                near(&attend(s, &q, &kc, &vc, heads, dim, None), &math::attend(&q, &kc, &vc, heads, 1, dim, None, false), 2e-6);
+                near(&attend(s, &q, &kc, &vc, heads, dim, Some(&some)), &math::attend(&q, &kc, &vc, heads, 1, dim, Some(&some), false), 2e-6);
+            }
+        }
     }
 
     fn levels() -> Vec<Simd> {

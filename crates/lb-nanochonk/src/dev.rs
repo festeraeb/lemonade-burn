@@ -28,6 +28,7 @@
 use crate::engine::Engine;
 use crate::far::{Ask, Far, FarKnobs};
 use crate::fast::host;
+use crate::few;
 use crate::fast::kern::{self, Simd};
 use crate::math::DeltaGeom;
 use crate::model::State;
@@ -59,7 +60,7 @@ const MAX_K: usize = 16;
 /// Words a token has in `Bufs::ids`: its experts for the way up and for the way down, a pair each, and its run among the block's outputs.
 const IDS: usize = 4 * MAX_K + 2;
 /// Fewest tokens that are read as a block.
-const BLOCK_MIN: usize = 4;
+const BLOCK_MIN: usize = 2;
 /// Tokens between two writes of the pick counts.
 const COUNT_EVERY: usize = 512;
 
@@ -173,6 +174,8 @@ pub struct Tune {
     pub mx_sub: bool,
     /// units a row of a head's state in the delta-net's update (`nanochonk_ops::DeltaNet`)
     pub delta_lanes: usize,
+    /// a token and its drafts take the kernels of [`few::pick`] (`LB_NC_FEW=0`: tiles, as a longer block)
+    pub few: bool,
 }
 
 impl Tune {
@@ -180,7 +183,7 @@ impl Tune {
         let n = |name: &str, d: usize| g.knob(name).and_then(|v| v.parse().ok()).unwrap_or(d);
         // not measured on a card of this kind: q8mv's own default on CUDA (found on a P100), the generic kernel elsewhere
         let q8 = n("LB_Q8MV_LANES", if g.is_cuda() { lb_q4_gpu::q8mv::LANES } else { 0 });
-        Tune { q8_lanes: q8, mx_short: n("LB_MXMV_LANES_SHORT", lb_q4_gpu::mxmv::LANES), mx_long: n("LB_MXMV_LANES_LONG", lb_q4_gpu::mxmv::LANES), mx_sub: g.is_cuda() && n("LB_MXMV_SUB", 0) != 0, delta_lanes: n("LB_NC_DELTA_LANES", lb_q4_gpu::nanochonk_ops::DELTA_LANES).clamp(1, 128).next_power_of_two() }
+        Tune { q8_lanes: q8, mx_short: n("LB_MXMV_LANES_SHORT", lb_q4_gpu::mxmv::LANES), mx_long: n("LB_MXMV_LANES_LONG", lb_q4_gpu::mxmv::LANES), mx_sub: g.is_cuda() && n("LB_MXMV_SUB", 0) != 0, delta_lanes: n("LB_NC_DELTA_LANES", lb_q4_gpu::nanochonk_ops::DELTA_LANES).clamp(1, 128).next_power_of_two(), few: n("LB_NC_FEW", 1) != 0 }
     }
     fn mx(&self, m: &MxMat, nk: usize) -> usize {
         let want = if m.cols <= 1024 { self.mx_short } else { self.mx_long };
@@ -207,6 +210,8 @@ struct Card {
     stacks: HashMap<(usize, u8), Dense>,
     /// the delta-net layers this card runs itself, with the state of the sequence being read
     nets: HashMap<usize, DeltaNet>,
+    /// what undoes the last checking pass in each of them
+    kept: HashMap<usize, Kept>,
     banks: HashMap<usize, Bank>,
     bufs: Bufs,
 }
@@ -226,7 +231,9 @@ struct Bufs {
     out_len: usize,
     r_at: usize,
     nar_at: usize,
+    /// `heads` rows of the vocabulary's length
     logits: Handle,
+    heads: usize,
     h_len: usize,
     hx_len: usize,
     ys_len: usize,
@@ -259,6 +266,22 @@ impl Quick {
 /// `LB_NC_QUICK=0`: every trip through the queue.
 fn quick_wanted() -> bool {
     !std::env::var("LB_NC_QUICK").is_ok_and(|v| v == "0")
+}
+
+/// A delta-net layer before a checking pass: its window and state then, and the card's `out` as the layer read it (its products on the
+/// tokens' inputs), so that it can go over some of the tokens again.
+struct Kept {
+    conv: Handle,
+    state: Handle,
+    out: Handle,
+}
+
+/// The last checking pass ([`Engine::check`]): the number the sequence got after it, where its first token stands, and what the head read of
+/// each of its tokens (with a draft block).
+struct Checked {
+    stamp: u64,
+    at0: usize,
+    heads: Vec<Vec<f32>>,
 }
 
 /// A layer's working buffers on its card.
@@ -310,7 +333,10 @@ impl Card {
     #[allow(clippy::too_many_arguments)]
     fn mm(&self, w: &Dense, m: usize, (x, x_len, x_off, x_stride): (&Handle, usize, usize, usize), (out, out_len, o_off, o_stride): (&Handle, usize, usize, usize)) -> usize {
         match w {
-            Dense::Iq(w) => iqgemm::iq_gemm_full(&self.gpu, &self.tab, w, m, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride),
+            Dense::Iq(w) => {
+                let way = if (2..=few::MOST).contains(&m) && self.tune.few { few::pick(&self.gpu, w, m) } else { few::Way::Tiles };
+                few::go(&self.gpu, &self.tab, w, m, (x, x_len, x_off, x_stride), (out, out_len, o_off, o_stride), way)
+            }
             Dense::Q8(w) => {
                 let (mat, scales) = w.shared();
                 iqgemm::iq_gemm_full(&self.gpu, scales, &mat, m, x, x_len, x_off, x_stride, out, out_len, o_off, o_stride)
@@ -325,7 +351,6 @@ impl Card {
             None => ws.iter().fold(0, |at, w| at + self.mm(&self.dense[&key(w)], m, x, (out, out_len, o_off + at, o_stride))),
         }
     }
-    /// One product of a matrix kept as the file has it: `spans` (64 weights at a time on whole words, docs/QWEN4.md round 23) where the
     /// `LB_NC_TIMES=2`: wait for the launch just queued and count it under this name.
     fn tick(&self, what: &'static str) {
         if prof::deep() {
@@ -335,6 +360,7 @@ impl Card {
             prof::tick(self.no, Some(what));
         }
     }
+    /// One product of a matrix kept as the file has it: `spans` (64 weights at a time on whole words, docs/QWEN4.md round 23) where the
     /// card has a measured shape for it, else the generic `iq::qmv`. `LB_Q4_SPANS=0`: always the generic one.
     #[allow(clippy::too_many_arguments)]
     fn iq_mv(&self, m: &IqMat, x: &Handle, x_len: usize, x_off: usize, out: &Handle, out_len: usize, o_off: usize) {
@@ -389,6 +415,8 @@ struct HostSide {
     taps: Vec<Vec<f32>>,
     /// What a token goes through, in order: before the first layer of a card its entry there, then each layer.
     stages: Vec<Stage>,
+    /// How many of them are the trunk's; the rest are the draft block's.
+    trunk: usize,
     /// per layer: its delta-net runs on its card (the host never sees the layer's products on its input)
     net_on_card: Vec<bool>,
 }
@@ -418,6 +446,8 @@ struct Flight {
     carry: Carry,
     /// its next stage, an index into `HostSide::stages`
     pos: usize,
+    /// the stage it ends before
+    end: usize,
     /// its place in the sequence (for the routing scrape)
     at: usize,
     want_logits: bool,
@@ -539,6 +569,9 @@ pub struct DevEngine {
     since_write: usize,
     latent: usize,
     stats: Arc<Mutex<Stats>>,
+    /// a checking pass is under way: the delta-net layers keep what undoes it
+    checking: bool,
+    checked: Option<Checked>,
 }
 
 fn key(w: &QuantMat<'_>) -> usize {
@@ -598,6 +631,42 @@ pub fn dense_list<'m, 'a>(m: &'m Model<'a>) -> Vec<&'m QuantMat<'a>> {
     v
 }
 
+/// The dense products of a token, each kind once: a name, how many the model has, and the matrix as a card holds it (matrices that meet one input
+/// lie one behind the other in `room`).
+pub fn dense_kinds<'r>(m: &'r Model<'_>, room: &'r mut Vec<Vec<u8>>) -> Vec<(String, usize, QuantMat<'r>)> {
+    // (name, matrices of one launch)
+    let mut all: Vec<(String, Vec<&QuantMat<'_>>)> = Vec::new();
+    for (il, l) in m.w.layers.iter().enumerate() {
+        for (what, ws) in [("on the mixer's input", group_ws(l)), ("on the router's input", router_ws(l))] {
+            if ws.len() > 1 && ws.iter().all(|w| w.ty == ws[0].ty && w.cols == ws[0].cols) {
+                all.push((format!("layer {il} {what}"), ws));
+            } else {
+                all.extend(ws.into_iter().map(|w| (format!("layer {il} {what}"), vec![w])));
+            }
+        }
+        let mut rest = vec![wo_of(l)];
+        match &l.ffn {
+            FfnW::None => {}
+            FfnW::Dense { up, down, .. } => rest.extend([up, down]),
+            FfnW::Moe { moe, .. } => rest.extend([&moe.up_shexp, &moe.down_shexp, &moe.latent_up]),
+        }
+        all.extend(rest.into_iter().map(|w| (format!("layer {il}"), vec![w])));
+    }
+    all.push(("the head".into(), vec![&m.w.output]));
+    let mut kinds: Vec<(String, usize, lb_gguf::GgmlType, usize, usize)> = Vec::new();
+    for (name, ws) in all {
+        let (ty, rows, cols) = (ws[0].ty, ws.iter().map(|w| w.rows).sum::<usize>(), ws[0].cols);
+        match kinds.iter_mut().find(|k| (k.2, k.3, k.4) == (ty, rows, cols)) {
+            Some(k) => k.1 += 1,
+            None => {
+                room.push(ws.iter().flat_map(|w| w.bytes.iter().copied()).collect());
+                kinds.push((name, 1, ty, rows, cols));
+            }
+        }
+    }
+    kinds.into_iter().zip(room.iter()).map(|((name, n, ty, rows, cols), b)| (name, n, QuantMat::new(ty, rows, cols, b))).collect()
+}
+
 /// The expert layers and the bytes of one routed expert (its `up` and its `down`).
 pub fn expert_layers(m: &Model<'_>) -> (Vec<usize>, usize) {
     let mut layers = Vec::new();
@@ -631,7 +700,8 @@ impl DevEngine {
         let t0 = Instant::now();
         let c = &m.cfg;
         let mut loaded = Loaded { dense_bytes: vec![0; gpus.len()], expert_bytes: vec![0; gpus.len()], ..Loaded::default() };
-        let (n, lat, nl) = (c.n_embd, c.latent, c.n_layer);
+        // `nl`: the trunk's layers; a draft block is one more, on the last card
+        let (n, lat, nl, all) = (c.n_embd, c.latent, c.n_layer, m.w.layers.len());
         // the buffers of a one-trip layer: sized by the largest of each kind in this model
         let max_y = m.w.layers.iter().map(|l| wo_of(l).cols).max().unwrap_or(n);
         let max_g = m.w.layers.iter().map(|l| group_ws(l).iter().map(|w| w.rows).sum::<usize>()).max().unwrap_or(0);
@@ -657,7 +727,7 @@ impl DevEngine {
                 first.push(((nl as f64 * acc as f64 / total.max(1) as f64).round() as usize).clamp(first[first.len() - 1] + 1, nl - 1));
             }
         }
-        let layer_card: Vec<usize> = (0..nl).map(|il| first.iter().rposition(|&f| f <= il).unwrap()).collect();
+        let layer_card: Vec<usize> = (0..all).map(|il| first.iter().rposition(|&f| f <= il).unwrap()).collect();
         loaded.first_layer = first;
         let mut cards: Vec<Card> = gpus
             .into_iter()
@@ -665,9 +735,11 @@ impl DevEngine {
             .map(|(ci, gpu)| {
                 let (tab, ids, zero) = (iq::tables(&gpu), gpu.upload_u32(vec![0u32; 2 * MAX_K]), gpu.upload_u32(vec![0u32; 2]));
                 let z = |len: usize| gpu.upload_f32(&vec![0f32; len]);
-                let mine: Vec<usize> = (0..nl).filter(|&il| layer_card[il] == ci).collect();
+                let mine: Vec<usize> = (0..all).filter(|&il| layer_card[il] == ci).collect();
                 let block = if delta_on_card && k.block >= BLOCK_MIN { k.block } else { 0 };
                 let parts = (mine.len() + 1).max(block);
+                // tokens of a pass whose logits are asked for: the last, or in a checking pass all
+                let heads = if block > 0 { few::MOST.min(block) } else { 1 };
                 let (h_len, hx_len, ys_len, mx_len, y_len) = (max_ff, MAX_K * exp_ff, MAX_K * lat, shape.channels(), shape.heads * shape.v);
                 let lb = mine.iter().map(|&il| (il, LBufs { cur: z(n), h: z(h_len), hx: z(hx_len), ys: z(ys_len), lat: z(lat), nxt: z(n), rt: z(n), mx: z(mx_len), y: z(y_len) })).collect();
                 let zb = |len: usize| z(block * len);
@@ -677,11 +749,11 @@ impl DevEngine {
                     blk.push(LBufs { y: zb(y_len), ..one.clone() });
                     blk.push(one);
                 }
-                let quick = (k.chain && k.dense && quick_wanted()).then(|| Quick::new(&gpu, parts * hin_len, parts * IDS, parts * out_len + c.n_vocab)).flatten();
+                let quick = (k.chain && k.dense && quick_wanted()).then(|| Quick::new(&gpu, parts * hin_len, parts * IDS, parts * out_len + heads * c.n_vocab)).flatten();
                 loaded.quick.push(quick.is_some());
                 let (hin, sent) = quick.as_ref().map_or_else(|| (z(parts * hin_len), gpu.upload_u32(vec![0u32; parts * IDS])), |q| (q.hin.h.clone(), q.ids.h.clone()));
-                let bufs = Bufs { parts, quick, hin, hin_len, ids: sent, out: z(parts * out_len), out_len, r_at, nar_at, logits: z(c.n_vocab), h_len, hx_len, ys_len, mx_len, y_len, lb, blk };
-                Card { no: ci, tune: Tune::of(&gpu), gpu, tab, inputs: HashMap::new(), ids, zero, hbuf: HashMap::new(), dense: HashMap::new(), stacks: HashMap::new(), nets: HashMap::new(), banks: HashMap::new(), bufs }
+                let bufs = Bufs { parts, quick, hin, hin_len, ids: sent, out: z(parts * out_len), out_len, r_at, nar_at, logits: z(heads * c.n_vocab), heads, h_len, hx_len, ys_len, mx_len, y_len, lb, blk };
+                Card { no: ci, tune: Tune::of(&gpu), gpu, tab, inputs: HashMap::new(), ids, zero, hbuf: HashMap::new(), dense: HashMap::new(), stacks: HashMap::new(), nets: HashMap::new(), kept: HashMap::new(), banks: HashMap::new(), bufs }
             })
             .collect();
         // 1. the dense matrices: a layer's on the layer's card, the head on the last layer's
@@ -789,10 +861,11 @@ impl DevEngine {
         bank.fill(in_ram.iter().filter_map(|&(il, e)| expert(il, e).map(|p| ((il as u16, e as u16), p))))?;
         // 3. the file tier: the shards of the weight file, opened for reading at an offset
         let mut shards = Vec::new();
-        for (sh, path) in g.shards.iter().zip(&g.paths) {
+        let draft = m.draft.as_ref().map(|d| d.file);
+        for (sh, path, own) in g.shards.iter().zip(&g.paths).map(|(s, p)| (s, p, true)).chain(draft.iter().flat_map(|d| d.shards.iter().zip(&d.paths)).map(|(s, p)| (s, p, false))) {
             let path = match &k.disk_dir {
-                Some(dir) => dir.join(path.file_name().ok_or("a shard without a file name")?),
-                None => path.clone(),
+                Some(dir) if own => dir.join(path.file_name().ok_or("a shard without a file name")?),
+                _ => path.clone(),
             };
             let mut o = std::fs::OpenOptions::new();
             o.read(true);
@@ -818,6 +891,10 @@ impl DevEngine {
                 let card = &mut cards[layer_card[il]];
                 let mut net = DeltaNet::new(&card.gpu, shape, &taps[il], &d.dt_b, &d.a, &d.norm)?;
                 net.lanes = card.tune.delta_lanes.min(128);
+                if card.bufs.heads > 1 {
+                    let z = |len: usize| card.gpu.upload_f32(&vec![0f32; len]);
+                    card.kept.insert(il, Kept { conv: z(shape.conv_len()), state: z(shape.state_len()), out: z(card.bufs.heads * card.bufs.out_len) });
+                }
                 card.nets.insert(il, net);
             }
         }
@@ -832,11 +909,13 @@ impl DevEngine {
             }
             stages.push(Stage::Layer(il));
         }
-        let net_on_card: Vec<bool> = (0..nl).map(|il| cards[layer_card[il]].nets.contains_key(&il)).collect();
+        let trunk = stages.len();
+        (nl..all).for_each(|il| stages.extend([Stage::Entry(il), Stage::Layer(il)]));
+        let net_on_card: Vec<bool> = (0..all).map(|il| cards[layer_card[il]].nets.contains_key(&il)).collect();
         let far = k.far.clone().map(|f| Far::new(f, lb_expert_host::model::fingerprint_of(g), lat));
         loaded.far = far.as_ref().map_or(String::new(), |f| f.line());
-        let host = HostSide { simd: kern::simd(), plan, bank, shards, far, direct: k.direct, mapped: !k.direct && k.disk_dir.is_none(), layer_card, taps, stages, net_on_card };
-        Ok((DevEngine { cards, host, chain: loaded.chain, owner: 0, stamp: 0, owner_saved: false, stash: Vec::new(), delta_on_card, pipe: k.pipe.max(1), block: if delta_on_card && k.block >= BLOCK_MIN { k.block } else { 0 }, overlap: !std::env::var("LB_NC_OVERLAP").is_ok_and(|v| v == "0"), count_out: None, since_write: 0, latent: lat, stats: stats.clone() }, loaded, stats))
+        let host = HostSide { simd: kern::simd(), plan, bank, shards, far, direct: k.direct, mapped: !k.direct && k.disk_dir.is_none(), layer_card, taps, stages, trunk, net_on_card };
+        Ok((DevEngine { cards, host, chain: loaded.chain, owner: 0, stamp: 0, owner_saved: false, stash: Vec::new(), delta_on_card, pipe: k.pipe.max(1), block: if delta_on_card && k.block >= BLOCK_MIN { k.block } else { 0 }, overlap: !std::env::var("LB_NC_OVERLAP").is_ok_and(|v| v == "0"), count_out: None, since_write: 0, latent: lat, stats: stats.clone(), checking: false, checked: None }, loaded, stats))
     }
 
     /// One expert on the processor from the bytes of its two matrices.
@@ -932,7 +1011,7 @@ impl DevEngine {
                 }
             }
             if w.head {
-                card.mv_at(key(&m.w.output), &lb.nxt, n, 0, &b.logits, c.n_vocab, 0);
+                card.mv_at(key(&m.w.output), &lb.nxt, n, 0, &b.logits, b.heads * c.n_vocab, 0);
                 done("head");
             }
         }
@@ -972,6 +1051,13 @@ impl DevEngine {
             card.mm_many(il, GROUP, &group_ws(&m.w.layers[il]), t, x, out(g_at));
             done(if card.nets.contains_key(&il) { "mixer's products (delta-net)" } else { "mixer's products (attention)" });
             if let Some(net) = card.nets.get(&il) {
+                if let (true, Some(kept)) = (self.checking, card.kept.get(&il)) {
+                    let (conv, state) = (net.shape.conv_len(), net.shape.state_len());
+                    g.ik_copy(&net.conv, (conv, 0), &kept.conv, (conv, 0), conv);
+                    g.ik_copy(&net.state, (state, 0), &kept.state, (state, 0), state);
+                    g.ik_copy(&b.out, (out_all, 0), &kept.out, (b.heads * b.out_len, 0), t * b.out_len);
+                    done("kept for a way back");
+                }
                 net.steps(g, t, &b.out, out_all, (g_at, b.out_len), &k.mx, self.block * b.mx_len, &k.y, self.block * b.y_len);
                 done("delta-net step");
             }
@@ -1033,13 +1119,22 @@ impl DevEngine {
             done("norm");
             products(il + 1, (&k.nxt, self.block * n, 0, n));
         }
-        // the head: for the tokens whose logits somebody asked for (the prompt's last)
-        for (i, w) in works.iter().enumerate() {
+        // the head: for the tokens whose logits somebody asked for (the prompt's last, or all of a token and its drafts)
+        let asked = works.iter().filter(|w| matches!(w, Work::Layer(w) if w.head)).count();
+        if let (true, Some((nb_at, nn_at, terms))) = (asked > 1, &w.follow) {
+            if asked != t || t > b.heads {
+                return Err(format!("the logits of {asked} of {t} tokens: all of up to {}, or one", b.heads));
+            }
+            ops::affine_norm_rows(g, t, hs, (*nb_at, *nn_at), os, terms, &k.nxt, self.block * n, 0, n, eps);
+            card.mm(&card.dense[&key(&m.w.output)], t, (&k.nxt, self.block * n, 0, n), (&b.logits, b.heads * c.n_vocab, 0, c.n_vocab));
+            done("heads");
+        }
+        for (i, w) in works.iter().enumerate().filter(|_| asked == 1) {
             if let Work::Layer(w) = w {
                 if let (true, Some((nb_at, nn_at, terms))) = (w.head, &w.follow) {
                     let at = Terms { off: terms.off.map(|o| o + i * b.out_len), coef: terms.coef };
                     ops::affine_norm(g, &b.hin, hin_all, (i * b.hin_len + nb_at, i * b.hin_len + nn_at), &b.out, out_all, &at, &k.nxt, self.block * n, 0, n, eps);
-                    card.mv_at(key(&m.w.output), &k.nxt, self.block * n, 0, &b.logits, c.n_vocab, 0);
+                    card.mv_at(key(&m.w.output), &k.nxt, self.block * n, 0, &b.logits, b.heads * c.n_vocab, 0);
                     done("head");
                 }
             }
@@ -1131,7 +1226,10 @@ impl DevEngine {
     ///
     /// Without blocks up to `pipe` tokens are on their way at once, each a stage behind the one before it, and a step is one trip to each
     /// card that has a token: the cards work at the same time.
-    fn run(&mut self, m: &Model<'_>, st: &mut State, toks: &[u32], want_logits: bool) -> R<Option<Vec<f32>>> {
+    ///
+    /// `every`: the logits after each token, one row behind the other (up to `Bufs::heads` tokens). With a draft block its attention follows
+    /// ([`Model::follow`]), and a checking pass leaves in `heads` what the head read of each token.
+    fn run(&mut self, m: &Model<'_>, st: &mut State, toks: &[u32], want_logits: bool, every: bool, heads: &mut Vec<Vec<f32>>) -> R<Option<Vec<f32>>> {
         let block = if self.block > 0 && toks.len() >= BLOCK_MIN { self.block } else { 0 };
         let mut sets: Vec<Vec<Flight>> = vec![Vec::new()];
         if block > 0 && toks.len() > block && self.overlap {
@@ -1140,7 +1238,8 @@ impl DevEngine {
         let (mut next, mut logits, mut turn, mut newest) = (0usize, None, 0usize, usize::MAX);
         let mut under_way: Option<(usize, Trip)> = None;
         let at0 = st.pos;
-        let flight = |i: usize| -> R<Flight> { Ok(Flight { streams: m.embed(toks[i]).map_err(|e| e.to_string())?, carry: Carry { group: Vec::new(), router: None, mixed: false }, pos: 0, at: at0 + i, want_logits: want_logits && i + 1 == toks.len() }) };
+        let flight = |i: usize| -> R<Flight> { Ok(Flight { streams: m.embed(toks[i]).map_err(|e| e.to_string())?, carry: Carry { group: Vec::new(), router: None, mixed: false }, pos: 0, end: self.host.trunk, at: at0 + i, want_logits: every || want_logits && i + 1 == toks.len() }) };
+        let mut through = 0usize;
         while next < toks.len() || under_way.is_some() || sets.iter().any(|f| !f.is_empty()) {
             let two = sets.len() > 1;
             let flights = &mut sets[turn];
@@ -1166,19 +1265,38 @@ impl DevEngine {
             let works = self.host.prepare(m, st, &going.iter().map(|&i| &flights[i]).collect::<Vec<_>>())?;
             // the other set's trip, begun before this preparation
             if let Some((of, trip)) = under_way.take() {
-                logits = self.land(m, trip, &mut sets[of])?.or(logits);
+                let (l, ended) = self.land(m, trip, &mut sets[of])?;
+                logits = l.or(logits);
+                self.ended(m, st, &toks[through..], &ended, every, heads);
+                through += ended.len();
             }
             if !works.is_empty() {
                 let trip = self.set_off(m, works, going, block > 0, turn)?;
                 if two {
                     under_way = Some((turn, trip));
                 } else {
-                    logits = self.land(m, trip, &mut sets[turn])?.or(logits);
+                    let (l, ended) = self.land(m, trip, &mut sets[turn])?;
+                    logits = l.or(logits);
+                    self.ended(m, st, &toks[through..], &ended, every, heads);
+                    through += ended.len();
                 }
             }
             turn = (turn + 1) % sets.len();
         }
         Ok(logits)
+    }
+
+    /// The first of `toks` are through the trunk, with these streams: the draft block's attention takes them in.
+    fn ended(&self, m: &Model<'_>, st: &mut State, toks: &[u32], ended: &[Vec<f32>], keep: bool, heads: &mut Vec<Vec<f32>>) {
+        if m.draft.is_none() || ended.is_empty() {
+            return;
+        }
+        let _t = prof::span(prof::ATTEND);
+        let hs: Vec<Vec<f32>> = if ended.len() > 1 { ended.par_iter().map(|s| m.head_norm(s)).collect() } else { vec![m.head_norm(&ended[0])] };
+        if keep {
+            heads.extend(hs.iter().cloned());
+        }
+        m.follow(st, &toks[..ended.len()], hs);
     }
 
     /// Send what the tokens of a step need and let the cards start; [`Self::land`] waits for them.
@@ -1247,8 +1365,9 @@ impl DevEngine {
                 // the updates, the router's result, and the next mixer's products where the host goes on with them
                 let g_n = mine.iter().map(|&i| self.host.products_wanted(m, &works[i])).max().unwrap_or(0);
                 ops::tell(&card.gpu, &b.out, b.parts * b.out_len, b.out_len, mine.len(), [(0, 3 * n), (b.r_at, b.out_len - b.r_at), (3 * n, g_n)], &q.mail, 0);
-                if mine.iter().any(|&i| matches!(&works[i], Work::Layer(w) if w.head)) {
-                    ops::tell(&card.gpu, &b.logits, m.cfg.n_vocab, 0, 1, [(0, m.cfg.n_vocab), (0, 0), (0, 0)], &q.mail, b.parts * b.out_len);
+                let heads = mine.iter().filter(|&&i| matches!(&works[i], Work::Layer(w) if w.head)).count();
+                if heads > 0 {
+                    ops::tell(&card.gpu, &b.logits, b.heads * m.cfg.n_vocab, m.cfg.n_vocab, heads, [(0, m.cfg.n_vocab), (0, 0), (0, 0)], &q.mail, b.parts * b.out_len);
                 }
                 ops::seal(&card.gpu, &q.mail);
                 card.gpu.submit_now();
@@ -1260,9 +1379,10 @@ impl DevEngine {
         Ok(Trip { works, going, on_card, block, t0 })
     }
 
-    /// Wait for a trip's results and move its tokens on by their stage; those that are through leave `flights`. The logits, when a token of
-    /// the trip was to give them.
-    fn land(&self, m: &Model<'_>, trip: Trip, flights: &mut Vec<Flight>) -> R<Option<Vec<f32>>> {
+    /// Wait for a trip's results and move its tokens on by their stage; those that are through leave `flights`. The logits, when tokens of
+    /// the trip were to give them, and the streams of the tokens that are through.
+    #[allow(clippy::type_complexity)]
+    fn land(&self, m: &Model<'_>, trip: Trip, flights: &mut Vec<Flight>) -> R<(Option<Vec<f32>>, Vec<Vec<f32>>)> {
         let Trip { works, going, on_card, block, t0 } = trip;
         let mut logits = None;
         let tw = prof::span(prof::WAIT);
@@ -1274,15 +1394,15 @@ impl DevEngine {
             }
             let card = &self.cards[ci];
             let b = &card.bufs;
-            let head = mine.iter().any(|&i| matches!(&works[i], Work::Layer(w) if w.head));
+            let heads = mine.iter().filter(|&&i| matches!(&works[i], Work::Layer(w) if w.head)).count();
             let t1 = Instant::now();
             if let Some(q) = &b.quick {
                 q.mail.wait()?;
                 // SAFETY: the seal was just seen; the next launches that write here are queued after this step's results are used
                 unsafe {
                     outs[ci] = Cow::Borrowed(q.mail.f32s(0, mine.len() * b.out_len));
-                    if head {
-                        logits = Some(q.mail.f32s(b.parts * b.out_len, m.cfg.n_vocab).to_vec());
+                    if heads > 0 {
+                        logits = Some(q.mail.f32s(b.parts * b.out_len, heads * m.cfg.n_vocab).to_vec());
                     }
                 }
                 // the library frees what a launch used when somebody waits for the queue
@@ -1291,12 +1411,12 @@ impl DevEngine {
                 }
             } else {
                 let mut want = vec![(b.out.clone(), mine.len() * b.out_len)];
-                if head {
-                    want.push((b.logits.clone(), m.cfg.n_vocab));
+                if heads > 0 {
+                    want.push((b.logits.clone(), heads * m.cfg.n_vocab));
                 }
                 let mut vals = card.gpu.read_all(want)?.into_iter();
                 outs[ci] = Cow::Owned(vals.next().unwrap());
-                if head {
+                if heads > 0 {
                     logits = vals.next();
                 }
             }
@@ -1343,9 +1463,24 @@ impl DevEngine {
         } else {
             flights.iter_mut().zip(landed).for_each(land);
         }
-        let total = self.host.stages.len();
-        flights.retain(|f| f.pos < total);
-        Ok(logits)
+        let mut ended = Vec::new();
+        flights.retain_mut(|f| {
+            let on = f.pos < f.end;
+            if !on {
+                ended.push(std::mem::take(&mut f.streams));
+            }
+            on
+        });
+        Ok((logits, ended))
+    }
+
+    /// The tokens of `st` changed what the cards hold: a new number for it, which the sequence carries.
+    fn owned_by(&mut self, st: &mut State) {
+        self.stamp += 1;
+        self.owner = self.stamp;
+        self.owner_saved = false;
+        st.card = self.stamp;
+        st.host_fresh = false;
     }
 }
 
@@ -1413,7 +1548,7 @@ impl HostSide {
                 let one = |(t, ((g, _), (cur, _))): (usize, (&(&[Vec<f32>], &[f32]), &(Vec<f32>, Vec<f32>)))| {
                     let n = before + t + 1;
                     let cells = m.indexer_cells(&a.idx, cur, &ik[..n * c.idx_dim], &mm);
-                    math::attend(&g[0], &kc[..n * c.head_dim], &vc[..n * c.head_dim], c.n_head, 1, c.head_dim, cells.as_deref(), false)
+                    host::attend(s, &g[0], &kc[..n * c.head_dim], &vc[..n * c.head_dim], c.n_head, c.head_dim, cells.as_deref())
                 };
                 if of.len() > 1 {
                     of.par_iter().zip(&curs).enumerate().map(one).collect()
@@ -1434,7 +1569,9 @@ impl HostSide {
         // with a routing scrape on, the runners-up are recorded too (as many again as are picked)
         let k = c.n_expert_used[il];
         let (ids, w, near) = host::route_near(self.simd, scores, &moe.probs_b, k, if m.scraper.is_some() { k } else { 0 }, c.bias_on_logits, c.w_norm, c.w_scale);
-        m.scrape(il, at, &ids, &w, scores, &near);
+        if il < c.n_layer {
+            m.scrape(il, at, &ids, &w, scores, &near);
+        }
         if let Some(p) = &m.picks {
             let mut p = p.lock().unwrap();
             ids.iter().for_each(|&e| *p.entry((il, e)).or_insert(0) += 1);
@@ -1650,7 +1787,8 @@ impl HostSide {
             Ok(match stage(f) {
                 Stage::Entry(il) => self.entry_work(m, il, &f.streams),
                 Stage::Layer(il) => {
-                    let last = il + 1 == nl;
+                    // the trunk's last layer, or the draft block
+                    let last = il + 1 >= nl;
                     let next_here = !last && self.layer_card[il + 1] == self.layer_card[il];
                     let narrow = f.carry.router.as_ref().map(|r| r.1.as_slice());
                     Work::Layer(Box::new(self.layer_work(m, il, y.as_deref(), &f.streams, pre, narrow, next_here, last && f.want_logits)?))
@@ -1726,7 +1864,7 @@ impl HostSide {
         let next = next_here.then(|| &m.w.layers[il + 1]);
         let follow_of: Option<(&[f32], &[f32])> = match next {
             Some(nx) => Some((&nx.attn_port.read, &nx.attn_norm)),
-            None if head => Some((&m.w.head_read, &m.w.output_norm)),
+            None if head => Some(m.head_of(il)),
             None => None,
         };
         let follow = follow_of.map(|(rn, norm)| {
@@ -1936,6 +2074,7 @@ pub fn attach_from_env(m: &mut Model<'_>, g: &GgufSet) -> R<Option<(Loaded, Arc<
         None => Counts::new(),
     };
     m.round = false;
+    // (a draft file is taken in before: `Model::add_draft`)
     let (mut eng, loaded, stats) = DevEngine::load(m, g, gpus, &k, &counts)?;
     // the picks of real use, on top of the counts the placement came from: the next start places by them
     if let Some(f) = var("LB_NC_COUNT_OUT") {
@@ -1962,25 +2101,85 @@ impl Engine for DevEngine {
             return Some(Ok(None));
         }
         if !self.delta_on_card {
-            let r = self.run(m, st, toks, want_logits);
+            let r = self.run(m, st, toks, want_logits, false, &mut Vec::new());
             if r.is_ok() {
                 self.note_counts(m, toks.len());
             }
             return Some(r);
         }
         // the delta-net layers' state lives on the cards: make them hold this sequence's, and mark the sequence afterwards
-        let r = self.claim(st).and_then(|()| self.run(m, st, toks, want_logits));
+        let r = self.claim(st).and_then(|()| self.run(m, st, toks, want_logits, false, &mut Vec::new()));
         if r.is_ok() {
-            self.stamp += 1;
-            self.owner = self.stamp;
-            self.owner_saved = false;
-            st.card = self.stamp;
-            st.host_fresh = false;
+            self.owned_by(st);
             self.note_counts(m, toks.len());
         } else {
             self.owner = 0;
         }
         Some(r)
+    }
+
+    fn check_most(&self) -> usize {
+        if self.chain && self.delta_on_card && self.block > 0 { self.cards.iter().map(|c| c.bufs.heads).min().unwrap_or(0) } else { 0 }
+    }
+
+    fn check(&mut self, m: &Model<'_>, st: &mut State, toks: &[u32]) -> Option<R<Vec<f32>>> {
+        if toks.is_empty() || toks.len() > self.check_most() {
+            return None;
+        }
+        let (at0, mut heads) = (st.pos, Vec::new());
+        self.checked = None;
+        self.checking = true;
+        let r = self.claim(st).and_then(|()| self.run(m, st, toks, true, true, &mut heads));
+        self.checking = false;
+        if r.is_ok() {
+            self.owned_by(st);
+            self.checked = Some(Checked { stamp: self.stamp, at0, heads });
+            self.note_counts(m, toks.len());
+        } else {
+            self.owner = 0;
+        }
+        Some(r.and_then(|l| l.ok_or_else(|| "no logits".into())))
+    }
+
+    /// The delta-net layers go back to before the checking pass and over the tokens that stay once more; nobody waits for it.
+    fn take_back(&mut self, m: &Model<'_>, st: &mut State, keep: usize) -> R<()> {
+        let c = self.checked.take().filter(|c| c.stamp == st.card && c.stamp == self.owner && keep > c.at0 && keep < st.pos).ok_or("the tokens to take back are not those of the last checking pass")?;
+        let t = keep - c.at0;
+        for card in &self.cards {
+            let (g, b) = (&card.gpu, &card.bufs);
+            let k = b.blk.first().ok_or("no room for a block")?;
+            for (il, net) in &card.nets {
+                let kept = card.kept.get(il).ok_or_else(|| format!("layer {il} kept nothing"))?;
+                let (conv, state) = (net.shape.conv_len(), net.shape.state_len());
+                g.ik_copy(&kept.conv, (conv, 0), &net.conv, (conv, 0), conv);
+                g.ik_copy(&kept.state, (state, 0), &net.state, (state, 0), state);
+                net.steps(g, t, &kept.out, b.heads * b.out_len, (3 * m.cfg.n_embd, b.out_len), &k.mx, self.block * b.mx_len, &k.y, self.block * b.y_len);
+            }
+            g.flush_queue();
+        }
+        if m.draft.is_some() {
+            st.seen = c.heads.get(t - 1).cloned().ok_or("the checking pass kept no reads of the head")?;
+        }
+        self.owned_by(st);
+        Ok(())
+    }
+
+    fn draft(&mut self, m: &Model<'_>, st: &mut State, streams: &[f32]) -> Option<R<(Vec<f32>, Vec<f32>)>> {
+        if !self.chain || self.host.stages.len() == self.host.trunk {
+            return None;
+        }
+        let mut go = || {
+            let mut flights = vec![Flight { streams: streams.to_vec(), carry: Carry { group: Vec::new(), router: None, mixed: false }, pos: self.host.trunk, end: self.host.stages.len(), at: st.pos, want_logits: true }];
+            loop {
+                let works = self.host.prepare(m, st, &[&flights[0]])?;
+                let trip = self.set_off(m, works, vec![0], false, 0)?;
+                let (logits, ended) = self.land(m, trip, &mut flights)?;
+                if let Some(after) = ended.into_iter().next() {
+                    return Ok((logits.ok_or("no logits from the draft block")?, after));
+                }
+            }
+        };
+        Some(go())
     }
 
     fn save_state(&mut self, st: &mut State) -> R<()> {

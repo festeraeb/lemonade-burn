@@ -10,6 +10,7 @@
 //!   ... --self-check               the card kernels against the processor's row kernels on real rows of this file
 //!   ... --no-dense                 only the experts on cards;  --disk-dir D  read the file tier from the same file names in D;
 //!   ... --direct                   read the file tier past the page cache
+//!   ... --draft MTP.gguf --drafts 3  write the tokens a second time with the model's own draft block: the same tokens, and how fast
 //!
 //! `--cards`: CUDA device numbers when built with `cuda`, else wgpu specs such as `discrete:1` (see `LB_WGPU_DEVICE`).
 
@@ -102,6 +103,76 @@ struct Args {
     /// same (a kept state must hold everything, also what lives on the cards).
     #[arg(long)]
     check_state: bool,
+    /// After the prompt: the time of a pass over this many tokens of the sequence at once, one number a length (`1,2,3,4,6,8`), the lengths
+    /// taking turns `--pass-rounds` times (median): what checking drafts would cost. The tokens are the `-n` written ones, over and over.
+    #[arg(long)]
+    passes: Option<String>,
+    #[arg(long, default_value_t = 12)]
+    pass_rounds: usize,
+    /// Every kernel for 2, 3, 4 and 8 tokens at once on every kind of dense matrix of the model, on the first of `--cards`: the times, and
+    /// the results against the processor's.
+    #[arg(long)]
+    few_check: bool,
+    /// The file of the model's draft (MTP) block.
+    #[arg(long)]
+    draft: Option<PathBuf>,
+    /// After the tokens: go back to the end of the prompt and write them again with up to this many drafts a round, checked together with the
+    /// token before them (needs `--draft`). They must be the same.
+    #[arg(long, default_value_t = 0)]
+    drafts: usize,
+    /// A round takes another draft while the chance that all so far are right (as the draft block says) is at least this.
+    #[arg(long, default_value_t = 0.4)]
+    draft_min: f32,
+}
+
+/// Write `n` tokens behind `logits` in rounds: the next token, drafts for the ones after it, all of them in one checking pass, and back to the
+/// last one that was right.
+fn write_with_drafts(m: &Model<'_>, st: &mut lb_nanochonk::State, mut logits: Vec<f32>, n: usize, most: usize, min: f32) -> Result<(Vec<u32>, Vec<f32>)> {
+    let most = most.min(m.check_most().saturating_sub(1));
+    let mut gen: Vec<u32> = Vec::new();
+    // by the draft's place: drafted, right
+    let mut by = vec![[0usize; 2]; most];
+    let (mut rounds, mut drafting, mut checking, mut undoing) = (0usize, 0f64, 0f64, 0f64);
+    let mut by_len = std::collections::BTreeMap::<usize, Vec<f64>>::new();
+    while gen.len() < n {
+        let tok = math::argmax(&logits) as u32;
+        gen.push(tok);
+        let room = most.min(n - gen.len());
+        let t = Instant::now();
+        let (d, _) = if room > 0 { m.draft(st, tok, room, &mut |said| said.iter().product::<f32>() >= min)? } else { Default::default() };
+        drafting += t.elapsed().as_secs_f64();
+        rounds += 1;
+        let (at, t) = (st.pos, Instant::now());
+        if d.is_empty() {
+            logits = m.forward(st, tok, true, None)?.unwrap();
+            checking += t.elapsed().as_secs_f64();
+            continue;
+        }
+        let mut toks = vec![tok];
+        toks.extend(&d);
+        let rows = m.check(st, &toks)?.ok_or_else(|| anyhow!("the engine does not check drafts"))?;
+        let took = t.elapsed().as_secs_f64();
+        checking += took;
+        by_len.entry(toks.len()).or_default().push(took);
+        let nv = m.cfg.n_vocab;
+        let good = d.iter().enumerate().take_while(|(i, &x)| math::argmax(&rows[i * nv..(i + 1) * nv]) as u32 == x).count();
+        for i in 0..d.len().min(good + 1) {
+            by[i][0] += 1;
+            by[i][1] += (i < good) as usize;
+        }
+        gen.extend(&d[..good]);
+        logits = rows[good * nv..(good + 1) * nv].to_vec();
+        let t = Instant::now();
+        m.take_back(st, at + 1 + good)?;
+        undoing += t.elapsed().as_secs_f64();
+    }
+    println!("  {rounds} rounds, {:.2} tokens a round; a round: drafting {:.1} ms, checking {:.1} ms, taking back {:.2} ms", gen.len() as f64 / rounds as f64, 1e3 * drafting / rounds as f64, 1e3 * checking / rounds as f64, 1e3 * undoing / rounds as f64);
+    println!("  right by place: {}", by.iter().map(|[d, r]| format!("{r} of {d}")).collect::<Vec<_>>().join(", "));
+    for (len, v) in &mut by_len {
+        v.sort_by(f64::total_cmp);
+        println!("  a checking pass of {len} tokens: median {:.1} ms ({} of them)", 1e3 * v[v.len() / 2], v.len());
+    }
+    Ok((gen, logits))
 }
 
 
@@ -125,12 +196,28 @@ fn probe(n: usize, seed: u64) -> Vec<f32> {
 fn main() -> Result<()> {
     let a = Args::parse();
     let g = GgufSet::open(&a.model).map_err(|e| anyhow!("{e}"))?;
+    let gd = match &a.draft {
+        Some(f) => Some(GgufSet::open(f).map_err(|e| anyhow!("{e}"))?),
+        None => None,
+    };
     let mut m = Model::load(&g)?;
+    if let Some(gd) = &gd {
+        m.add_draft(gd)?;
+    }
     m.round = false;
     m.picks = Some(Mutex::new(Counts::new()));
     let c = m.cfg.clone();
     let (layers, expert_bytes) = expert_layers(&m);
     println!("model: {} layers ({} with experts), {} experts a layer ({:.2} MB each), dense matrices {:.2} GB", c.n_layer, layers.len(), c.n_expert, expert_bytes as f64 / 1e6, dense_list(&m).iter().map(|w| w.bytes.len()).sum::<usize>() as f64 / 1e9);
+
+    if a.few_check {
+        let gpu = lb_nanochonk::dev::open_cards(a.cards.split(',').next().unwrap()).map_err(|e| anyhow!(e))?.remove(0);
+        let mut room = Vec::new();
+        let kinds = lb_nanochonk::dev::dense_kinds(&m, &mut room);
+        let bad = lb_nanochonk::few::check(&gpu, &kinds, 2e-5).map_err(|e| anyhow!(e))?;
+        println!("{}", if bad == 0 { "FEW-CHECK all within 2e-5".to_string() } else { format!("FEW-CHECK {bad} FAILED") });
+        std::process::exit((bad > 0) as i32);
+    }
 
     let mut stats: Option<Arc<Mutex<Stats>>> = None;
     let mut eng: Option<DevEngine> = None;
@@ -240,7 +327,7 @@ fn main() -> Result<()> {
     let mut logits = m.forward_all(&mut st, &ids, true)?.ok_or_else(|| anyhow!("no logits after the prompt"))?;
     let read_s = t0.elapsed().as_secs_f64();
     let after_prompt = logits.clone();
-    let kept = if a.check_state {
+    let kept = if a.check_state || a.drafts > 0 {
         m.sync_state(&mut st)?;
         Some(st.clone())
     } else {
@@ -260,6 +347,43 @@ fn main() -> Result<()> {
         logits = m.forward(&mut st, top, true, None)?.unwrap();
     }
     let write_s = t1.elapsed().as_secs_f64();
+    if let Some(list) = &a.passes {
+        let lens: Vec<usize> = list.split(',').map(|x| x.trim().parse().map_err(|_| anyhow!("--passes {x:?}"))).collect::<Result<_>>()?;
+        let mut ms: Vec<Vec<f64>> = vec![Vec::new(); lens.len()];
+        let mut at = 0;
+        // the first two rounds build kernels
+        for round in 0..a.pass_rounds + 2 {
+            for (i, &n) in lens.iter().enumerate() {
+                let toks: Vec<u32> = (0..n).map(|k| gen[(at + k) % gen.len()]).collect();
+                at += n;
+                let t = Instant::now();
+                m.forward_all(&mut st, &toks, true)?;
+                if round >= 2 {
+                    ms[i].push(1e3 * t.elapsed().as_secs_f64());
+                }
+            }
+        }
+        for (n, v) in lens.iter().zip(&mut ms) {
+            v.sort_by(f64::total_cmp);
+            println!("a pass of {n} tokens: median {:.1} ms, fastest {:.1}, slowest {:.1} (at {} tokens)", v[v.len() / 2], v[0], v[v.len() - 1], st.pos);
+        }
+        return Ok(());
+    }
+    let (kept, again) = if a.drafts > 0 { (None, kept) } else { (kept, None) };
+    if let Some(mut st2) = again {
+        lb_nanochonk::prof::reset();
+        let t = Instant::now();
+        let (tokens, lg) = write_with_drafts(&m, &mut st2, after_prompt.clone(), a.n, a.drafts, a.draft_min)?;
+        let s = t.elapsed().as_secs_f64();
+        let same = tokens.iter().zip(&gen).take_while(|(x, y)| x == y).count();
+        println!("with drafts: {} tokens in {s:.2} s ({:.2} a second; without {:.2}); {same} of {} the same, last logits differ by {:.2e}", tokens.len(), tokens.len() as f64 / s, gen.len() as f64 / write_s, gen.len(), rel(&lg, &logits));
+        if lb_nanochonk::prof::on() {
+            print!("where the time went (with drafts):\n{}", lb_nanochonk::prof::report(tokens.len()));
+        }
+        if same < gen.len() {
+            println!("NOT THE SAME with drafts");
+        }
+    }
     if let Some(mut st2) = kept {
         let (mut again, mut lg) = (Vec::new(), after_prompt.clone());
         for _ in 0..a.n {
