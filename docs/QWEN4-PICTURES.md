@@ -1,7 +1,7 @@
 # Pictures for the Qwen 4 family (`qwen4exp`)
 
 A chat request may carry PNG and JPEG pictures when the server is started with the model's picture part (`--mmproj`, GGUF `clip` /
-`qwen3vl_merger`).
+`qwen3vl_merger`). NemoChonk-Nano (`pixtral`): the same server option and knobs, see docs/NANOCHONK.md.
 
 ```sh
 cargo build --release -p lb-server --features qwen4-cuda
@@ -45,7 +45,7 @@ picture compiles kernels (about 5 s more).
 
 * `crates/lb-vision`: decoding, resizing (Pillow's bicubic, as llama.cpp), and the tower in Burn, on the processors or a card. It knows nothing
   of the language model.
-* `crates/lb-qwen4/src/pics.rs`: a picture's cells have token ids of their own (top bit set, 68 bits of a hash of the pixels and the cell's
+* `crates/lb-pics` (rotary places: `crates/lb-qwen4/src/pics.rs`): a picture's cells have token ids of their own (top bit set, 68 bits of a hash of the pixels and the cell's
   number). So prefix reuse, checkpoints and saved reads tell pictures apart by comparing tokens as they always did. A sequence without such ids
   takes the code it took before.
 * Rotary places have three parts (time, row, column), the text after a picture goes on at start + max(width, height). The n-gram hash sees the

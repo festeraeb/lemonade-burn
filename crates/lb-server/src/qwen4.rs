@@ -282,6 +282,12 @@ fn warm_up_tokens(gpu: bool) -> usize {
 /// What [`load`] gives: the decoder, its tokenizer, the context, the file's chat template and the picture part.
 pub type Loaded = (Qwen4Dev, Arc<TextCodec>, usize, Option<String>, Option<Arc<dyn crate::pictures::Eyes>>);
 
+/// The card the model runs on, for the picture part. Without CUDA in the build that part runs on the processors, as before.
+fn card(gpu: bool) -> crate::pictures::part::Card {
+    use crate::pictures::part::Card;
+    if gpu && cfg!(feature = "qwen4-cuda") { Card::Cuda(std::env::var("LB_CUDA_DEVICE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)) } else { Card::None }
+}
+
 pub fn load(path: &Path, mmproj: Option<&Path>, ctx: usize, gpu: bool, budget_mb: usize) -> Result<Loaded> {
     if std::env::var("LB_WARMUP").is_err() {
         std::env::set_var("LB_WARMUP", warm_up_tokens(gpu).to_string());
@@ -289,8 +295,9 @@ pub fn load(path: &Path, mmproj: Option<&Path>, ctx: usize, gpu: bool, budget_mb
     let g: &'static GgufSet = Box::leak(Box::new(GgufSet::open(path).map_err(|e| anyhow::anyhow!("{e}"))?));
     let model: &'static Model<'static> = Box::leak(Box::new(Model::load(g)?));
     // first onto the card: the experts then take what is left
-    let part = mmproj.map(|p| crate::pictures::qwen::Part::open(p, gpu)).transpose().map_err(|e| anyhow::anyhow!("--mmproj: {e}"))?;
+    let part = mmproj.map(|p| crate::pictures::part::Part::open(p, &card(gpu))).transpose().map_err(|e| anyhow::anyhow!("--mmproj: {e}"))?;
     if let Some(p) = &part {
+        anyhow::ensure!(p.form() == lb_vision::Form::Qwen3Vl, "--mmproj: a picture part of another family ({:?})", p.form());
         anyhow::ensure!(p.width() == model.cfg.n_embd, "--mmproj: its vectors have {} values, the model's tokens {}: it belongs to another model", p.width(), model.cfg.n_embd);
         // what the model itself leaves free (`lb_qwen4::dev`, spare_bytes) and the picture part's work
         if p.room() > 0 && std::env::var_os("LB_Q4_SPARE_MB").is_none() {
@@ -306,7 +313,7 @@ pub fn load(path: &Path, mmproj: Option<&Path>, ctx: usize, gpu: bool, budget_mb
     let pad = codec.bos;
     let chat_template = g.meta_str("tokenizer.chat_template").map(str::to_string);
     let eyes = match part {
-        Some(p) => Some(p.eyes(model.pics.clone(), codec.tok.token_to_id("<|image_pad|>").ok_or_else(|| anyhow::anyhow!("--mmproj: the model has no <|image_pad|> token"))?)),
+        Some(p) => Some(p.eyes(model.pics.clone(), codec.tok.token_to_id("<|image_pad|>").ok_or_else(|| anyhow::anyhow!("--mmproj: the model has no <|image_pad|> token"))?, None)),
         None => None,
     };
     let vocab = model.cfg.vocab;

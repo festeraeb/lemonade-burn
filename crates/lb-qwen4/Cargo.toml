@@ -23,6 +23,7 @@ lb-capture.workspace = true
 lb-card-profile.workspace = true
 lb-table-host.workspace = true
 lb-qwen35 = { path = "../lb-qwen35" }
+lb-pics.workspace = true
 lb-expert-host = { path = "../lb-expert-host" }
 rayon.workspace = true
 libc = "=0.2.191"

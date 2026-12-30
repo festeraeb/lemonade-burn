@@ -23,6 +23,8 @@ lb-gguf.workspace = true
 # experts no card holds: in RAM beside the socket that computes them, or on another machine (only with `gpu`)
 lb-expert-host = { workspace = true, optional = true }
 lb-capture.workspace = true
+lb-pics.workspace = true
+memmap2.workspace = true
 rayon.workspace = true
 half = "2"
 anyhow.workspace = true

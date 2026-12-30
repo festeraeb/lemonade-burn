@@ -94,13 +94,13 @@ impl<C> Shelf<C> {
         cps
     }
 
-    /// Keep a conversation. Of its states the first and the last two stay (the others are the ends of older turns); an earlier turn of
-    /// the same conversation that is still here goes.
-    pub fn put(&mut self, mut k: Kept<C>) {
+    /// Keep a conversation. Of its states the first and the last two stay (the others are the ends of older turns), or all of them when they
+    /// are `cheap`; an earlier turn of the same conversation that is still here goes.
+    pub fn put(&mut self, cheap: bool, mut k: Kept<C>) {
         if k.cps.is_empty() {
             return;
         }
-        if k.cps.len() > 3 {
+        if k.cps.len() > 3 && !cheap {
             k.cps.drain(1..k.cps.len() - 2);
         }
         self.items.retain(|o| !k.toks.starts_with(&o.toks[..o.asked.min(o.toks.len())]));
@@ -148,7 +148,7 @@ mod tests {
     fn a_health_check_in_between_costs_nothing() {
         let mut s = Shelf::default();
         let long = conv(1000, 2300);
-        s.put(kept(long.clone(), 2200, &[2168, 2200]));
+        s.put(false, kept(long.clone(), 2200, &[2168, 2200]));
         // the next turn: the prompt without its last header, the answer written again a little differently
         let mut next = long[..2196].to_vec();
         next.extend(conv(90_000, 150));
@@ -164,7 +164,7 @@ mod tests {
         let mut s = Shelf::default();
         let mut a = conv(1, 3000);
         a.extend(conv(50_000, 9000));
-        s.put(kept(a.clone(), 11_900, &[3000, 11_868, 11_900]));
+        s.put(false, kept(a.clone(), 11_900, &[3000, 11_868, 11_900]));
         let mut b = conv(1, 3000);
         b.extend(conv(70_000, 40));
         let (f, shared) = s.find(&b, 0);
@@ -179,7 +179,7 @@ mod tests {
     fn a_state_must_leave_a_token_to_run_and_be_worth_it() {
         let mut s = Shelf::default();
         let a = conv(1, 500);
-        s.put(kept(a.clone(), 500, &[468, 500]));
+        s.put(false, kept(a.clone(), 500, &[468, 500]));
         assert_eq!(s.find(&a, 0).0.unwrap().at, 468);
         assert_eq!(s.find(&a, 468 - 19).0.unwrap().at, 468);
         assert_eq!(s.find(&a, 468 - 18).0, None);
@@ -192,11 +192,15 @@ mod tests {
     fn a_later_turn_replaces_the_earlier_one_and_old_states_are_thinned() {
         let mut s = Shelf::default();
         let a = conv(1, 4000);
-        s.put(kept(a[..1000].to_vec(), 900, &[868, 900]));
-        s.put(kept(conv(20_000, 700), 600, &[600]));
-        s.put(kept(a.clone(), 3900, &[256, 868, 900, 2000, 3868, 3900]));
+        s.put(false, kept(a[..1000].to_vec(), 900, &[868, 900]));
+        s.put(false, kept(conv(20_000, 700), 600, &[600]));
+        s.put(false, kept(a.clone(), 3900, &[256, 868, 900, 2000, 3868, 3900]));
         assert_eq!(s.len(), 2);
         assert_eq!(s.items[1].cps.iter().map(|c| c.0).collect::<Vec<_>>(), [256, 3868, 3900]);
+        // cheap ones all stay: another question about the same text may part from it anywhere
+        let mut s = Shelf::default();
+        s.put(true, kept(a.clone(), 3900, &[256, 1000, 2000, 3868, 3900]));
+        assert_eq!(s.find(&[&a[..2500], &[7; 40]].concat(), 0).0.unwrap().at, 2000);
     }
 
     #[test]
@@ -204,7 +208,7 @@ mod tests {
         let mut s: Shelf<P> = Shelf::default();
         let state = |own: usize| Rc::new(vec![(own, 50), (7, 1000)]);
         for i in 0..4usize {
-            s.put(Kept { toks: conv(10_000 * (i as u32 + 1), 200), asked: 200, cps: vec![(200, state(100 + i))] });
+            s.put(false, Kept { toks: conv(10_000 * (i as u32 + 1), 200), asked: 200, cps: vec![(200, state(100 + i))] });
         }
         let live = vec![(150, state(99))];
         // the piece all five share counts once: 1000 + 5 x 50

@@ -105,7 +105,7 @@ struct Args {
     /// the device decode (one read and one upload a layer).
     #[arg(long, env = "LB_W2W_PLACEMENT")]
     w2w_placement: Option<PathBuf>,
-    /// qwen4exp only: the picture part of the model (a GGUF `mmproj` file, qwen3vl_merger). Chat requests may then carry PNG and JPEG pictures
+    /// qwen4exp and nemochonk: the picture part of the model (a GGUF `mmproj` file, qwen3vl_merger or pixtral). Chat requests may then carry PNG and JPEG pictures
     /// as `image_url` parts with a `data:` URL. It runs on the model's card (LB_VISION_CUDA_DEVICE=N another one, =cpu the processors; see
     /// docs/QWEN4-PICTURES.md for the memory it needs).
     #[arg(long, env = "LB_MMPROJ")]
@@ -314,6 +314,11 @@ pub trait Decoder: Send + 'static {
     /// The same, piece by piece, for checkpoints that share memory: (an address that is the piece's own, its bytes).
     fn checkpoint_pieces(&self, cp: &Self::Checkpoint) -> Vec<(usize, usize)> {
         vec![(cp as *const Self::Checkpoint as usize, self.checkpoint_bytes(cp))]
+    }
+    /// Tokens between the checkpoints kept on the way through a prompt of which `rest` tokens are to be read (`None`: only near its end). For a
+    /// decoder whose checkpoints are cheap: another question about the same long text then goes on from the last one before it parts.
+    fn checkpoint_step(&self, _rest: usize) -> Option<usize> {
+        None
     }
     /// Is a checkpoint the whole state, so that [`Decoder::rewind`] can put it into a new cache, after other conversations have run? Then
     /// conversations are kept in host memory when another one takes the card (`kept.rs`).
@@ -614,7 +619,7 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, mut prev: Option
                     s.cps.push((s.seq.len(), std::rc::Rc::new(cp)));
                 }
             }
-            shelf.put(kept::Kept { toks: s.seq.clone(), asked: s.asked, cps: s.cps.clone() });
+            shelf.put(model.checkpoint_step(0).is_some(), kept::Kept { toks: s.seq.clone(), asked: s.asked, cps: s.cps.clone() });
             shelf.trim(prompt_cache_bytes(), found.as_deref().unwrap_or(&[]), |c| model.checkpoint_pieces(c));
         }
         shared = shared.max(also);
@@ -704,7 +709,8 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, mut prev: Option
             }
             saved::stops(cached_tokens, job.prompt.len(), cut, shared, st.resume_step(), st.min_tokens)
         }
-        _ if keeps => saved::stops(cached_tokens, job.prompt.len(), cut, shared, None, kept::MIN_SHARED),
+        // (kept in memory, every one of them)
+        _ if keeps => saved::stops(cached_tokens, job.prompt.len(), cut, shared, model.checkpoint_step(rest), kept::MIN_SHARED).into_iter().map(|(p, _)| (p, false)).collect(),
         _ => cut.map(|c| vec![(c, false)]).unwrap_or_default(),
     };
     let mut read_s = 0.0f64;
@@ -1193,7 +1199,7 @@ async fn chat(State(st): State<Arc<AppState>>, received: Option<axum::Extension<
         return err(StatusCode::BAD_REQUEST, "messages must not be empty");
     }
     // (the other families leave a picture out of the prompt, as before)
-    let looks = match if st.codec.style == ChatStyle::Qwen4 { take_pictures(&st, &plain).await } else { Ok(Vec::new()) } {
+    let looks = match if matches!(st.codec.style, ChatStyle::Qwen4 | ChatStyle::MistralV15) { take_pictures(&st, &plain).await } else { Ok(Vec::new()) } {
         Ok(l) => l,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
@@ -1705,7 +1711,7 @@ fn main() -> Result<()> {
     // the chat template of the model file, for requests with tools (qwen4exp)
     #[allow(unused_mut)]
     let mut template: Option<Arc<ChatTemplate>> = None;
-    // the picture part (qwen4exp with --mmproj)
+    // the picture part (qwen4exp or nemochonk with --mmproj)
     #[allow(unused_mut)]
     let mut eyes: Option<Arc<dyn pictures::Eyes>> = None;
     #[cfg(feature = "qwen")]
@@ -1716,8 +1722,7 @@ fn main() -> Result<()> {
     let is_qwen4 = is_gguf && qwen4::is_qwen4(&args.model);
     #[cfg(not(feature = "qwen4"))]
     let is_qwen4 = false;
-    anyhow::ensure!(args.mmproj.is_none() || is_qwen4, "--mmproj: only the qwen4exp family reads pictures (and the server must be built with it)");
-    #[cfg(feature = "inkling2")]
+        #[cfg(feature = "inkling2")]
     let is_inkling2 = is_gguf && inkling2::is_inkling2(&args.model);
     #[cfg(not(feature = "inkling2"))]
     let is_inkling2 = false;
@@ -1733,6 +1738,7 @@ fn main() -> Result<()> {
     let is_nanochonk = is_gguf && nanochonk::is_nanochonk(&args.model);
     #[cfg(not(feature = "nanochonk"))]
     let is_nanochonk = false;
+    anyhow::ensure!(args.mmproj.is_none() || is_qwen4 || is_nanochonk, "--mmproj: only the qwen4exp and nemochonk families read pictures (and the server must be built with them)");
     let (codec, ctx, model_id, kernel, placement, timings, live): Loaded = if is_glimmer {
         #[cfg(feature = "glimmer-cuda")]
         {
@@ -1762,19 +1768,20 @@ fn main() -> Result<()> {
         {
             // loaded on the model thread, which alone uses it
             let (ltx, lrx) = std_mpsc::channel();
-            let (path, ctx_arg) = (args.model.clone(), args.ctx);
+            let (path, mmproj, ctx_arg) = (args.model.clone(), args.mmproj.clone(), args.ctx);
             let (whub, wok) = (hub.clone(), capture_ok.clone());
-            std::thread::Builder::new().name("lb-model".into()).spawn(move || match nanochonk::load(&path, ctx_arg) {
+            std::thread::Builder::new().name("lb-model".into()).spawn(move || match nanochonk::load(&path, mmproj.as_deref(), ctx_arg) {
                 Ok(l) => {
-                    let _ = ltx.send(Ok((l.codec.clone(), l.ctx, l.template, l.family, l.kernel)));
+                    let _ = ltx.send(Ok((l.codec.clone(), l.ctx, l.template, l.family, l.kernel, l.eyes)));
                     worker(l.model, l.codec, jrx, whub, wok)
                 }
                 Err(e) => {
                     let _ = ltx.send(Err(e.to_string()));
                 }
             })?;
-            let (codec, ctx, source, family, kernel) = lrx.recv()?.map_err(|e: String| anyhow::anyhow!("nemochonk load: {e}"))?;
+            let (codec, ctx, source, family, kernel, seeing) = lrx.recv()?.map_err(|e: String| anyhow::anyhow!("nemochonk load: {e}"))?;
             template = nanochonk::compile_template(source.as_deref(), family).map(Arc::new);
+            eyes = seeing;
             if ctx > 2048 {
                 let _ = NOTE.set("past 2048 tokens the attention layers choose their cells with the model's indexer, which has not been compared with a reference yet (docs/NANOCHONK.md)".into());
             }
@@ -2942,6 +2949,29 @@ mod tool_tests {
         assert_eq!(r.last_prompt(), "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHello there<|im_end|>\n<|im_start|>assistant\n<think></think>");
     }
 
+    /// NemoChonk-Nano: a picture's cells stand where the template writes `[IMG]`; a single picture at the end of a turn goes to its front.
+    #[tokio::test]
+    async fn mistral_pictures_take_their_place_in_the_prompt() {
+        let mut c = Arc::into_inner(byte_codec(ChatStyle::MistralV15)).unwrap();
+        let fill: Vec<_> = (256..300).map(|i| tokenizers::AddedToken::from(format!("<|fill{i}|>"), true)).chain([tokenizers::AddedToken::from("[IMG]", true)]).collect();
+        c.tok.add_special_tokens(fill).unwrap();
+        assert_eq!(c.tok.token_to_id("[IMG]"), Some(300));
+        let r = rig_with(Arc::new(c), ChatStyle::MistralV15, true, Some(Arc::new(Fake)));
+        // AwAA = 3, BQAA = 5 cells
+        let pic = |data: &str| json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{data}")}});
+        let text = |t: &str| json!({"type": "text", "text": t});
+        for (parts, want) in [
+            (json!([pic("AwAA"), text("What is it?")]), "[INST]###What is it?[/INST]"),
+            (json!([text("What is it?"), pic("AwAA")]), "[INST]###What is it?[/INST]"),
+            (json!([text("A"), pic("AwAA"), text("B"), pic("BQAA"), text("C")]), "[INST]A###B#####C[/INST]"),
+        ] {
+            let (st, v) = r.ask(json!({"messages": [{"role": "user", "content": parts}], "enable_thinking": false})).await;
+            assert!(st == 200 && r.last_prompt().contains(want), "{st} {v} {want}: {}", r.last_prompt());
+        }
+        let (st, v) = r.ask(json!({"messages": [{"role": "user", "content": [text("[IMG]"), pic("AwAA")]}]})).await;
+        assert!(st == 400 && v["error"]["message"].as_str().unwrap().contains("must not contain"), "{st} {v}");
+    }
+
     /// NemoChonk-Nano: every prompt comes from the file's template, thinking off closes the reasoning block (scripts/nanochonk/chat_cases.py).
     #[tokio::test]
     async fn mistral_prompts_are_the_ones_jinja2_writes() {
@@ -2951,6 +2981,11 @@ mod tool_tests {
         let mut refused = 0;
         for c in &cases {
             let (status, text) = r.post(serde_json::to_string(&c.request).unwrap()).await;
+            if c.name == "media_parts" {
+                // (its text is that of a server that leaves pictures out; ours says that it has no picture part)
+                assert!(status == 400 && text.contains("--mmproj"), "{status} {text}");
+                continue;
+            }
             match (&c.expected, &c.error) {
                 (Some(want), _) => {
                     assert_eq!(status, 200, "case {}: {text}", c.name);

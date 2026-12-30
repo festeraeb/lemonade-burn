@@ -125,8 +125,12 @@ impl Drafts {
         let room = (m.check_most() - 1).min(cap - st.pos - 1);
         let start = Instant::now();
         let (mut drafts, mut by) = match self.text.find(room) {
-            Some((f, n)) => (f[..self.price.drafts(f.len(), n, None)].to_vec(), By::Copied(n)),
-            None => (Vec::new(), By::Copied(0)),
+            // a picture's cells are never drafts: the model does not write them
+            Some((f, n)) if !lb_pics::is_pic(f[0]) => {
+                let f = &f[..f.iter().position(|&t| lb_pics::is_pic(t)).unwrap_or(f.len())];
+                (f[..self.price.drafts(f.len(), n, None)].to_vec(), By::Copied(n))
+            }
+            _ => (Vec::new(), By::Copied(0)),
         };
         // nothing to copy: ask the draft block, while that pays
         let most = self.most.min(room);
@@ -187,6 +191,7 @@ pub fn is_nanochonk(p: &Path) -> bool {
 pub struct Loaded {
     pub model: Chonk,
     pub codec: Arc<TextCodec>,
+    pub eyes: Option<Arc<dyn crate::pictures::Eyes>>,
     pub ctx: usize,
     pub template: Option<String>,
     pub family: Family,
@@ -202,7 +207,17 @@ pub fn compile_template(source: Option<&str>, family: Family) -> Option<ChatTemp
     ChatTemplate::for_family(source, family).map_err(|e| eprintln!("nanochonk: the file's chat template does not compile ({e}): chat requests will be refused")).ok()
 }
 
-pub fn load(path: &Path, ctx: usize) -> Result<Loaded> {
+/// The card the model runs on (the first of several), for the picture part.
+fn card() -> crate::pictures::part::Card {
+    use crate::pictures::part::Card;
+    let first = std::env::var("LB_NC_CARDS").ok().and_then(|v| v.split(',').next().map(|v| v.trim().to_string())).filter(|v| !v.is_empty());
+    match first {
+        Some(v) if cfg!(feature = "nanochonk-vulkan") && !v.starts_with("hip:") => Card::Vulkan(v),
+        _ => Card::None,
+    }
+}
+
+pub fn load(path: &Path, mmproj: Option<&Path>, ctx: usize) -> Result<Loaded> {
     // what a next turn does not repeat is short here: an empty reasoning block (2 tokens), or an opened call (3 or more)
     if std::env::var("LB_PROMPT_CACHE_TAIL").is_err() {
         std::env::set_var("LB_PROMPT_CACHE_TAIL", "4");
@@ -213,6 +228,14 @@ pub fn load(path: &Path, ctx: usize) -> Result<Loaded> {
     let g: &'static GgufSet = Box::leak(Box::new(GgufSet::open(path).map_err(|e| anyhow!("{e}"))?));
     #[allow(unused_mut)]
     let mut model = Model::load(g)?;
+    let part = mmproj.map(|p| crate::pictures::part::Part::open(p, &card())).transpose().map_err(|e| anyhow!("--mmproj: {e}"))?;
+    if let Some(p) = &part {
+        anyhow::ensure!(p.form() == lb_vision::Form::Pixtral, "--mmproj: a picture part of another family ({:?})", p.form());
+        anyhow::ensure!(p.width() == model.cfg.n_embd, "--mmproj: its vectors have {} values, the model's tokens {}: it belongs to another model", p.width(), model.cfg.n_embd);
+        if p.room() > 0 {
+            eprintln!("nanochonk: a picture of the largest size needs about {} MB of the model's card while it is looked at (LB_VISION_MAX_PIXELS makes it less)", p.room() / 1_000_000);
+        }
+    }
     #[allow(unused_mut)]
     let mut kernel = "nemochonk on the processor, one token at a time (reference decoder)";
     #[cfg(feature = "nanochonk-gpu")]
@@ -256,6 +279,12 @@ pub fn load(path: &Path, ctx: usize) -> Result<Loaded> {
     let tok = lb_nanochonk::tokenizer::from_gguf(g.first())?;
     let text = |id: u32| tok.id_to_token(id).ok_or_else(|| anyhow!("the vocabulary has no token {id}"));
     let family = Family::MistralV15 { bos: text(bos)?, eos: text(eos)? };
+    let picture_token = |t: &str| tok.token_to_id(t).ok_or_else(|| anyhow!("--mmproj: the model has no {t} token"));
+    // `[IMG]` becomes the picture's cells (the ends of its rows are among them), `[IMG_END]` follows them
+    let eyes = match part {
+        Some(p) => Some(p.eyes(model.pics.clone(), picture_token("[IMG]")?, Some(picture_token("[IMG_END]")?))),
+        None => None,
+    };
     let codec = Arc::new(TextCodec { tok, bos, style: ChatStyle::MistralV15, stops: vec![eos] });
     Ok(Loaded { model: Chonk {
             model,
@@ -265,7 +294,7 @@ pub fn load(path: &Path, ctx: usize) -> Result<Loaded> {
             scraper,
             #[cfg(feature = "nanochonk-gpu")]
             drafts,
-        }, codec, ctx: cap, template: g.meta_str("tokenizer.chat_template").map(str::to_string), family, kernel })
+        }, codec, eyes, ctx: cap, template: g.meta_str("tokenizer.chat_template").map(str::to_string), family, kernel })
 }
 
 impl Decoder for Chonk {
@@ -288,6 +317,13 @@ impl Decoder for Chonk {
     }
     fn checkpoint_bytes(&self, cp: &State) -> usize {
         cp.bytes()
+    }
+    fn checkpoint_pieces(&self, cp: &State) -> Vec<(usize, usize)> {
+        cp.pieces()
+    }
+    fn checkpoint_step(&self, rest: usize) -> Option<usize> {
+        // the attention's cells are shared by all checkpoints of a sequence, so one costs only the delta-net layers' state
+        Some((rest / 12).max(8192))
     }
     fn whole_checkpoints(&self) -> bool {
         true

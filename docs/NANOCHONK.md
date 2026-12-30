@@ -432,6 +432,26 @@ One MI25 (da:00), 3,400 MB of experts, block 256, 20 threads, no drafts, tokens 
 
 (One run of the last kind gave 14.3 while another program had c4's processors.)
 
+### Pictures, and save points that cost nothing (30 December, third build)
+
+**Pictures.** `--mmproj mmproj-F16.gguf` (GGUF `clip` / `pixtral`: 30 blocks of 2,048, patches of 14, two by two make a token, longest side 1,540
+pixels, at most 2,116 tokens). Requests as in docs/QWEN4-PICTURES.md, which also has the knobs; on AMD cards the card is
+`LB_VISION_WGPU_DEVICE=bus:0000:da:00.0` (default: the model's first card). `LB_VISION_KEEP=0`: the 3.1 GB of weights come from the file for every
+picture and leave the card afterwards. A picture's rows are parted by the file's `[IMG_BREAK]` vector, `[IMG_END]` follows as text. The cells have
+ids of their own (`crates/lb-pics`, shared with qwen4exp), so prefix reuse tells pictures apart. Drafts stop before a picture. Without `--mmproj`
+a request with a picture is refused (before: the picture was left out without a word).
+
+Checked on the processors against llama.cpp b13810 (`mm-dump`): resized pixels equal bit for bit on three pictures, tokens equal in number (27, 271,
+227). llama.cpp rounds the keys and values of its attention to 16 bits; with that cast taken out of the reference, the small picture's vectors differ
+by 5.5e-6 (relative, root mean square; smallest cosine 0.999999998), the first block's attention by 5.6e-7. With the cast: 4.8e-4 to 1.4e-3.
+
+**Save points.** The delta-net state cannot be taken back, so a conversation goes on from a saved copy of the whole state, and of a text of 110,000
+tokens that copy was 2.2 GB. Measured on a seat of the second build (cesarops4 busy with other work): 109,940 tokens read at 79.8 a second, the three
+notes hidden in them all found, but 52 tokens written at 2.2 a second, because the state was copied before the answer; and a second question about the
+same text read all of it again (109,935 tokens, 17 minutes). Now `cells.rs` holds the attention's numbers in one piece of memory that copies share:
+who adds behind the end of all others writes in place, who parts from them takes its own copy first. So a long text gets a save point every 8,192
+tokens (every twelfth part of a text above 98,000), and all of them are kept.
+
 ### Open, in the order it would be done
 
 1. Reading: 134 to 144 tok/s with ONE card. The processor needs about 6 ms a token (5 of them experts in RAM), the card about 7, the delta-net

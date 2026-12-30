@@ -25,7 +25,7 @@ qwen = ["cuda", "dep:lb-qwen35", "dep:lb-gguf", "lb-qwen35/cuda"]
 
 # The qwen4exp family on the CPU reference decoder (no GPU path yet).
 # With `--mmproj` it reads pictures (lb-vision: on the processors, or with qwen4-cuda on a card).
-qwen4 = ["dep:lb-qwen4", "dep:lb-gguf", "dep:lb-vision", "dep:sha2"]
+qwen4 = ["dep:lb-qwen4", "dep:lb-gguf", "dep:lb-vision", "dep:lb-pics", "dep:sha2"]
 # ... with the device forward (`--gpu`, `--gpu-budget-mb`; card by LB_CUDA_DEVICE / LB_WGPU_DEVICE)
 qwen4-gpu = ["qwen4", "lb-qwen4/gpu"]
 qwen4-cuda = ["qwen4-gpu", "lb-qwen4/cuda", "lb-vision/cuda"]
@@ -42,12 +42,13 @@ inkling2-vulkan = ["inkling2", "lb-inkling2/vulkan", "lb-q4-gpu/vulkan"]
 glimmer-cuda = ["dep:lb-glimmer", "dep:lb-qwen4", "dep:lb-gguf", "dep:lb-q4-gpu", "lb-glimmer/cuda", "lb-q4-gpu/cuda"]
 
 # NemoChonk-Nano (`nemochonk`) on the processors (docs/NANOCHONK.md).
-nanochonk = ["dep:lb-nanochonk", "dep:lb-gguf"]
+# With `--mmproj` it reads pictures (lb-vision: on the processors, or with nanochonk-vulkan on the model's card).
+nanochonk = ["dep:lb-nanochonk", "dep:lb-gguf", "dep:lb-vision", "dep:lb-pics", "dep:sha2"]
 # ... with its big products on cards and its routed experts in tiers (cards, RAM, the weight file): LB_NC_CARDS and the
 # other LB_NC_* knobs (`lb_nanochonk::dev::attach_from_env`). Without LB_NC_CARDS the processors, as above.
 nanochonk-gpu = ["nanochonk", "lb-nanochonk/gpu", "dep:lb-qwen4"]
 nanochonk-cuda = ["nanochonk-gpu", "lb-nanochonk/cuda"]
-nanochonk-vulkan = ["nanochonk-gpu", "lb-nanochonk/vulkan"]
+nanochonk-vulkan = ["nanochonk-gpu", "lb-nanochonk/vulkan", "lb-vision/vulkan"]
 # AMD cards through ROCm's HIP (LB_NC_RUNTIME=hip); libamdhip64, libhiprtc and the device libraries are found at run time
 # through ROCM_PATH, LD_LIBRARY_PATH and HIP_DEVICE_LIB_PATH.
 nanochonk-hip = ["nanochonk-gpu", "lb-nanochonk/hip"]
@@ -68,6 +69,7 @@ lb-nanochonk = { path = "../lb-nanochonk", optional = true }
 lb-q4-gpu = { workspace = true, optional = true }
 lb-qwen4 = { path = "../lb-qwen4", optional = true }
 lb-vision = { workspace = true, optional = true }
+lb-pics = { workspace = true, optional = true }
 lb-model.workspace = true
 lb-lfm2.workspace = true
 lb-capture.workspace = true

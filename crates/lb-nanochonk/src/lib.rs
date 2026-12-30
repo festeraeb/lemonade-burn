@@ -17,6 +17,7 @@
 //!   beside one shared full-width expert. The router and the latent read the streams as they were BEFORE the mixer wrote;
 //! * head: one more read with `output_norm`, then `output.weight`.
 
+pub mod cells;
 pub mod config;
 #[cfg(feature = "gpu")]
 pub mod dev;

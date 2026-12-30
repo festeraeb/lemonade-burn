@@ -481,9 +481,9 @@ enum Stage {
 struct LayerState<'s> {
     conv: &'s mut Vec<f32>,
     s: &'s mut Vec<f32>,
-    kc: &'s mut Vec<f32>,
-    vc: &'s mut Vec<f32>,
-    ik: &'s mut Vec<f32>,
+    kc: &'s mut crate::cells::Cells,
+    vc: &'s mut crate::cells::Cells,
+    ik: &'s mut crate::cells::Cells,
 }
 
 /// A token on its way through the layers.
@@ -1409,7 +1409,8 @@ impl DevEngine {
         let (mut next, mut logits, mut turn, mut newest) = (0usize, None, 0usize, usize::MAX);
         let mut under_way: Option<(usize, Trip)> = None;
         let at0 = st.pos;
-        let flight = |i: usize| -> R<Flight> { Ok(Flight { streams: m.embed(toks[i]).map_err(|e| e.to_string())?, carry: Carry { group: Vec::new(), router: None, mixed: false, cell: Vec::new() }, pos: 0, end: self.host.trunk, at: at0 + i, want_logits: every || want_logits && i + 1 == toks.len() }) };
+        let inp = &m.input(st, toks).map_err(|e| e.to_string())?;
+        let flight = |i: usize| -> R<Flight> { Ok(Flight { streams: m.embed_in(inp, i).map_err(|e| e.to_string())?, carry: Carry { group: Vec::new(), router: None, mixed: false, cell: Vec::new() }, pos: 0, end: self.host.trunk, at: at0 + i, want_logits: every || want_logits && i + 1 == toks.len() }) };
         let mut through = 0usize;
         let ahead = sets.len() > 1 && self.cards.iter().all(|c| c.bufs.quick.len() > 1);
         // with one set the card would wait for the experts the processor computes: it starts on what does not need them
@@ -1418,7 +1419,7 @@ impl DevEngine {
         let mut arrive = |me: &Self, trip: Trip, flights: &mut Vec<Flight>, st: &mut State| -> R<()> {
             let (l, ended) = me.land(m, trip, flights)?;
             logits = l.or(logits.take());
-            me.ended(m, st, &toks[through..], &ended, every, heads);
+            me.ended(m, st, (inp, through), &ended, every, heads);
             through += ended.len();
             Ok(())
         };
@@ -1473,8 +1474,8 @@ impl DevEngine {
         Ok(logits)
     }
 
-    /// The first of `toks` are through the trunk, with these streams: the draft block's attention takes them in.
-    fn ended(&self, m: &Model<'_>, st: &mut State, toks: &[u32], ended: &[Vec<f32>], keep: bool, heads: &mut Vec<Vec<f32>>) {
+    /// Tokens of the input, from this one on, are through the trunk with these streams: the draft block's attention takes them in.
+    fn ended(&self, m: &Model<'_>, st: &mut State, (inp, from): (&crate::model::Input<'_>, usize), ended: &[Vec<f32>], keep: bool, heads: &mut Vec<Vec<f32>>) {
         if m.draft.is_none() || ended.is_empty() {
             return;
         }
@@ -1483,7 +1484,7 @@ impl DevEngine {
         if keep {
             heads.extend(hs.iter().cloned());
         }
-        m.follow(st, &toks[..ended.len()], hs);
+        m.follow(st, inp, from, hs);
     }
 
     /// The launches of card `ci`'s part of a trip (`mine`: which of `works`). With the last of them the results are on their way to the host, and

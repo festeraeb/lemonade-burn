@@ -1,7 +1,7 @@
 //! Compares pictures and tower with values dumped from llama.cpp (`mm-dump`, see docs/QWEN4-PICTURES.md).
 //!
 //! `vision-check MMPROJ PICTURE [DUMP]`: DUMP.rgb (decoded), DUMP.pix (resized, normalized), DUMP.emb (tower). With `--same-pixels` the tower
-//! gets the reference's decoded pixels, so a JPEG decoder's rounding does not count. Device: LB_VISION_CUDA_DEVICE=N (feature cuda), else the
+//! gets the reference's decoded pixels, so a JPEG decoder's rounding does not count. Device: LB_VISION_CUDA_DEVICE=N (feature cuda), LB_VISION_WGPU_DEVICE=bus:0000:da:00.0 (feature vulkan), else the
 //! processors. LB_VISION_KEEP=0: weights from the file for every picture.
 use lb_vision::{Limits, Picture, Prepared, Tower, TowerOpts};
 use std::time::Instant;
@@ -41,6 +41,10 @@ fn main() {
     if let Some(n) = std::env::var("LB_VISION_CUDA_DEVICE").ok().and_then(|v| v.parse::<usize>().ok()) {
         dev = burn::tensor::Device::cuda(n);
     }
+    #[cfg(feature = "vulkan")]
+    if let Ok(spec) = std::env::var("LB_VISION_WGPU_DEVICE") {
+        dev = lb_vision::vulkan_card(&spec).unwrap_or_else(|e| panic!("{e}"));
+    }
     let t0 = Instant::now();
     let opts = TowerOpts { keep: std::env::var("LB_VISION_KEEP").as_deref() != Ok("0"), score_bytes: std::env::var("LB_VISION_SCORE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256) << 20, double: std::env::args().any(|a| a == "--double"), half_pixels: std::env::args().any(|a| a == "--half-pixels"), ..Default::default() };
     let t = Tower::open(std::path::Path::new(mm), dev, opts.clone()).unwrap_or_else(|e| panic!("{e}"));
@@ -58,10 +62,10 @@ fn main() {
     }
     let t0 = Instant::now();
     let q = Prepared::new(&p, t.rule());
-    println!("resized to {} x {}, {} x {} tokens, in {:.3} s", q.pic.w, q.pic.h, q.nx, q.ny, t0.elapsed().as_secs_f64());
+    println!("resized to {} x {}, {} x {} tokens, in {:.3} s", q.w, q.h, q.nx, q.ny, t0.elapsed().as_secs_f64());
     if let Some(r) = a.get(2).and_then(|d| floats(&format!("{d}.pix"))) {
-        let v: Vec<f32> = q.pic.rgb.iter().enumerate().map(|(i, &b)| t.normalize(b, i % 3)).collect();
-        compare("pixels for the tower", &v, &r, q.pic.w * 3);
+        let v: Vec<f32> = (0..q.pixels.len()).map(|i| t.normalize(q.pixels.at(i), i % 3)).collect();
+        compare("pixels for the tower", &v, &r, q.w * 3);
     }
     // STEPS=PREFIX: the values between the steps against PREFIX.<name>
     if let Ok(d) = std::env::var("STEPS") {

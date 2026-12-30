@@ -5,6 +5,7 @@ use crate::config::{Config, FfnKind, Mixer};
 use crate::math::{self, DeltaGeom};
 use crate::tap::{self, Taps};
 use crate::weights::{sub, Attn, Delta, Draft, FfnW, Indexer, Layer, MixerW, Moe, Weights};
+use crate::cells::Cells;
 use crate::engine::Engine;
 use crate::tiers::Counts;
 use anyhow::{anyhow, Result};
@@ -31,6 +32,8 @@ pub struct Model<'a> {
     /// server writes a request's records out. `at` is the position of the token the processor path is working on.
     pub scraper: Option<std::sync::Arc<lb_capture::scrape::Scraper>>,
     at: std::sync::atomic::AtomicUsize,
+    /// The pictures its sequences may hold: whoever takes a picture in puts it there with its vectors.
+    pub pics: std::sync::Arc<lb_pics::Book>,
 }
 
 /// What a sequence has built up: nothing but the mixers keep anything.
@@ -43,10 +46,10 @@ pub struct State {
     /// per delta layer: `[head][value][key]`
     pub(crate) s: Vec<Vec<f32>>,
     /// per attention layer: keys and values of every cell
-    pub(crate) kc: Vec<Vec<f32>>,
-    pub(crate) vc: Vec<Vec<f32>>,
+    pub(crate) kc: Vec<Cells>,
+    pub(crate) vc: Vec<Cells>,
     /// per attention layer: the indexer's key of every cell
-    pub(crate) ik: Vec<Vec<f32>>,
+    pub(crate) ik: Vec<Cells>,
     /// the tokens themselves
     pub toks: Vec<u32>,
     /// with a draft block: what the head read of the last token (`result_norm`), which the block meets together with the token after it
@@ -60,7 +63,15 @@ pub struct State {
 impl State {
     /// Memory it holds.
     pub fn bytes(&self) -> usize {
-        [&self.conv, &self.s, &self.kc, &self.vc, &self.ik].iter().flat_map(|v| v.iter()).map(|v| 4 * v.len()).sum()
+        self.pieces().iter().map(|p| p.1).sum()
+    }
+
+    /// The same as (address, bytes): copies of a state share the attention's cells, which then have one address.
+    pub fn pieces(&self) -> Vec<(usize, usize)> {
+        let own = 4 * (self.conv.iter().chain(&self.s).map(Vec::len).sum::<usize>() + self.toks.len() + self.seen.len());
+        let mut p = vec![(self as *const State as usize, own)];
+        p.extend(self.kc.iter().chain(&self.vc).chain(&self.ik).filter_map(Cells::piece));
+        p
     }
 }
 
@@ -95,7 +106,7 @@ impl<'a> Model<'a> {
     pub fn load(g: &'a GgufSet) -> Result<Self> {
         let cfg = Config::from_gguf(g)?;
         let w = Weights::load(g, &cfg)?;
-        Ok(Model { cfg, w, draft: None, round: std::env::var("LB_NANOCHONK_ROUND").map(|v| v == "1").unwrap_or(false), engine: None, picks: None, scraper: None, at: std::sync::atomic::AtomicUsize::new(0) })
+        Ok(Model { cfg, w, draft: None, round: std::env::var("LB_NANOCHONK_ROUND").map(|v| v == "1").unwrap_or(false), engine: None, picks: None, scraper: None, at: std::sync::atomic::AtomicUsize::new(0), pics: Default::default() })
     }
 
     /// Take the draft block of the file `g` in (before an engine is attached). Every sequence then keeps the block's attention cells too.
@@ -115,9 +126,9 @@ impl<'a> Model<'a> {
             pos: 0,
             conv: (0..n).map(|il| if delta(il) { vec![0f32; (c.d_conv - 1) * c.conv_channels()] } else { Vec::new() }).collect(),
             s: (0..n).map(|il| if delta(il) { vec![0f32; c.groups * c.d_value * c.d_state] } else { Vec::new() }).collect(),
-            kc: vec![Vec::new(); n],
-            vc: vec![Vec::new(); n],
-            ik: vec![Vec::new(); n],
+            kc: vec![Cells::default(); n],
+            vc: vec![Cells::default(); n],
+            ik: vec![Cells::default(); n],
             toks: Vec::new(),
             seen: self.draft.as_ref().map_or(Vec::new(), |_| vec![0f32; c.n_embd]),
             card: 0,
@@ -166,6 +177,34 @@ impl<'a> Model<'a> {
         Ok((0..c.n_stream).flat_map(|_| x.iter().copied()).collect())
     }
 
+    /// The tokens `toks`, which come behind those of `st`, with the vectors of the pictures among them ([`lb_pics`]). An error when a picture has
+    /// none yet.
+    pub(crate) fn input<'t>(&self, st: &State, toks: &'t [u32]) -> Result<Input<'t>> {
+        let mut places = None;
+        if toks.iter().any(|&t| lb_pics::is_pic(t)) {
+            let all = [&st.toks[..], toks].concat();
+            let p = self.pics.places(&all).ok_or_else(|| anyhow!("a picture's cell, and no picture was ever announced"))?;
+            if let Some(cell) = p.missing(st.toks.len()) {
+                return Err(anyhow!("the picture at cell {cell} has no vectors"));
+            }
+            places = Some(p);
+        }
+        Ok(Input { toks, first: st.toks.len(), places })
+    }
+
+    /// The streams the `i`-th token of `inp` starts with: [`Model::embed`], or the vector of a picture's cell in every stream.
+    pub(crate) fn embed_in(&self, inp: &Input<'_>, i: usize) -> Result<Vec<f32>> {
+        let t = inp.toks[i];
+        if !lb_pics::is_pic(t) {
+            return self.embed(t);
+        }
+        let v = inp.places.as_ref().and_then(|p| p.emb(inp.first + i)).ok_or_else(|| anyhow!("a picture's cell without a vector"))?;
+        if v.len() != self.cfg.n_embd {
+            return Err(anyhow!("a picture's vectors have {} values, the model's tokens {}", v.len(), self.cfg.n_embd));
+        }
+        Ok((0..self.cfg.n_stream).flat_map(|_| v.iter().copied()).collect())
+    }
+
     /// `read` of `build_trunk`: the weighted sum of the streams, RMS norm, the norm's weight.
     fn read(&self, streams: &[f32], w: &[f32], norm: &[f32]) -> Vec<f32> {
         let _t = prof::span(prof::READ);
@@ -207,13 +246,13 @@ impl<'a> Model<'a> {
     /// `build_indexer_mask`: stores this token's indexer key; when the sequence holds more cells than `idx_top_k`, the cells
     /// this token may attend to (ascending). NOT compared with llama.cpp yet: that needs a reference run of more than
     /// `idx_top_k` tokens.
-    fn indexer(&self, ix: &Indexer<'_>, x: &[f32], keys: &mut Vec<f32>) -> Option<Vec<usize>> {
+    fn indexer(&self, ix: &Indexer<'_>, x: &[f32], keys: &mut Cells) -> Option<Vec<usize>> {
         self.indexer_with(ix, x, keys, self.round, &|w, x| self.mm(w, x))
     }
 
     /// [`Model::indexer`] with the products done by `mm` (the card path does them in exact f32 with vector code).
-    pub(crate) fn indexer_with(&self, ix: &Indexer<'_>, x: &[f32], keys: &mut Vec<f32>, round: bool, mm: &(dyn Fn(&QuantMat<'_>, &[f32]) -> Vec<f32> + Sync)) -> Option<Vec<usize>> {
-        keys.extend(self.indexer_key(ix, x, round, mm));
+    pub(crate) fn indexer_with(&self, ix: &Indexer<'_>, x: &[f32], keys: &mut Cells, round: bool, mm: &(dyn Fn(&QuantMat<'_>, &[f32]) -> Vec<f32> + Sync)) -> Option<Vec<usize>> {
+        keys.extend_from_slice(&self.indexer_key(ix, x, round, mm));
         self.indexer_cells(ix, x, keys, mm)
     }
 
@@ -418,29 +457,28 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// What the draft block works on (`build_mtp`): the token `tok` and `seen`, what the head read of the token before it. As the streams of a
+    /// What the draft block works on (`build_mtp`): the vector of a token (`e`, the first stream of [`Model::embed`]) and `seen`, what the head read of the token before it. As the streams of a
     /// layer, the first of which is the block's.
-    pub(crate) fn draft_streams(&self, d: &Draft<'_>, tok: u32, seen: &[f32]) -> Result<Vec<f32>> {
+    pub(crate) fn draft_streams(&self, d: &Draft<'_>, e: &[f32], seen: &[f32]) -> Vec<f32> {
         let n = self.cfg.n_embd;
-        let e = self.embed(tok)?;
         let mut eh = math::rms_norm_w(&e[..n], &d.enorm, self.cfg.eps);
         eh.extend(math::rms_norm_w(seen, &d.hnorm, self.cfg.eps));
         let mut x = if self.round { self.mm(&d.eh_proj, &eh) } else { crate::fast::host::mv(crate::fast::kern::simd(), &d.eh_proj, &eh) };
         x.resize(n * self.cfg.n_stream, 0.0);
-        Ok(x)
+        x
     }
 
-    /// The trunk went over the tokens `toks` and its head read `hs` of them: the draft block's attention takes the same tokens in (its cells only; its
+    /// The trunk went over tokens of `inp`, the `from`-th and those behind it, and its head read `hs` of them: the draft block's attention takes the same tokens in (its cells only; its
     /// experts matter to nobody but the token it guesses from).
-    pub(crate) fn follow(&self, st: &mut State, toks: &[u32], hs: Vec<Vec<f32>>) {
+    pub(crate) fn follow(&self, st: &mut State, inp: &Input<'_>, from: usize, hs: Vec<Vec<f32>>) {
         let (Some(d), il) = (&self.draft, self.cfg.n_layer) else { return };
         let MixerW::Attn(a) = &self.w.layers[il].mixer else { return };
-        assert_eq!(toks.len(), hs.len(), "the draft block follows every token");
         let s = crate::fast::kern::simd();
         let mm = |w: &QuantMat<'_>, x: &[f32]| if self.round { self.mm(w, x) } else { crate::fast::host::mv(s, w, x) };
         let first = std::mem::take(&mut st.seen);
         let cell = |i: usize| -> [Vec<f32>; 3] {
-            let x = self.draft_streams(d, toks[i], if i == 0 { &first } else { &hs[i - 1] }).expect("a token the trunk has taken");
+            let e = self.embed_in(inp, from + i).expect("a token the trunk has taken");
+            let x = self.draft_streams(d, &e, if i == 0 { &first } else { &hs[i - 1] });
             let cur = math::rms_norm_w(&x[..self.cfg.n_embd], &self.w.layers[il].attn_norm, self.cfg.eps);
             let (mut k, mut v) = (mm(&a.wk, &cur), mm(&a.wv, &cur));
             if self.round {
@@ -449,11 +487,11 @@ impl<'a> Model<'a> {
             }
             [k, v, self.indexer_key(&a.idx, &cur, self.round, &mm)]
         };
-        let cells: Vec<[Vec<f32>; 3]> = if toks.len() > 1 { (0..toks.len()).into_par_iter().map(cell).collect() } else { vec![cell(0)] };
+        let cells: Vec<[Vec<f32>; 3]> = if hs.len() > 1 { (0..hs.len()).into_par_iter().map(cell).collect() } else { vec![cell(0)] };
         for [k, v, ik] in cells {
-            st.kc[il].extend(k);
-            st.vc[il].extend(v);
-            st.ik[il].extend(ik);
+            st.kc[il].extend_from_slice(&k);
+            st.vc[il].extend_from_slice(&v);
+            st.ik[il].extend_from_slice(&ik);
         }
         st.seen = hs.into_iter().next_back().unwrap_or(first);
     }
@@ -475,7 +513,7 @@ impl<'a> Model<'a> {
         let (mut tok, mut seen) = (tok, st.seen.clone());
         let mut run = || -> Result<()> {
             while toks.len() < most && (toks.is_empty() || more(&said)) {
-                let mut streams = self.draft_streams(d, tok, &seen)?;
+                let mut streams = self.draft_streams(d, &self.embed(tok)?, &seen);
                 let on_cards = self.on_engine().and_then(|e| e.lock().unwrap().draft(self, st, &streams));
                 let logits = match on_cards {
                     Some(r) => {
@@ -673,7 +711,9 @@ impl<'a> Model<'a> {
         self.sync_state(st)?;
         st.card = 0;
         self.at.store(st.pos, std::sync::atomic::Ordering::Relaxed);
-        let mut streams = self.embed(tok)?;
+        let toks = [tok];
+        let inp = self.input(st, &toks)?;
+        let mut streams = self.embed_in(&inp, 0)?;
         for il in 0..self.cfg.n_layer {
             self.layer(il, &mut streams, st, &mut taps);
         }
@@ -681,7 +721,7 @@ impl<'a> Model<'a> {
         st.toks.push(tok);
         if self.draft.is_some() {
             let h = self.head_norm(&streams);
-            self.follow(st, &[tok], vec![h]);
+            self.follow(st, &inp, 0, vec![h]);
         }
         let done = |m: &Self| -> Result<()> {
             match m.on_engine() {
@@ -700,6 +740,14 @@ impl<'a> Model<'a> {
         done(self)?;
         Ok(Some(logits))
     }
+}
+
+/// Tokens on their way into a sequence, with the pictures among them ([`Model::input`]).
+pub(crate) struct Input<'t> {
+    pub toks: &'t [u32],
+    /// the cell of the first
+    first: usize,
+    places: Option<lb_pics::Places>,
 }
 
 /// Our streams (`[stream][n]`) in llama.cpp's layout (`[n][stream]`).

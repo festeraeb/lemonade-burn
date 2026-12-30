@@ -93,13 +93,13 @@ pub fn place(prompt: &[u32], pad: u32, looks: Vec<Arc<dyn Look>>) -> Result<(Vec
     Ok((ids, placed))
 }
 
-/// Pictures of the Qwen 4 family: `lb_vision`'s tower and the book of pictures of `lb_qwen4`.
-#[cfg(feature = "qwen4")]
-pub mod qwen {
+/// Pictures through `lb_vision`'s tower into the book of pictures (`lb_pics`) of the language model: Qwen 4 and NemoChonk-Nano.
+#[cfg(any(feature = "qwen4", feature = "nanochonk"))]
+pub mod part {
     use super::{Arc, Eyes, Look};
     use burn::tensor::Device;
-    use lb_qwen4::pics::{Book, Pic, MAX_CELLS};
-    use lb_vision::{Limits, Picture, Prepared, SizeRule, Tower, TowerOpts};
+    use lb_pics::{Book, Pic, MAX_CELLS};
+    use lb_vision::{Form, Limits, Picture, Prepared, SizeRule, Tower, TowerOpts};
     use sha2::{Digest, Sha256};
     use std::io::{Read, Seek, SeekFrom};
     use std::path::Path;
@@ -115,32 +115,49 @@ pub mod qwen {
         n
     }
 
-    /// Where the picture part runs: `LB_VISION_CUDA_DEVICE=N`, or `cpu`; without it on the model's card (`LB_CUDA_DEVICE`) when the model
-    /// is on one, else on the processors.
+    /// Where the picture part runs, and whether that is a card the model runs on. `LB_VISION_CUDA_DEVICE=N` or `LB_VISION_WGPU_DEVICE` (written
+    /// as `LB_WGPU_DEVICE` is: `bus:0000:da:00.0`, `discrete:N`), in both `cpu` for the processors; without them the card the model names, if any.
     ///
-    /// The second value: it is a card the model runs on.
-    fn device(gpu: bool) -> Result<(Device, bool), String> {
-        let said = std::env::var("LB_VISION_CUDA_DEVICE").ok();
-        #[cfg(feature = "qwen4-cuda")]
-        {
-            let n = match said.as_deref().map(str::trim) {
-                Some("cpu") => None,
-                Some(v) => Some(v.parse::<usize>().map_err(|_| format!("LB_VISION_CUDA_DEVICE={v}: a card number or \"cpu\""))?),
-                None => gpu.then(|| knob("LB_CUDA_DEVICE").unwrap_or(0)),
-            };
-            // several cards for the model: any of them may be meant
-            let several = std::env::var_os("LB_Q4_CARDS").is_some();
-            let shared = gpu && n.is_some_and(|n| several || n == knob("LB_CUDA_DEVICE").unwrap_or(0));
-            Ok((n.map_or_else(Device::flex, Device::cuda), shared))
+    /// On Vulkan the picture part gets a device of its own on the card (`Device::vulkan` is another one than the model's), so what it takes and
+    /// gives back is never the model's memory.
+    fn device(model: &Card) -> Result<(Device, bool), String> {
+        let said = |n: &str| std::env::var(n).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let (cuda, wgpu) = (said("LB_VISION_CUDA_DEVICE"), said("LB_VISION_WGPU_DEVICE"));
+        if [&cuda, &wgpu].iter().any(|v| v.as_deref() == Some("cpu")) {
+            return Ok((Device::flex(), false));
         }
-        #[cfg(not(feature = "qwen4-cuda"))]
-        {
-            let _ = gpu;
-            match said.as_deref() {
-                None | Some("cpu") => Ok((Device::flex(), false)),
-                Some(_) => Err("LB_VISION_CUDA_DEVICE: this build has no CUDA; the picture part runs on the processors".into()),
+        let want = match (cuda, wgpu) {
+            (Some(n), _) => Card::Cuda(n.parse().map_err(|_| format!("LB_VISION_CUDA_DEVICE={n}: a card number or \"cpu\""))?),
+            (_, Some(spec)) => Card::Vulkan(spec),
+            _ => model.clone(),
+        };
+        // several cards for the model: any of them may be meant
+        let shared = want == *model || std::env::var_os("LB_Q4_CARDS").is_some() && matches!((&want, model), (Card::Cuda(_), Card::Cuda(_)));
+        match want {
+            Card::None => Ok((Device::flex(), false)),
+            #[cfg(feature = "qwen4-cuda")]
+            Card::Cuda(n) => Ok((Device::cuda(n), shared)),
+            #[cfg(feature = "nanochonk-vulkan")]
+            Card::Vulkan(spec) => Ok((lb_vision::vulkan_card(&spec)?, shared)),
+            #[allow(unreachable_patterns)]
+            other if other == *model => {
+                let _ = shared;
+                eprintln!("lb-server: this build has no picture part for {other:?}: it runs on the processors");
+                Ok((Device::flex(), false))
             }
+            #[allow(unreachable_patterns)]
+            other => Err(format!("the picture part on {other:?}: this build cannot")),
         }
+    }
+
+    /// The card the language model runs on.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[allow(dead_code)]
+    pub enum Card {
+        None,
+        Cuda(usize),
+        /// as `LB_WGPU_DEVICE` names it
+        Vulkan(String),
     }
 
     /// The picture part, opened before the language model fills the card.
@@ -168,7 +185,7 @@ pub mod qwen {
     }
 
     impl Part {
-        pub fn open(path: &Path, gpu: bool) -> Result<Part, String> {
+        pub fn open(path: &Path, model: &Card) -> Result<Part, String> {
             let t0 = Instant::now();
             // a block of weights at a time from the file (LB_VISION_KEEP=0), or all of them on the device
             let keep = std::env::var("LB_VISION_KEEP").map_or(true, |v| v != "0");
@@ -179,10 +196,12 @@ pub mod qwen {
                 max_pixels: knob("LB_VISION_MAX_PIXELS"),
                 ..Default::default()
             };
-            let (dev, shared) = device(gpu)?;
+            let (dev, shared) = device(model)?;
             let tower = Tower::open(path, dev, opts)?;
             let r = tower.rule();
             let most = r.max_pixels / (r.factor * r.factor);
+            // (the ends of the rows of the tallest picture come on top: at most one a token)
+            let most = if tower.form == Form::Pixtral { most + r.longest.unwrap_or(0) / r.factor } else { most };
             if most > MAX_CELLS || r.min_pixels > r.max_pixels {
                 return Err(format!("pictures of {} to {} pixels are not possible (at most {MAX_CELLS} tokens)", r.min_pixels, r.max_pixels));
             }
@@ -206,17 +225,23 @@ pub mod qwen {
             self.tower.out_dim
         }
 
-        /// The picture part of a loaded model.
-        pub fn eyes(self, book: Arc<Book>, pad: u32) -> Arc<dyn Eyes> {
+        pub fn form(&self) -> Form {
+            self.tower.form
+        }
+
+        /// The picture part of a loaded model. `pad`: the token the chat template writes for a picture; `end`: a token that follows its cells.
+        pub fn eyes(self, book: Arc<Book>, pad: u32, end: Option<u32>) -> Arc<dyn Eyes> {
             let lim = Limits::default();
             let lim = Limits { max_bytes: knob("LB_VISION_MAX_MB").map_or(lim.max_bytes, |m| m << 20), ..lim };
-            Arc::new(QwenEyes { rule: self.tower.rule(), pad, lim, name: self.name, one: Mutex::new(()), book, part: Arc::new(Mutex::new(self)) })
+            Arc::new(TowerEyes { form: self.tower.form, rule: self.tower.rule(), pad, end, lim, name: self.name, one: Mutex::new(()), book, part: Arc::new(Mutex::new(self)) })
         }
     }
 
-    struct QwenEyes {
+    struct TowerEyes {
+        form: Form,
         rule: SizeRule,
         pad: u32,
+        end: Option<u32>,
         lim: Limits,
         name: [u8; 32],
         /// one file is decoded at a time: a large one takes some hundred MB
@@ -227,12 +252,13 @@ pub mod qwen {
 
     struct Seen {
         pic: Arc<Pic>,
+        end: Option<u32>,
         pixels: Mutex<Option<Prepared>>,
         book: Arc<Book>,
         part: Arc<Mutex<Part>>,
     }
 
-    impl Eyes for QwenEyes {
+    impl Eyes for TowerEyes {
         fn pad(&self) -> u32 {
             self.pad
         }
@@ -240,7 +266,7 @@ pub mod qwen {
             self.lim.max_bytes
         }
         fn most(&self) -> usize {
-            lb_qwen4::pics::RECENT
+            lb_pics::RECENT
         }
         fn take(&self, file: &[u8]) -> Result<Arc<dyn Look>, String> {
             let p = {
@@ -251,15 +277,17 @@ pub mod qwen {
             h.update(self.name);
             h.update((p.nx as u64).to_le_bytes());
             h.update((p.ny as u64).to_le_bytes());
-            h.update(&p.pic.rgb);
-            let pic = self.book.add(&h.finalize(), p.nx, p.ny)?;
-            Ok(Arc::new(Seen { pic, pixels: Mutex::new(Some(p)), book: self.book.clone(), part: self.part.clone() }))
+            h.update(p.pixels.bytes());
+            // a model with one position a token takes the picture as a row of cells
+            let (nx, ny) = if self.form == Form::Qwen3Vl { (p.nx, p.ny) } else { (self.form.cells(p.nx, p.ny), 1) };
+            let pic = self.book.add(&h.finalize(), nx, ny)?;
+            Ok(Arc::new(Seen { pic, end: self.end, pixels: Mutex::new(Some(p)), book: self.book.clone(), part: self.part.clone() }))
         }
     }
 
     impl Look for Seen {
         fn ids(&self) -> Vec<u32> {
-            self.pic.ids().collect()
+            self.pic.ids().chain(self.end).collect()
         }
         fn see(&self) -> Result<(), String> {
             // others may have pushed it out while this request waited
@@ -273,7 +301,7 @@ pub mod qwen {
             let v = part.tower.embed(&p)?;
             // the model may need the room before the next picture comes
             part.tower.release();
-            eprintln!("lb-server: a picture of {} x {} ({} x {} tokens) went through the picture part in {:.2} s", p.pic.w, p.pic.h, p.nx, p.ny, t0.elapsed().as_secs_f64());
+            eprintln!("lb-server: a picture of {} x {} ({} x {} tokens) went through the picture part in {:.2} s", p.w, p.h, p.nx, p.ny, t0.elapsed().as_secs_f64());
             self.pic.set_emb(v);
             Ok(())
         }

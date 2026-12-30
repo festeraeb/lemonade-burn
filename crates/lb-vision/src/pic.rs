@@ -95,6 +95,43 @@ impl Picture {
         }
         cur
     }
+
+    /// `cv2.INTER_CUBIC` on float pixels as llama.cpp's `resize_bicubic_opencv` does it: four neighbours a direction whatever the scale (no
+    /// antialiasing), a = -0.75, nothing clipped. The values are 0 to 1 and a little beyond.
+    pub fn resize_cv(&self, w: usize, h: usize) -> Vec<f32> {
+        if (w, h) == (self.w, self.h) {
+            return self.rgb.iter().map(|&b| b as f32 / 255.0).collect();
+        }
+        let taps = |n_in: usize, n_out: usize| -> Vec<([usize; 4], [f32; 4])> {
+            let scale = n_in as f64 / n_out as f64;
+            let a = -0.75f32;
+            (0..n_out)
+                .map(|i| {
+                    let pos = ((i as f64 + 0.5) * scale - 0.5) as f32;
+                    let base = pos.floor();
+                    let x = pos - base;
+                    let y = 1.0 - x;
+                    let (w0, w1, w2) = (a * x * y * y, ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0, ((a + 2.0) * y - (a + 3.0)) * y * y + 1.0);
+                    (std::array::from_fn(|j| (base as i64 + j as i64 - 1).clamp(0, n_in as i64 - 1) as usize), [w0, w1, w2, 1.0 - w0 - w1 - w2])
+                })
+                .collect()
+        };
+        let (cols, rows) = (taps(self.w, w), taps(self.h, h));
+        let mut out = vec![0f32; w * h * 3];
+        out.par_chunks_exact_mut(w * 3).zip(&rows).for_each(|(dst, (ys, wy))| {
+            for (px, (xs, wx)) in dst.chunks_exact_mut(3).zip(&cols) {
+                let mut s = [0f32; 3];
+                for j in 0..4 {
+                    for i in 0..4 {
+                        let (src, k) = (&self.rgb[(ys[j] * self.w + xs[i]) * 3..][..3], wx[i] * wy[j]);
+                        s.iter_mut().zip(src).for_each(|(s, &p)| *s += p as f32 * k);
+                    }
+                }
+                px.iter_mut().zip(s).for_each(|(o, v)| *o = v / 255.0);
+            }
+        });
+        out
+    }
 }
 
 const PRECISION: u32 = 22;
@@ -163,11 +200,16 @@ pub struct SizeRule {
     pub factor: usize,
     pub min_pixels: usize,
     pub max_pixels: usize,
+    /// The pixtral way instead of Qwen's: no side longer than this, then every side up to the next multiple of `factor`; resampled as OpenCV does.
+    pub longest: Option<usize>,
 }
 
 impl SizeRule {
     /// `mtmd_image_preprocessor_qwen3vl::smart_resize` of llama.cpp (halves to the even side).
     pub fn fit(&self, w: usize, h: usize) -> (usize, usize) {
+        if let Some(l) = self.longest {
+            return self.fit_longest(w, h, l);
+        }
         let (fw, fh, f) = (w as f64, h as f64, self.factor as f64);
         let mut wb = (fw / f).round_ties_even() * f;
         let mut hb = (fh / f).round_ties_even() * f;
@@ -182,12 +224,73 @@ impl SizeRule {
         }
         (wb.max(f) as usize, hb.max(f) as usize)
     }
+
+    /// `mtmd_image_preprocessor_longest_edge::get_target_size` with `image_round_half_even`.
+    fn fit_longest(&self, w: usize, h: usize, longest: usize) -> (usize, usize) {
+        let f = self.factor;
+        let ratio = w.max(h) as f64 / longest as f64;
+        let within = |edge: usize| if ratio > 1.0 { ((edge as f64 / ratio).round_ties_even() as usize).max(1) } else { edge };
+        let (w, h) = (within(w), within(h));
+        let up = |x: f32| (x / f as f32).ceil() as usize * f;
+        let down = |x: f32| ((x / f as f32).floor() as usize * f).max(f);
+        // (the longest side has become the limit, so this scale is 1)
+        let (mut wb, mut hb) = (up(w as f32), up(h as f32));
+        let area = h as f32 * w as f32;
+        if wb * hb > self.max_pixels {
+            let beta = (area / self.max_pixels as f32).sqrt();
+            (wb, hb) = (down(w as f32 / beta), down(h as f32 / beta));
+        } else if wb * hb < self.min_pixels {
+            let beta = (self.min_pixels as f32 / area).sqrt();
+            (wb, hb) = (up(w as f32 * beta), up(h as f32 * beta));
+        }
+        if wb * hb > self.max_pixels {
+            let (long, short) = if wb > hb { (&mut wb, hb) } else { (&mut hb, wb) };
+            *long = (self.max_pixels / short / f * f).max(f);
+        }
+        (wb, hb)
+    }
+}
+
+/// The values of a resized picture, colours side by side, rows from the top.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pixels {
+    Bytes(Vec<u8>),
+    /// 0 to 1 and, where the resampling overshoots, a little beyond
+    Floats(Vec<f32>),
+}
+
+impl Pixels {
+    /// Value `i`, 0 to 1.
+    pub fn at(&self, i: usize) -> f32 {
+        match self {
+            Pixels::Bytes(v) => v[i] as f32 / 255.0,
+            Pixels::Floats(v) => v[i],
+        }
+    }
+    pub fn len(&self) -> usize {
+        match self {
+            Pixels::Bytes(v) => v.len(),
+            Pixels::Floats(v) => v.len(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// What tells these pixels from others.
+    pub fn bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        match self {
+            Pixels::Bytes(v) => v.into(),
+            Pixels::Floats(v) => v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>().into(),
+        }
+    }
 }
 
 /// A picture at the size the tower takes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Prepared {
-    pub pic: Picture,
+    pub w: usize,
+    pub h: usize,
+    pub pixels: Pixels,
     /// the token grid: width and height in tokens
     pub nx: usize,
     pub ny: usize,
@@ -196,7 +299,8 @@ pub struct Prepared {
 impl Prepared {
     pub fn new(p: &Picture, rule: SizeRule) -> Prepared {
         let (w, h) = rule.fit(p.w, p.h);
-        Prepared { pic: p.resize(w, h), nx: w / rule.factor, ny: h / rule.factor }
+        let pixels = if rule.longest.is_some() { Pixels::Floats(p.resize_cv(w, h)) } else { Pixels::Bytes(p.resize(w, h).rgb) };
+        Prepared { w, h, pixels, nx: w / rule.factor, ny: h / rule.factor }
     }
     pub fn tokens(&self) -> usize {
         self.nx * self.ny
@@ -207,7 +311,9 @@ impl Prepared {
 mod tests {
     use super::*;
 
-    const RULE: SizeRule = SizeRule { factor: 32, min_pixels: 8192, max_pixels: 2166784 };
+    const RULE: SizeRule = SizeRule { factor: 32, min_pixels: 8192, max_pixels: 2166784, longest: None };
+    /// NemoChonk-Nano's: 1540 a side, at most 46 x 46 tokens of 28 x 28 pixels
+    const LONG: SizeRule = SizeRule { factor: 28, min_pixels: 0, max_pixels: 46 * 46 * 784, longest: Some(1540) };
 
     #[test]
     fn sizes_as_llama_cpp_gives_them() {
@@ -221,6 +327,45 @@ mod tests {
         assert!(w * h >= 8192 && w % 32 == 0 && h % 32 == 0);
         // a line: never a side of 0
         assert!(RULE.fit(20000, 3).1 >= 32);
+    }
+
+    #[test]
+    fn sizes_with_a_longest_side() {
+        // every side goes up to the next multiple
+        assert_eq!(LONG.fit(28, 28), (28, 28));
+        assert_eq!(LONG.fit(480, 320), (504, 336));
+        assert_eq!(LONG.fit(29, 1), (56, 28));
+        // 3000 x 1000 -> 1540 x 513.33 -> 1540 x 532
+        assert_eq!(LONG.fit(3000, 1000), (1540, 532));
+        // a square of 1540 has 3025 tokens; 1288 = 46 x 28
+        assert_eq!(LONG.fit(2000, 2000), (1288, 1288));
+        // llama.cpp's own cases (tests/test-mtmd-impl.cpp)
+        assert_eq!((LONG.fit(463, 300), LONG.fit(448, 280), LONG.fit(2000, 1000)), ((476, 308), (448, 280), (1540, 784)));
+        assert_eq!((LONG.fit(2000, 110).1, LONG.fit(3080, 169).1, LONG.fit(4000, 1).1), (112, 84, 28));
+        for (w, h) in [(1540, 1500), (4000, 3000), (1, 9000), (1539, 1177)] {
+            let (a, b) = LONG.fit(w, h);
+            assert!(a % 28 == 0 && b % 28 == 0 && a > 0 && b > 0 && a * b <= LONG.max_pixels, "{w} x {h}: {a} x {b}");
+        }
+    }
+
+    #[test]
+    fn resampling_like_opencv() {
+        let f = Picture { w: 7, h: 9, rgb: vec![200; 7 * 9 * 3] };
+        assert!(f.resize_cv(33, 21).iter().all(|&v| (v - 200.0 / 255.0).abs() < 1e-6));
+        let p = Picture { w: 5, h: 4, rgb: (0..60).collect() };
+        assert_eq!(p.resize_cv(5, 4)[59], 59.0 / 255.0);
+        // llama.cpp's own case, from cv2.resize on a checkerboard
+        let board = Picture { w: 2, h: 2, rgb: [0u8, 255, 255, 0].iter().flat_map(|&v| [v, 0, 0]).collect() };
+        for (x, w) in [-0.23318481f32, 0.16888428, 0.83111572, 1.23318481].iter().enumerate() {
+            assert!((board.resize_cv(4, 4)[3 * x] - w).abs() < 1e-6);
+        }
+        // half the size: the point between two pixels, weights -3/32 19/32 19/32 -3/32
+        let line = Picture { w: 8, h: 1, rgb: [0u8, 0, 100, 100, 0, 0, 0, 0].iter().flat_map(|&v| [v; 3]).collect() };
+        let v = line.resize_cv(4, 1);
+        let want = [(-3.0f32 / 32.0) * 100.0, (19.0 + 19.0) / 32.0 * 100.0, -3.0 / 32.0 * 100.0, 0.0];
+        for (i, w) in want.iter().enumerate() {
+            assert!((v[3 * i] * 255.0 - w).abs() < 1e-3, "{i}: {} {w}", v[3 * i] * 255.0);
+        }
     }
 
     #[test]

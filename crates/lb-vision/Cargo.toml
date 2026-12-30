@@ -4,17 +4,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Picture towers for the language models: PNG/JPEG to pixels as llama.cpp prepares them, and the qwen3vl_merger tower (GGUF mmproj) in Burn on the processors or a card"
+description = "Picture towers for the language models: PNG/JPEG to pixels as llama.cpp prepares them, and the qwen3vl_merger and pixtral towers (GGUF mmproj) in Burn on the processors or a card"
 
 [features]
 default = []
 cuda = ["burn/cuda"]
 wgpu = ["burn/wgpu"]
+# wgpu on Vulkan with the SPIR-V compiler (AMD cards)
+vulkan = ["burn/vulkan", "dep:lb-ternary-gpu", "dep:cubecl"]
 
 [dependencies]
 # the processors: threads and SIMD (the workspace itself asks for neither)
 burn = { workspace = true, features = ["rayon", "simd", "x86-v4"] }
 lb-gguf.workspace = true
+# a card by its address (`vulkan_card`)
+lb-ternary-gpu = { path = "../lb-ternary-gpu", optional = true }
+cubecl = { workspace = true, optional = true }
 half = "2"
 rayon.workspace = true
 # PNG and JPEG only: what a chat request may carry

@@ -4266,11 +4266,17 @@ dependencies = [
  "lb-capture",
  "lb-expert-host",
  "lb-gguf",
+ "lb-pics",
  "lb-q4-gpu",
+ "memmap2",
  "rayon",
  "serde_json",
  "tokenizers",
 ]
+
+[[package]]
+name = "lb-pics"
+version = "0.1.0"
 
 [[package]]
 name = "lb-q4-gpu"
@@ -4315,6 +4321,7 @@ dependencies = [
  "lb-card-profile",
  "lb-expert-host",
  "lb-gguf",
+ "lb-pics",
  "lb-q4-gpu",
  "lb-qwen35",
  "lb-table-host",
@@ -4344,6 +4351,7 @@ dependencies = [
  "lb-lfm2",
  "lb-model",
  "lb-nanochonk",
+ "lb-pics",
  "lb-q4-gpu",
  "lb-qwen35",
  "lb-qwen4",
@@ -4414,9 +4422,11 @@ name = "lb-vision"
 version = "0.1.0"
 dependencies = [
  "burn",
+ "cubecl",
  "half",
  "image",
  "lb-gguf",
+ "lb-ternary-gpu",
  "rayon",
 ]
 
