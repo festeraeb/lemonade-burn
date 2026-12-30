@@ -5,6 +5,8 @@
 //! `qwen3vl_merger`: Qwen3-VL, Qwen 4 and their fine-tunes; `pixtral`: NemoChonk-Nano) in Burn, on the processors or a card: `[tokens, width of the language model]`.
 //! Neither knows anything of a language model.
 
+#[cfg(feature = "card")]
+mod card;
 pub mod pic;
 pub mod tower;
 

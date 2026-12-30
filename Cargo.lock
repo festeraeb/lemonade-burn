@@ -4422,6 +4422,7 @@ name = "lb-vision"
 version = "0.1.0"
 dependencies = [
  "burn",
+ "burn-cubecl",
  "cubecl",
  "half",
  "image",

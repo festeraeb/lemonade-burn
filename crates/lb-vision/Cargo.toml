@@ -8,10 +8,12 @@ description = "Picture towers for the language models: PNG/JPEG to pixels as lla
 
 [features]
 default = []
-cuda = ["burn/cuda"]
-wgpu = ["burn/wgpu"]
+cuda = ["burn/cuda", "card"]
+wgpu = ["burn/wgpu", "card"]
 # wgpu on Vulkan with the SPIR-V compiler (AMD cards)
-vulkan = ["burn/vulkan", "dep:lb-ternary-gpu", "dep:cubecl"]
+vulkan = ["burn/vulkan", "dep:lb-ternary-gpu", "card"]
+# (part of the three above) our own matrix products, `card.rs`
+card = ["dep:cubecl", "dep:burn-cubecl"]
 
 [dependencies]
 # the processors: threads and SIMD (the workspace itself asks for neither)
@@ -20,6 +22,7 @@ lb-gguf.workspace = true
 # a card by its address (`vulkan_card`)
 lb-ternary-gpu = { path = "../lb-ternary-gpu", optional = true }
 cubecl = { workspace = true, optional = true }
+burn-cubecl = { version = "=0.22.1", default-features = false, features = ["std"], optional = true }
 half = "2"
 rayon.workspace = true
 # PNG and JPEG only: what a chat request may carry

@@ -110,9 +110,18 @@ fn gelu(x: Tensor<2>) -> Tensor<2> {
     x.mul_scalar(0.5).mul(inner.tanh().add_scalar(1.0))
 }
 
-fn linear(x: Tensor<2>, (w, b): &Lin) -> Tensor<2> {
+/// `out[b, i, r] = sum_c x[b, i, c] w[b, r, c]`; on a card with our own kernel (`LB_VISION_GEMM=burn`: with Burn's).
+fn products(x: Tensor<3>, w: Tensor<3>) -> Tensor<3> {
+    #[cfg(feature = "card")]
+    if x.device() != Device::flex() && x.dtype() == DType::F32 && std::env::var("LB_VISION_GEMM").as_deref() != Ok("burn") {
+        return crate::card::row_products(x, w);
+    }
     let to: FloatDType = x.dtype().into();
-    let y = x.matmul(w.0.clone().cast(to).transpose());
+    x.matmul(w.cast(to).swap_dims(1, 2))
+}
+
+fn linear(x: Tensor<2>, (w, b): &Lin) -> Tensor<2> {
+    let y: Tensor<2> = products(x.unsqueeze(), w.0.clone().unsqueeze()).squeeze_dim(0);
     match b {
         Some(b) => y.add(b.clone().unsqueeze()),
         None => y,
@@ -448,8 +457,25 @@ impl Tower {
             Tensor::cat(vec![ra, a.mul(sin.clone()).add(b.mul(cos.clone()))], 2)
         };
         let scale = 1.0 / (hd as f32).sqrt();
+        // (whole tiles of the card's kernel where there is room)
         let step = (self.opts.score_bytes / (h * n * 4)).clamp(1, n);
+        let step = if step > 64 { step / 64 * 64 } else { step };
 
+        // LB_VISION_TIMES=1: every step waited for and added up (slower as a whole)
+        let timed = std::env::var("LB_VISION_TIMES").is_ok_and(|v| v == "1");
+        let mut times: Vec<(&str, f64)> = Vec::new();
+        let mut last = std::time::Instant::now();
+        let mut mark = |name: &'static str| {
+            if timed {
+                let _ = d.sync();
+                let t = std::mem::replace(&mut last, std::time::Instant::now()).elapsed().as_secs_f64();
+                match times.iter_mut().find(|x| x.0 == name) {
+                    Some(x) => x.1 += t,
+                    None => times.push((name, t)),
+                }
+            }
+        };
+        mark("before");
         for i in 0..self.n_blocks {
             let fresh;
             let b = match &self.kept {
@@ -459,7 +485,9 @@ impl Tower {
                     &fresh
                 }
             };
+            mark("weights");
             let cur = self.norm(x.clone(), &b.ln1);
+            mark("norm");
             let one = (b.qkv.len() == 1).then(|| linear(cur.clone(), &b.qkv[0]));
             let part = |k: usize| -> Tensor<3> {
                 let y = match &one {
@@ -468,20 +496,31 @@ impl Tower {
                 };
                 y.reshape([n, h, hd]).swap_dims(0, 1)
             };
-            let (q, k, v) = (turn(part(0)).mul_scalar(scale), turn(part(1)).swap_dims(1, 2), part(2));
+            let (q, k, v) = (turn(part(0)).mul_scalar(scale), turn(part(1)), part(2));
+            mark("q k v and turn");
+            // the values, a row for each number of a head, in memory in that order (`cat` writes them so)
+            let v = v.swap_dims(1, 2);
+            let v = Tensor::cat(vec![v.clone().slice([0..h, 0..hd / 2, 0..n]), v.slice([0..h, hd / 2..hd, 0..n])], 1);
             let mut rows = Vec::new();
             let mut at = 0;
             while at < n {
                 let to = (at + step).min(n);
-                let s = softmax(q.clone().slice([0..h, at..to, 0..hd]).matmul(k.clone()), 2);
-                rows.push(s.matmul(v.clone()));
+                let s = products(q.clone().slice([0..h, at..to, 0..hd]), k.clone());
+                mark("scores");
+                let s = softmax(s, 2);
+                mark("softmax");
+                rows.push(products(s, v.clone()));
+                mark("sums");
                 at = to;
             }
             let a = Tensor::cat(rows, 1).swap_dims(0, 1).reshape([n, w]);
+            mark("join");
             let a = linear(a, &b.out);
+            mark("out");
             see(&format!("attn_out-{i}"), &a);
             x = x.add(a);
             let cur = self.norm(x.clone(), &b.ln2);
+            mark("norm");
             let f = match &b.gate {
                 Some(g) => {
                     let g = linear(cur.clone(), g);
@@ -489,6 +528,7 @@ impl Tower {
                 }
                 None => linear(gelu(linear(cur, &b.up)), &b.down),
             };
+            mark("feed-forward");
             see(&format!("ffn_out-{i}"), &f);
             x = x.add(f);
             see(&format!("layer_out-{i}"), &x);
@@ -496,6 +536,9 @@ impl Tower {
                 // the block's room is taken again by the next one only when its work is through
                 d.sync().map_err(|e| format!("the picture part failed: {e:?}"))?;
             }
+        }
+        if timed {
+            eprintln!("lb-vision: {}", times.iter().map(|(n, t)| format!("{n} {t:.2} s")).collect::<Vec<_>>().join(", "));
         }
         let x = match self.form {
             Form::Qwen3Vl => linear(self.norm(x, &self.pair("v.post_ln")).reshape([n / 4, 4 * w]), &self.lin("mm.0")),

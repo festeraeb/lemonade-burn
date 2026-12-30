@@ -21,11 +21,14 @@ a 400 that says so. `/v1/models` lists `"multimodal"` among the `capabilities`, 
 
 | Knob | Meaning |
 |---|---|
+| `LB_VISION_WGPU_DEVICE` | the same for a build with Vulkan: `bus:0000:da:00.0`, `discrete:N`, or `cpu` |
 | `LB_VISION_CUDA_DEVICE` | card of the picture part, or `cpu`. Default: the model's card with `--gpu`, else the processors. A build without CUDA: the processors |
 | `LB_VISION_KEEP=0` | the weights leave the card between pictures and come from the (mapped) file, a block at a time |
 | `LB_VISION_MAX_PIXELS`, `LB_VISION_MIN_PIXELS` | area a picture is resized to; default: the file's, as llama.cpp (at most 2116 tokens; a token is 32 x 32 pixels) |
 | `LB_VISION_SCORE_MB` | room for the attention scores of one step (256) |
 | `LB_VISION_MAX_MB` | largest picture file (20) |
+| `LB_VISION_GEMM=burn` | Burn's matrix products instead of our own kernel (`lb-vision/src/card.rs`) |
+| `LB_VISION_TIMES=1` | one line with the seconds of every kind of step (the whole gets slower) |
 
 The picture part goes onto the card before the language model. Where both share a card, the room its work takes is kept free of experts
 (`LB_Q4_SPARE_MB` overrides that): 1.7 GB for the largest picture, less with a smaller `LB_VISION_MAX_PIXELS`. A 4 GB card holds the language

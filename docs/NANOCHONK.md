@@ -445,6 +445,22 @@ Checked on the processors against llama.cpp b13810 (`mm-dump`): resized pixels e
 227). llama.cpp rounds the keys and values of its attention to 16 bits; with that cast taken out of the reference, the small picture's vectors differ
 by 5.5e-6 (relative, root mean square; smallest cosine 0.999999998), the first block's attention by 5.6e-7. With the cast: 4.8e-4 to 1.4e-3.
 
+Seconds for the tower on an MI25 (da:00, 260 W), a photo of 3,017 x 2,011 pixels (1,540 x 1,036 for the tower: 8,140 patches, 2,072 cells), each
+step waited for:
+
+| step | Burn, its fixed choice | Burn, tuned | our kernel (`lb-vision/src/card.rs`) |
+|---|---|---|---|
+| scores of every patch with every other | 47.4 | 6.8 | 5.0 |
+| softmax | 4.2 | 3.1 | 3.9 |
+| sums of the values | 8.6 | 7.0 | 4.4 |
+| queries, keys, values | 3.3 | 7.4 | 2.9 |
+| feed-forward | 8.0 | 18.5 | 7.3 |
+| whole picture, steps not waited for | 72.3 | 52.1 | 24.4 |
+| small picture (96 patches) | 8.7 | 13.6 | 1.5 |
+
+The vectors are those of Burn's kernels to the printed digit (1.475e-4 from the reference on the MI25). With `LB_VISION_KEEP=0` the weights add about
+5 s a picture. Our kernel does about 2.3 of the card's 12 TFLOPS: there is more to get.
+
 **Save points.** The delta-net state cannot be taken back, so a conversation goes on from a saved copy of the whole state, and of a text of 110,000
 tokens that copy was 2.2 GB. Measured on a seat of the second build (cesarops4 busy with other work): 109,940 tokens read at 79.8 a second, the three
 notes hidden in them all found, but 52 tokens written at 2.2 a second, because the state was copied before the answer; and a second question about the
