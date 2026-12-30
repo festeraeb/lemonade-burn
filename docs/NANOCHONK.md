@@ -350,6 +350,12 @@ The first guess was right 50 of 63 times, the second 30 of 38, the third 17 of 2
 8.4 after it: the head over all 262,144 words is most of a guess, and a guess need not be exact (`LB_NC_DRAFT_VOCAB`). (One text, and
 the written part repeats itself: other texts give other numbers.)
 
+A text of 2,628 tokens, 96 written, by hand with the hot list of 600 tokens: 10.79 tok/s with drafts, 10.74 without, 96 of 96 the same: no gain
+there. The first guess was right 29 of 50 times, and a checking pass of 2 tokens took 126 ms (72 after the short text). The seat (engine 63b7c71, hot
+list of 129,689 tokens, through Lemonade) wrote 20.5 and 21.4 after a text of 2,640 tokens, 14.0 and 14.4 with the build before, and 27.1 and 22.7
+on two short questions (19.6 and 19.9). Why the hand run is so much slower was not looked into; the hot list is one difference. The seat's
+exam: 44 of 44. The kernel tests `mxmv`, `nanochonk_ops` and `several_tokens` pass on a Quadro P1000 (CUDA).
+
 A pass of a few tokens took as long as one of sixteen, because the tiled product works in tiles of at least 16. `few.rs` picks a kernel for
 2 to 8 tokens by the matrix (`--few-check` measures all of them against the processor, all within 2e-5; `LB_NC_FEW=0`: tiles):
 
