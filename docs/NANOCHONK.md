@@ -366,11 +366,50 @@ A pass of a few tokens took as long as one of sixteen, because the tiled product
 
 The indexer's choice of 2,048 cells sorted all cells of the text in 8 layers a token; it now only separates the best ones.
 
+### Two engines on one copy of the experts, and faster reading (30 December)
+
+One engine for each MI25, each with its own hot experts, context and answers; the other experts lie in RAM once.
+
+* `LB_NC_SHARE=FILE` (`--share`): the first engine puts ALL experts into memory it shares (47.9 GB, in the memory of the processor that computes
+  them) and says so in FILE; the next ones map it, read-only. It goes with the last engine. Another model, draft file or set of processors
+  under the same name is refused. Same user for all; `LB_NC_RAM_MB` does not count then.
+* `LB_NC_BLOCK=256`: with more tokens in a block more of them want the same expert. A task now takes one expert's rows out of memory and unpacks
+  them once for up to 32 tokens (`Bank::run`, `kern::rows_mul_at`); before, every token unpacked them again.
+* The two sets of blocks have buffers of their own for what is sent and read, so a block's trip is queued behind the other's and the card has no
+  pause between them.
+* `LB_THINK_MAX=N` (every model with a thought the server can end: Qwen 3.x, Qwen 4, Inkling 2, Mistral): a thought of N tokens is ended with a
+  short sentence and the answer begins; a quarter of `max_tokens` is always kept for the answer. A request sets its own with `reasoning_budget`
+  (-1: no limit). `LB_NC_TRACE=1`: a line for every trip of a block.
+
+One MI25 (da:00), 20 threads, a text of 2,628 tokens, no drafts, by hand; tokens a second read / written after it:
+
+| experts on the card | block | before (201c36d) | now |
+|---|---|---|---|
+| 3,400 MB (8.9 GB of the card in use) | 128 | | 118.5 / 17.8 |
+| 3,400 MB | 256 | 77.4 / 16.9 | 135.4 / 16.9 |
+| 3,400 MB | 512 | | 141.4 / 16.7 |
+| 6,000 MB (11.3 GB in use) | 256 | | 143.6 / 18.1 |
+
+The written tokens were the same in every one of these runs. Experts in RAM: 10.6 -> 4.9 ms a token read (one build, old and new code in turns).
+
+Two servers at once, with drafts, 20 threads each, four questions of 200 tokens, both busy:
+
+| experts on each card | together, before | together, now | one alone, now | a text of 3,161 tokens read |
+|---|---|---|---|---|
+| 3,400 MB | 27.5 | 35.4 | 21.1 to 23.4 | 120.7 (before 56.6) |
+
+Both servers give the same answer to a question, alone and with both busy. The "before" run had other programs on the processors for part of the
+time; such programs (30 threads, nice 19) halve the speed, because the experts in RAM need all of the memory's bandwidth.
+
+A trap: `--features gpu` alone builds the generic path (no launches straight into the card's memory, "trips through the queue" at the start):
+half the speed. The build for these cards is `--features vulkan` (server: `nanochonk-vulkan`).
+
 ### Open, in the order it would be done
 
-1. Reading: 142 tok/s on a long text against llama.cpp's 146 to 167. Next: an expert that several tokens of a block picked read once for all.
+1. Reading: 135 to 144 tok/s with ONE card. The processor's part is now the longer one (8 of 9 ms a token, 5 of them experts in RAM); the card
+   needs about 7 ms, the delta-net layers' first products 1.9 of them.
 2. Writing: 18 to 20 tok/s against 19 to 21, less after a long text. Next: the experts no card holds overlapped with the card's work, the
-   streams on the card so that layers without a decision for the host share a trip, the attention's cache on the card.
+   streams on the card so that layers without a decision for the host share a trip, the attention's cache on the card (23 KB a token: 0.75 GB for 32k, 3 GB for 128k; that is what the open half of a card is for).
 3. The third card of cesarops4 (it runs the llama.cpp seat): with it 84 % of the experts would fit on cards.
 4. NVIDIA: only the kernels ran (Quadro P1000, 4 GB, CUDA and Vulkan). The whole model on an NVIDIA card: no free card with room today.
 5. `--disk-dir` (the SSD copy as a tier of its own) never ran: cesarops4 has no second copy of the file. `LB_NC_COUNT_OUT` never ran.
