@@ -151,11 +151,26 @@ const MR: usize = 6;
 /// # Safety
 /// `x` holds `n` vectors of `m.cols` values `sx` apart; `out[t * so + r]` belongs to the caller for every token and row.
 pub unsafe fn rows_mul(s: Simd, m: &Rows, x: *const f32, sx: usize, n: usize, out: *mut f32, so: usize) {
+    if n == 1 {
+        return rows_dot(s, m, x, out);
+    }
+    let xs: Vec<*const f32> = (0..n).map(|t| x.add(t * sx)).collect();
+    let outs: Vec<*mut f32> = (0..n).map(|t| out.add(t * so)).collect();
+    rows_mul_at(s, m, &xs, &outs)
+}
+
+/// [`rows_mul`] for inputs and outputs that lie anywhere: `outs[t][r] = row r . xs[t]`.
+///
+/// # Safety
+/// Every `xs[t]` holds `m.cols` values; every `outs[t]` has room for `m.rows` values nobody else writes.
+pub unsafe fn rows_mul_at(s: Simd, m: &Rows, xs: &[*const f32], outs: &[*mut f32]) {
+    let n = xs.len();
+    assert_eq!(n, outs.len());
     if n == 0 {
         return;
     }
     if n == 1 {
-        return rows_dot(s, m, x, out);
+        return rows_dot(s, m, xs[0], outs[0]);
     }
     let group = if s == Simd::Avx512 { 6 } else { 3 };
     // rows unpacked together, at 64-byte steps
@@ -186,15 +201,14 @@ pub unsafe fn rows_mul(s: Simd, m: &Rows, x: *const f32, sx: usize, n: usize, ou
                     let mut t = 0;
                     while t < tn {
                         let k = (tn - t).min(4);
-                        micro(s, rn, k, rows_at.add(c0), stride, x.add((t0 + t) * sx + c0), sx, cn, sums.add(t * MR));
+                        let x: [*const f32; 4] = std::array::from_fn(|i| if i < k { xs[t0 + t + i].add(c0) } else { std::ptr::null() });
+                        micro(s, rn, k, rows_at.add(c0), stride, &x, cn, sums.add(t * MR));
                         t += k;
                     }
                     c0 += cn;
                 }
                 for t in 0..tn {
-                    for r in 0..rn {
-                        *out.add((t0 + t) * so + r0 + r) = (*sums.add(t * MR + r)).sum(s);
-                    }
+                    put_sums(s, sums.add(t * MR), rn, outs[t0 + t].add(r0));
                 }
                 r0 += rn;
             }
@@ -221,19 +235,48 @@ impl Lane {
     }
 }
 
+/// `out[r]` = the total of `sums[r]` for `rn` rows; the sums after them (up to [`MR`]) are zeros.
+#[inline]
+unsafe fn put_sums(s: Simd, sums: *const Lane, rn: usize, out: *mut f32) {
+    #[cfg(target_arch = "x86_64")]
+    if s == Simd::Avx512 {
+        return put_sums_512(sums, rn, out);
+    }
+    for r in 0..rn {
+        *out.add(r) = (*sums.add(r)).sum(s);
+    }
+}
+
+/// Six totals at a time: 20 instructions instead of about ten for each. The short rows of an expert's second product (128 values, eight
+/// multiplications) would otherwise spend as long on their totals as on their products.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn put_sums_512(sums: *const Lane, rn: usize, out: *mut f32) {
+    let at = |r: usize| _mm512_load_ps(sums.add(r) as *const f32);
+    // two rows in turn, then four, in every quarter
+    let two = |a: __m512, b: __m512| _mm512_add_ps(_mm512_unpacklo_ps(a, b), _mm512_unpackhi_ps(a, b));
+    let four = |a: __m512, b: __m512| _mm512_add_ps(_mm512_shuffle_ps::<0x44>(a, b), _mm512_shuffle_ps::<0xEE>(a, b));
+    let p = four(two(at(0), at(1)), two(at(2), at(3)));
+    let q = four(two(at(4), at(5)), _mm512_setzero_ps());
+    // the four quarters into one
+    let w = _mm512_add_ps(_mm512_shuffle_f32x4::<0x88>(p, q), _mm512_shuffle_f32x4::<0xDD>(p, q));
+    let w = _mm512_add_ps(_mm512_shuffle_f32x4::<0x08>(w, w), _mm512_shuffle_f32x4::<0x0D>(w, w));
+    _mm512_mask_storeu_ps(out, (1u16 << rn) - 1, w);
+}
+
 /// `sums[t * MR + r] += rows[r] . x[t]` over `cols` columns.
 #[allow(clippy::too_many_arguments)]
 #[inline]
-unsafe fn micro(s: Simd, r: usize, t: usize, a: *const f32, sa: usize, x: *const f32, sx: usize, cols: usize, sums: *mut Lane) {
+unsafe fn micro(s: Simd, r: usize, t: usize, a: *const f32, sa: usize, x: &[*const f32; 4], cols: usize, sums: *mut Lane) {
     #[cfg(target_arch = "x86_64")]
     {
         macro_rules! pick {
             ($f:ident, $($r:literal)*) => {
                 match (r, t) {
-                    $(($r, 4) => return $f::<$r, 4>(a, sa, x, sx, cols, sums),
-                      ($r, 3) => return $f::<$r, 3>(a, sa, x, sx, cols, sums),
-                      ($r, 2) => return $f::<$r, 2>(a, sa, x, sx, cols, sums),
-                      ($r, 1) => return $f::<$r, 1>(a, sa, x, sx, cols, sums),)*
+                    $(($r, 4) => return $f::<$r, 4>(a, sa, x, cols, sums),
+                      ($r, 3) => return $f::<$r, 3>(a, sa, x, cols, sums),
+                      ($r, 2) => return $f::<$r, 2>(a, sa, x, cols, sums),
+                      ($r, 1) => return $f::<$r, 1>(a, sa, x, cols, sums),)*
                     _ => unreachable!(),
                 }
             };
@@ -249,7 +292,7 @@ unsafe fn micro(s: Simd, r: usize, t: usize, a: *const f32, sa: usize, x: *const
         for rr in 0..r {
             let l = &mut *sums.add(tt * MR + rr);
             for c in 0..cols {
-                l.0[c % 16] += *a.add(rr * sa + c) * *x.add(tt * sx + c);
+                l.0[c % 16] += *a.add(rr * sa + c) * *x[tt].add(c);
             }
         }
     }
@@ -257,7 +300,7 @@ unsafe fn micro(s: Simd, r: usize, t: usize, a: *const f32, sa: usize, x: *const
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn micro_512<const R: usize, const T: usize>(a: *const f32, sa: usize, x: *const f32, sx: usize, cols: usize, sums: *mut Lane) {
+unsafe fn micro_512<const R: usize, const T: usize>(a: *const f32, sa: usize, x: &[*const f32; 4], cols: usize, sums: *mut Lane) {
     let mut acc = [[_mm512_setzero_ps(); R]; T];
     for t in 0..T {
         for r in 0..R {
@@ -271,7 +314,7 @@ unsafe fn micro_512<const R: usize, const T: usize>(a: *const f32, sa: usize, x:
             av[r] = _mm512_load_ps(a.add(r * sa + c));
         }
         for t in 0..T {
-            let xv = _mm512_loadu_ps(x.add(t * sx + c));
+            let xv = _mm512_loadu_ps(x[t].add(c));
             for r in 0..R {
                 acc[t][r] = _mm512_fmadd_ps(av[r], xv, acc[t][r]);
             }
@@ -287,7 +330,7 @@ unsafe fn micro_512<const R: usize, const T: usize>(a: *const f32, sa: usize, x:
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn micro_256<const R: usize, const T: usize>(a: *const f32, sa: usize, x: *const f32, sx: usize, cols: usize, sums: *mut Lane) {
+unsafe fn micro_256<const R: usize, const T: usize>(a: *const f32, sa: usize, x: &[*const f32; 4], cols: usize, sums: *mut Lane) {
     let mut acc = [[_mm256_setzero_ps(); R]; T];
     for t in 0..T {
         for r in 0..R {
@@ -301,7 +344,7 @@ unsafe fn micro_256<const R: usize, const T: usize>(a: *const f32, sa: usize, x:
             av[r] = _mm256_load_ps(a.add(r * sa + c));
         }
         for t in 0..T {
-            let xv = _mm256_loadu_ps(x.add(t * sx + c));
+            let xv = _mm256_loadu_ps(x[t].add(c));
             for r in 0..R {
                 acc[t][r] = _mm256_fmadd_ps(av[r], xv, acc[t][r]);
             }

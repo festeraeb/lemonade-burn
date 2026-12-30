@@ -18,7 +18,10 @@
 //!
 //! Two kinds of expert: `down(relu_sqr(up x))` and `down(silu(gate x) * up x)`. Exact f32; any weight type `lb-gguf` can read
 //! (vector code for Q8_0 and MXFP4 in `lb_gguf::kern`, for the K-quants in `lb_gguf::kernels_k`). The same inputs give the same bits
-//! whatever the number of threads and sockets: the pieces depend on the expert's shape alone, and they are added in their order.
+//! whatever the number of threads: the pieces are added in a fixed order.
+//!
+//! In a block of a text several tokens want the same expert. Its rows then come out of memory and are unpacked once for up to 32 of them
+//! (`kern::rows_mul_at`): what an expert costs is mostly that, not the multiplying.
 
 use crate::shared;
 use crate::spin::SpinPool;
@@ -222,18 +225,26 @@ const BITE: usize = 110 << 10;
 /// The most hidden units of a piece.
 const MOST: usize = 512;
 
-#[repr(align(64))]
-struct Hidden([f32; MOST]);
+/// Inputs that meet an expert's unpacked rows in one task.
+const TOGETHER: usize = 32;
+/// From so many jobs on (a block of a text), a task takes [`RUN`] pieces.
+const MANY: usize = 64;
+const RUN: usize = 4;
+
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct Line([f32; 16]);
+thread_local!(static WORK: std::cell::RefCell<Vec<Line>> = const { std::cell::RefCell::new(Vec::new()) });
 
 struct Out(*mut f32);
 // SAFETY: every value is written by exactly one task
 unsafe impl Send for Out {}
 unsafe impl Sync for Out {}
 
-/// `out[r] = row r of m . x` for any type. `a` = the same `x`, prepared for the K-quant rows.
-unsafe fn rows(s: Simd, m: &Rows, x: *const f32, a: &ActF32<'_>, out: *mut f32) {
+/// `outs[t][r] = row r of m . xs[t]` for any type. `a` = the same inputs, prepared for the K-quant rows (one at a time).
+unsafe fn rows(s: Simd, m: &Rows, xs: &[*const f32], a: &[&ActF32<'_>], outs: &[*mut f32]) {
     if matches!(m.ty, GgmlType::Q8_0 | GgmlType::MXFP4) {
-        return kern::rows_dot(s, m, x, out);
+        return kern::rows_mul_at(s, m, xs, outs);
     }
     thread_local!(static SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) });
     let len = m.ty.row_bytes(m.cols).expect("whole blocks");
@@ -244,7 +255,9 @@ unsafe fn rows(s: Simd, m: &Rows, x: *const f32, a: &ActF32<'_>, out: *mut f32) 
         }
         for r in 0..m.rows {
             let row = std::slice::from_raw_parts(m.ptr.add(r * m.rb), len);
-            *out.add(r) = dot_row(k_level(), m.ty, row, a, &mut sc);
+            for (a, out) in a.iter().zip(outs) {
+                *out.add(r) = dot_row(k_level(), m.ty, row, a, &mut sc);
+            }
         }
     });
 }
@@ -475,17 +488,33 @@ impl Bank {
         let s = &self.shape;
         let (n_in, n_out) = (s.up.cols, s.down.rows);
         let k = self.shares.len();
-        // held experts by slot, the others by their bytes
-        let (mut held, mut far): (Vec<(usize, usize)>, Vec<(usize, Parts<'_>)>) = (Vec::new(), Vec::new());
+        // the inputs of every expert together: held experts by slot, the others by their bytes
+        let (mut held, mut far): (Vec<(usize, Vec<usize>)>, Vec<(Parts<'_>, Vec<usize>)>) = (Vec::new(), Vec::new());
+        let mut seen: HashMap<(u16, u16), (bool, usize)> = HashMap::with_capacity(jobs.len());
         for (j, job) in jobs.iter().enumerate() {
             if job.x.len() != n_in {
                 return Err(format!("expert {:?}: an input of {} values, the experts take {n_in}", job.key, job.x.len()));
             }
-            match (self.slots.get(&job.key), job.bytes) {
-                (Some(&slot), _) => held.push((j, slot as usize)),
-                (None, Some(p)) if p[0].len() == s.gate.map_or(0, |g| g.bytes()) && p[1].len() == s.up.bytes() && p[2].len() == s.down.bytes() => far.push((j, p)),
-                (None, _) => return Err(format!("expert {:?} is not in the bank and came without its bytes", job.key)),
+            // a full group is followed by a new one, so that one expert everybody wants is not one long task
+            if let Some(&(near, g)) = seen.get(&job.key) {
+                let js = if near { &mut held[g].1 } else { &mut far[g].1 };
+                if js.len() < TOGETHER {
+                    js.push(j);
+                    continue;
+                }
             }
+            let at = match (self.slots.get(&job.key), job.bytes) {
+                (Some(&slot), _) => {
+                    held.push((slot as usize, vec![j]));
+                    (true, held.len() - 1)
+                }
+                (None, Some(p)) if p[0].len() == s.gate.map_or(0, |g| g.bytes()) && p[1].len() == s.up.bytes() && p[2].len() == s.down.bytes() => {
+                    far.push((p, vec![j]));
+                    (false, far.len() - 1)
+                }
+                (None, _) => return Err(format!("expert {:?} is not in the bank and came without its bytes", job.key)),
+            };
+            seen.insert(job.key, at);
         }
         if jobs.is_empty() {
             return Ok(Vec::new());
@@ -494,10 +523,18 @@ impl Bank {
         // the K-quant rows want sums of the input: only made when such rows are there
         let ax: Vec<ActF32<'_>> = if vector(s.up.ty) && s.gate.map_or(true, |g| vector(g.ty)) { Vec::new() } else { jobs.iter().map(|j| ActF32::new(j.x)).collect() };
         let none = ActF32::new(&[]);
-        // room for what every piece gives, on whole cache lines
+        // A token's few experts: every piece is a task. A block of a text: a task takes several pieces and adds them up itself, or the
+        // pieces' sums would be a quarter of all that goes through memory.
+        let many = jobs.len() >= MANY;
+        let run = if many { RUN } else { 1 };
+        // the runs of pieces of every socket: where they start among all runs
+        let mut starts = vec![0usize];
+        self.shares.iter().for_each(|sh| starts.push(starts.last().unwrap() + (sh.to - sh.from).div_ceil(run)));
+        let runs = *starts.last().unwrap();
+        // room for what every run gives, on whole cache lines
         let pad = n_out.next_multiple_of(16);
         let mut sums = self.sums.lock().unwrap_or_else(|e| e.into_inner());
-        let need = jobs.len() * self.pieces * pad + 16;
+        let need = jobs.len() * runs * pad + 16;
         if sums.len() < need {
             sums.resize(need, 0.0);
         }
@@ -505,59 +542,92 @@ impl Bank {
         // SAFETY: `lead` is at most the 16 values kept for it
         let at = Out(unsafe { sums.as_mut_ptr().add(lead) });
         let at = &at;
-        let place = |j: usize, i: usize| (j * self.pieces + i) * pad;
-        let one = |j: usize, i: usize, p: Piece| {
-            let (x, a) = (jobs[j].x.as_ptr(), ax.get(j).unwrap_or(&none));
-            let mut h = Hidden([0.0; MOST]);
-            let n = p.up.rows;
-            // SAFETY: a piece has at most `MOST` units; its place among the sums is written by this task alone
-            unsafe {
-                rows(self.simd, &p.up, x, a, h.0.as_mut_ptr());
-                match (s.act, &p.gate) {
-                    (Act::ReluSqr(limit), _) => kern::relu_sqr(self.simd, &mut h.0[..n], limit),
-                    (Act::SwiGlu, Some(g)) => {
-                        let mut gv = Hidden([0.0; MOST]);
-                        rows(self.simd, g, x, a, gv.0.as_mut_ptr());
-                        kern::silu(self.simd, &mut gv.0[..n]);
-                        h.0[..n].iter_mut().zip(&gv.0).for_each(|(v, g)| *v *= g);
+        let place = |j: usize, q: usize| (j * runs + q) * pad;
+        // run `q` of the pieces of socket `l`, for the inputs `js` of one expert
+        let one = |js: &[usize], l: usize, q: usize, piece: &dyn Fn(usize) -> Piece| {
+            let sh = &self.shares[l];
+            let from = sh.from + q * run;
+            let wide = self.units.next_multiple_of(16);
+            let (n, hl) = (js.len(), js.len() * wide);
+            WORK.with(|w| {
+                let mut w = w.borrow_mut();
+                let need = (2 * hl + n * pad).div_ceil(16);
+                if w.len() < need {
+                    w.resize(need, Line([0.0; 16]));
+                }
+                let h = w.as_mut_ptr() as *mut f32;
+                // SAFETY: three areas of this thread's buffer: hidden values, gate values, one piece's outputs
+                let (gv, tmp) = unsafe { (h.add(hl), h.add(2 * hl)) };
+                let each = |p: *mut f32, step: usize| -> Vec<*mut f32> { (0..n).map(|t| p.wrapping_add(t * step)).collect() };
+                let xs: Vec<*const f32> = js.iter().map(|&j| jobs[j].x.as_ptr()).collect();
+                let axs: Vec<&ActF32<'_>> = js.iter().map(|&j| ax.get(j).unwrap_or(&none)).collect();
+                let (hs, gs, tmps) = (each(h, wide), each(gv, wide), each(tmp, pad));
+                let hr: Vec<*const f32> = hs.iter().map(|&p| p as *const f32).collect();
+                // SAFETY: these places among the sums are written by this task alone
+                let outs: Vec<*mut f32> = js.iter().map(|&j| unsafe { at.0.add(place(j, starts[l] + q)) }).collect();
+                for i in from..(from + run).min(sh.to) {
+                    let p = piece(i);
+                    debug_assert_eq!(p.first, i * self.units);
+                    let u = p.up.rows;
+                    // SAFETY: a piece has at most `units` units; the buffers above have room for them
+                    unsafe {
+                        rows(self.simd, &p.up, &xs, &axs, &hs);
+                        if let (Act::SwiGlu, Some(g)) = (s.act, &p.gate) {
+                            rows(self.simd, g, &xs, &axs, &gs);
+                        }
+                        for t in 0..n {
+                            let hv = std::slice::from_raw_parts_mut(hs[t], u);
+                            match s.act {
+                                Act::ReluSqr(limit) => kern::relu_sqr(self.simd, hv, limit),
+                                Act::SwiGlu => {
+                                    let gv = std::slice::from_raw_parts_mut(gs[t], u);
+                                    kern::silu(self.simd, gv);
+                                    hv.iter_mut().zip(gv.iter()).for_each(|(v, g)| *v *= g);
+                                }
+                            }
+                        }
+                        let to = if i == from { &outs } else { &tmps };
+                        if vector(s.down.ty) {
+                            rows(self.simd, &p.down, &hr, &axs, to);
+                        } else {
+                            let ah: Vec<ActF32<'_>> = hr.iter().map(|&h| ActF32::new(std::slice::from_raw_parts(h, u))).collect();
+                            rows(self.simd, &p.down, &hr, &ah.iter().collect::<Vec<_>>(), to);
+                        }
+                        if i != from {
+                            for (o, t) in outs.iter().zip(&tmps) {
+                                kern::axpy(self.simd, 1.0, std::slice::from_raw_parts(*t, n_out), std::slice::from_raw_parts_mut(*o, n_out));
+                            }
+                        }
                     }
-                    (Act::SwiGlu, None) => {}
                 }
-                let out = at.0.add(place(j, i));
-                if vector(s.down.ty) {
-                    rows(self.simd, &p.down, h.0.as_ptr(), &none, out);
-                } else {
-                    rows(self.simd, &p.down, h.0.as_ptr(), &ActF32::new(&h.0[..n]), out);
-                }
-            }
-            debug_assert_eq!(p.first, i * self.units);
+            });
         };
-        let mut lists: Vec<usize> = self.shares.iter().map(|sh| held.len() * (sh.to - sh.from)).collect();
-        lists.push(far.len() * self.pieces);
+        let mut lists: Vec<usize> = (0..k).map(|l| held.len() * (starts[l + 1] - starts[l])).collect();
+        lists.push(far.len() * runs);
         self.spread(&lists, &|l, t| {
             if l < k {
-                let sh = &self.shares[l];
-                let n = sh.to - sh.from;
-                let ((j, slot), i) = (held[t / n], sh.from + t % n);
-                one(j, i, self.held(slot, i));
+                let n = starts[l + 1] - starts[l];
+                let (slot, js) = &held[t / n];
+                one(js, l, t % n, &|i| self.held(*slot, i));
             } else {
-                let ((j, p), i) = (&far[t / self.pieces], t % self.pieces);
-                one(*j, i, self.given(p, i));
+                let ((p, js), q) = (&far[t / runs], t % runs);
+                let l = starts.partition_point(|&s| s <= q) - 1;
+                one(js, l, q - starts[l], &|i| self.given(p, i));
             }
         });
-        // ---- the pieces' sums, always in the same order; every task adds up its own columns
+        // ---- the runs' sums, always in the same order; every task adds up its own columns
         let mut y: Vec<Vec<f32>> = jobs.iter().map(|_| vec![0f32; n_out]).collect();
         let yp: Vec<Out> = y.iter_mut().map(|v| Out(v.as_mut_ptr())).collect();
-        const COLS: usize = 128;
-        let per = n_out.div_ceil(COLS);
+        let cols = if many { n_out } else { 128 };
+        let per = n_out.div_ceil(cols);
         self.pool.run(jobs.len() * per, &|t| {
-            let (j, c) = (t / per, t % per * COLS);
-            let n = COLS.min(n_out - c);
+            let (j, c) = (t / per, t % per * cols);
+            let n = cols.min(n_out - c);
             // SAFETY: these columns of this job's output are written by this task alone; all pieces are done
             unsafe {
                 let y = std::slice::from_raw_parts_mut(yp[j].0.add(c), n);
-                for i in 0..self.pieces {
-                    kern::axpy(self.simd, 1.0, std::slice::from_raw_parts(at.0.add(place(j, i) + c), n), y);
+                for q in 0..runs {
+                    kern::axpy(self.simd, 1.0, std::slice::from_raw_parts(at.0.add(place(j, q) + c), n), y);
                 }
             }
         });
@@ -690,6 +760,32 @@ mod tests {
                     let y = b.run(&[Job { key: (3, 1), x: &xs[0], bytes: None }]).unwrap();
                     assert!(worst(&y[0], &plain(&shape, parts(1), &xs[0])) < 2e-5);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_of_inputs_that_share_experts_comes_out_right_and_the_same_with_any_threads() {
+        let mut r = rng(123);
+        for shape in shapes() {
+            let bytes: Vec<[Vec<u8>; 3]> = (0..5).map(|_| [shape.gate.map_or(Vec::new(), |g| weights(&g, &mut r)), weights(&shape.up, &mut r), weights(&shape.down, &mut r)]).collect();
+            let parts = |i: usize| -> Parts<'_> { [&bytes[i][0], &bytes[i][1], &bytes[i][2]] };
+            // 130 inputs: expert 0 for 70 of them (three groups), one expert for a single input, two that are not held
+            let of = |j: usize| if j < 70 { 0 } else if j == 70 { 1 } else { 2 + j % 3 };
+            let xs: Vec<Vec<f32>> = (0..130).map(|_| (0..shape.up.cols).map(|_| (r() >> 40) as f32 / (1u64 << 23) as f32 - 1.0).collect()).collect();
+            // not one expert behind the other: as the tokens of a block ask for them
+            let order: Vec<usize> = (0..130).map(|j| j * 37 % 130).collect();
+            let jobs: Vec<Job<'_>> = order.iter().map(|&j| Job { key: (1, of(j) as u16), x: &xs[j], bytes: Some(parts(of(j))) }).collect();
+            let mut first: Option<Vec<Vec<f32>>> = None;
+            for threads in [1usize, 2, 5] {
+                let mut b = Bank::on(shape, 3, threads, Duration::from_millis(1), sockets(), true, 6 << 10).unwrap();
+                assert_eq!(b.fill((0..5).map(|i| ((1u16, i as u16), parts(i)))).unwrap(), 3);
+                let got = b.run(&jobs).unwrap();
+                for (y, &j) in got.iter().zip(&order) {
+                    let d = worst(y, &plain(&shape, parts(of(j)), &xs[j]));
+                    assert!(d < 2e-5, "{shape:?}, {threads} threads, input {j}: {d:e}");
+                }
+                assert!(first.get_or_insert_with(|| got.clone()) == &got, "{threads} threads give other bits");
             }
         }
     }
