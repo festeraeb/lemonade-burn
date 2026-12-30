@@ -139,11 +139,34 @@ struct Job {
     capture: Option<lb_capture::Spec>,
     /// Which tokens may come next, where the chat format leaves only some (Muse Glimmer).
     guide: Option<glimmer_chat::Guide>,
+    /// How long the reply may think.
+    thought: Option<ThoughtCap>,
     tx: mpsc::UnboundedSender<Gen>,
     /// The request as it was received, for its request record (`None`: not an HTTP chat or completion request).
     asked: Option<Arc<Received>>,
     /// How the request went so far; the model thread fills it in, the record is written from it however the request ends.
     told: std::sync::Mutex<lb_capture::scrape::Told>,
+}
+
+/// The limit of a reply's thought (`reasoning_budget`, or the server's own `LB_THINK_MAX`).
+#[derive(Clone, Debug, PartialEq)]
+struct ThoughtCap {
+    most: usize,
+    /// The prompt has opened the thought; otherwise the reply opens it itself, or does not think.
+    opened: bool,
+    /// What ends it when the limit is reached ([`TextCodec::end_thought`]).
+    close: Vec<u32>,
+}
+
+/// The most tokens a reply may think: what the request says; without a word from it the server's limit (`LB_THINK_MAX`), and then a quarter
+/// of the reply's room is kept for the answer. A reply that spends all its tokens on thinking answers nothing.
+fn thought_limit(asked: Option<i64>, servers: Option<usize>, max_tokens: usize) -> Option<usize> {
+    match asked {
+        Some(n) if n > 0 => Some(n as usize),
+        // "as long as it likes" (-1)
+        Some(_) => None,
+        None => servers.filter(|&n| n > 0).map(|n| n.min(max_tokens - max_tokens / 4)),
+    }
 }
 
 /// A request as the HTTP layer received it (`keep_asked`), before anything read it.
@@ -753,6 +776,9 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, mut prev: Option
     let max_stop = job.stop.iter().map(|s| s.len()).max().unwrap_or(0);
     // tokens of the reply the model has not seen yet: those the chat format fixes are written without a pass and run together with the next
     let mut unseen: Vec<u32> = Vec::new();
+    // the limit of the thought, until the thought is over; and the tokens that end it, once the limit is reached
+    let mut cap = job.thought.as_ref();
+    let mut close: std::collections::VecDeque<u32> = Default::default();
     while n < job.max_tokens {
         if codec.is_stop(next) || guide.as_ref().is_some_and(|g| g.over()) {
             finish = "stop";
@@ -797,6 +823,19 @@ fn run_job<D: Decoder>(model: &D, codec: &TextCodec, job: &Job, mut prev: Option
             keep(&mut cache, &seq, &mut cps);
         }
         unseen.push(next);
+        if let Some(c) = cap {
+            let said = text.trim_start();
+            if said.contains("</think>") || !c.opened && !said.is_empty() && !said.starts_with("<think>") && !"<think>".starts_with(said) {
+                cap = None;
+            } else if n >= c.most && (c.opened || said.starts_with("<think>")) {
+                close = c.close.iter().copied().collect();
+                cap = None;
+            }
+        }
+        if let Some(t) = close.pop_front() {
+            next = t;
+            continue;
+        }
         if let Some(g) = guide.as_mut() {
             g.took(next);
             if g.over() {
@@ -911,11 +950,12 @@ struct ChatReq {
     /// `<think>` itself). Absent or true: the prompt is unchanged.
     #[serde(default)]
     chat_template_kwargs: Option<Value>,
-    /// Also accepted at the top level (llama.cpp / vLLM style): `enable_thinking`, `reasoning_budget` (0 = off, anything else = on; the
-    /// number is not enforced as a cap), `reasoning_effort` ("none"/"off" = off, any other value = on).
+    /// Also accepted at the top level (llama.cpp / vLLM style): `enable_thinking`, `reasoning_budget` (0 = off, -1 = no limit, else the most
+    /// tokens of thought: then the thought is ended and the answer begins; also `thinking_budget`, `thinking_token_budget`), `reasoning_effort`
+    /// ("none"/"off" = off, any other value = on).
     #[serde(default)]
     enable_thinking: Option<bool>,
-    #[serde(default)]
+    #[serde(default, alias = "thinking_budget", alias = "thinking_token_budget", alias = "thinking_budget_tokens")]
     reasoning_budget: Option<i64>,
     #[serde(default)]
     reasoning_effort: Option<String>,
@@ -931,13 +971,19 @@ fn thinking_on(req: &ChatReq) -> bool {
     if let Some(b) = k.and_then(|k| k.get("enable_thinking")).and_then(Value::as_bool).or(req.enable_thinking) {
         return b;
     }
-    if let Some(n) = k.and_then(|k| k.get("reasoning_budget")).and_then(Value::as_i64).or(req.reasoning_budget) {
+    if let Some(n) = budget(req) {
         return n != 0;
     }
     if let Some(e) = k.and_then(|k| k.get("reasoning_effort")).and_then(Value::as_str).map(str::to_string).or_else(|| req.reasoning_effort.clone()) {
         return !matches!(e.to_ascii_lowercase().as_str(), "none" | "off");
     }
     std::env::var("LB_THINKING").map(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "true" | "yes")).unwrap_or(false)
+}
+
+/// `reasoning_budget` as the request says it, `chat_template_kwargs` first.
+fn budget(req: &ChatReq) -> Option<i64> {
+    let k = req.chat_template_kwargs.as_ref();
+    k.and_then(|k| k.get("reasoning_budget").or_else(|| k.get("thinking_budget"))).and_then(Value::as_i64).or(req.reasoning_budget)
 }
 
 /// `reasoning_effort` as the request says it, `chat_template_kwargs` first.
@@ -1055,7 +1101,7 @@ fn message_text(content: &Value) -> String {
 }
 
 impl AppState {
-    fn submit(&self, req: &ChatReq, prompt: Vec<u32>, guide: Option<glimmer_chat::Guide>, asked: Option<Arc<Received>>) -> Result<(mpsc::UnboundedReceiver<Gen>, usize), Response> {
+    fn submit(&self, req: &ChatReq, prompt: Vec<u32>, guide: Option<glimmer_chat::Guide>, opened: Option<bool>, asked: Option<Arc<Received>>) -> Result<(mpsc::UnboundedReceiver<Gen>, usize), Response> {
         // no record of a request with pictures: it would hold the pictures, and the ids of their cells are no text
         let asked = asked.filter(|_| req.looks.is_empty());
         if prompt.len() >= self.ctx {
@@ -1084,10 +1130,12 @@ impl AppState {
                 return Err(err(StatusCode::BAD_REQUEST, format!("capture: {e}")));
             }
         }
+        let servers = std::env::var("LB_THINK_MAX").ok().and_then(|v| v.parse().ok());
+        let thought = opened.zip(thought_limit(budget(req), servers, max_tokens)).and_then(|(opened, most)| Some(ThoughtCap { most, opened, close: self.codec.end_thought()? }));
         let (tx, rx) = mpsc::unbounded_channel();
         let n = prompt.len();
         self.jobs
-            .send(Job { prompt, looks: req.looks.clone(), max_tokens, params, stop, capture: req.capture.clone(), guide, tx, asked, told: std::sync::Mutex::new(lb_capture::scrape::Told { finish: "unfinished".into(), ..Default::default() }) })
+            .send(Job { prompt, looks: req.looks.clone(), max_tokens, params, stop, capture: req.capture.clone(), guide, thought, tx, asked, told: std::sync::Mutex::new(lb_capture::scrape::Told { finish: "unfinished".into(), ..Default::default() }) })
             .map_err(|_| err(StatusCode::SERVICE_UNAVAILABLE, "model worker stopped"))?;
         Ok((rx, n))
     }
@@ -1285,7 +1333,11 @@ impl Split {
 }
 
 async fn respond(st: Arc<AppState>, req: ChatReq, prompt: Vec<u32>, chat: bool, mut split: Split, guide: Option<glimmer_chat::Guide>, asked: Option<Arc<Received>>) -> Response {
-    let (mut rx, _n) = match st.submit(&req, prompt, guide, asked) {
+    let opened = match &split {
+        Split::Tags { think: Some(t), .. } => Some(t.in_reasoning),
+        _ => None,
+    };
+    let (mut rx, _n) = match st.submit(&req, prompt, guide, opened, asked) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1470,7 +1522,7 @@ async fn capture(State(st): State<Arc<AppState>>, Json(req): Json<CaptureReq>) -
         return err(StatusCode::BAD_REQUEST, "capture: /v1/capture generates nothing, so scope \"generated\" would be empty; use \"prompt\" or \"all\"");
     }
     let creq = ChatReq { max_tokens: Some(0), capture: Some(req.capture), ..Default::default() };
-    let (mut rx, _) = match st.submit(&creq, prompt, None, None) {
+    let (mut rx, _) = match st.submit(&creq, prompt, None, None, None) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -2246,7 +2298,7 @@ mod tests {
     /// One request, as `worker` runs it: (the answer, tokens of the prompt that did not have to run).
     fn ask(m: &Toy, c: &TextCodec, live: &mut Option<Session<Toy>>, shelf: &mut kept::Shelf<Vec<u32>>, prompt: &[u32], n: usize) -> (String, usize) {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let job = Job { prompt: prompt.to_vec(), looks: vec![], max_tokens: n, params: SamplingParams::default(), stop: vec![], capture: None, guide: None, tx, asked: None, told: Default::default() };
+        let job = Job { prompt: prompt.to_vec(), looks: vec![], max_tokens: n, params: SamplingParams::default(), stop: vec![], capture: None, guide: None, thought: None, tx, asked: None, told: Default::default() };
         let hub = lb_capture::Hub::new(None, 0, "toy", "toy");
         *live = run_job(m, c, &job, live.take(), shelf, &hub, None);
         let (mut text, mut kept) = (String::new(), 0);
@@ -2298,6 +2350,50 @@ mod tests {
         }
         let ran = m.ran.load(Ordering::SeqCst);
         assert!(ran * 5 < from_start, "{ran} tokens ran, {from_start} without the kept states");
+    }
+
+    /// Request the answer with a limit on its thought.
+    fn ask_capped(c: &TextCodec, prompt: &[u32], n: usize, thought: Option<ThoughtCap>) -> String {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let job = Job { prompt: prompt.to_vec(), looks: vec![], max_tokens: n, params: SamplingParams::default(), stop: vec![], capture: None, guide: None, thought, tx, asked: None, told: Default::default() };
+        run_job(&Toy::default(), c, &job, None, &mut kept::Shelf::default(), &lb_capture::Hub::new(None, 0, "toy", "toy"), None);
+        let mut text = String::new();
+        while let Ok(g) = rx.try_recv() {
+            if let Gen::Text(t) = g {
+                text.push_str(&t);
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn a_thought_ends_at_its_limit_and_the_answer_goes_on_from_there() {
+        // two words of their own for the tags: no random reply uses them by chance (the toy knows 50 words)
+        let vocab = (0..TOY_VOCAB).map(|i| (format!("w{i}"), i)).chain([("<think>".to_string(), 60), ("</think>".to_string(), 61)]).collect();
+        let words_of = tokenizers::models::wordlevel::WordLevel::builder().vocab(vocab).unk_token("w0".into()).build().unwrap();
+        let c = TextCodec { tok: tokenizers::Tokenizer::new(words_of), bos: 0, style: ChatStyle::ChatMl, stops: vec![] };
+        let ids = |s: &str| -> Vec<u32> { s.split_whitespace().map(|w| c.tok.token_to_id(w).unwrap()).collect() };
+        let prompt = words(5, 40);
+        let cap = |most, opened| Some(ThoughtCap { most, opened, close: vec![3, 61] });
+        let free = ids(&ask_capped(&c, &prompt, 60, None));
+        assert_eq!(free.len(), 60);
+        let got = ids(&ask_capped(&c, &prompt, 60, cap(10, true)));
+        assert_eq!((got.len(), &got[..10], &got[10..12]), (60, &free[..10], &[3, 61][..]));
+        // the model has read the closing tokens: the rest is what it says after them
+        let after = [&prompt[..], &got[..12]].concat();
+        assert_eq!(got[12..], ids(&ask_capped(&c, &after, 48, None)));
+        // a reply that does not think is left alone, and so is one that ends before the limit
+        assert_eq!(ids(&ask_capped(&c, &prompt, 60, cap(10, false))), free);
+        assert_eq!(ids(&ask_capped(&c, &prompt, 60, cap(70, true))), free);
+    }
+
+    #[test]
+    fn the_limit_of_a_thought_comes_from_the_request_and_then_from_the_server() {
+        assert_eq!(thought_limit(Some(300), Some(1000), 512), Some(300));
+        assert_eq!(thought_limit(Some(-1), Some(1000), 512), None);
+        assert_eq!(thought_limit(None, None, 512), None);
+        assert_eq!(thought_limit(None, Some(1000), 4000), Some(1000));
+        assert_eq!(thought_limit(None, Some(1000), 400), Some(300), "a quarter of the room stays for the answer");
     }
 
     #[test]

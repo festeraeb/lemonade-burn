@@ -162,6 +162,23 @@ impl TextCodec {
         s
     }
 
+    /// The tokens that end a thought in the middle and open the answer: a short last sentence, then the family's own marker. `None`: this
+    /// family's replies have no thought the server could end.
+    pub fn end_thought(&self) -> Option<Vec<u32>> {
+        const LAST: &str = "\n\nI have thought long enough and answer now.";
+        let ids = |s: String| self.tok.encode(s, false).ok().map(|e| e.get_ids().to_vec());
+        match self.style {
+            ChatStyle::Qwen35 => ids(format!("{LAST}\n</think>\n\n")),
+            ChatStyle::Qwen4 => ids(format!("{LAST}</think>")),
+            ChatStyle::Inkling2 => ids(format!("{LAST}<|end_message|><|message_model|><|content_text|>")),
+            ChatStyle::MistralV15 => ids(LAST.into()).map(|mut v| {
+                v.push(MISTRAL_END_THINK);
+                v
+            }),
+            _ => None,
+        }
+    }
+
     pub fn encode_chat(&self, messages: &[ChatMessage]) -> Result<Vec<u32>> {
         self.encode_chat_suffix(messages, "")
     }
