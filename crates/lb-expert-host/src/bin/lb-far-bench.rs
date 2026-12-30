@@ -4,6 +4,7 @@
 //! 2. on this machine's disk, read past the page cache by several readers at once, computed here;
 //! 3. in another machine's RAM (`--far`, an `lb-expert-host`), computed there: a few kilobytes go each way;
 //! 4. in the other machine's RAM, the weights fetched over the link, computed here.
+//! 5. half of the experts here, half in the other machine's RAM, both at the same time.
 //!
 //! ```text
 //! lb-far-bench --model M-00001-of-00002.gguf --threads 24 --far tcp://10.0.10.61:7411 --far rdma://10.0.10.61:7412
@@ -278,6 +279,23 @@ fn main() -> Result<()> {
             }
             let jobs: Vec<Job<'_>> = b.chunks_exact(one).zip(ids).map(|(b, &e)| Job { key: (u16::MAX, e), x, bytes: Some([&b[..g], &b[g..g + u], &b[g + u..]]) }).collect();
             Ok(bank.run(&jobs).map_err(|e| anyhow!(e))?.concat())
+        })?;
+        time(&format!("5. half here, half in the RAM of {host}, at once ({kind})"), &|l, e| e < per && held.holds(l, e), &mut |l, ids, x| {
+            let (there, own) = ids.split_at(ids.len() / 2);
+            if !there.is_empty() {
+                c.send_run(l as u16, there, &vec![&[0u32][..]; there.len()], x, 1, m.d)?;
+            }
+            let jobs: Vec<Job<'_>> = own.iter().map(|&e| Job { key: (l as u16, e), x, bytes: None }).collect();
+            let mine = bank.run(&jobs).map_err(|e| anyhow!(e))?.concat();
+            let mut all = match there.is_empty() {
+                true => Vec::new(),
+                false => match c.recv_run(late())? {
+                    RunReply::Ok { y, .. } => y,
+                    other => bail!("{other:?}"),
+                },
+            };
+            all.extend(mine);
+            Ok(all)
         })?;
     }
     println!("\nevery way gave way 1's answers (within 1e-5)");
