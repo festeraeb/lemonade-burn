@@ -56,6 +56,12 @@ pub fn deep() -> bool {
     *DEEP.get_or_init(|| std::env::var("LB_NC_TIMES").is_ok_and(|v| v == "2"))
 }
 
+/// `LB_NC_TRACE=1`: a line for every trip of a block (when it set off, was handed over, was waited for, was back).
+pub fn trace() -> bool {
+    static T: OnceLock<bool> = OnceLock::new();
+    *T.get_or_init(|| std::env::var("LB_NC_TRACE").is_ok_and(|v| v == "1"))
+}
+
 /// (card, name) -> nanoseconds and times; and when the last one ended
 type Ops = std::collections::BTreeMap<(usize, &'static str), (u64, u64)>;
 static OPS: Mutex<(Ops, Option<Instant>)> = Mutex::new((Ops::new(), None));
