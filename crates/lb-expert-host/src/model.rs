@@ -161,10 +161,15 @@ impl ModelExperts {
         Some([l.gate.as_ref().map_or(&[][..], |g| self.mat(g, e).bytes), self.mat(&l.up, e).bytes, self.mat(&l.down, e).bytes])
     }
 
+    /// The shape of the experts of `layer`; `None` for a layer without experts.
+    pub fn shape_of(&self, layer: usize) -> Option<Shape> {
+        let m = |s: &Stack| Mat { ty: s.ty, rows: s.rows, cols: s.cols };
+        self.layers.get(layer)?.as_ref().map(|l| Shape { gate: l.gate.as_ref().map(m), up: m(&l.up), down: m(&l.down), act: self.act })
+    }
+
     /// The shape all experts of the model have; an error when layers use different weight types.
     pub fn shape(&self) -> Result<Shape> {
-        let m = |s: &Stack| Mat { ty: s.ty, rows: s.rows, cols: s.cols };
-        let mut shapes = self.layers.iter().flatten().map(|l| Shape { gate: l.gate.as_ref().map(m), up: m(&l.up), down: m(&l.down), act: self.act });
+        let mut shapes = (0..self.layers.len()).filter_map(|l| self.shape_of(l));
         let first = shapes.next().context("no expert layers")?;
         if shapes.any(|s| s != first) {
             bail!("the layers of this file keep their experts in different weight types");

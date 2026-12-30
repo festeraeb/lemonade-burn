@@ -4,9 +4,16 @@
 //! 1..=k experts to the card. From these it takes, for every number of misses in a layer, the cheapest split between the two; it ranks the
 //! experts it starts with by milliseconds saved per byte of card memory; and it swaps an expert in while answering only when the use it has
 //! had lately pays for the copy. Nothing here is a constant of one machine.
+//!
+//! `LB_Q4_FAR=rdma://host:port` names a third way: another machine that holds the experts in its RAM and computes them ([`FarSide`]). It is
+//! timed in the same way, and gets a share of a layer's misses where that is measured to be faster, side by side with this machine
+//! ([`lb_expert_host::route`]).
 
+use lb_expert_host::far::{Ask, Far, Took};
+use lb_expert_host::route::{self, Live, Split, Ways};
 use lb_expert_host::spin::{swiglu_batch_any, swiglu_jobs, SpinPool};
 use lb_gguf::QuantMat;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Swaps a token: what a swap must gain is the limit, not a count.
@@ -123,8 +130,34 @@ fn flow_pays(costs: &[Costs], missing: f64) -> bool {
     costs.iter().all(|c| c.cpu_ms.iter().zip(&c.copy_ms).skip(1).take(2).all(|(cpu, copy)| missing * (cpu - copy) < FLOW_MS))
 }
 
+/// The other machine, and what it costs to ask it.
+pub struct FarSide {
+    pub link: Arc<Far>,
+    /// by expert size: milliseconds for 0..=k experts as timed at load (shorter: it holds only so many), and now
+    timed: Vec<Vec<f64>>,
+    now: Vec<Vec<f64>>,
+    /// what this processor spends on one request
+    send: f64,
+    live: Live,
+    /// asked in the running token
+    used: bool,
+    pub n: u64,
+    pub visits: u64,
+    /// visits without an answer: their experts were computed here after all
+    pub failed: u64,
+    /// how long the visits took
+    pub s: f64,
+}
+
+/// Rounds of the timing for each number of experts, and the time after which it is content with fewer.
+const VISITS: usize = 40;
+const VISITS_MS: f64 = 300.0;
+
 pub struct Lane {
     pub pool: SpinPool,
+    pub far: Option<FarSide>,
+    /// what an expert that is in neither the card's memory nor RAM waited for the disk lately
+    pub disk_ms: f64,
     /// the costs in use: as timed at load, the CPU side corrected by what it takes while answering
     pub costs: Vec<Costs>,
     timed: Vec<Costs>,
@@ -257,7 +290,79 @@ impl Lane {
         // 16.0 tok/s on one text; 16 tokens against the old 128 and 4 swaps 17.5 / 16.7 on another (docs/QWEN4.md round 22)
         let margin = costs.iter().map(|c| c.margin()).fold(1.0f32, f32::max);
         let half = env("LB_Q4_HEAT_HALF").unwrap_or(((16.0 * margin) as usize).min(128)).max(1);
-        Lane { pool, timed: costs.clone(), costs, gears, wait_ms: 0.0, waits_seen: 0, job_ms: None, out: vec![Vec::new(); k], half, swaps: env("LB_Q4_SWAPS").unwrap_or(NO_LIMIT), margin: std::env::var("LB_Q4_MARGIN").ok().and_then(|v| v.parse().ok()), tokens: 0, swapped_now: 0, fades: 0, ahead: env("LB_Q4_AHEAD").unwrap_or(0), ahead_mixer: env("LB_Q4_AHEAD_MIXER") == Some(1), ahead_side: env("LB_Q4_AHEAD_SIDE") == Some(1), ahead_p: std::env::var("LB_Q4_AHEAD_P").ok().and_then(|v| v.parse().ok()), guess: vec![(0, 0); k], n_early: 0, early_s: 0.0, in_time: 0, behind_us: 0.0, waited_us: 0.0, n_cpu: 0, n_copy: 0, n_swap: 0, cpu_s: 0.0, swap_s: 0.0, layers: [(0, 0.0); 2], missed: 0 }
+        let mut l = Lane::plain(costs, gears, pool, k);
+        l.half = half;
+        l
+    }
+
+    /// A lane with these costs; the knobs from the environment.
+    fn plain(costs: Vec<Costs>, gears: Gears, pool: SpinPool, k: usize) -> Self {
+        let env = |n: &str| std::env::var(n).ok().and_then(|v| v.parse::<usize>().ok());
+        Lane { pool, far: None, disk_ms: 0.0, timed: costs.clone(), costs, gears, wait_ms: 0.0, waits_seen: 0, job_ms: None, out: vec![Vec::new(); k], half: 16, swaps: env("LB_Q4_SWAPS").unwrap_or(NO_LIMIT), margin: std::env::var("LB_Q4_MARGIN").ok().and_then(|v| v.parse().ok()), tokens: 0, swapped_now: 0, fades: 0, ahead: env("LB_Q4_AHEAD").unwrap_or(0), ahead_mixer: env("LB_Q4_AHEAD_MIXER") == Some(1), ahead_side: env("LB_Q4_AHEAD_SIDE") == Some(1), ahead_p: std::env::var("LB_Q4_AHEAD_P").ok().and_then(|v| v.parse().ok()), guess: vec![(0, 0); k], n_early: 0, early_s: 0.0, in_time: 0, behind_us: 0.0, waited_us: 0.0, n_cpu: 0, n_copy: 0, n_swap: 0, cpu_s: 0.0, swap_s: 0.0, layers: [(0, 0.0); 2], missed: 0 }
+    }
+
+    /// Time the other machine: `layers[ci]` = the layer to take experts of size `ci` from.
+    pub fn time_far(&mut self, link: Arc<Far>, n_expert: usize, n_embd: usize, layers: &[usize]) {
+        let k = self.out.len();
+        let x: Vec<f32> = (0..n_embd).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
+        let (mut timed, mut sends) = (Vec::new(), Vec::new());
+        for &il in layers {
+            let held: Vec<u16> = link.turn().map_or(Vec::new(), |t| (0..n_expert).filter(|&e| t.holds(il, e)).map(|e| e as u16).collect());
+            let mut next = 0;
+            let mut visits: Vec<Vec<f64>> = vec![Vec::new()];
+            for j in 1..=k.min(held.len()) {
+                let (mut v, t0) = (Vec::new(), Instant::now());
+                while v.len() < VISITS && (v.len() < 8 || t0.elapsed().as_secs_f64() * 1e3 < VISITS_MS) {
+                    let ids: Vec<u16> = (0..j).map(|i| held[(next + i) % held.len()]).collect();
+                    next += j;
+                    let Some(sent) = link.turn().and_then(|t| t.send(&Ask { layer: il as u16, ids, x: &x })) else { break };
+                    let (Some(_), took) = sent.collect() else { break };
+                    v.push(took.all);
+                    sends.push(took.send);
+                }
+                if v.len() < 8 {
+                    break;
+                }
+                visits.push(v);
+            }
+            timed.push(route::typical(&visits));
+        }
+        for (c, far) in self.costs.iter().zip(&timed) {
+            let show = |v: &[f64]| [1, 2, 4, k].iter().map(|&j| v.get(j.min(k)).map_or("-".into(), |ms| format!("{ms:.2}"))).collect::<Vec<_>>().join("/");
+            eprintln!("measured: expert of {:.2} MB on the other machine, slow visits included: 1/2/4/{k} = {} ms (computed here {} ms)", c.stride as f64 / 1e6, show(far), show(&c.cpu_ms));
+        }
+        let send = if sends.is_empty() { 0.0 } else { median(sends) };
+        self.far = Some(FarSide { link, now: timed.clone(), timed, send, live: Live::default(), used: false, n: 0, visits: 0, failed: 0, s: 0.0 });
+    }
+
+    /// How to share out `n` misses of size `ci`, of which `absent` are not in RAM and the other machine could take `far`.
+    pub fn split(&self, ci: usize, n: usize, absent: usize, far: usize, copies: bool) -> Split {
+        let c = &self.costs[ci];
+        let Some(f) = self.far.as_ref().filter(|_| far > 0) else {
+            let here = if copies { c.to_cpu[n] } else { n };
+            return Split { far: 0, here, copy: n - here, ms: c.cpu_ms[here] + c.copy_ms[n - here] };
+        };
+        let v = &f.now[ci];
+        route::best(&Ways { here: &c.cpu_ms, copy: &c.copy_ms, far: &v[..v.len().min(far + 1)], send: f.send, disk: self.disk_ms }, n, absent, copies)
+    }
+
+    /// `n` experts of size `ci` were asked from the other machine.
+    pub fn far_took(&mut self, ci: usize, n: usize, took: Took, answered: bool) {
+        let Some(f) = &mut self.far else { return };
+        f.used = true;
+        f.visits += 1;
+        f.n += if answered { n as u64 } else { 0 };
+        f.failed += !answered as u64;
+        f.s += took.all / 1e3;
+        f.live.took(took.all / f.timed[ci][n].max(1e-6), took.waited || !answered);
+    }
+
+    /// `n` experts that were not in RAM kept the CPU waiting for the disk for `ms`, all together.
+    pub fn disk_took(&mut self, n: usize, ms: f64) {
+        if n > 0 {
+            let one = ms / n as f64;
+            self.disk_ms += (one - self.disk_ms) / 32.0;
+        }
     }
 
     /// Does the CPU compute one missed expert sooner than the bus brings it, for some size of this file? One miss is the common case.
@@ -270,6 +375,14 @@ impl Lane {
     /// what the CPU takes longer than a copy in the layers that miss one or two (more are rare).
     pub fn flows(&self) -> bool {
         let [(none, _), (some, _)] = self.layers;
+        if let Some(f) = &self.far {
+            // with the other machine's share of the work: what the best way without a copy costs, against the best way of all
+            let with: Vec<Costs> = self.costs.iter().enumerate().map(|(ci, c)| {
+                let of = |copies: bool| (0..=2.min(self.out.len())).map(|n| if n == 0 { 0.0 } else { self.split(ci, n, 0, f.now[ci].len().saturating_sub(1), copies).ms }).collect::<Vec<_>>();
+                Costs { cpu_ms: of(false), copy_ms: of(true), ..c.clone() }
+            }).collect();
+            return flow_pays(&with, if none + some < 200 { 1.0 } else { some as f64 / (none + some) as f64 });
+        }
         flow_pays(&self.costs, if none + some < 200 { 1.0 } else { some as f64 / (none + some) as f64 })
     }
 
@@ -328,6 +441,13 @@ impl Lane {
                 self.pool.set_threads(self.gears.threads());
             }
             self.costs = self.timed.iter().map(|c| c.at(self.gears.factor(), self.wait_ms)).collect();
+            if let Some(f) = &mut self.far {
+                if !std::mem::take(&mut f.used) {
+                    f.live.idle();
+                }
+                let by = f.live.factor();
+                f.now.iter_mut().zip(&f.timed).for_each(|(n, t)| n.iter_mut().zip(t).for_each(|(n, t)| *n = t * by));
+            }
         }
     }
 
@@ -391,8 +511,9 @@ impl Lane {
         let disk = if self.wait_ms < 0.001 { String::new() } else { format!(", a miss waits {:.2} ms for the disk", self.wait_ms) };
         let of = |i: usize| format!("{:.1} of {:.2} ms", self.layers[i].0 as f64 / t, self.layers[i].1 * 1e3 / self.layers[i].0.max(1) as f64);
         let layers = if self.layers[0].0 + self.layers[1].0 == 0 { String::new() } else { format!("; layers without a miss {}, with {}", of(0), of(1)) };
+        let far = self.far.as_ref().map_or(String::new(), |f| format!("; the other machine computed {:.2} a token in {:.2} visits of {:.2} ms ({:.2} x the time measured at load, {} without an answer), an expert not in RAM waits {:.2} ms for the disk", f.n as f64 / t, f.visits as f64 / t, f.s * 1e3 / f.visits.max(1) as f64, f.live.factor(), f.failed, self.disk_ms));
         let shifts = if self.gears.shifts == 0 { String::new() } else { format!(" (changed {} times)", self.gears.shifts) };
-        format!("measured misses: {} threads{shifts}, the CPU takes {:.2} x the time measured at load{disk}; a token {:.2} experts on the CPU ({:.2} ms), {:.2} copied and used at once, {:.2} swapped in for later ({:.2} ms){layers}{ahead}", self.gears.threads(), self.gears.factor(), self.n_cpu as f64 / t, self.cpu_s * 1e3 / t, self.n_copy as f64 / t, self.n_swap as f64 / t, self.swap_s * 1e3 / t)
+        format!("measured misses: {} threads{shifts}, the CPU takes {:.2} x the time measured at load{disk}; a token {:.2} experts on the CPU ({:.2} ms), {:.2} copied and used at once, {:.2} swapped in for later ({:.2} ms){far}{layers}{ahead}", self.gears.threads(), self.gears.factor(), self.n_cpu as f64 / t, self.cpu_s * 1e3 / t, self.n_copy as f64 / t, self.n_swap as f64 / t, self.swap_s * 1e3 / t)
     }
 }
 
@@ -548,5 +669,44 @@ mod tests {
             assert_eq!(b.idx[e as usize] as usize, s, "the two tables name the same slot");
         }
         assert!(b.victim(&[0, 1, 3]).is_none());
+    }
+
+    /// A lane with made-up costs and another machine beside it.
+    fn with_far(here: f64, copy: f64, far: f64) -> Lane {
+        let flat = |ms: f64| (0..=8).map(|j| j as f64 * ms).collect::<Vec<_>>();
+        let costs = vec![Costs::new(4, flat(here), flat(copy))];
+        let link = Arc::new(Far::new(lb_expert_host::far::FarKnobs::new("tcp://127.0.0.1:1"), [0; 16], 4));
+        Lane { far: Some(FarSide { link, timed: vec![flat(far)], now: vec![flat(far)], send: 0.01, live: Live::default(), used: false, n: 0, visits: 0, failed: 0, s: 0.0 }), ..Lane::plain(costs, Gears::new(vec![(1, here)]), SpinPool::new(1, Duration::ZERO), 8) }
+    }
+
+    #[test]
+    fn the_other_machine_gets_a_share_while_it_is_fast_and_none_when_it_is_not() {
+        let mut l = with_far(0.2, 0.9, 0.2);
+        let s = l.split(0, 6, 0, 8, true);
+        assert_eq!((s.far, s.here, s.copy), (3, 3, 0));
+        assert_eq!(l.split(0, 6, 0, 1, true).far, 1, "it holds only one of them");
+        assert_eq!(l.split(0, 6, 0, 0, true).here, 6, "it is away");
+        assert!(l.flows(), "nothing has to be copied");
+        // it is busy with something else now
+        for _ in 0..400 {
+            l.begin(1);
+            l.far_took(0, 3, Took { send: 0.01, all: 6.0, waited: true }, true);
+        }
+        l.begin(1);
+        assert_eq!(l.split(0, 6, 0, 8, true).far, 0);
+        // but not slower than a disk that is slower still
+        l.disk_ms = 30.0;
+        assert_eq!(l.split(0, 6, 2, 8, true).far, 2);
+        l.disk_ms = 0.0;
+        // nobody asks it for a while: then it gets another try
+        (0..3000).for_each(|_| l.begin(1));
+        assert_eq!(l.split(0, 6, 0, 8, true).far, 3);
+    }
+
+    #[test]
+    fn a_bus_that_beats_both_machines_keeps_the_copies() {
+        let l = with_far(0.4, 0.1, 0.35);
+        assert_eq!(l.split(0, 1, 0, 8, true).copy, 1);
+        assert!(!l.flows());
     }
 }

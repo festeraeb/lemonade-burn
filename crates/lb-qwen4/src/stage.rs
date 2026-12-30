@@ -190,6 +190,20 @@ impl Stage {
         }
     }
 
+    /// Milliseconds one expert that is not in RAM takes to come from the disk, on average over a few of `off` (experts that are not on the card).
+    pub fn time_disk(&mut self, off: &[(usize, usize)]) -> Option<f64> {
+        let gone: Vec<(usize, usize)> = off.iter().copied().filter(|&(il, e)| !self.ram.has(il, e)).collect();
+        let some: Vec<(usize, usize)> = gone.iter().copied().step_by((gone.len() / 12).max(1)).take(12).collect();
+        let mut ms = 0.0;
+        for &(il, e) in &some {
+            let t = std::time::Instant::now();
+            self.ram.need(il, &[e], 0.0, &|_, _| 0.0);
+            self.ram.wait(il, e);
+            ms += t.elapsed().as_secs_f64() * 1e3;
+        }
+        (!some.is_empty()).then(|| ms / some.len() as f64)
+    }
+
     /// One token took `ms`: whether the next one guesses ([`Tries`]).
     pub fn took(&mut self, ms: f64) {
         if let Some(t) = &mut self.tries {

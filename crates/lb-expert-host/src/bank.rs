@@ -26,7 +26,7 @@ use lb_gguf::kernels_k::{dot_row, k_level, ActF32};
 use lb_gguf::{GgmlType, QuantMat};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// What stands between the two products of an expert.
@@ -199,7 +199,7 @@ pub struct Bank {
     share_of: Vec<u8>,
     slots: HashMap<(u16, u16), u32>,
     cap: usize,
-    pool: SpinPool,
+    pool: Arc<SpinPool>,
     simd: Simd,
     /// what every piece of the visit gave
     sums: Mutex<Vec<f32>>,
@@ -272,7 +272,14 @@ impl Bank {
         // the workers take turns over the sockets; a worker may run on any processor of its socket, so that it can step aside for a
         // driver or another program, but never leaves the memory it reads
         let places: Vec<Vec<usize>> = (1..threads.max(1)).map(|i| sockets[i % k].1.clone()).collect();
-        Ok(Bank { shape, units, pieces, piece_stride, shares, share_of, slots: HashMap::new(), cap, pool: SpinPool::placed(places, spin), simd: kern::simd(), sums: Mutex::new(Vec::new()) })
+        Ok(Bank { shape, units, pieces, piece_stride, shares, share_of, slots: HashMap::new(), cap, pool: Arc::new(SpinPool::placed(places, spin)), simd: kern::simd(), sums: Mutex::new(Vec::new()) })
+    }
+
+    /// The threads of `other` compute this bank's experts too: for a model that keeps its experts in more than one shape. (Threads of its own
+    /// for each shape would look for work on the same processors at the same time.)
+    pub fn sharing(mut self, other: &Bank) -> Self {
+        self.pool = other.pool.clone();
+        self
     }
 
     pub fn threads(&self) -> usize {

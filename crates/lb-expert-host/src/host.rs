@@ -5,7 +5,7 @@
 //! stale placement shows up as a counted refusal at the trunk (which then runs the expert
 //! itself), not as a wrong token.
 
-use crate::bank::{Act, Bank, Job};
+use crate::bank::{Act, Bank, Job, Shape};
 use crate::expert::{relu_sqr, swiglu};
 use crate::model::ModelExperts;
 use crate::placement::HeldSet;
@@ -84,13 +84,19 @@ impl Backend for CpuBackend {
 pub struct NearBackend {
     threads: usize,
     spin: std::time::Duration,
-    bank: Option<Bank>,
+    /// one for every shape the held layers keep their experts in; all compute with the same threads
+    banks: Vec<Bank>,
 }
 
 impl NearBackend {
     /// `threads` in all; they look for work for `spin` after the last request, then sleep.
     pub fn new(threads: usize, spin: std::time::Duration) -> Self {
-        NearBackend { threads, spin, bank: None }
+        NearBackend { threads, spin, banks: Vec::new() }
+    }
+
+    fn bank(&self, model: &ModelExperts, layer: usize) -> Result<&Bank, String> {
+        let shape = model.shape_of(layer).ok_or_else(|| format!("layer {layer} has no experts"))?;
+        self.banks.iter().find(|b| *b.shape() == shape).ok_or_else(|| format!("nothing of layer {layer} is loaded"))
     }
 }
 
@@ -101,18 +107,34 @@ impl Backend for NearBackend {
 
     fn load(&mut self, model: &ModelExperts, held: &HeldSet) -> Result<usize, String> {
         // the old copies leave first: there may not be room for both
-        self.bank = None;
-        let shape = model.shape().map_err(|e| e.to_string())?;
-        let mut bank = Bank::new(shape, held.len(), self.threads, self.spin)?;
-        bank.fill(held.iter().filter_map(|(l, e)| model.parts(l, e).map(|p| ((l as u16, e as u16), p))))?;
-        let bytes = bank.bytes();
-        eprintln!("lb-expert-host near: {} experts, {:.1} GB, {} threads{}", bank.len(), bytes as f64 / 1e9, bank.threads(), bank.near_percent(64).map_or(String::new(), |p| format!(", {p:.0} % of the memory beside its socket")));
-        self.bank = Some(bank);
+        self.banks.clear();
+        let mut shapes: Vec<(Shape, Vec<(usize, usize)>)> = Vec::new();
+        for (l, e) in held.iter() {
+            let Some(s) = model.shape_of(l) else { continue };
+            match shapes.iter_mut().find(|x| x.0 == s) {
+                Some(x) => x.1.push((l, e)),
+                None => shapes.push((s, vec![(l, e)])),
+            }
+        }
+        let mut banks: Vec<Bank> = Vec::new();
+        for (shape, experts) in &shapes {
+            let mut bank = Bank::new(*shape, experts.len(), if banks.is_empty() { self.threads } else { 1 }, self.spin)?;
+            if let Some(first) = banks.first() {
+                bank = bank.sharing(first);
+            }
+            bank.fill(experts.iter().filter_map(|&(l, e)| model.parts(l, e).map(|p| ((l as u16, e as u16), p))))?;
+            banks.push(bank);
+        }
+        let bytes = banks.iter().map(Bank::bytes).sum::<usize>();
+        for b in &banks {
+            eprintln!("lb-expert-host near: {} experts of {:.2} MB, {:.1} GB, {} threads{}", b.len(), b.shape().bytes() as f64 / 1e6, b.bytes() as f64 / 1e9, b.threads(), b.near_percent(64).map_or(String::new(), |p| format!(", {p:.0} % of the memory beside its socket")));
+        }
+        self.banks = banks;
         Ok(bytes)
     }
 
     fn run(&mut self, model: &ModelExperts, layer: usize, ids: &[u16], groups: &[Vec<u32>], x: &[f32], out: &mut Vec<u8>) -> Result<(), String> {
-        let bank = self.bank.as_ref().ok_or("nothing is loaded")?;
+        let bank = self.bank(model, layer)?;
         let d = model.d;
         let jobs: Vec<Job<'_>> = ids.iter().zip(groups).flat_map(|(&e, rows)| rows.iter().map(move |&r| Job { key: (layer as u16, e), x: &x[r as usize * d..(r as usize + 1) * d], bytes: None })).collect();
         for y in bank.run(&jobs)? {
@@ -121,8 +143,8 @@ impl Backend for NearBackend {
         Ok(())
     }
 
-    fn bytes(&mut self, _model: &ModelExperts, layer: usize, ids: &[u16], out: &mut Vec<u8>) -> Result<(), String> {
-        let bank = self.bank.as_ref().ok_or("nothing is loaded")?;
+    fn bytes(&mut self, model: &ModelExperts, layer: usize, ids: &[u16], out: &mut Vec<u8>) -> Result<(), String> {
+        let bank = self.bank(model, layer)?;
         ids.iter().try_for_each(|&e| bank.append((layer as u16, e), out).then_some(()).ok_or_else(|| format!("expert {e} of layer {layer} is not in the bank")))
     }
 }

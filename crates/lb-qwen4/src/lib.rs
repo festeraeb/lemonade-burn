@@ -285,6 +285,8 @@ pub(crate) struct Layer<'a> {
 
 pub struct Model<'a> {
     pub cfg: Config,
+    /// the file(s) it came from
+    pub files: &'a GgufSet,
     tok_embd: QuantMat<'a>,
     output: QuantMat<'a>,
     head: Hc<'a>,
@@ -374,7 +376,7 @@ impl<'a> Model<'a> {
         } else {
             None
         };
-        Ok(Model { cfg, tok_embd, output, head, ple_table, layers, mtp, pics: Default::default() })
+        Ok(Model { cfg, files: g, tok_embd, output, head, ple_table, layers, mtp, pics: Default::default() })
     }
 
     /// The embedding of the token in a cell: a row of the table, or for a picture's cell the tower's vector out of `places`. A picture without
