@@ -6,6 +6,7 @@
 //! * `logits --tokens SEQ --out F`   teacher-forced logits for every position, f32 `[n][vocab]`
 //! * `compare --a F --b F --n N --vocab V`  top-1 agreement, max / mean |logit diff| of two logits files
 //! * `capture --tokens SEQ --limit N --ref DIR --pos P,..`  arm a capture, compare logits armed vs unarmed (bitwise) and the file against llama.cpp tap files
+//! * `picture --reference PREFIX --grid 5x3`  a prompt with a picture against llama.cpp's `mm-dump` (docs/QWEN4-PICTURES.md)
 //! * `taps --tokens SEQ --ref DIR --pos P,..`  layer-by-layer relative L2 against llama.cpp tap files (see tools/qwen4-ref)
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -43,6 +44,23 @@ enum Cmd {
     Ahead { #[arg(long, value_delimiter = ',')] tokens: Vec<PathBuf>, #[arg(long)] profile: PathBuf, #[arg(long, value_delimiter = ',', default_value = "0.3,0.5,0.75")] share: Vec<f64>, #[arg(long, value_delimiter = ',', default_value = "2,4")] margin: Vec<f32>,
         /// share of the experts in card and RAM together, the rest on a disk
         #[arg(long, value_delimiter = ',', default_value = "0.4,0.6,0.8")] held: Vec<f64> },
+    /// PREFIX.tok (ids, -1 = a cell of the picture), .emb (the tower's vectors), .gen (what llama.cpp wrote next), .logits (its logits there):
+    /// feeds the prompt and then the reference's own tokens, and compares the logits of every step
+    Picture { #[arg(long)] reference: PathBuf,
+        /// the picture's token grid, WIDTHxHEIGHT. A wrong one with the right number of cells is a control: it moves the positions only
+        #[arg(long)] grid: Option<String>,
+        /// also compare the values inside the model, layer by layer, with PREFIX.lm.<name> (`mm-dump` with MM_LM_STEPS=1): relative rms before,
+        /// in and after the picture
+        #[arg(long)]
+        layers: bool,
+        /// on the card (LB_CUDA_DEVICE / LB_WGPU_DEVICE, feature `gpu`) with so many MB of experts, instead of the processors
+        #[arg(long)]
+        card_mb: Option<usize>,
+        /// with --card-mb: pass the prompt in batches of so many tokens (0: as many as the card takes; 1: token by token)
+        #[arg(long, default_value_t = 0)]
+        batch: usize,
+        /// another token for the picture's cells in the n-gram hash: a control
+        #[arg(long)] hash_id: Option<u32> },
     Taps { #[arg(long)] tokens: PathBuf, #[arg(long = "ref")] refdir: PathBuf, #[arg(long, value_delimiter = ',')] pos: Vec<usize> },
 }
 
@@ -62,6 +80,37 @@ fn write_u32(p: &PathBuf, v: &[u32]) -> Result<()> {
 fn read_f32(p: &std::path::Path) -> Result<Vec<f32>> {
     let b = std::fs::read(p).with_context(|| format!("{}", p.display()))?;
     Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+}
+
+/// `picture --layers`: relative rms difference of each value in the cells before, in and after the picture, and the worst cell.
+fn compare_layers(m: &Model, taps: &Taps, reference: &std::path::Path, first: usize, cells: usize, n: usize) {
+    let c = &m.cfg;
+    let mut names = vec!["model.input_embed".to_string(), "ple_embd".into()];
+    for il in 0..c.n_layer {
+        names.extend([format!("{}-{il}", if c.recurrent[il] { "linear_attn_out" } else { "attn_output" }), format!("ffn_out-{il}"), format!("l_last-{il}")]);
+    }
+    for name in names {
+        let (Some(a), Ok(r)) = (taps.get(&name), read_f32(&PathBuf::from(format!("{}.lm.{name}", reference.display())))) else {
+            println!("{name}: not on both sides");
+            continue;
+        };
+        // behind the prompt's cells come those of what was generated; the last layer has only the cells whose logits were asked for
+        if a.len() > r.len() {
+            println!("{name}: {} values against {}", a.len(), r.len());
+            continue;
+        }
+        let w = a.len() / n;
+        let cell: Vec<(f64, f64)> = (0..n).map(|i| a[i * w..(i + 1) * w].iter().zip(&r[i * w..(i + 1) * w]).fold((0.0, 0.0), |(d, s), (a, b)| (d + ((a - b) as f64).powi(2), s + (*b as f64).powi(2)))).collect();
+        let part = |x: std::ops::Range<usize>| {
+            let (d, s) = cell[x].iter().fold((0.0, 0.0), |(a, b), (d, s)| (a + d, b + s));
+            (d / s.max(1e-300)).sqrt()
+        };
+        let worst = (0..n).max_by(|&i, &j| (cell[i].0 / cell[i].1).total_cmp(&(cell[j].0 / cell[j].1))).unwrap_or(0);
+        // a cell where the two sides chose differently (an expert, a block of the sparse attention) stands out from the rounding
+        let far: Vec<usize> = (0..n).filter(|&i| cell[i].0 > cell[i].1 * 1e-8).collect();
+        let off = far.first().map_or(String::new(), |f| format!("; {} cells off by more than 1e-4, the first {f}", far.len()));
+        println!("{name}: before {:.2e}, picture {:.2e}, after {:.2e}; worst cell {worst} {:.2e}{off}", part(0..first), part(first..first + cells), part(first + cells..n), (cell[worst].0 / cell[worst].1).sqrt());
+    }
 }
 
 fn main() -> Result<()> {
@@ -279,6 +328,76 @@ fn main() -> Result<()> {
             }
             eprintln!();
             println!("{} positions in {:.1}s", seq.len(), t0.elapsed().as_secs_f64());
+        }
+        Cmd::Picture { reference, grid, layers, card_mb, batch, hash_id } => {
+            let mut m = Model::load(&g)?;
+            if let (Some(h), Some(p)) = (hash_id, &mut m.cfg.ple) {
+                p.image = h;
+            }
+            let file = |e: &str| PathBuf::from(format!("{}.{e}", reference.display()));
+            let ids: Vec<i64> = std::fs::read_to_string(file("tok"))?.lines().map(|l| Ok(l.trim().parse()?)).collect::<Result<_>>()?;
+            let gen: Vec<u32> = std::fs::read_to_string(file("gen"))?.lines().map(|l| Ok(l.trim().parse()?)).collect::<Result<_>>()?;
+            let want = read_f32(&file("logits"))?;
+            let cells = ids.iter().filter(|&&t| t < 0).count();
+            let mut pic = Vec::new();
+            if cells > 0 {
+                let g = grid.context("--grid is needed for a prompt with a picture")?;
+                let (a, b) = g.split_once('x').context("--grid WIDTHxHEIGHT")?;
+                let (nx, ny): (usize, usize) = (a.parse()?, b.parse()?);
+                anyhow::ensure!(nx * ny == cells, "the reference has {cells} cells of a picture");
+                let p = m.pics.add(&[1; 32], nx, ny).map_err(|e| anyhow::anyhow!(e))?;
+                p.set_emb(read_f32(&file("emb"))?);
+                pic = p.ids().collect();
+            }
+            let mut pi = pic.into_iter();
+            let prompt: Vec<u32> = ids.iter().map(|&t| if t < 0 { pi.next().unwrap() } else { t as u32 }).collect();
+            let v = m.cfg.vocab;
+            let mut st = m.new_state();
+            let t0 = Instant::now();
+            let (mut agree, mut near, mut worst, mut sum) = (0usize, 0usize, 0f32, 0f64);
+            let mut taps = Taps::new();
+            let seq: Vec<u32> = prompt.iter().chain(&gen[..gen.len() - 1]).copied().collect();
+            #[cfg(feature = "gpu")]
+            let mut card = card_mb.map(|mb| lb_qwen4::dev::DevModel::new(&m, lb_qwen4::dev::open_gpu()?, (seq.len() + 64).next_multiple_of(1024), mb)).transpose()?;
+            #[cfg(not(feature = "gpu"))]
+            anyhow::ensure!(card_mb.is_none() && batch == 0, "--card-mb: built without the feature gpu");
+            for (i, &t) in seq.iter().enumerate() {
+                let k = (i + 1).checked_sub(prompt.len());
+                #[cfg(feature = "gpu")]
+                let on_card = match &mut card {
+                    // the prompt as one read, when its last token is due
+                    Some(_) if k.is_none() => continue,
+                    Some(d) if k == Some(0) => {
+                        let nb = if batch == 0 { d.batch_cap() } else { batch };
+                        let (mut at, mut l) = (0, Vec::new());
+                        while at < prompt.len() {
+                            let e = (at + nb).min(prompt.len());
+                            let last = e == prompt.len();
+                            l = if e - at == 1 { d.forward_opt(prompt[at], at, &prompt[..e], last)? } else { d.forward_batch(&prompt[at..e], at, &prompt[..e], if last { lb_qwen4::dev::Want::Last } else { lb_qwen4::dev::Want::None })? };
+                            at = e;
+                        }
+                        println!("the card read the prompt in batches of {nb}, {:.1} s", t0.elapsed().as_secs_f64());
+                        Some(l)
+                    }
+                    Some(d) => Some(d.forward_opt(t, i, &seq[..=i], true)?),
+                    None => None,
+                };
+                #[cfg(not(feature = "gpu"))]
+                let on_card = None;
+                let l = if on_card.is_some() { on_card } else { m.forward(&mut st, t, k.is_some(), (layers && i < prompt.len()).then_some(&mut taps)) };
+                if layers && i + 1 == prompt.len() {
+                    compare_layers(&m, &taps, &reference, ids.iter().position(|&t| t < 0).unwrap_or(0), cells, prompt.len());
+                }
+                let (Some(k), Some(l)) = (k, l) else { continue };
+                let r = &want[k * v..(k + 1) * v];
+                let (a, b) = (argmax(&l), argmax(r));
+                let lead = r[b] - r.iter().enumerate().filter(|(j, _)| *j != b).map(|(_, v)| *v).fold(f32::NEG_INFINITY, f32::max);
+                let (mx, mean) = l.iter().zip(r).fold((0f32, 0f64), |(m, s), (a, b)| (m.max((a - b).abs()), s + (a - b).abs() as f64));
+                (agree, worst, sum) = (agree + (a == b) as usize, worst.max(mx), sum + mean / v as f64);
+                near += (a != b && lead < 1.0) as usize;
+                println!("step {k}: top token {a} against {b}{} (its lead {lead:.2}), its logit {:.4} against {:.4}, difference largest {mx:.2e} mean {:.2e}", if a == b { "" } else { " DIFFERENT" }, l[b], r[b], mean / v as f64);
+            }
+            println!("{} prompt tokens ({cells} of a picture), {} steps: top token equal {agree}, else a near tie of the reference {near}; difference largest {worst:.2e}, mean {:.2e}; {:.0} s", prompt.len(), gen.len(), sum / gen.len() as f64, t0.elapsed().as_secs_f64());
         }
         Cmd::Capture { tokens, limit, refdir, ref2, pos, dir } => {
             use lb_capture::{st, Hub, Positions, Scope, Spec, Tap};

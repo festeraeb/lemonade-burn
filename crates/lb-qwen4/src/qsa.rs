@@ -9,11 +9,11 @@
 //! while fewer are visible), so up to `idx_top_k` = 2048 tokens attention is dense.
 
 use crate::{Config, IdxW};
-use lb_qwen35::{dot, matvec, rms_norm, rope_neox_raw};
+use lb_qwen35::{dot, matvec, rms_norm};
 
 /// Pushes this token's raw indexer key (and the pooled key when it completes a block) and returns the cells to attend to,
 /// or `None` when that is every cell up to and including `pos`.
-pub(crate) fn select(c: &Config, w: &IdxW<'_>, h: &[f32], pos: usize, raw: &mut Vec<f32>, pool: &mut Vec<f32>) -> Option<Vec<usize>> {
+pub(crate) fn select(c: &Config, w: &IdxW<'_>, h: &[f32], pos: usize, place: &dyn Fn(usize) -> crate::pics::At, raw: &mut Vec<f32>, pool: &mut Vec<f32>) -> Option<Vec<usize>> {
     let (kp, d) = (c.kpool, c.idx_dim);
     let mut k = vec![0f32; d];
     matvec(&w.k_proj, h, &mut k);
@@ -29,7 +29,7 @@ pub(crate) fn select(c: &Config, w: &IdxW<'_>, h: &[f32], pos: usize, raw: &mut 
         }
         mean.iter_mut().for_each(|m| *m /= kp as f32);
         let mut pk = rms_norm(&mean, &w.k_norm, c.eps);
-        rope_neox_raw(&mut pk, j * kp, c.n_rot, c.rope_base);
+        crate::pics::rope(&mut pk, place(j * kp), c.n_rot, c.rope_base);
         pool.extend_from_slice(&pk);
     }
     let n_top = c.idx_top_k / kp;
@@ -42,7 +42,7 @@ pub(crate) fn select(c: &Config, w: &IdxW<'_>, h: &[f32], pos: usize, raw: &mut 
     for hh in 0..c.idx_heads {
         let qn = rms_norm(&q[hh * d..(hh + 1) * d], &w.q_norm, c.eps);
         q[hh * d..(hh + 1) * d].copy_from_slice(&qn);
-        rope_neox_raw(&mut q[hh * d..(hh + 1) * d], pos, c.n_rot, c.rope_base);
+        crate::pics::rope(&mut q[hh * d..(hh + 1) * d], place(pos), c.n_rot, c.rope_base);
     }
     let sc = 1.0 / (d as f32).sqrt();
     let scores: Vec<f32> = (0..nv)

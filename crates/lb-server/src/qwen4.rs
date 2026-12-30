@@ -279,17 +279,36 @@ fn warm_up_tokens(gpu: bool) -> usize {
     if gpu { 700 } else { 4 }
 }
 
-pub fn load(path: &Path, ctx: usize, gpu: bool, budget_mb: usize) -> Result<(Qwen4Dev, Arc<TextCodec>, usize, Option<String>)> {
+/// What [`load`] gives: the decoder, its tokenizer, the context, the file's chat template and the picture part.
+pub type Loaded = (Qwen4Dev, Arc<TextCodec>, usize, Option<String>, Option<Arc<dyn crate::pictures::Eyes>>);
+
+pub fn load(path: &Path, mmproj: Option<&Path>, ctx: usize, gpu: bool, budget_mb: usize) -> Result<Loaded> {
     if std::env::var("LB_WARMUP").is_err() {
         std::env::set_var("LB_WARMUP", warm_up_tokens(gpu).to_string());
     }
     let g: &'static GgufSet = Box::leak(Box::new(GgufSet::open(path).map_err(|e| anyhow::anyhow!("{e}"))?));
     let model: &'static Model<'static> = Box::leak(Box::new(Model::load(g)?));
+    // first onto the card: the experts then take what is left
+    let part = mmproj.map(|p| crate::pictures::qwen::Part::open(p, gpu)).transpose().map_err(|e| anyhow::anyhow!("--mmproj: {e}"))?;
+    if let Some(p) = &part {
+        anyhow::ensure!(p.width() == model.cfg.n_embd, "--mmproj: its vectors have {} values, the model's tokens {}: it belongs to another model", p.width(), model.cfg.n_embd);
+        // what the model itself leaves free (`lb_qwen4::dev`, spare_bytes) and the picture part's work
+        if p.room() > 0 && std::env::var_os("LB_Q4_SPARE_MB").is_none() {
+            let nb = std::env::var("LB_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(256usize);
+            let mb = (1_000_000_000 + nb * 150_000 + p.room()) / 1_000_000;
+            eprintln!("qwen4: {mb} MB of the card stay free for the work, {} of them for pictures (LB_Q4_SPARE_MB sets it, LB_VISION_MAX_PIXELS makes it less)", p.room() / 1_000_000);
+            std::env::set_var("LB_Q4_SPARE_MB", mb.to_string());
+        }
+    }
     let train_ctx = g.meta_u64("qwen4exp.context_length").unwrap_or(32768) as usize;
     let cap = if ctx == 0 { train_ctx.min(32768) } else { ctx.min(train_ctx) };
     let codec = Arc::new(text_codec(g)?);
     let pad = codec.bos;
     let chat_template = g.meta_str("tokenizer.chat_template").map(str::to_string);
+    let eyes = match part {
+        Some(p) => Some(p.eyes(model.pics.clone(), codec.tok.token_to_id("<|image_pad|>").ok_or_else(|| anyhow::anyhow!("--mmproj: the model has no <|image_pad|> token"))?)),
+        None => None,
+    };
     let vocab = model.cfg.vocab;
     #[cfg(feature = "qwen4-gpu")]
     let dev = if gpu {
@@ -335,7 +354,7 @@ pub fn load(path: &Path, ctx: usize, gpu: bool, budget_mb: usize) -> Result<(Qwe
         });
         RefCell::new(Ahead { copy, gears })
     };
-    Ok((Qwen4Dev { model, st: RefCell::new(model.new_state()), #[cfg(feature = "qwen4-gpu")] ahead, #[cfg(feature = "qwen4-gpu")] dev, #[cfg(feature = "qwen4-gpu")] sure: Default::default(), cap, bos: pad, vocab, hub: Mutex::new(None), ident }, codec, cap, chat_template))
+    Ok((Qwen4Dev { model, st: RefCell::new(model.new_state()), #[cfg(feature = "qwen4-gpu")] ahead, #[cfg(feature = "qwen4-gpu")] dev, #[cfg(feature = "qwen4-gpu")] sure: Default::default(), cap, bos: pad, vocab, hub: Mutex::new(None), ident }, codec, cap, chat_template, eyes))
 }
 
 /// Short batches run kernels of their own (tiles of 16, 32 and 64 rows): a follow-up of a few words, and the draft layer after a rest. Built here,
@@ -455,7 +474,9 @@ impl Qwen4Dev {
         let left = self.cap - cache.len - 1;
         if c.most > 0 {
             c.text.sync(hist, Some(t));
-            if let Some((f, m)) = c.text.find(c.most.min(left)) {
+            // a picture's cells are never drafts: the model does not write them
+            let words = |f: &[u32]| f.iter().position(|&t| lb_qwen4::pics::is_pic(t)).unwrap_or(f.len());
+            if let Some((f, m)) = c.text.find(c.most.min(left)).map(|(f, m)| (&f[..words(f)], m)).filter(|(f, _)| !f.is_empty()) {
                 (drafts, by) = (f[..c.price.drafts(f.len(), m, None)].to_vec(), By::Copied(m));
             }
         }
@@ -739,7 +760,8 @@ impl Decoder for Qwen4Dev {
         {
             // the routes of this request, prompt and generated tokens in their own files (a draft position recomputed: last pass kept)
             let s = lb_qwen4::dev::scraper();
-            if s.enabled() {
+            // (not with pictures: the routing files name tokens, and a picture's cells have none)
+            if s.enabled() && !_prompt.iter().any(|&t| lb_qwen4::pics::is_pic(t)) {
                 s.keep_last_per_position();
                 if let Err(e) = s.flush_request(_prompt, _generated) {
                     eprintln!("qwen4 scrape flush failed: {e}");

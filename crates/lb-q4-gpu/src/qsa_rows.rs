@@ -14,7 +14,7 @@ type Handle = cubecl::server::Handle;
 /// Pooled keys of the blocks the batch completes. A cube of 128 units a block, from block `p0 / kp`; members before `p0` come from `ring`
 /// (filled by the tokens before this batch). `pp` = [p0, m]; `pf` = [eps, theta_scale].
 #[cube(launch)]
-fn qsr_pool_kernel(kraw: &[f32], kn: &[f32], ring: &[f32], pool: &mut [f32], pp: &[u32], pf: &[f32], #[comptime] kp: usize, #[comptime] half: usize) {
+fn qsr_pool_kernel(kraw: &[f32], kn: &[f32], ring: &[f32], pool: &mut [f32], pp: &[u32], pf: &[f32], #[comptime] kp: usize, #[comptime] half: usize, #[comptime] mrope: bool) {
     let u = UNIT_POS as usize;
     let d = 128usize;
     let p0 = pp[0] as usize;
@@ -44,6 +44,9 @@ fn qsr_pool_kernel(kraw: &[f32], kn: &[f32], ring: &[f32], pool: &mut [f32], pp:
     if u < 2usize * half {
         let i = u % half;
         let mut theta = first as f32;
+        if mrope {
+            theta = pf[3usize + (first - pf[2] as usize) * 3usize + i % 3usize];
+        }
         let mut t2 = 0usize;
         while t2 < i {
             theta = theta * pf[1];
@@ -79,7 +82,7 @@ fn qsr_ring_kernel(kraw: &[f32], ring: &mut [f32], pp: &[u32], #[comptime] kp: u
 
 /// Indexer queries: cube `(head, token)`, 128 units. `iq` and `qo` `[m][nq][128]`.
 #[cube(launch)]
-fn qsr_query_kernel(iq: &[f32], qn: &[f32], qo: &mut [f32], pp: &[u32], pf: &[f32], #[comptime] nq: usize, #[comptime] half: usize) {
+fn qsr_query_kernel(iq: &[f32], qn: &[f32], qo: &mut [f32], pp: &[u32], pf: &[f32], #[comptime] nq: usize, #[comptime] half: usize, #[comptime] mrope: bool) {
     let tok = CUBE_POS_Y as usize;
     let u = UNIT_POS as usize;
     let d = 128usize;
@@ -96,6 +99,9 @@ fn qsr_query_kernel(iq: &[f32], qn: &[f32], qo: &mut [f32], pp: &[u32], pf: &[f3
     if u < 2usize * half {
         let i = u % half;
         let mut theta = pos as f32;
+        if mrope {
+            theta = pf[3usize + (pos - pf[2] as usize) * 3usize + i % 3usize];
+        }
         let mut t2 = 0usize;
         while t2 < i {
             theta = theta * pf[1];
@@ -393,7 +399,7 @@ impl Gpu {
     /// The indexer keys of `m` tokens at `p0 ..` (`kraw` `[m][128]`, `pp` = [p0, m] as a u32 buffer): completed blocks into `pool`, the last keys into `ring`.
     #[allow(clippy::too_many_arguments)]
     pub fn qsa_keys_rows(&self, kraw: &Handle, kn: &Handle, ring: &Handle, pool: &Handle, pp: &Handle, p0: usize, m: usize, ge: QsaGeom) {
-        let pf = self.const_f32(&[ge.eps, ge.theta_scale]);
+        let (pf, n_pf, mrope) = self.rope_args(ge.eps, ge.theta_scale);
         // only blocks that end inside the batch
         let done = (p0 + m) / ge.kp - p0 / ge.kp;
         unsafe {
@@ -401,7 +407,7 @@ impl Gpu {
                 qsr_pool_kernel::launch(
                     &self.client, CubeCount::Static(done as u32, 1, 1), CubeDim::new_1d(128),
                     BufferArg::from_raw_parts(kraw.clone(), m * 128), BufferArg::from_raw_parts(kn.clone(), 128), BufferArg::from_raw_parts(ring.clone(), ge.kp * 128),
-                    BufferArg::from_raw_parts(pool.clone(), ge.blocks * 128), BufferArg::from_raw_parts(pp.clone(), 2), BufferArg::from_raw_parts(pf, 2), ge.kp, ge.half,
+                    BufferArg::from_raw_parts(pool.clone(), ge.blocks * 128), BufferArg::from_raw_parts(pp.clone(), 2), BufferArg::from_raw_parts(pf, n_pf), ge.kp, ge.half, mrope,
                 );
                 self.tr("qsr_pool", 0);
             }
@@ -425,12 +431,12 @@ impl Gpu {
         let sel = self.scratch(m * smax * 4);
         unsafe {
             if let Some(iq) = iq {
-                let pf = self.const_f32(&[ge.eps, ge.theta_scale]);
+                let (pf, n_pf, mrope) = self.rope_args(ge.eps, ge.theta_scale);
                 let qo = self.scratch(m * ge.nq * 128 * 4);
                 qsr_query_kernel::launch(
                     &self.client, CubeCount::Static(ge.nq as u32, m as u32, 1), CubeDim::new_1d(128),
                     BufferArg::from_raw_parts(iq.clone(), m * ge.nq * 128), BufferArg::from_raw_parts(qn.clone(), 128), BufferArg::from_raw_parts(qo.clone(), m * ge.nq * 128),
-                    BufferArg::from_raw_parts(pp.clone(), 2), BufferArg::from_raw_parts(pf, 2), ge.nq, ge.half,
+                    BufferArg::from_raw_parts(pp.clone(), 2), BufferArg::from_raw_parts(pf, n_pf), ge.nq, ge.half, mrope,
                 );
                 self.tr("qsr_query", 0);
                 if self.qsa_heads_scores() {
