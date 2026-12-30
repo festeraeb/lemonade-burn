@@ -469,6 +469,8 @@ notes hidden in them all found, but 52 tokens written at 2.2 a second, because t
 same text read all of it again (109,935 tokens, 17 minutes). Now `cells.rs` holds the attention's numbers in one piece of memory that copies share:
 who adds behind the end of all others writes in place, who parts from them takes its own copy first. So a long text gets a save point every 8,192
 tokens (every twelfth part of a text above 98,000), and all of them are kept.
+Build dbe1e68 on one MI25 (da:00), live seat: 109,940 tokens read at 136.1 a second, 52 written at 3.5 a second, 823 s in all, the three notes right; the
+second question about the same text read 9,164 of 109,935 tokens, 79 s, right. Exam of the pool: 44 of 44. Why writing is slow at that length was not examined.
 
 ### Open, in the order it would be done
 
