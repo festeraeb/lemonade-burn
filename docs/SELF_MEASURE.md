@@ -58,3 +58,22 @@ nothing else on the card. The writing speed is the middle one.
 **Two agents on that one card**, context 32,768 each, 2,200 MB of experts asked for each (the second got 1,836). The second engine took 0.6 GB
 more RAM and 5.7 GB of the card. One alone wrote 44 tok/s; both at work at the same time 25 to 40 tok/s each. Two of the six prompts were
 still in memory from before, so the total time says nothing about reading. One engine with more experts, asked one after the other, was not compared.
+
+**Push-out counts only when it lasts.** The driver also moves small amounts for a moment (72 MB on a WX 5100 with 1.1 GB free). Only what stays
+out over four looks, two seconds apart, makes the next start keep more room.
+
+**More cards, Qwen 4 IQ2_M, 2026-12-31.** Start 1 is the rule, start 2 what the engine learned. Prompts of about 940 tokens on c3.
+
+| card | room kept | hot experts | read | write |
+|---|---|---|---|---|
+| WX 5100 (c2, 8 GB, Vulkan), start 1 | rule | 3,393 | 54 tok/s | 14.2 tok/s |
+| the same, start 2 | 281 MB | 4,071 | 54 tok/s | 14.5 tok/s |
+| GTX 1070 (c3, 8 GB, Rust driver), start 1 | rule | 2,654 | 170 tok/s | 24.6-25.8 tok/s |
+| the same, start 2 | 225 MB | 3,325 | 176 tok/s | 26.1-26.4 tok/s |
+| GTX 1070 + RTX 2060 SUPER, one engine, start 1 | 1,038 MB each | not noted | 256 tok/s | 35.3-36.1 tok/s |
+| the same, start 2 | 227 MB each | 9,392 | 277-280 tok/s | 36.3-36.8 tok/s |
+
+The first prompt after a start reads slower (111 tok/s on both cards). The gain in writing is small: the usage list already puts the busiest
+experts on the card first.
+
+**Nano Chonk and models with pictures** only measure and write down; their next start does not use it yet.
