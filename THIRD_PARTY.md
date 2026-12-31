@@ -42,3 +42,15 @@ Qwen4-35B-A3B GGUF (UD-Q4_K_XL; the file states `general.license = apache-2.0`),
 only: the lb-server tests render it and compare the result with jinja2 renders of the same text
 (`scripts/qwen4/chat_cases.py`, `crates/lb-server/tests/data/qwen4_chat_cases.json`). It is not built into the
 server, which reads the template from the model file it loads.
+
+## Changed copies of other crates (`vendor/`)
+
+`vendor/` holds copies of published crates with our fixes, used in place of the originals:
+
+| Crate | License |
+|---|---|
+| `cubecl-common`, `cubecl-ir`, `cubecl-llvm`, `cubecl-wgpu` | MIT or Apache-2.0 |
+| `pliron-llvm`, `pliron-spirv` | Apache-2.0 |
+| `wgpu-hal` | MIT or Apache-2.0 |
+
+The license texts lie beside each crate.

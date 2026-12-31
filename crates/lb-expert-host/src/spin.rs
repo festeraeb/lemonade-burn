@@ -215,14 +215,7 @@ fn keep_on(cpus: &[usize]) {
     if cpus.is_empty() {
         return;
     }
-    // SAFETY: a set that lives here, for the calling thread
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        cpus.iter().filter(|&&c| c < libc::CPU_SETSIZE as usize).for_each(|&c| libc::CPU_SET(c, &mut set));
-        if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
-            eprintln!("lb-expert-host: a worker could not be kept on its processors: {}", std::io::Error::last_os_error());
-        }
-    }
+    crate::sys::keep_on(cpus);
 }
 
 fn worker(s: Arc<Shared>, me: usize) {

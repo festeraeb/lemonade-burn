@@ -146,6 +146,14 @@ impl ChatTemplate {
     }
 }
 
+#[cfg(unix)]
+use libc::strftime;
+#[cfg(windows)]
+extern "C" {
+    // in the C runtime, not in the `libc` crate for Windows
+    fn strftime(out: *mut libc::c_char, most: usize, format: *const libc::c_char, tm: *const libc::tm) -> usize;
+}
+
 /// The local time in a `strftime` format, as Python's `datetime.now().strftime(format)`.
 fn local_time(format: &str) -> Option<String> {
     let format = std::ffi::CString::new(format).ok()?;
@@ -154,10 +162,14 @@ fn local_time(format: &str) -> Option<String> {
     let n = unsafe {
         let t = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&t, &mut tm).is_null() {
+        #[cfg(unix)]
+        let known = !libc::localtime_r(&t, &mut tm).is_null();
+        #[cfg(windows)]
+        let known = libc::localtime_s(&mut tm, &t) == 0;
+        if !known {
             return None;
         }
-        libc::strftime(out.as_mut_ptr().cast(), out.len(), format.as_ptr(), &tm)
+        strftime(out.as_mut_ptr().cast(), out.len(), format.as_ptr(), &tm)
     };
     out.truncate(n);
     (n > 0).then(|| String::from_utf8(out).ok()).flatten()

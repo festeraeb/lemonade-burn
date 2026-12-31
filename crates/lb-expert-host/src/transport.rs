@@ -13,6 +13,7 @@ use crate::placement::Wait;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Mutex, OnceLock};
@@ -65,6 +66,7 @@ impl Sock for TcpStream {
     }
 }
 
+#[cfg(unix)]
 impl Sock for UnixStream {
     fn nonblocking(&self, on: bool) -> io::Result<()> {
         self.set_nonblocking(on)
@@ -191,12 +193,14 @@ impl Listener for TcpL {
     }
 }
 
+#[cfg(unix)]
 struct UnixL {
     l: UnixListener,
     path: String,
     wait: Wait,
 }
 
+#[cfg(unix)]
 impl Listener for UnixL {
     fn accept(&mut self) -> io::Result<Box<dyn Conn>> {
         let (s, _) = self.l.accept()?;
@@ -207,6 +211,7 @@ impl Listener for UnixL {
     }
 }
 
+#[cfg(unix)]
 impl Drop for UnixL {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
@@ -324,10 +329,13 @@ pub fn listen(addr: &str, wait: Wait) -> io::Result<Box<dyn Listener>> {
     let (scheme, rest) = split(addr)?;
     match scheme {
         "tcp" => Ok(Box::new(TcpL { l: TcpListener::bind(rest)?, wait })),
+        #[cfg(unix)]
         "unix" => {
             let _ = std::fs::remove_file(rest);
             Ok(Box::new(UnixL { l: UnixListener::bind(rest)?, path: rest.to_string(), wait }))
         }
+        #[cfg(not(unix))]
+        "unix" => Err(io::Error::new(io::ErrorKind::Unsupported, "unix sockets: not on this system")),
         "inproc" => {
             let (tx, rx) = mpsc::channel();
             let mut reg = registry().lock().unwrap();
@@ -350,7 +358,10 @@ pub fn connect(addr: &str, wait: Wait, timeout: Duration) -> io::Result<Box<dyn 
     let (scheme, rest) = split(addr)?;
     match scheme {
         "tcp" => Ok(Box::new(StreamConn::new(tcp_connect(rest, timeout)?, wait, "tcp"))),
+        #[cfg(unix)]
         "unix" => Ok(Box::new(StreamConn::new(UnixStream::connect(rest)?, wait, "unix"))),
+        #[cfg(not(unix))]
+        "unix" => Err(io::Error::new(io::ErrorKind::Unsupported, "unix sockets: not on this system")),
         "inproc" => {
             let reg = registry().lock().unwrap();
             let l = reg.get(rest).ok_or_else(|| io::Error::new(io::ErrorKind::ConnectionRefused, format!("nothing listens on inproc://{rest}")))?;
