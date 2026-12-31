@@ -24,7 +24,7 @@ requests behind it, one of them at least a batch long, the engine keeps what it 
 experts. `LB_Q4_SPARE_MB` still wins. After "out of memory" it keeps half more than the last time, never less than the rule.
 Not used with pictures.
 
-**A full AMD card gives no error.** The driver moves part of the memory to RAM and the work gets slower. When more than 64 MB is out while
+**A full AMD card gives no error.** The driver moves part of the memory to RAM and the work gets slower. When more than 64 MB stays out while
 requests run, the next start keeps that much more room, and 200 MB (`needs_mb`), and later runs do not forget it.
 
 **Free memory on AMD.** `Gpu::free_memory` now reads the amdgpu driver's `mem_info_vram_*`, so the engine sizes the experts to the card there
