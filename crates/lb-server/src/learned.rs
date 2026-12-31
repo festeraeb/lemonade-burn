@@ -198,8 +198,10 @@ struct State {
     failed_for_memory: bool,
     /// the engine's own rule for the room kept free, MB
     usual: u64,
-    /// the most the driver had pushed out into RAM while requests ran, bytes
+    /// the most the driver kept pushed out into RAM while requests ran, bytes
     out: u64,
+    /// what was out at the latest looks, two seconds apart
+    outs: [u64; LOOKS],
     dirty: bool,
 }
 
@@ -265,8 +267,8 @@ fn look() {
     let (now, ram, out) = (cards_now(), ram_now(), pushed_out(&fdinfo()));
     let write = state(|s| {
         let before = (s.peak.clone(), s.peak_ram);
-        // while the weights come in, buffers move about: only what stays out once requests run counts
-        if s.requests > 0 && out > s.out { s.out = out; s.dirty = true; }
+        // while the weights come in, buffers move about: only once requests run does it count
+        if s.requests > 0 { s.dirty |= stays_out(s, out); }
         raise(&mut s.peak, &now);
         s.peak_ram = s.peak_ram.max(ram.0);
         s.dirty |= s.requests > 0 && before != (s.peak.clone(), s.peak_ram);
@@ -366,6 +368,20 @@ fn iso(days: i64) -> String {
 /// rule. `None`: nothing to go by, or the longest prompt was shorter than one batch, so that the work was never at its largest.
 pub fn spare_mb(usual: u64, batch: usize) -> Option<u64> { state(|s| { s.usual = usual; spare_from(&s.old, usual, batch) }).flatten() }
 
+/// How many looks in a row memory must be out of the card. A buffer that was asked for and is not on the card yet looks the same for a
+/// moment: a WX 5100 with 1.1 GB free had 72 MB "out" once, and 22 MB a little later (2026-12-31).
+const LOOKS: usize = 4;
+
+/// Takes one look; true when more than ever before was out during all the latest ones.
+fn stays_out(s: &mut State, now: u64) -> bool {
+    s.outs.rotate_left(1);
+    s.outs[LOOKS - 1] = now;
+    let kept = s.outs.iter().copied().min().unwrap_or(0);
+    let more = kept > s.out;
+    s.out = s.out.max(kept);
+    more
+}
+
 /// Less than this out of the card is no sign of a full one.
 const PUSHED: u64 = 64_000_000;
 
@@ -443,6 +459,13 @@ mod tests {
         s.out = 0;
         assert_eq!(row(&s)["needs_mb"], json!(789));
         assert_eq!(spare_from(&s.old, 1038, 256), Some(789));
+        // out for a moment is not out: the WX 5100's 72 MB between smaller ones
+        let mut m = State::default();
+        for x in [22, 72, 72, 33, 72, 22, 22] { stays_out(&mut m, x << 20); }
+        assert_eq!(m.out, 33 << 20);
+        // the RX 6700 XT's stayed
+        for _ in 0..LOOKS { stays_out(&mut m, 335 << 20); }
+        assert_eq!(m.out, 335 << 20);
         // a little is no sign of a full card
         s.old = Value::Null;
         s.out = 5_000_000;
