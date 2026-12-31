@@ -52,7 +52,7 @@ nice -n 10 $CARGO_TARGET_DIR/release/inkling2-check --model $M --ids $R/ids.txt 
 SKIP lines: a type with no reference decoder yet. Add one with the `shader-debug-add-decoder` skill.
 
 Optional live check (c2 is asleep in low-power standby: only with operator OK),
-one request at a time: `--ref http://10.44.0.12:8140 --prompt "<rendered chat prompt>"`.
+one request at a time: `--ref http://HOST:8140 --prompt "<rendered chat prompt>"`.
 
 ## Reading results
 

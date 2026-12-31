@@ -474,7 +474,7 @@ mod tests {
             received_unix: 1797910204.25,
             endpoint: "/v1/chat/completions".into(),
             user_agent: Some("forge/1".into()),
-            remote: Some("192.168.4.10".into()),
+            remote: Some("192.0.2.10".into()),
             headers: [("X-Forge-Role", "coder"), ("Authorization", "Bearer abc"), ("x-api-key", "k")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             body: r#"{"messages":[{"role":"user","content":"why is the sky blue"}]}"#.into(),
             prompt: "é".repeat(600), // 1200 bytes: cut at 1024, on a character
@@ -491,7 +491,7 @@ mod tests {
         assert_eq!(v["engine"], "lemonade-burn");
         assert_eq!(v["model_id"], "qwen4-35b-a3b");
         assert_eq!(v["class_id"], "live-test");
-        assert_eq!(v["caller"], serde_json::json!({"user_agent": "forge/1", "remote": "192.168.4.10", "headers": {"x-forge-role": "coder"}}));
+        assert_eq!(v["caller"], serde_json::json!({"user_agent": "forge/1", "remote": "192.0.2.10", "headers": {"x-forge-role": "coder"}}));
         assert_eq!(v["body"], asked.body.as_str());
         assert_eq!(v["body_bytes"], asked.body.len());
         assert_eq!(v["prompt"].as_str().unwrap().len(), 1024);
