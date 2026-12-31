@@ -3,3 +3,5 @@ target/
 
 # Agent worktrees created by Claude Code subagents - scratch, never committed.
 .claude/worktrees/
+crates/lb-units/Cargo.lock
+crates/lb-myriad/Cargo.lock

@@ -14,11 +14,29 @@ myriad = ["dep:movidius-rust"]
 [dependencies]
 wgpu = "30.0.1"
 pollster = "0.4"
-anyhow.workspace = true
+anyhow = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json.workspace = true
+serde_json = "1"
 movidius-rust = { path = "../../../../../codebase/repos/movidius-rust", optional = true }
 
 [[bin]]
 name = "lb-units"
 path = "src/bin/lb-units.rs"
+
+# not a member of the workspace above: the standard build must not need the stick's driver
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = 1
+
+[patch.crates-io]
+cubecl-wgpu = { path = "../../vendor/cubecl-wgpu" }
+cubecl-common = { path = "../../vendor/cubecl-common" }
+wgpu-hal = { path = "../../vendor/wgpu-hal" }
+pliron-spirv = { path = "../../vendor/pliron-spirv" }
+cubecl-llvm = { path = "../../vendor/cubecl-llvm" }
+cubecl-ir = { path = "../../vendor/cubecl-ir" }
+pliron-llvm = { path = "../../vendor/pliron-llvm" }

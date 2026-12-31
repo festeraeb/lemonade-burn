@@ -3965,7 +3965,7 @@ checksum = "830d08ce1d1d941e6b30645f1a0eb5643013d835ce3779a5fc208261dbe10f55"
 
 [[package]]
 name = "lb-addmodel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3976,7 +3976,7 @@ dependencies = [
 
 [[package]]
 name = "lb-calibrate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3991,7 +3991,7 @@ dependencies = [
 
 [[package]]
 name = "lb-capture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4007,7 +4007,7 @@ dependencies = [
 
 [[package]]
 name = "lb-cofire"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4019,7 +4019,7 @@ dependencies = [
 
 [[package]]
 name = "lb-convert"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4034,7 +4034,7 @@ dependencies = [
 
 [[package]]
 name = "lb-deepseek4"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4061,7 +4061,7 @@ dependencies = [
 
 [[package]]
 name = "lb-embed"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "burn",
  "lb-gguf",
@@ -4070,7 +4070,7 @@ dependencies = [
 
 [[package]]
 name = "lb-expert-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cc",
@@ -4087,7 +4087,7 @@ dependencies = [
 
 [[package]]
 name = "lb-expert-predict"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "burn",
@@ -4105,7 +4105,7 @@ dependencies = [
 
 [[package]]
 name = "lb-gemma4"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4121,7 +4121,7 @@ dependencies = [
 
 [[package]]
 name = "lb-gguf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "half",
  "libloading 0.8.9",
@@ -4131,7 +4131,7 @@ dependencies = [
 
 [[package]]
 name = "lb-glimmer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4147,7 +4147,7 @@ dependencies = [
 
 [[package]]
 name = "lb-inkling2"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4163,7 +4163,7 @@ dependencies = [
 
 [[package]]
 name = "lb-kimi-linear"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -4177,7 +4177,7 @@ dependencies = [
 
 [[package]]
 name = "lb-lfm2"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "burn",
@@ -4199,7 +4199,7 @@ dependencies = [
 
 [[package]]
 name = "lb-littlebit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4214,7 +4214,7 @@ dependencies = [
 
 [[package]]
 name = "lb-mimo2"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4228,7 +4228,7 @@ dependencies = [
 
 [[package]]
 name = "lb-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "burn",
@@ -4245,19 +4245,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "lb-myriad"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "burn",
- "clap",
- "movidius-rust",
- "serde_json",
-]
-
-[[package]]
 name = "lb-nanochonk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4277,7 +4266,7 @@ dependencies = [
 
 [[package]]
 name = "lb-pics"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "lb-q4-gpu"
@@ -4297,7 +4286,7 @@ dependencies = [
 
 [[package]]
 name = "lb-qwen35"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4313,7 +4302,7 @@ dependencies = [
 
 [[package]]
 name = "lb-qwen4"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4333,7 +4322,7 @@ dependencies = [
 
 [[package]]
 name = "lb-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4372,7 +4361,7 @@ dependencies = [
 
 [[package]]
 name = "lb-shader-debug"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "half",
@@ -4381,7 +4370,7 @@ dependencies = [
 
 [[package]]
 name = "lb-table-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4392,7 +4381,7 @@ dependencies = [
 
 [[package]]
 name = "lb-ternary"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nix",
  "rayon",
@@ -4407,20 +4396,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "lb-units"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "movidius-rust",
- "pollster",
- "serde",
- "serde_json",
- "wgpu",
-]
-
-[[package]]
 name = "lb-vision"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "burn",
  "burn-cubecl",
@@ -4516,18 +4493,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149"
 dependencies = [
  "cc",
- "pkg-config",
- "vcpkg",
-]
-
-[[package]]
-name = "libusb1-sys"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da050ade7ac4ff1ba5379af847a10a10a8e284181e060105bf8d86960ce9ce0f"
-dependencies = [
- "cc",
- "libc",
  "pkg-config",
  "vcpkg",
 ]
@@ -4842,18 +4807,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "movidius-rust"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "clap",
- "image",
- "rusb",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -6109,16 +6062,6 @@ checksum = "18bd8a37d17a58532776dcdf6041ce64929adca78e8489d5cacbafe99229d3e1"
 dependencies = [
  "bytemuck",
  "byteorder",
-]
-
-[[package]]
-name = "rusb"
-version = "0.9.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab9f9ff05b63a786553a4c02943b74b34a988448671001e9a27e2f0565cc05a4"
-dependencies = [
- "libc",
- "libusb1-sys",
 ]
 
 [[package]]
