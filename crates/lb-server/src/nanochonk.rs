@@ -249,12 +249,31 @@ pub fn load(path: &Path, mmproj: Option<&Path>, ctx: usize) -> Result<Loaded> {
         }
     }
     #[cfg(feature = "nanochonk-gpu")]
-    if let Some((l, _stats)) = lb_nanochonk::dev::attach_from_env(&mut model, g).map_err(|e| anyhow!("nanochonk on cards: {e}"))? {
+    let room = {
+        let train = g.meta_u64("nemochonk.context_length").unwrap_or(32768) as usize;
+        let batch = std::env::var("LB_NC_BLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(64usize);
+        let (usual, pic) = (1000, part.as_ref().map_or(0, |p| p.room() as u64) / 1_000_000);
+        let (first, extra) = (crate::learned::spare_mb(usual, pic, batch), crate::learned::load_extra_mb());
+        let others = crate::learned::spare_mb(usual, 0, batch).unwrap_or(usual);
+        // (the first card's rule is the one a run that was short is measured by)
+        let _ = crate::learned::spare_mb(usual, pic, batch);
+        if lb_nanochonk::dev::auto_experts() {
+            let kept = first.unwrap_or(usual + pic);
+            crate::learned::kept(kept);
+            eprintln!("nanochonk: {kept} MB of the first card stay free for the work{}, and room for the whole context", if first.is_some() { format!(", learned from earlier runs (the rule says {})", usual + pic) } else { String::new() });
+        }
+        lb_nanochonk::dev::Room { ctx: if ctx == 0 { train.min(32768) } else { ctx.min(train) }, first_mb: (first.unwrap_or(usual + pic) + extra) as usize, other_mb: (others + extra) as usize }
+    };
+    #[cfg(feature = "nanochonk-gpu")]
+    if let Some((l, _stats)) = lb_nanochonk::dev::attach_from_env(&mut model, g, room).map_err(|e| anyhow!("nanochonk on cards: {e}"))? {
         for ci in 0..l.dense_bytes.len() {
             let last = l.first_layer.get(ci + 1).copied().unwrap_or(model.cfg.n_layer) - 1;
             eprintln!("nanochonk: card {ci}: layers {} to {last}, dense {:.2} GB, {} experts {:.2} GB, trips {}", l.first_layer[ci], l.dense_bytes[ci] as f64 / 1e9, l.experts_on_card[ci], l.expert_bytes[ci] as f64 / 1e9, if l.quick[ci] { "straight into its memory and out of RAM" } else { "through the queue" });
         }
         eprintln!("nanochonk: RAM tier {} experts {:.2} GB{}, file tier {} experts; loaded in {:.1} s; {}", l.experts_in_ram, l.ram_bytes as f64 / 1e9, l.shared_with.map_or(String::new(), |n| format!(" (one copy of all experts, {})", if n == 0 { "filled here".to_string() } else { format!("shared with {n} other engine(s)") })), l.experts_on_disk, l.load_s, if l.chain { "a layer in one trip to its card" } else { "product by product" });
+        if l.over_plan > 0 {
+            crate::learned::load_extra(l.over_plan as u64);
+        }
         if !l.far.is_empty() {
             eprintln!("nanochonk: far RAM {}", l.far);
         }

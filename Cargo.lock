@@ -4264,6 +4264,7 @@ dependencies = [
  "clap",
  "half",
  "lb-capture",
+ "lb-card-profile",
  "lb-expert-host",
  "lb-gguf",
  "lb-pics",

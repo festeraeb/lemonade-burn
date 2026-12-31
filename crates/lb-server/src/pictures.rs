@@ -298,9 +298,13 @@ pub mod part {
             let Some(p) = self.pixels.lock().unwrap_or_else(|e| e.into_inner()).take() else { return Err("the picture was read before and failed".into()) };
             let part = self.part.lock().unwrap_or_else(|e| e.into_inner());
             let t0 = Instant::now();
-            let v = part.tower.embed(&p)?;
+            let watch = crate::learned::Looking::start();
+            let v = part.tower.embed(&p).inspect_err(|e| crate::learned::failed(e))?;
+            let r = part.tower.rule();
+            watch.through(p.nx * p.ny, r.max_pixels / (r.factor * r.factor));
             // the model may need the room before the next picture comes
             part.tower.release();
+            drop(watch);
             eprintln!("lb-server: a picture of {} x {} ({} x {} tokens) went through the picture part in {:.2} s", p.w, p.h, p.nx, p.ny, t0.elapsed().as_secs_f64());
             self.pic.set_emb(v);
             Ok(())

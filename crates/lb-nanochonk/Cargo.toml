@@ -18,6 +18,7 @@ hip = ["gpu", "lb-q4-gpu/hip"]
 rdma = ["gpu", "lb-expert-host/rdma"]
 
 [dependencies]
+lb-card-profile.workspace = true
 lb-q4-gpu = { workspace = true, optional = true }
 lb-gguf.workspace = true
 # experts no card holds: in RAM beside the socket that computes them, or on another machine (only with `gpu`)
