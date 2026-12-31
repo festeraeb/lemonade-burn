@@ -45,9 +45,12 @@ pub fn of_fdinfo(files: &[String]) -> BTreeMap<String, u64> {
     by
 }
 
+fn fdinfo() -> Vec<String> {
+    std::fs::read_dir("/proc/self/fdinfo").into_iter().flatten().flatten().filter_map(|e| std::fs::read_to_string(e.path()).ok()).filter(|t| t.contains("drm-pdev")).collect()
+}
+
 fn amd() -> Vec<CardUse> {
-    let texts: Vec<String> = std::fs::read_dir("/proc/self/fdinfo").into_iter().flatten().flatten().filter_map(|e| std::fs::read_to_string(e.path()).ok()).filter(|t| t.contains("drm-pdev")).collect();
-    let mut by = of_fdinfo(&texts);
+    let mut by = of_fdinfo(&fdinfo());
     // HIP: the compute driver counts by its own card number, whose PCI address is in the topology
     let own = PathBuf::from(format!("/sys/class/kfd/kfd/proc/{}", std::process::id()));
     for e in std::fs::read_dir(own).into_iter().flatten().flatten() {
@@ -61,6 +64,18 @@ fn amd() -> Vec<CardUse> {
         }
     }
     by.into_iter().filter(|x| x.1 > 0).map(|(pci, bytes)| CardUse { name: String::new(), uuid: String::new(), pci, bytes }).collect()
+}
+
+/// Bytes the AMD driver could not keep on a card and put into RAM instead, from the same texts. It does this without an error, and the
+/// work gets slower: Qwen 4 on an RX 6700 XT wrote 33 tokens a second instead of 53 with 343 MiB pushed out (2026-12-31).
+pub fn pushed_out(files: &[String]) -> u64 {
+    let mut seen = std::collections::BTreeSet::new();
+    files.iter().filter_map(|t| {
+        let get = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix(':')).map(str::trim);
+        let kib = |k: &str| get(k)?.strip_suffix("KiB")?.trim().parse::<u64>().ok();
+        let new = seen.insert((get("drm-pdev")?.to_string(), get("drm-client-id")?.to_string()));
+        new.then_some(kib("amd-requested-vram")?.saturating_sub(kib("drm-resident-vram")?) << 10)
+    }).sum()
 }
 
 fn kfd_pci(nodes: &Path, gpu_id: &str) -> Option<String> {
@@ -181,6 +196,10 @@ struct State {
     /// the latest writing speeds
     write: Vec<f64>,
     failed_for_memory: bool,
+    /// the engine's own rule for the room kept free, MB
+    usual: u64,
+    /// the most the driver had pushed out into RAM while requests ran, bytes
+    out: u64,
     dirty: bool,
 }
 
@@ -243,9 +262,11 @@ pub fn begin(model: &Path, ctx: usize, args: &str) {
 }
 
 fn look() {
-    let (now, ram) = (cards_now(), ram_now());
+    let (now, ram, out) = (cards_now(), ram_now(), pushed_out(&fdinfo()));
     let write = state(|s| {
         let before = (s.peak.clone(), s.peak_ram);
+        // while the weights come in, buffers move about: only what stays out once requests run counts
+        if s.requests > 0 && out > s.out { s.out = out; s.dirty = true; }
         raise(&mut s.peak, &now);
         s.peak_ram = s.peak_ram.max(ram.0);
         s.dirty |= s.requests > 0 && before != (s.peak.clone(), s.peak_ram);
@@ -319,6 +340,11 @@ fn row(s: &State) -> Value {
     let used = std::env::var("LB_Q4_SPARE_MB").ok().and_then(|v| v.parse::<u64>().ok());
     let short = s.old["too_little_mb"].as_u64().unwrap_or(0).max(if s.failed_for_memory { used.unwrap_or(1) } else { 0 });
     if short > 0 { r["too_little_mb"] = json!(short); }
+    // the driver put part of the card's memory into RAM: so much more room, and 200 MB, next time. Not forgotten by a run that then fits.
+    let more = if s.out > PUSHED { used.unwrap_or(s.usual) + s.out / 1_000_000 + 200 } else { 0 };
+    let needs = s.old["needs_mb"].as_u64().unwrap_or(0).max(more);
+    if needs > 0 { r["needs_mb"] = json!(needs); }
+    r["pushed_out_bytes"] = json!(s.out);
     let day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400);
     r["date"] = json!(iso(day as i64));
     r["source"] = json!("the engine itself");
@@ -338,9 +364,17 @@ fn iso(days: i64) -> String {
 
 /// Card memory to leave free for the work, in MB, from what earlier runs of the same kind needed; `usual` is the engine's own
 /// rule. `None`: nothing to go by, or the longest prompt was shorter than one batch, so that the work was never at its largest.
-pub fn spare_mb(usual: u64, batch: usize) -> Option<u64> { state(|s| spare_from(&s.old, usual, batch)).flatten() }
+pub fn spare_mb(usual: u64, batch: usize) -> Option<u64> { state(|s| { s.usual = usual; spare_from(&s.old, usual, batch) }).flatten() }
+
+/// Less than this out of the card is no sign of a full one.
+const PUSHED: u64 = 64_000_000;
 
 fn spare_from(old: &Value, usual: u64, batch: usize) -> Option<u64> {
+    let needs = old["needs_mb"].as_u64().filter(|n| *n > 0);
+    spare_by_use(old, usual, batch).max(needs)
+}
+
+fn spare_by_use(old: &Value, usual: u64, batch: usize) -> Option<u64> {
     let short = old["too_little_mb"].as_u64().unwrap_or(0);
     // 1: it ran out with the engine's own rule, so half more than that
     let short = if short == 1 { usual } else { short };
@@ -358,7 +392,7 @@ pub fn report() -> Value {
     let devices: Vec<Value> = now.iter().map(|c| json!({"uuid": if c.uuid.is_empty() { &c.pci } else { &c.uuid }, "pci": c.pci, "bytes": c.bytes, "evictable": true,
         "peak_bytes": peak.iter().find(|p| p.pci == c.pci).map_or(c.bytes, |p| p.bytes)})).collect();
     json!({"schema": "lemonade-burn.memory.v1", "devices": devices, "pinned_host": lb_card_profile::PAGE_LOCKED.load(std::sync::atomic::Ordering::Relaxed), "remote": 0, "disk": 0,
-        "ram": {"own": ram, "shared": shared, "mapped_file": mapped}, "learned": state(|s| s.old.clone()).unwrap_or(Value::Null)})
+        "ram": {"own": ram, "shared": shared, "mapped_file": mapped}, "pushed_out": pushed_out(&fdinfo()), "learned": state(|s| s.old.clone()).unwrap_or(Value::Null)})
 }
 
 #[cfg(test)]
@@ -393,6 +427,26 @@ mod tests {
         o["too_little_mb"] = json!(750);
         assert_eq!(spare_from(&o, 1038, 256), Some(1125));
         assert_eq!(spare_from(&json!({"too_little_mb": 1}), 1038, 256), Some(1557));
+    }
+
+    #[test]
+    fn what_the_driver_pushed_out_is_kept_free_next_time() {
+        // as read on the RX 6700 XT, once more for the same client
+        let t = "drm-client-id:\t8365\ndrm-pdev:\t0000:b1:00.0\ndrm-resident-vram:\t11880852 KiB\namd-requested-vram:\t12223892 KiB\n".to_string();
+        assert_eq!(pushed_out(&[t.clone(), t]), 343_040 << 10);
+        assert_eq!(pushed_out(&["drm-client-id:\t1\ndrm-pdev:\tx\ndrm-resident-vram:\t9 KiB\namd-requested-vram:\t5 KiB\n".into(), "pos: 0".into()]), 0);
+        let mut s = State { head: json!({}), usual: 1038, out: 343_040 << 10, requests: 3, ..Default::default() };
+        let r = row(&s);
+        assert_eq!(r["needs_mb"], json!(1038 + 351 + 200));
+        // the run after that fits, and does not forget; its small use of the work does not win either
+        s.old = json!({"needs_mb": 789, "work_bytes": 35_000_000, "longest_read": 4000, "requests": 6});
+        s.out = 0;
+        assert_eq!(row(&s)["needs_mb"], json!(789));
+        assert_eq!(spare_from(&s.old, 1038, 256), Some(789));
+        // a little is no sign of a full card
+        s.old = Value::Null;
+        s.out = 5_000_000;
+        assert!(row(&s)["needs_mb"].is_null());
     }
 
     fn card(bytes: u64) -> CardUse { CardUse { pci: "a".into(), bytes, ..Default::default() } }
