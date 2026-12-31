@@ -1412,7 +1412,9 @@ impl DevEngine {
                 let (layers, block) = (card.mqas.len(), self.block.max(1));
                 let bytes = |cap: usize| layers * Mqa::bytes(cap) + MqaRoom::bytes(&shape, block, cap);
                 // no room for the old cells and the new ones together: the old ones go first (`put` below brings the cells back from RAM)
-                if g.free_memory().is_some_and(|(free, _)| free < bytes(cap) + 300_000_000) {
+                let beside = std::env::var("LB_NC_GROW_FREE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(300) * 1_000_000;
+                if g.free_memory().is_some_and(|(free, _)| free < bytes(cap) + beside) {
+                    eprintln!("nanochonk: card {ci}: the old cells go before the new ones come");
                     card.mqa_room = None;
                     card.mqas.values_mut().for_each(|n| n.resize(g, 4));
                     g.free_spare();
@@ -2374,6 +2376,7 @@ pub fn open_cards(spec: &str) -> R<Vec<Gpu>> {
 /// * `LB_NC_DELTA_HOST=1`: the delta-net layers' step and state on the processor instead of on the cards (attention too);
 /// * `LB_NC_ATTN_HOST=1`: only the attention layers and their cache on the processor;
 /// * `LB_NC_CELLS`: tokens of context the cards have room for from the start (default 8192; more is made when a text needs it);
+/// * `LB_NC_GROW_FREE_MB`: when more context is needed and less than this would stay free beside old and new cells, the old ones go first (default 300);
 /// * `LB_NC_BLOCK`: tokens of a prompt that go through a layer together (default 64; 0: each with launches of its own);
 /// * `LB_NC_OVERLAP=0`: the processor does not prepare the next block while the cards work on this one;
 /// * `LB_NC_SPLIT_TRIP=0`: a card waits for the experts the processor computes before it starts on a written token's layer;
