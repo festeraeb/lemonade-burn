@@ -72,6 +72,7 @@ impl HostRegistration {
                 let _ = result::primary_ctx::release(dev);
                 return Err(format!("cuMemHostRegister({} MB, read-only): {r:?}", (end - start) >> 20));
             }
+            lb_card_profile::PAGE_LOCKED.fetch_add((end - start) as u64, std::sync::atomic::Ordering::Relaxed);
             Ok(Self { start, len: end - start, ctx, dev })
         }
     }
@@ -99,6 +100,7 @@ impl Drop for HostRegistration {
         unsafe {
             let _ = result::ctx::set_current(self.ctx);
             let _ = sys::cuMemHostUnregister(self.start as *mut c_void);
+            lb_card_profile::PAGE_LOCKED.fetch_sub(self.len as u64, std::sync::atomic::Ordering::Relaxed);
             let _ = result::primary_ctx::release(self.dev);
         }
     }

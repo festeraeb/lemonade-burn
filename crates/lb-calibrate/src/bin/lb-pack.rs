@@ -105,6 +105,9 @@ struct PickArgs {
     /// How many jobs come at the same moment
     #[arg(long, requires = "work")]
     callers: Option<u32>,
+    /// So many agents at the same time: ranks for that many callers, and says how they share one copy of the experts in RAM
+    #[arg(long)]
+    agents: Option<u32>,
     /// A saved `all-smi snapshot --format json` of another machine (default: this machine now)
     #[arg(long, requires = "ram_mib")]
     snapshot: Option<PathBuf>,
@@ -122,6 +125,9 @@ struct PickArgs {
     /// Measured recipes; more files may be given
     #[arg(long, default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packing/measured-recipes.json"))]
     recipes: Vec<PathBuf>,
+    /// What the engines wrote down about themselves (`cesarops-fleet recipe gather`)
+    #[arg(long, default_value = "/codebase/repos/cesaropsserver/var/engine-learned.json")]
+    learned: PathBuf,
     #[arg(long, default_value = "/codebase/repos/cesaropsserver/var/card-speeds.json")]
     speeds: PathBuf,
     #[arg(long)]
@@ -389,6 +395,9 @@ fn run_pick(a: PickArgs) -> Result<()> {
     for f in &a.recipes {
         rows.extend(pick::read_rows(f)?);
     }
+    if a.learned.exists() {
+        rows.extend(pick::read_rows(&a.learned)?);
+    }
     if a.speeds.exists() {
         rows.extend(pick::rows_of_card_speeds(&std::fs::read_to_string(&a.speeds)?)?);
     }
@@ -400,6 +409,7 @@ fn run_pick(a: PickArgs) -> Result<()> {
         }
         None => pick::WORKS.iter().filter_map(|w| pick::work(w.0)).collect(),
     };
+    let works: Vec<pick::Work> = works.into_iter().map(|w| pick::Work { callers: a.agents.unwrap_or(w.callers), ..w }).collect();
     let file = a.model.display().to_string();
     let picked: Vec<pick::Picked> = works.iter().map(|w| pick::rank(&rows, &file, &s, w)).collect();
     let ways = pick::options(&m, &s, a.ctx, a.reserve_mib << 20);
@@ -409,13 +419,19 @@ fn run_pick(a: PickArgs) -> Result<()> {
         rows.iter().filter(|r| pick::same_file(r, &file)).any(|r| { let mut v = r.cards.clone(); v.sort(); r.recipe == o.recipe && r.engine == o.engine && v == kinds(&o.cards) })
     };
     let ways: Vec<pick::Untried> = ways.into_iter().filter(|o| !known(o)).collect();
+    let shared = a.agents.map(|n| pick::agents(&m, &s, n as usize, a.ctx, a.reserve_mib << 20));
     if a.json {
         let work: Vec<_> = works.iter().zip(&picked).map(|(w, p)| serde_json::json!({ "work": w, "picked": p })).collect();
-        println!("{}", serde_json::json!({ "file": file, "arch": m.arch, "system": s, "work": work, "untried": ways }));
+        println!("{}", serde_json::json!({ "file": file, "arch": m.arch, "system": s, "work": work, "untried": ways, "agents": shared.map(|x| match x { Ok(a) => serde_json::json!(a), Err(why) => serde_json::json!({ "no": why }) }) }));
         return Ok(());
     }
     println!("{file}: {}, {:.1} GB", m.arch, m.total_bytes as f64 / 1e9);
     println!("  {:.1} GB of RAM free", s.ram_free_bytes as f64 / 1e9);
+    match &shared {
+        Some(Ok(x)) => print!("{}", x.text(&m, &s, a.ctx)),
+        Some(Err(why)) => println!("not possible: {why}"),
+        None => {}
+    }
     for (i, c) in s.cards.iter().enumerate() {
         let k = pick::kernels(&c.name).map_or("no kernel profile, the engine's defaults".into(), |(id, set)| format!("our engine's kernels: {id} ({set})"));
         println!("  card {i} {}: {:.1} GB {}; {k}", c.name, c.free_bytes as f64 / 1e9, if a.empty { "in all" } else { "free" });

@@ -265,6 +265,79 @@ pub fn options(m: &ModelDesc, s: &System, ctx: usize, reserve: u64) -> Vec<Untri
     out
 }
 
+/// Several agents at once out of one copy of the weights: every agent has an engine, a context and hot experts of its own on a card;
+/// the experts lie in RAM once, for all of them. Cards are filled one agent after the other, the emptiest first. By bytes only.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Agents {
+    /// The card of each agent, places in [`System::cards`]
+    pub cards: Vec<usize>,
+    /// Bytes of each agent on its card: weights outside the experts with the reserve, its context, its hot experts
+    pub fixed: u64,
+    pub context: u64,
+    pub hot: Vec<u64>,
+    /// Bytes in RAM, once for all
+    pub ram: u64,
+    /// The largest context that still leaves every agent a tenth of the experts on its card
+    pub most_ctx: usize,
+}
+
+/// `None` and why, when it does not fit. `reserve` is the working memory of ONE engine: two on a card need it twice.
+pub fn agents(m: &ModelDesc, s: &System, n: usize, ctx: usize, reserve: u64) -> std::result::Result<Agents, String> {
+    if m.n_expert == 0 {
+        return Err("this model has no experts: the whole of it has to be on the card for each agent".into());
+    }
+    let experts = super::replay::Shape::of(m).expert_bytes_total() as u64;
+    if s.ram_free_bytes < experts {
+        return Err(format!("the experts need {:.1} GB of RAM once, {:.1} GB are free", experts as f64 / 1e9, s.ram_free_bytes as f64 / 1e9));
+    }
+    let fixed = m.dense_card_bytes() + reserve;
+    let place = |ctx: usize| -> Option<(Vec<usize>, Vec<u64>)> {
+        let each = fixed + m.kv_bytes(ctx);
+        let mut on = vec![0u64; s.cards.len()];
+        let mut at = Vec::new();
+        for _ in 0..n.max(1) {
+            // where an agent more leaves the most for the hot experts of each one there
+            let left = |c: usize| (s.cards[c].free_bytes / (on[c] + 1)).saturating_sub(each);
+            let c = (0..s.cards.len()).max_by_key(|c| (left(*c), std::cmp::Reverse(*c)))?;
+            on[c] += 1;
+            at.push(c);
+        }
+        at.sort_unstable();
+        let hot: Vec<u64> = at.iter().map(|c| (s.cards[*c].free_bytes / on[*c]).saturating_sub(each).min(experts)).collect();
+        hot.iter().all(|h| *h >= experts / 10).then_some((at, hot))
+    };
+    let Some((cards, hot)) = place(ctx) else {
+        return Err(format!("{n} agents with a context of {ctx} each: beside {:.1} GB of fixed weights and work and {:.1} GB of context for each one, no card has room for a tenth of the experts", fixed as f64 / 1e9, m.kv_bytes(ctx) as f64 / 1e9));
+    };
+    // in steps of 4,096 tokens
+    let (mut lo, mut hi) = (ctx, 1usize << 20);
+    while hi - lo > 4096 {
+        let mid = (lo + (hi - lo) / 2).next_multiple_of(4096).min(hi - 1);
+        if mid <= lo { break; }
+        if place(mid).is_some() { lo = mid } else { hi = mid }
+    }
+    Ok(Agents { cards, fixed, context: m.kv_bytes(ctx), hot, ram: experts, most_ctx: lo })
+}
+
+impl Agents {
+    pub fn text(&self, m: &ModelDesc, s: &System, ctx: usize) -> String {
+        let gb = |b: u64| b as f64 / 1e9;
+        let mut o = format!("{} agents, one copy of the experts in RAM ({:.1} GB, not {:.1})\n", self.cards.len(), gb(self.ram), gb(self.ram * self.cards.len() as u64));
+        for (i, (c, hot)) in self.cards.iter().zip(&self.hot).enumerate() {
+            o += &format!("  agent {}: card {c} {}: {:.1} GB fixed weights and work, {:.1} GB context ({ctx} tokens), {:.1} GB hot experts ({:.0} % of them)\n", i + 1, s.cards[*c].kind, gb(self.fixed), gb(self.context), gb(*hot), 100.0 * *hot as f64 / self.ram as f64);
+        }
+        if self.most_ctx > ctx {
+            o += &format!("  the context can grow to {} tokens each, with fewer hot experts\n", if self.most_ctx + 4096 >= 1 << 20 { "a million".to_string() } else { self.most_ctx.to_string() });
+        }
+        o += &match m.arch.as_str() {
+            "qwen4exp" => format!("  each engine: --gpu --ctx {ctx} --gpu-budget-mb <its hot experts in MB>, LB_Q4_RES=0; all of them read the same model file, so its pages are in RAM once\n"),
+            "nemochonk" => "  each engine: LB_NC_SHARE=<one file name for all of them>, LB_NC_CARDS=<its card>\n".to_string(),
+            _ => String::new(),
+        };
+        o + "  sizes only: nothing here was measured. Test it, then the engine writes down what it really took.\n"
+    }
+}
+
 /// `packing/measured-recipes.json`
 pub fn read_rows(p: &Path) -> Result<Vec<Row>> {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(p).with_context(|| p.display().to_string())?).with_context(|| p.display().to_string())?;
@@ -456,6 +529,25 @@ mod tests {
     fn qwen() -> ModelDesc {
         // the sizes of the Q4_K_XL file, rounded: 2 GB outside the experts, 34 layers of experts of 0.5 GB
         ModelDesc { arch: "qwen4exp".into(), n_layer: 34, n_expert: 100, top_k: 8, expert_bytes: 5_000_000, layer_expert_bytes: vec![5_000_000; 34], dense_layer_bytes: 50_000_000, layer_dense_bytes: vec![50_000_000; 34], head_bytes: 600_000_000, token_embd_bytes: 300_000_000, total_bytes: 19_300_000_000, kv_bytes_per_token: Some(10_000), files: vec![FILE.into()], ..ModelDesc::default() }
+    }
+
+    #[test]
+    fn two_agents_share_the_experts_in_ram_and_have_their_own_context_and_hot_experts() {
+        // qwen(): experts 17 GB, the rest of the weights 2.0 GB, 10 kB of context a token
+        let one = System { cards: vec![card("p100", 17 * GB)], ram_free_bytes: 30 * GB };
+        let a = agents(&qwen(), &one, 2, 65_536, GB).unwrap();
+        assert_eq!((a.cards.clone(), a.ram), (vec![0, 0], 17 * GB));
+        // both together never take more than the card has
+        assert!(a.hot.iter().map(|h| h + a.fixed + a.context).sum::<u64>() <= 17 * GB);
+        assert!(a.hot[0] >= 17 * GB / 10 && a.hot[0] == a.hot[1]);
+        // at the largest context it still fits, a step further it does not
+        assert!(a.most_ctx > 65_536 && agents(&qwen(), &one, 2, a.most_ctx, GB).is_ok() && agents(&qwen(), &one, 2, a.most_ctx + 8192, GB).is_err());
+        // a second card takes the second agent
+        let two = System { cards: vec![card("p100", 17 * GB), card("t10", 16 * GB)], ram_free_bytes: 30 * GB };
+        assert_eq!(agents(&qwen(), &two, 2, 65_536, GB).unwrap().cards, vec![0, 1]);
+        assert!(agents(&qwen(), &System { ram_free_bytes: 10 * GB, ..one.clone() }, 2, 65_536, GB).unwrap_err().contains("RAM"));
+        assert!(agents(&qwen(), &one, 6, 65_536, GB).is_err());
+        assert!(agents(&ModelDesc { n_expert: 0, ..qwen() }, &one, 2, 4096, GB).is_err());
     }
 
     #[test]

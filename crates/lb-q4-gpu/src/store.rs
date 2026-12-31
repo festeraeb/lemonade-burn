@@ -343,6 +343,33 @@ fn wgpu_card(spec: &str) -> (lb_card_profile::CardKey, Option<lb_ternary_gpu::ca
     }
 }
 
+/// Free bytes and size of the card at PCI address `bus`, out of the amdgpu driver's `mem_info_vram_*`. No such file (another maker, no
+/// address known): `None`.
+fn sysfs_memory(devices: &std::path::Path, bus: &str) -> Option<(usize, usize)> {
+    if bus.is_empty() || bus.contains('/') {
+        return None;
+    }
+    let read = |f: &str| std::fs::read_to_string(devices.join(bus).join(f)).ok()?.trim().parse::<usize>().ok();
+    let (total, used) = (read("mem_info_vram_total")?, read("mem_info_vram_used")?);
+    Some((total.saturating_sub(used), total))
+}
+
+#[cfg(test)]
+mod sysfs_tests {
+    #[test]
+    fn a_card_is_asked_by_its_address_and_an_unknown_one_says_nothing() {
+        let d = std::env::temp_dir().join(format!("sysfs-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("0000:b1:00.0")).unwrap();
+        std::fs::write(d.join("0000:b1:00.0/mem_info_vram_total"), "12868124672\n").unwrap();
+        std::fs::write(d.join("0000:b1:00.0/mem_info_vram_used"), "16527360\n").unwrap();
+        assert_eq!(super::sysfs_memory(&d, "0000:b1:00.0"), Some((12_851_597_312, 12_868_124_672)));
+        assert_eq!(super::sysfs_memory(&d, "0000:3d:00.0"), None);
+        assert_eq!(super::sysfs_memory(&d, ""), None);
+        assert_eq!(super::sysfs_memory(&d, "../0000:b1:00.0"), None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
 /// f16 products at twice the f32 rate: sm_60 (P100), sm_62, and sm_70 up. The other Pascal cards (sm_61) run them at 1/64.
 pub(crate) fn fast_half(cc: Option<(u32, u32)>) -> bool {
     cc.is_some_and(|c| c >= (6, 0) && c != (6, 1))
@@ -1102,7 +1129,8 @@ impl Gpu {
 
     /// Whether a buffer of `bytes` gets a card allocation of its own. CubeCL's pool carves pages the size of the largest buffer it ever served:
     /// with a layer's experts (over 500 MB) in it, one more small buffer can take a page of 563 MiB, which a card that is nearly full does not have.
-    /// Bytes free on the card now and its size, from the driver (CUDA; `None` elsewhere). Allocations still in the queue are not in it: sync first.
+    /// Bytes free on the card now and its size: from the driver (CUDA), from the kernel (AMD, whatever runtime works on it); `None` elsewhere.
+    /// Allocations still in the queue are not in it: sync first.
     pub fn free_memory(&self) -> Option<(usize, usize)> {
         #[cfg(feature = "cuda")]
         if let Some(i) = self.cuda_index {
@@ -1117,7 +1145,7 @@ impl Gpu {
                 r
             };
         }
-        None
+        sysfs_memory(std::path::Path::new("/sys/bus/pci/devices"), &self.profile.key.label)
     }
 
     /// Give the scratch buffers nothing uses back to the card.
