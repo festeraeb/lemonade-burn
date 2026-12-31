@@ -76,4 +76,23 @@ out over four looks, two seconds apart, makes the next start keep more room.
 The first prompt after a start reads slower (111 tok/s on both cards). The gain in writing is small: the usage list already puts the busiest
 experts on the card first.
 
-**Nano Chonk and models with pictures** only measure and write down; their next start does not use it yet.
+**Pictures.** The room for a picture of the largest size is learned apart from the text's (`picture_bytes`): only one of at least nine tenths
+of the largest size counts, with a tenth and 100 MB on top. Until one was seen the rule stays (650 KB a token and 300 MB).
+
+**Nano Chonk with `LB_NC_EXPERT_MB=auto`.** After the dense matrices are on the card, the engine asks what is free and takes off: the whole
+context (`--ctx`), pictures, and the work. The rest is for experts. The cells never grow past `--ctx`; when old and new do not fit
+together, the old ones go first and come back from RAM. A number instead of `auto` works as before.
+
+| 2026-12-31 | room kept for the work | experts on the card | read | write |
+|---|---|---|---|---|
+| MI25 (c4, 16 GB), context 131,072, set by hand | - | 3.4 GB | 120-125 tok/s | 23.2-23.4 tok/s |
+| the same, `auto`, start 1 (the rule) | 2,675 MB | 5.6 GB | 125-127 tok/s | 21.7-24.2 tok/s |
+| the same, `auto`, start 2 (learned) | 1,948 MB | 6.4 GB | 126-127 tok/s | 24.1-26.2 tok/s |
+| Agent-Venus with pictures, P100 (c1, 16 GB), by hand | 10,600 MB asked for, 23 layers whole | - | 208 tok/s | 30.9-31.9 tok/s |
+| the same, start 1 (the rule) | 2,713 MB | 8.2 GB | 208-209 tok/s | 30.4-30.7 tok/s |
+| the same, start 2 (learned) | 1,905 MB | 9.0 GB | 215-217 tok/s | 31.8-32.4 tok/s |
+
+A text of 110,951 tokens on that MI25: read at 120 tok/s, card at 14.9 of 17.2 GB, writing at 4 tok/s that far in. With a picture of
+2,116 tokens after it: 16.4 GB, nothing pushed out.
+
+**Two engines with one copy of the experts** (`LB_NC_SHARE`) must be started alike: another draft file makes another copy, 48 GB for this model.

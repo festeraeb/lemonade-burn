@@ -188,6 +188,16 @@ struct State {
     /// use of each card when the weights were on it, before the first token
     loaded: Vec<CardUse>,
     peak: Vec<CardUse>,
+    /// the highest use while no picture was looked at
+    calm: Vec<CardUse>,
+    /// use of each card when the picture now looked at began
+    picture: Option<Vec<CardUse>>,
+    /// the most a picture of about the largest size took, bytes
+    picture_bytes: u64,
+    /// loading took this much more of a card than the engine had planned, bytes
+    load_extra: u64,
+    /// the room this start kept free, MB
+    kept: Option<u64>,
     peak_ram: u64,
     longest_read: u64,
     requests: u64,
@@ -269,7 +279,7 @@ fn look() {
         let before = (s.peak.clone(), s.peak_ram);
         // while the weights come in, buffers move about: only once requests run does it count
         if s.requests > 0 { s.dirty |= stays_out(s, out); }
-        raise(&mut s.peak, &now);
+        s.see(&now);
         s.peak_ram = s.peak_ram.max(ram.0);
         s.dirty |= s.requests > 0 && before != (s.peak.clone(), s.peak_ram);
         std::mem::take(&mut s.dirty).then(|| s.file.clone().map(|f| (f, row(s)))).flatten()
@@ -288,14 +298,14 @@ fn save(f: &Path, r: &Value) {
 /// The weights are where they belong and no token was read yet.
 pub fn loaded() {
     let now = cards_now();
-    state(|s| { raise(&mut s.peak, &now); s.loaded = now; });
+    state(|s| { s.see(&now); s.calm = now.clone(); s.loaded = now; });
 }
 
 /// A request ended well. `read` tokens were not in memory from before.
 pub fn request(read: usize, ms_read: Option<f64>, wrote: usize, ms_write: Option<f64>) {
     let now = cards_now();
     state(|s| {
-        raise(&mut s.peak, &now);
+        s.see(&now);
         s.requests += 1;
         s.longest_read = s.longest_read.max(read as u64);
         // short ones say more about the clock than about the engine
@@ -316,8 +326,56 @@ pub fn failed(why: &str) {
 /// The highest use beyond the weights, over all cards: what the work itself needs.
 fn work(s: &State) -> Option<u64> {
     if s.loaded.is_empty() { return None; }
-    s.loaded.iter().filter_map(|l| s.peak.iter().find(|p| p.pci == l.pci).map(|p| p.bytes.saturating_sub(l.bytes))).max()
+    let grown = lb_card_profile::CONTEXT_GROWN.load(std::sync::atomic::Ordering::Relaxed);
+    more_than(&s.loaded, &s.calm).map(|b| b.saturating_sub(grown))
 }
+
+/// The largest growth of a card from `a` to `b`.
+fn more_than(a: &[CardUse], b: &[CardUse]) -> Option<u64> { a.iter().filter_map(|l| b.iter().find(|p| p.pci == l.pci).map(|p| p.bytes.saturating_sub(l.bytes))).max() }
+
+impl State {
+    fn see(&mut self, now: &[CardUse]) {
+        raise(&mut self.peak, now);
+        if self.picture.is_none() { raise(&mut self.calm, now); }
+    }
+}
+
+/// A picture on its way through the picture part. What the card holds meanwhile is the picture's, not the text's. Drop it when the picture's
+/// memory was given back.
+pub struct Looking;
+
+impl Looking {
+    pub fn start() -> Looking {
+        let now = cards_now();
+        state(|s| s.picture = Some(now));
+        Looking
+    }
+
+    /// The picture is through and its memory not given back yet. `cells` of at most `most`: a small one says nothing about the largest.
+    pub fn through(&self, cells: usize, most: usize) {
+        let now = cards_now();
+        state(|s| {
+            raise(&mut s.peak, &now);
+            if let Some(took) = s.picture.as_ref().and_then(|b| more_than(b, &now)).filter(|_| cells * 10 >= most * 9) {
+                s.picture_bytes = s.picture_bytes.max(took);
+                s.dirty = true;
+            }
+        });
+    }
+}
+
+impl Drop for Looking {
+    fn drop(&mut self) { state(|s| s.picture = None); }
+}
+
+/// The room this start keeps free for the work, for an engine that has no `LB_Q4_SPARE_MB`.
+pub fn kept(mb: u64) { state(|s| s.kept = Some(mb)); }
+
+/// After loading, a card had this many bytes less than planned.
+pub fn load_extra(bytes: u64) { state(|s| s.load_extra = bytes); }
+
+/// What loading took beyond the plan the last time, MB.
+pub fn load_extra_mb() -> u64 { state(|s| s.old["load_extra_bytes"].as_u64().unwrap_or(0).div_ceil(1_000_000)).unwrap_or(0) }
 
 fn row(s: &State) -> Value {
     let mut r = s.head.clone();
@@ -328,6 +386,9 @@ fn row(s: &State) -> Value {
     r["loaded_bytes"] = json!(s.loaded.iter().map(|c| c.bytes).collect::<Vec<_>>());
     r["ram_bytes"] = json!(s.peak_ram);
     r["work_bytes"] = json!(most("work_bytes", work(s).unwrap_or(0)));
+    let (pic, extra) = (most("picture_bytes", s.picture_bytes), most("load_extra_bytes", s.load_extra));
+    if pic > 0 { r["picture_bytes"] = json!(pic); }
+    if extra > 0 { r["load_extra_bytes"] = json!(extra); }
     r["longest_read"] = json!(most("longest_read", s.longest_read));
     r["requests"] = json!(s.old["requests"].as_u64().unwrap_or(0) + s.requests);
     // sizes and speeds this run has not seen stay from the run before
@@ -339,7 +400,7 @@ fn row(s: &State) -> Value {
     let tenth = |x: f64| (x * 10.0).round() / 10.0;
     r["lanes"] = json!([{"read": read.values().map(|(n, t)| json!([n, tenth(*t)])).collect::<Vec<_>>(), "write": text.map_or(json!({}), |t| json!({"text": tenth(t)}))}]);
     // memory ran out with this much set aside: the next start sets aside more. A run that then works does not forget it.
-    let used = std::env::var("LB_Q4_SPARE_MB").ok().and_then(|v| v.parse::<u64>().ok());
+    let used = s.kept.or_else(|| std::env::var("LB_Q4_SPARE_MB").ok().and_then(|v| v.parse::<u64>().ok()));
     let short = s.old["too_little_mb"].as_u64().unwrap_or(0).max(if s.failed_for_memory { used.unwrap_or(1) } else { 0 });
     if short > 0 { r["too_little_mb"] = json!(short); }
     // the driver put part of the card's memory into RAM: so much more room, and 200 MB, next time. Not forgotten by a run that then fits.
@@ -366,7 +427,8 @@ fn iso(days: i64) -> String {
 
 /// Card memory to leave free for the work, in MB, from what earlier runs of the same kind needed; `usual` is the engine's own
 /// rule. `None`: nothing to go by, or the longest prompt was shorter than one batch, so that the work was never at its largest.
-pub fn spare_mb(usual: u64, batch: usize) -> Option<u64> { state(|s| { s.usual = usual; spare_from(&s.old, usual, batch) }).flatten() }
+/// `picture`: MB on top for a picture of the largest size, by rule (0: this card sees none).
+pub fn spare_mb(usual: u64, picture: u64, batch: usize) -> Option<u64> { state(|s| { s.usual = usual + picture; spare_with(&s.old, usual, picture, batch) }).flatten() }
 
 /// How many looks in a row memory must be out of the card. A buffer that was asked for and is not on the card yet looks the same for a
 /// moment: a WX 5100 with 1.1 GB free had 72 MB "out" once, and 22 MB a little later (2026-12-31).
@@ -385,16 +447,24 @@ fn stays_out(s: &mut State, now: u64) -> bool {
 /// Less than this out of the card is no sign of a full one.
 const PUSHED: u64 = 64_000_000;
 
-fn spare_from(old: &Value, usual: u64, batch: usize) -> Option<u64> {
-    let needs = old["needs_mb"].as_u64().filter(|n| *n > 0);
-    spare_by_use(old, usual, batch).max(needs)
-}
+#[cfg(test)]
+fn spare_from(old: &Value, usual: u64, batch: usize) -> Option<u64> { spare_with(old, usual, 0, batch) }
 
-fn spare_by_use(old: &Value, usual: u64, batch: usize) -> Option<u64> {
+fn spare_with(old: &Value, usual: u64, picture: u64, batch: usize) -> Option<u64> {
     let short = old["too_little_mb"].as_u64().unwrap_or(0);
     // 1: it ran out with the engine's own rule, so half more than that
-    let short = if short == 1 { usual } else { short };
-    if short > 0 { return Some((short + short / 2).max(usual)); }
+    let short = if short == 1 { usual + picture } else { short };
+    if short > 0 { return Some((short + short / 2).max(usual + picture)); }
+    let needs = old["needs_mb"].as_u64().filter(|n| *n > 0);
+    // the two are learned apart: a text can be long before the first picture comes, and the other way round
+    let text = text_by_use(old, batch);
+    // a tenth and 100 MB over the largest one seen; one of about the largest size, or it is not in the row
+    let seen = old["picture_bytes"].as_u64().filter(|b| *b > 0 && picture > 0).map(|b| (b + b / 10) / 1_000_000 + 100);
+    let both = (text.is_some() || seen.is_some()).then(|| text.unwrap_or(usual) + seen.unwrap_or(picture));
+    both.max(needs)
+}
+
+fn text_by_use(old: &Value, batch: usize) -> Option<u64> {
     let need = old["work_bytes"].as_u64().filter(|b| *b > 0)?;
     if old["longest_read"].as_u64()? < batch as u64 || old["requests"].as_u64()? < 3 { return None; }
     // a tenth and 200 MB over what was seen
@@ -404,7 +474,7 @@ fn spare_by_use(old: &Value, usual: u64, batch: usize) -> Option<u64> {
 /// `GET /v1/memory`
 pub fn report() -> Value {
     let (now, (ram, shared, mapped)) = (cards_now(), ram_now());
-    let peak = state(|s| { raise(&mut s.peak, &now); s.peak.clone() }).unwrap_or_default();
+    let peak = state(|s| { s.see(&now); s.peak.clone() }).unwrap_or_default();
     let devices: Vec<Value> = now.iter().map(|c| json!({"uuid": if c.uuid.is_empty() { &c.pci } else { &c.uuid }, "pci": c.pci, "bytes": c.bytes, "evictable": true,
         "peak_bytes": peak.iter().find(|p| p.pci == c.pci).map_or(c.bytes, |p| p.bytes)})).collect();
     json!({"schema": "lemonade-burn.memory.v1", "devices": devices, "pinned_host": lb_card_profile::PAGE_LOCKED.load(std::sync::atomic::Ordering::Relaxed), "remote": 0, "disk": 0,
@@ -472,12 +542,38 @@ mod tests {
         assert!(row(&s)["needs_mb"].is_null());
     }
 
+    #[test]
+    fn pictures_and_text_are_learned_apart() {
+        let text = |b: u64| json!({"work_bytes": b, "longest_read": 4000, "requests": 9});
+        // no picture of the largest size yet: the rule for it stays
+        assert_eq!(spare_with(&text(100_000_000), 1038, 1600, 256), Some(310 + 1600));
+        assert_eq!(spare_with(&json!({"picture_bytes": 1_000_000_000u64}), 1038, 1600, 256), Some(1038 + 1200));
+        let mut both = text(100_000_000);
+        both["picture_bytes"] = json!(1_000_000_000u64);
+        assert_eq!(spare_with(&both, 1038, 1600, 256), Some(310 + 1200));
+        // a card without pictures
+        assert_eq!(spare_with(&both, 1038, 0, 256), Some(310));
+        assert_eq!(spare_with(&Value::Null, 1038, 1600, 256), None);
+        both["needs_mb"] = json!(2000);
+        assert_eq!(spare_with(&both, 1038, 1600, 256), Some(2000));
+        both["too_little_mb"] = json!(1510);
+        assert_eq!(spare_with(&both, 1038, 1600, 256), Some(2638));
+        // use while a picture is looked at is not the text's
+        let mut s = State { loaded: vec![card(1000)], calm: vec![card(1000)], ..Default::default() };
+        s.see(&[card(1300)]);
+        s.picture = Some(vec![card(1300)]);
+        s.see(&[card(9000)]);
+        s.picture = None;
+        s.see(&[card(1200)]);
+        assert_eq!((work(&s), s.peak[0].bytes), (Some(300), 9000));
+    }
+
     fn card(bytes: u64) -> CardUse { CardUse { pci: "a".into(), bytes, ..Default::default() } }
 
     #[test]
     fn a_row_keeps_what_this_run_has_not_seen() {
         let old = json!({"work_bytes": 900, "longest_read": 5000, "requests": 4, "lanes": [{"read": [[300, 100.0], [4100, 900.0]], "write": {"text": 30.0}}]});
-        let mut s = State { head: json!({"model": "m"}), old, loaded: vec![card(1000)], peak: vec![card(1500)], requests: 1, longest_read: 280, ..Default::default() };
+        let mut s = State { head: json!({"model": "m"}), old, loaded: vec![card(1000)], peak: vec![card(1500)], calm: vec![card(1500)], requests: 1, longest_read: 280, ..Default::default() };
         s.read.insert(256, (280, 120.0));
         let r = row(&s);
         assert_eq!((r["work_bytes"].as_u64(), r["longest_read"].as_u64(), r["requests"].as_u64()), (Some(900), Some(5000), Some(5)));

@@ -103,7 +103,23 @@ pub struct Knobs {
     pub share: Option<PathBuf>,
     /// Another machine that computes experts of the file tier out of its RAM; the file stays the net below it.
     pub far: Option<FarKnobs>,
+    /// The engine sizes the experts of each card itself, by what the card has free; `expert_mb` does not count then, and `card_mb` only where
+    /// a card does not say what it has free.
+    pub auto: Option<Room>,
 }
+
+/// What a card keeps free when the engine sizes its experts itself.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
+    /// The longest text, in tokens: the room for all of it is kept from the start.
+    pub ctx: usize,
+    /// For the work, MB: on the first card (pictures too), and on every other.
+    pub first_mb: usize,
+    pub other_mb: usize,
+}
+
+/// `LB_NC_EXPERT_MB=auto`.
+pub fn auto_experts() -> bool { std::env::var("LB_NC_EXPERT_MB").is_ok_and(|v| v.trim() == "auto") }
 
 /// What the cards and tiers hold after loading.
 #[derive(Clone, Debug, Default)]
@@ -121,6 +137,8 @@ pub struct Loaded {
     /// the RAM tier is one copy for several engines: how many others had it when this one came
     pub shared_with: Option<usize>,
     pub load_s: f64,
+    /// with experts sized by the engine: how much more of a card than planned loading took, at most
+    pub over_plan: usize,
     /// the first layer of each card
     pub first_layer: Vec<usize>,
     /// cards the processor writes into directly and whose results it watches in RAM (`Quick`)
@@ -617,6 +635,9 @@ pub struct DevEngine {
     delta_on_card: bool,
     pipe: usize,
     block: usize,
+    /// the longest text, where the room for it was kept from the start: the cells never grow past it. And the cells there were at the start.
+    ctx: Option<usize>,
+    cells0: usize,
     /// two sets of blocks take turns (`LB_NC_OVERLAP=0`: one)
     overlap: bool,
     /// a card starts on a trip before the processor has its experts (`LB_NC_SPLIT_TRIP=0`: after)
@@ -882,7 +903,40 @@ impl DevEngine {
         if !k.expert_mb.is_empty() && k.expert_mb.len() != cards.len() {
             return Err(format!("{} cards, {} expert budgets", cards.len(), k.expert_mb.len()));
         }
-        let left: Vec<usize> = (0..cards.len()).map(|i| if k.expert_mb.is_empty() { budget[i].saturating_sub(loaded.dense_bytes[i]) } else { k.expert_mb[i] << 20 }).collect();
+        let mqa = MqaShape { heads: c.n_head, head_dim: c.head_dim, idx_heads: c.idx_heads, idx_dim: c.idx_dim, top_k: c.idx_top_k, n, eps: c.eps_ln };
+        let attn_on_card = delta_on_card && k.attn_on_card && mqa.ok();
+        // what a card still has to take beside experts: the delta-nets' state (and its copy), the attention layers with `cap` cells
+        let beside = |ci: usize, cap: usize| -> usize {
+            let here = |il: &usize| layer_card[*il] == ci;
+            let nets = m.w.layers.iter().enumerate().filter(|(il, l)| delta_on_card && here(il) && matches!(l.mixer, MixerW::Delta(_))).count();
+            let attn: Vec<usize> = m.w.layers.iter().enumerate().take(nl).filter(|(il, l)| attn_on_card && here(il) && matches!(l.mixer, MixerW::Attn(_))).map(|(il, _)| il).collect();
+            let block = cards[ci].bufs.blk.first().map_or(1, |_| k.block);
+            nets * 4 * (2 * (shape.conv_len() + shape.state_len()) + cards[ci].bufs.heads * cards[ci].bufs.out_len)
+                + attn.iter().map(|&il| if let MixerW::Attn(a) = &m.w.layers[il].mixer { a.idx.attn_q.bytes.len() } else { 0 }).sum::<usize>()
+                + if attn.is_empty() { 0 } else { attn.len() * Mqa::bytes(cap) + MqaRoom::bytes(&mqa, block, cap) }
+        };
+        // sized by the engine: what each card has free now, less all that and the room for the work
+        let mut planned: Vec<Option<(usize, usize)>> = vec![None; cards.len()];
+        let mut sized: Vec<usize> = Vec::new();
+        if let Some(room) = &k.auto {
+            for ci in 0..cards.len() {
+                cards[ci].gpu.sync()?;
+                sized.push(match cards[ci].gpu.free_memory() {
+                    Some((free, all)) => {
+                        let (keep, all_ctx) = (if ci == 0 { room.first_mb } else { room.other_mb } * 1_000_000, beside(ci, mqa_ops::cells_for(room.ctx, 0)));
+                        let e = free.saturating_sub(keep + all_ctx);
+                        eprintln!("nanochonk: card {ci}: {} of {} MB free before the experts; {} MB for {} tokens of context, {} MB for the work: {} MB for experts", free / 1_000_000, all / 1_000_000, all_ctx / 1_000_000, room.ctx, keep / 1_000_000, e / 1_000_000);
+                        planned[ci] = Some((free, beside(ci, mqa_ops::cells_for(k.cells, 0))));
+                        e
+                    }
+                    None => {
+                        eprintln!("nanochonk: card {ci} does not say what it has free: experts by LB_NC_CARD_MB");
+                        budget[ci].saturating_sub(loaded.dense_bytes[ci])
+                    }
+                });
+            }
+        }
+        let left: Vec<usize> = (0..cards.len()).map(|i| if !sized.is_empty() { sized[i] } else if k.expert_mb.is_empty() { budget[i].saturating_sub(loaded.dense_bytes[i]) } else { k.expert_mb[i] << 20 }).collect();
         let home: HashMap<usize, usize> = layers.iter().map(|&il| (il, layer_card[il])).collect();
         let plan = tiers::plan_at(&layers, c.n_expert, expert_bytes, &left, if k.share.is_some() { usize::MAX } else { k.ram_mb << 20 }, counts, &home);
         // the RAM tier's experts, by the plan
@@ -983,8 +1037,7 @@ impl DevEngine {
             }
         }
         // the trunk's attention (the draft block's cells are made by the processor, from what the head read)
-        let mqa = MqaShape { heads: c.n_head, head_dim: c.head_dim, idx_heads: c.idx_heads, idx_dim: c.idx_dim, top_k: c.idx_top_k, n, eps: c.eps_ln };
-        if delta_on_card && k.attn_on_card && mqa.ok() {
+        if attn_on_card {
             for (il, l) in m.w.layers.iter().enumerate().take(nl) {
                 let MixerW::Attn(a) = &l.mixer else { continue };
                 let card = &mut cards[layer_card[il]];
@@ -1007,6 +1060,13 @@ impl DevEngine {
                 }
             }
         }
+        for (ci, p) in planned.iter().enumerate() {
+            let Some((free, others)) = p else { continue };
+            cards[ci].gpu.sync()?;
+            if let Some((now, _)) = cards[ci].gpu.free_memory() {
+                loaded.over_plan = loaded.over_plan.max(free.saturating_sub(now).saturating_sub(loaded.expert_bytes[ci] + others));
+            }
+        }
         loaded.load_s = t0.elapsed().as_secs_f64();
         loaded.chain = k.chain && k.dense;
         loaded.delta_on_card = delta_on_card;
@@ -1026,7 +1086,7 @@ impl DevEngine {
         let far = k.far.clone().map(|f| Far::new(f, lb_expert_host::model::fingerprint_of(g), lat));
         loaded.far = far.as_ref().map_or(String::new(), |f| f.line());
         let host = HostSide { simd: kern::simd(), plan, bank, shards, far, direct: k.direct, mapped: !k.direct && k.disk_dir.is_none(), layer_card, taps, stages, trunk, net_on_card, cells_on_card };
-        Ok((DevEngine { cards, host, chain: loaded.chain, owner: 0, stamp: 0, owner_saved: false, stash: Vec::new(), delta_on_card, pipe: k.pipe.max(1), block: if delta_on_card && k.block >= BLOCK_MIN { k.block } else { 0 }, overlap: !std::env::var("LB_NC_OVERLAP").is_ok_and(|v| v == "0"), split: !std::env::var("LB_NC_SPLIT_TRIP").is_ok_and(|v| v == "0"), count_out: None, since_write: 0, latent: lat, stats: stats.clone(), checking: false, checked: None }, loaded, stats))
+        Ok((DevEngine { cards, host, chain: loaded.chain, owner: 0, stamp: 0, owner_saved: false, stash: Vec::new(), delta_on_card, pipe: k.pipe.max(1), ctx: k.auto.map(|r| r.ctx), cells0: mqa_ops::cells_for(k.cells, 0), block: if delta_on_card && k.block >= BLOCK_MIN { k.block } else { 0 }, overlap: !std::env::var("LB_NC_OVERLAP").is_ok_and(|v| v == "0"), split: !std::env::var("LB_NC_SPLIT_TRIP").is_ok_and(|v| v == "0"), count_out: None, since_write: 0, latent: lat, stats: stats.clone(), checking: false, checked: None }, loaded, stats))
     }
 
     /// One expert on the processor from the bytes of its two matrices.
@@ -1339,14 +1399,28 @@ impl DevEngine {
     /// Room on the cards for the cells of `st` and `more` tokens, and with `all` (or where a layer's cells moved to a larger place) the cells themselves.
     fn cells(&mut self, st: &State, more: usize, all: bool) -> R<()> {
         let need = st.pos + more;
+        let mut grown: Option<usize> = None;
         for (ci, card) in self.cards.iter_mut().enumerate() {
             let Some(shape) = card.mqas.values().next().map(|n| n.shape) else { continue };
             let had = card.mqas.values().map(|n| n.cap).min().unwrap_or(0);
             let grow = need > had;
             if grow {
-                let cap = mqa_ops::cells_for(need, had);
+                // half as many again, but not past the longest text
+                let cap = mqa_ops::cells_for(need, had).min(self.ctx.map_or(usize::MAX, |c| mqa_ops::cells_for(c.max(need), 0)));
                 card.gpu.sync()?;
                 let g = &card.gpu;
+                let (layers, block) = (card.mqas.len(), self.block.max(1));
+                let bytes = |cap: usize| layers * Mqa::bytes(cap) + MqaRoom::bytes(&shape, block, cap);
+                // no room for the old cells and the new ones together: the old ones go first (`put` below brings the cells back from RAM)
+                let beside = std::env::var("LB_NC_GROW_FREE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(300) * 1_000_000;
+                if g.free_memory().is_some_and(|(free, _)| free < bytes(cap) + beside) {
+                    eprintln!("nanochonk: card {ci}: the old cells go before the new ones come");
+                    card.mqa_room = None;
+                    card.mqas.values_mut().for_each(|n| n.resize(g, 4));
+                    g.free_spare();
+                }
+                let more = bytes(cap).saturating_sub(bytes(self.cells0));
+                grown = Some(grown.map_or(more, |g| g.min(more)));
                 card.mqas.values_mut().for_each(|n| n.resize(g, cap));
                 card.mqa_room = Some(MqaRoom::new(g, &shape, self.block.max(1), cap));
                 eprintln!("nanochonk: card {ci}: room for {cap} cells of context, {} MB", (card.mqas.len() * Mqa::bytes(cap) + MqaRoom::bytes(&shape, self.block.max(1), cap)) >> 20);
@@ -1356,6 +1430,9 @@ impl DevEngine {
                     net.put(&card.gpu, &st.kc[il], &st.vc[il], &st.ik[il]).map_err(|e| format!("layer {il}: {e}"))?;
                 }
             }
+        }
+        if let Some(b) = grown {
+            lb_card_profile::CONTEXT_GROWN.store(b as u64, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
     }
@@ -2282,7 +2359,8 @@ pub fn open_cards(spec: &str) -> R<Vec<Gpu>> {
 ///   lists their addresses in the order of `ROCR_VISIBLE_DEVICES`;
 /// * `LB_NC_CARD_MB`: what each may hold in all, MB, one number a card (default: one number, 14000);
 /// * `LB_NC_EXPERT_MB`: what each card may hold of routed experts, MB (one number for all, or one a card); the dense
-///   matrices come on top and `LB_NC_CARD_MB` then only has to be large enough for them;
+///   matrices come on top and `LB_NC_CARD_MB` then only has to be large enough for them. `auto`: as much as the card has free beside
+///   the whole context, pictures and the work (which the server measures for the next start);
 /// * `LB_NC_RAM_MB`: the RAM tier, MB (default 8000);
 /// * `LB_NC_SHARE`: a file name; all engines on this machine that give the same one use one copy of all experts in RAM (the first fills it);
 /// * `LB_NC_COLD_THREADS`: threads that compute the experts no card holds, on all sockets together (default: half the cores);
@@ -2298,11 +2376,13 @@ pub fn open_cards(spec: &str) -> R<Vec<Gpu>> {
 /// * `LB_NC_DELTA_HOST=1`: the delta-net layers' step and state on the processor instead of on the cards (attention too);
 /// * `LB_NC_ATTN_HOST=1`: only the attention layers and their cache on the processor;
 /// * `LB_NC_CELLS`: tokens of context the cards have room for from the start (default 8192; more is made when a text needs it);
+/// * `LB_NC_GROW_FREE_MB`: when more context is needed and less than this would stay free beside old and new cells, the old ones go first (default 300);
 /// * `LB_NC_BLOCK`: tokens of a prompt that go through a layer together (default 64; 0: each with launches of its own);
 /// * `LB_NC_OVERLAP=0`: the processor does not prepare the next block while the cards work on this one;
 /// * `LB_NC_SPLIT_TRIP=0`: a card waits for the experts the processor computes before it starts on a written token's layer;
 /// * `LB_NC_PIPE`: without blocks, most tokens of a prompt on their way through the layers at once (default 64; 1: one after the other).
-pub fn attach_from_env(m: &mut Model<'_>, g: &GgufSet) -> R<Option<(Loaded, Arc<Mutex<Stats>>)>> {
+/// `room`: what `LB_NC_EXPERT_MB=auto` keeps free.
+pub fn attach_from_env(m: &mut Model<'_>, g: &GgufSet, room: Room) -> R<Option<(Loaded, Arc<Mutex<Stats>>)>> {
     let Ok(cards) = std::env::var("LB_NC_CARDS") else { return Ok(None) };
     let var = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
     let nums = |n: &str, v: &str| -> R<Vec<usize>> { v.split(',').map(|x| x.trim().parse().map_err(|_| format!("{n}={v:?}: numbers separated by commas"))).collect() };
@@ -2321,6 +2401,7 @@ pub fn attach_from_env(m: &mut Model<'_>, g: &GgufSet) -> R<Option<(Loaded, Arc<
     let k = Knobs {
         card_mb,
         expert_mb: match var("LB_NC_EXPERT_MB") {
+            Some(_) if auto_experts() => Vec::new(),
             Some(v) => {
                 let e = nums("LB_NC_EXPERT_MB", &v)?;
                 if e.len() == 1 { vec![e[0]; gpus.len()] } else { e }
@@ -2332,6 +2413,7 @@ pub fn attach_from_env(m: &mut Model<'_>, g: &GgufSet) -> R<Option<(Loaded, Arc<
             None => 8000,
         },
         dense: true,
+        auto: auto_experts().then_some(room),
         share: var("LB_NC_SHARE").map(PathBuf::from),
         disk_dir: var("LB_NC_DISK_DIR").map(PathBuf::from),
         direct: var("LB_NC_DIRECT").is_some_and(|v| v != "0"),

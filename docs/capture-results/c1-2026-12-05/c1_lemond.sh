@@ -14,7 +14,7 @@ json.dump(j,open(p,'w'),indent=2); open(p,'a').write('\n')
 print('spec env now:',j['env'])
 PY
 sudo -n -u lemonade ln -sfn $NEW $A/engines/burn-vk; echo "burn-vk now -> $(sudo -n readlink $A/engines/burn-vk)"
-L=http://192.168.4.179:13305/api/v1
+L=http://HOST:13305/api/v1
 echo "== load through lemond"
 t=$(date +%s); curl -s -m 1900 -X POST $L/load -H 'Content-Type: application/json' -d '{"model_name":"user.lfm25-burn-vk","pinned":true,"adapter_device":"1","adapter_args":"--model {model} --host 127.0.0.1 --port {port} --ctx 16384 --gpu --whole-layers --gpu-budget-mb 9000 --gpu-dense-mb 900 --w2w-placement {spec_dir}/placement-2card.json --model-id lfm2.5-24b-a2b-vk"}' | cut -c1-300; echo; echo "load took $(( $(date +%s) - t )) s"
 curl -s -m 10 $L/health | python3 -c "import json,sys; d=json.load(sys.stdin); print('loaded:',[m.get('model_name') for m in d.get('all_models_loaded',[])])"

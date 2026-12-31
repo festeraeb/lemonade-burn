@@ -280,23 +280,68 @@ fn main() -> Result<()> {
             let jobs: Vec<Job<'_>> = b.chunks_exact(one).zip(ids).map(|(b, &e)| Job { key: (u16::MAX, e), x, bytes: Some([&b[..g], &b[g..g + u], &b[g + u..]]) }).collect();
             Ok(bank.run(&jobs).map_err(|e| anyhow!(e))?.concat())
         })?;
-        time(&format!("5. half here, half in the RAM of {host}, at once ({kind})"), &|l, e| e < per && held.holds(l, e), &mut |l, ids, x| {
-            let (there, own) = ids.split_at(ids.len() / 2);
-            if !there.is_empty() {
-                c.send_run(l as u16, there, &vec![&[0u32][..]; there.len()], x, 1, m.d)?;
+        // 5: both ways take turns, visit by visit: the load of the machines changes from one second to the next
+        let from: Vec<usize> = layers.iter().copied().filter(|&l| (0..per).filter(|&e| held.holds(l, e)).count() >= 2 * kmax).collect();
+        if from.is_empty() {
+            continue;
+        }
+        let mut dice = Rng(0x2545_f491_4f6c_dd1d);
+        let (mut alone, mut both) = (Vec::new(), Vec::new());
+        for &k in &ks {
+            let (mut one, mut two) = (Vec::new(), Vec::new());
+            for r in 0..a.rounds + 3 {
+                let l = from[dice.below(from.len())];
+                // other experts for each way: the second one would find the first one's still in the processor's cache
+                let mut ids: Vec<u16> = Vec::new();
+                while ids.len() < 2 * k {
+                    let e = dice.below(per) as u16;
+                    if !ids.contains(&e) && held.holds(l, e as usize) {
+                        ids.push(e);
+                    }
+                }
+                let (other, ids) = ids.split_at(k);
+                let x = input(&mut dice);
+                let mut here = |ids: &[u16]| -> Result<Vec<f32>> {
+                    let jobs: Vec<Job<'_>> = ids.iter().map(|&e| Job { key: (l as u16, e), x: &x, bytes: None }).collect();
+                    Ok(bank.run(&jobs).map_err(|e| anyhow!(e))?.concat())
+                };
+                let t = Instant::now();
+                here(other)?;
+                let first = t.elapsed().as_secs_f64() * 1e6;
+                // the larger half stays here
+                let (there, own) = ids.split_at(k / 2);
+                let t = Instant::now();
+                if !there.is_empty() {
+                    c.send_run(l as u16, there, &vec![&[0u32][..]; there.len()], &x, 1, m.d)?;
+                }
+                let mine = here(own)?;
+                let mut y = Vec::new();
+                if !there.is_empty() {
+                    match c.recv_run(late())? {
+                        RunReply::Ok { y: far, .. } => y = far,
+                        other => bail!("{other:?}"),
+                    }
+                }
+                let second = t.elapsed().as_secs_f64() * 1e6;
+                y.extend(mine);
+                if r >= 3 {
+                    one.push(first);
+                    two.push(second);
+                }
+                let want = here(ids)?;
+                let top = want.iter().fold(1e-30f32, |m, v| m.max(v.abs()));
+                if y.len() != want.len() || y.iter().zip(&want).any(|(a, b)| (a - b).abs() / top > 1e-5) {
+                    bail!("half here, half on {host}: another answer");
+                }
             }
-            let jobs: Vec<Job<'_>> = own.iter().map(|&e| Job { key: (l as u16, e), x, bytes: None }).collect();
-            let mine = bank.run(&jobs).map_err(|e| anyhow!(e))?.concat();
-            let mut all = match there.is_empty() {
-                true => Vec::new(),
-                false => match c.recv_run(late())? {
-                    RunReply::Ok { y, .. } => y,
-                    other => bail!("{other:?}"),
-                },
-            };
-            all.extend(mine);
-            Ok(all)
-        })?;
+            alone.push(one);
+            both.push(two);
+        }
+        for (name, v) in [("5. taking turns: all in RAM here".to_string(), &mut alone), (format!("   and half here, half on {host} at once ({kind})"), &mut both)] {
+            let mean = v.iter().map(|v| format!("{:.0}", v.iter().sum::<f64>() / v.len() as f64)).collect::<Vec<_>>().join(" / ");
+            line(&name, &v.iter_mut().map(|v| { v.sort_by(|a, b| a.total_cmp(b)); (v[v.len() / 2], v[v.len() * 9 / 10]) }).collect::<Vec<_>>());
+            println!("   on average: {mean}");
+        }
     }
     println!("\nevery way gave way 1's answers (within 1e-5)");
     Ok(())

@@ -12,7 +12,7 @@ python3 /codebase/repos/cesaropsserver/scripts/fleet_rules.py preflight use-gpu 
 python3 /codebase/repos/cesaropsserver/scripts/fleet_rules.py preflight use-gpu cesarops1 0   # RTX 2060
 ```
 
-2. On cesarops1 (`ssh 10.44.0.11`):
+2. On cesarops1 (`ssh HOST`):
 
 ```sh
 cd /mnt/models/burn-glimmer-1229
@@ -25,7 +25,7 @@ setsid nohup ./bin/glimmer-server --model /mnt/models/muse-glimmer-1.5-30b/Muse-
 3. It loads for about 75 seconds. The port opens before the warm-up is over: wait until `/health` says `"status":"ok"`.
 
 ```sh
-curl -s http://10.44.0.11:18431/health
+curl -s http://HOST:18431/health
 ```
 
 `bin/glimmer-server` is a link to the newest build that passed the checks on the cards: `glimmer-server-8`, the source of commit 9927c13.
@@ -37,7 +37,7 @@ instead of 24 (five short requests at temperature 0) and takes 2,470 MiB on the 
 
 ## Use
 
-`http://10.44.0.11:18431`, model `muse-glimmer-1.5-30b`: `/v1/chat/completions` (streamed or not, with tools), `/v1/completions`, `/v1/models`,
+`http://HOST:18431`, model `muse-glimmer-1.5-30b`: `/v1/chat/completions` (streamed or not, with tools), `/v1/completions`, `/v1/models`,
 `/health`. One request at a time; others wait their turn.
 
 | in the request | what it does |

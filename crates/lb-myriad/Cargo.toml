@@ -13,10 +13,10 @@ cuda = ["burn/cuda"]
 
 [dependencies]
 burn = { version = "=0.22.1", default-features = false, features = ["std", "flex"] }
-anyhow.workspace = true
-serde_json.workspace = true
+anyhow = "1"
+serde_json = "1"
 clap = { version = "4", features = ["derive"] }
-# our pure-Rust host for the stick (a sibling checkout)
+# our pure-Rust host for the stick: github.com/festeraeb/movidius-rust, checked out at this path
 movidius-rust = { path = "../../../../../codebase/repos/movidius-rust" }
 
 [[bin]]
@@ -26,3 +26,21 @@ path = "src/bin/lb-myriad-check.rs"
 [[bin]]
 name = "lb-steps"
 path = "src/bin/lb-steps.rs"
+
+# not a member of the workspace above: the standard build must not need the stick's driver
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = 1
+
+[patch.crates-io]
+cubecl-wgpu = { path = "../../vendor/cubecl-wgpu" }
+cubecl-common = { path = "../../vendor/cubecl-common" }
+wgpu-hal = { path = "../../vendor/wgpu-hal" }
+pliron-spirv = { path = "../../vendor/pliron-spirv" }
+cubecl-llvm = { path = "../../vendor/cubecl-llvm" }
+cubecl-ir = { path = "../../vendor/cubecl-ir" }
+pliron-llvm = { path = "../../vendor/pliron-llvm" }

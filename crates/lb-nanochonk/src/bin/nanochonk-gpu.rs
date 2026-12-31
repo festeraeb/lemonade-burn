@@ -245,7 +245,7 @@ fn main() -> Result<()> {
             Some(t) => t.split(',').map(|s| s.trim().parse().map_err(|_| anyhow!("--expert-mb {s:?}"))).collect::<Result<_>>()?,
             None => Vec::new(),
         };
-        let k = Knobs { cold_threads: a.cold_threads, expert_mb, card_mb, ram_mb: a.ram_mb, dense: !a.no_dense, share: a.share.clone(), disk_dir: a.disk_dir.clone(), direct: a.direct, chain: !a.trips && !a.self_check, split, delta_on_card: !a.delta_host, attn_on_card: !a.attn_host, cells: a.cells, pipe: a.pipe, block: a.block, far: a.far.as_deref().map(|f| lb_nanochonk::far::FarKnobs { deadline: std::time::Duration::from_millis(a.far_ms), ..lb_nanochonk::far::FarKnobs::new(f) }) };
+        let k = Knobs { auto: None, cold_threads: a.cold_threads, expert_mb, card_mb, ram_mb: a.ram_mb, dense: !a.no_dense, share: a.share.clone(), disk_dir: a.disk_dir.clone(), direct: a.direct, chain: !a.trips && !a.self_check, split, delta_on_card: !a.delta_host, attn_on_card: !a.attn_host, cells: a.cells, pipe: a.pipe, block: a.block, far: a.far.as_deref().map(|f| lb_nanochonk::far::FarKnobs { deadline: std::time::Duration::from_millis(a.far_ms), ..lb_nanochonk::far::FarKnobs::new(f) }) };
         let (e, l, s) = DevEngine::load(&m, &g, gpus, &k, &counts).map_err(|e| anyhow!(e))?;
         println!("loaded in {:.1} s; counts from {}", l.load_s, a.counts.as_ref().map_or("nowhere (layer order)".to_string(), |f| format!("{} ({} experts counted)", f.display(), counts.len())));
         for ci in 0..l.dense_bytes.len() {

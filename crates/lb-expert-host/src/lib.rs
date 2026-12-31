@@ -26,11 +26,14 @@ pub mod far;
 pub mod host;
 pub mod model;
 pub mod placement;
+#[cfg(target_os = "linux")]
 pub mod ram;
 pub mod route;
 pub mod rowbank;
+#[cfg_attr(not(target_os = "linux"), path = "shared_off.rs")]
 pub mod shared;
 pub mod spin;
+mod sys;
 #[cfg(feature = "rdma")]
 pub mod rdma;
 pub mod testgguf;

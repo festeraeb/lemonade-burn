@@ -21,6 +21,9 @@ use std::sync::OnceLock;
 /// Bytes of RAM this process holds page-locked for its cards (the kernel's own `VmPin` stays 0 for the driver's locks). Counted where
 /// the lock is made, read by the server's memory report.
 pub static PAGE_LOCKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Card memory that longer texts took after the start, for an engine that makes its room for context as it goes: on the card where it grew
+/// the least. What an engine measures as "the work" is without it, because it is known beforehand.
+pub static CONTEXT_GROWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A knob the engine knows: its env var name, the code default (text, as the code reads it), whether a profile may set it.
 pub struct KnobDef {

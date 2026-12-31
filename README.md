@@ -18,6 +18,23 @@ Nauti Ternary is the product name; the code, crates and Lemonade recipe are stil
   generated from `engines/lemonade-burn.json` in lemonade-engine-adapters. It builds; it has not
   been run live yet.
 
+## Larger models on graphics cards (Linux)
+
+The same server also runs mixture-of-experts models that are larger than the card. The busiest experts stay on the card, the rest in RAM,
+and with Nano Chonk also in the file.
+
+| Model | Build with | How to run it |
+|---|---|---|
+| Qwen 4 35B-A3B, and pictures with `--mmproj` | `qwen4-cuda` or `qwen4-vulkan` | [docs/QWEN4.md](docs/QWEN4.md) |
+| NemoChonk Nano 95B-A7B, and pictures with `--mmproj` | `nanochonk-vulkan`, `nanochonk-cuda` or `nanochonk-hip` | [docs/NANOCHONK.md](docs/NANOCHONK.md) |
+| Inkling 2 Mini | `inkling2-cuda` or `inkling2-vulkan` | [docs/INKLING2.md](docs/INKLING2.md) |
+| Muse Glimmer 1.5 30B | `glimmer-cuda` | [docs/GLIMMER-HANDOVER.md](docs/GLIMMER-HANDOVER.md) |
+
+The server measures what it needs. The next start keeps that much of the card free and fills the rest with experts:
+[docs/SELF_MEASURE.md](docs/SELF_MEASURE.md). `GET /v1/memory` shows it.
+
+These builds are for Linux. The Windows and Mac builds have the ternary model and the processor paths.
+
 ## Measured (nothing here is estimated; full tables in [docs/BENCHMARKS.md](docs/BENCHMARKS.md))
 
 - **Correctness** vs Hugging Face transformers (4 prompts, 146 teacher-forced positions): top-1

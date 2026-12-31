@@ -299,21 +299,21 @@ pub fn load(path: &Path, mmproj: Option<&Path>, ctx: usize, gpu: bool, budget_mb
     if let Some(p) = &part {
         anyhow::ensure!(p.form() == lb_vision::Form::Qwen3Vl, "--mmproj: a picture part of another family ({:?})", p.form());
         anyhow::ensure!(p.width() == model.cfg.n_embd, "--mmproj: its vectors have {} values, the model's tokens {}: it belongs to another model", p.width(), model.cfg.n_embd);
-        // what the model itself leaves free (`lb_qwen4::dev`, spare_bytes) and the picture part's work
-        if p.room() > 0 && std::env::var_os("LB_Q4_SPARE_MB").is_none() {
-            let nb = std::env::var("LB_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(256usize);
-            let mb = (1_000_000_000 + nb * 150_000 + p.room()) / 1_000_000;
-            eprintln!("qwen4: {mb} MB of the card stay free for the work, {} of them for pictures (LB_Q4_SPARE_MB sets it, LB_VISION_MAX_PIXELS makes it less)", p.room() / 1_000_000);
-            std::env::set_var("LB_Q4_SPARE_MB", mb.to_string());
-        }
     }
-    // without pictures: what this way of running really needed the last time, instead of the rule for every card
-    if gpu && part.is_none() && std::env::var_os("LB_Q4_SPARE_MB").is_none() {
+    // what the card keeps free for the work: what this way of running really needed before, or the rule (`lb_qwen4::dev`, spare_bytes) and
+    // on top of it the picture part's work
+    if gpu && std::env::var_os("LB_Q4_SPARE_MB").is_none() {
         let nb = std::env::var("LB_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(256usize);
         let usual = (1_000_000_000 + nb as u64 * 150_000) / 1_000_000;
-        if let Some(mb) = crate::learned::spare_mb(usual, nb) {
-            eprintln!("qwen4: {mb} MB of each card stay free for the work, learned from earlier runs (the rule says {usual}; LB_Q4_SPARE_MB sets it)");
-            std::env::set_var("LB_Q4_SPARE_MB", mb.to_string());
+        let pic = part.as_ref().map_or(0, |p| p.room() as u64) / 1_000_000;
+        let learned = crate::learned::spare_mb(usual, pic, nb);
+        if let Some(mb) = learned {
+            eprintln!("qwen4: {mb} MB of each card stay free for the work, learned from earlier runs (the rule says {}; LB_Q4_SPARE_MB sets it)", usual + pic);
+        } else if pic > 0 {
+            eprintln!("qwen4: {} MB of the card stay free for the work, {pic} of them for pictures (LB_Q4_SPARE_MB sets it, LB_VISION_MAX_PIXELS makes it less)", usual + pic);
+        }
+        if learned.is_some() || pic > 0 {
+            std::env::set_var("LB_Q4_SPARE_MB", learned.unwrap_or(usual + pic).to_string());
         }
     }
     let train_ctx = g.meta_u64("qwen4exp.context_length").unwrap_or(32768) as usize;

@@ -7,7 +7,7 @@ Branch `cesarops/nanochonk-card-2026-12-29` (local, never pushed). Nothing of th
 | What | Command | Result |
 |---|---|---|
 | Server on the reference decoder (24f8d7f) | `cargo test --release -p lb-server --features nanochonk` | 67 passed; 36 prompts equal to jinja2's (one of them a refusal) |
-| Tool conversation, real model, c4 | `tool_check.py 10.44.0.14:18432` (the weather was made up by the script) | right: `get_weather {"city": "Bergen"}`, then "Yes, it is 4°C in Bergen right now." |
+| Tool conversation, real model, c4 | `tool_check.py HOST:18432` (the weather was made up by the script) | right: `get_weather {"city": "Bergen"}`, then "Yes, it is 4°C in Bergen right now." |
 | Its speed, 40 threads | the server's own timings | read 2.28 and 2.37 tok/s, wrote 2.19 tok/s; turn 2 read 32 of 128 tokens (96 kept) |
 | Streaming; role "developer" | `tool_check.py`; one request to v2 | "144" and "391", both right |
 | Vector products (b6a842c, unfinished) | `cargo test --release -p lb-nanochonk --lib` on t440 | 16 passed, plain and AVX2; the AVX-512 code has NEVER run |

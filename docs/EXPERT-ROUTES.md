@@ -50,3 +50,34 @@ hidden units, so 14 of 16 threads had nothing to do. `rowbank.rs` cuts such expe
 a task). `Store::new` picks the cut from the shape. Both give the same answers as the engine's own code, bit for bit (test
 `rows_on_any_number_of_sockets_give_the_engine_s_own_answer`).
 
+## Measured on 30 December 2026
+
+Qwen 4 35B-A3B, UD-IQ2_M (experts of 1.07 and 1.25 MB, 2048 -> 512 -> 2048). t440: Xeon Gold 6226 and a Quadro P1000 (4 GB, so few experts
+lie on it). c4: Xeon Gold 6148. c1: Xeon E5-2680 v2 (no AVX2). All machines had other work at the time (load 12 to 58).
+
+**One layer's visit, microseconds, average of 400 visits, 16 threads on each side** (`lb-far-bench`; the two ways take turns visit by visit, each
+with its own random experts; three runs):
+
+| experts missed | 1 | 2 | 4 | 6 | 8 | 12 | 16 |
+|---|---|---|---|---|---|---|---|
+| all in RAM here (t440) | 294 to 338 | 351 to 381 | 433 to 625 | 691 to 841 | 889 to 976 | 1283 to 1426 | 1573 to 1706 |
+| half here, half on c4 at once, RDMA 25 Gbit | (no share) | 598 to 675 | 584 to 678 | 458 to 599 | 561 to 622 | 730 to 834 | 899 to 1008 |
+
+Two machines save about a third from 6 missed experts on and about 40 % at 16. For 1, 2 and 4 they save nothing.
+
+**The whole model on t440's P1000, with c1 as the other machine over 1 Gbit TCP** (all answers' top tokens equal to the reference):
+
+| | alone | with c1 |
+|---|---|---|
+| writing, all experts in RAM here | 3.56 tokens/s | 3.57 (the rule asks c1 for 0.1 experts a token) |
+| writing, only 3 GB of RAM here | 1.34 | 3.23 (waiting for the disk: 430 -> 1 ms a token) |
+| reading a prompt, blocks of 64, only 3 GB of RAM here | 3.94 | 5.79 |
+| reading a prompt, all in RAM here | 12.6 | 12.9 |
+
+What this says:
+
+* Another machine is worth most when this one lacks the RAM: 2.4 times as fast at writing, against the disk.
+* With enough RAM here and few misses a layer it brings nothing, and the rule then leaves it alone.
+* A card on a fast bus does not need it either: on c1's P100 a copy costs 0.11 to 0.18 ms an expert, less than any visit.
+
+**Not measured:** the whole model with c4 over RDMA and the row cut (the test card was in use), Nano Chonk with the rule.

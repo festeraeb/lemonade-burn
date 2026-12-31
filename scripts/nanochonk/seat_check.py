@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """seat_check.py BASE MODEL [LONG_TEXT_FILE]: the checks of a Nano Chonk seat through the door its callers use.
-BASE is the chat endpoint's base, e.g. http://10.44.0.14:13305/api/v1 (a Lemonade server) or http://HOST:PORT/v1 (the engine).
+BASE is the chat endpoint's base, e.g. http://HOST:13305/api/v1 (a Lemonade server) or http://HOST:PORT/v1 (the engine).
 1. a tool conversation of two turns (the weather is made up by this script), 2. a short streamed answer,
 3. with a file: its text as one user message and a short answer, asked twice (the second time the read prompt must be kept).
 Every line gives the server's own timings. (The first two are session 8340eb59's tool_check.py with a model name.)"""

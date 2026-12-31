@@ -106,15 +106,7 @@ pub fn sockets() -> Vec<(usize, Vec<usize>)> {
             })
             .collect()
     };
-    // SAFETY: plain system call on a set that lives here
-    let allowed: Vec<bool> = unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
-            vec![true; libc::CPU_SETSIZE as usize]
-        } else {
-            (0..libc::CPU_SETSIZE as usize).map(|c| libc::CPU_ISSET(c, &set)).collect()
-        }
-    };
+    let allowed = crate::sys::allowed();
     let mut out = Vec::new();
     for n in list("/sys/devices/system/node/online".into()) {
         let cpus: Vec<usize> = list(format!("/sys/devices/system/node/node{n}/cpulist")).into_iter().filter(|&c| allowed.get(c).copied().unwrap_or(false)).collect();
@@ -148,33 +140,14 @@ impl Arena {
     /// `node`: bind the pages to this node; `None`: wherever the system puts them (a machine with one node, a test).
     pub(crate) fn new(len: usize, node: Option<usize>, shared: Option<&shared::Part>) -> Result<Self, String> {
         let len = whole(len);
-        // SAFETY: a fresh mapping, given back in `drop`; of shared memory only the process that made it writes, before others know of it
-        unsafe {
-            let p = match shared {
-                None => libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0),
-                Some(s) => libc::mmap(std::ptr::null_mut(), len, if s.mine { libc::PROT_READ | libc::PROT_WRITE } else { libc::PROT_READ }, libc::MAP_SHARED | libc::MAP_NORESERVE, std::os::fd::AsRawFd::as_raw_fd(&*s.file), s.at as libc::off_t),
-            };
-            if p == libc::MAP_FAILED {
-                return Err(format!("{} MB of memory: {}", len >> 20, std::io::Error::last_os_error()));
-            }
-            if let Some(n) = node.filter(|_| shared.map_or(true, |s| s.mine)) {
-                // MPOL_BIND = 2: these pages come from this node, also when file pages have to leave it first
-                let mask = [1u64 << n, 0u64];
-                if libc::syscall(libc::SYS_mbind, p, len, 2, mask.as_ptr(), 128usize, 0) != 0 {
-                    eprintln!("lb-expert-host bank: memory of node {n} could not be asked for ({}): pages go where the system puts them", std::io::Error::last_os_error());
-                }
-            }
-            // rows are read from one end to the other: large pages spare the look-ups, and the prefetchers stop at every small one
-            libc::madvise(p, len, libc::MADV_HUGEPAGE);
-            Ok(Arena { ptr: p as *mut u8, len, _file: shared.map(|s| s.file.clone()) })
-        }
+        Ok(Arena { ptr: crate::sys::take(len, node, shared)?, len, _file: shared.map(|s| s.file.clone()) })
     }
 }
 
 impl Drop for Arena {
     fn drop(&mut self) {
-        // SAFETY: the mapping made in `new`
-        unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
+        // SAFETY: the memory taken in `new`
+        unsafe { crate::sys::give_back(self.ptr, self.len) };
     }
 }
 
@@ -275,9 +248,7 @@ pub(crate) fn spread(pool: &SpinPool, share_of: &[u8], lists: &[usize], f: &(dyn
     let k = lists.len() - 1;
     let next: Vec<AtomicUsize> = lists.iter().map(|_| AtomicUsize::new(0)).collect();
     pool.run(lists.iter().sum(), &|_| {
-        // SAFETY: no arguments
-        let c = unsafe { libc::sched_getcpu() };
-        let me = share_of.get(c.max(0) as usize).copied().unwrap_or(0) as usize;
+        let me = share_of.get(crate::sys::processor()).copied().unwrap_or(0) as usize;
         // every call does exactly one piece: there are as many calls as pieces
         for l in [me, k].into_iter().chain((1..k).map(|i| (me + i) % k)) {
             if next[l].load(Ordering::Relaxed) < lists[l] {
@@ -302,13 +273,9 @@ pub(crate) fn near_percent(shares: impl Iterator<Item = (usize, *mut u8, usize)>
         if len < n {
             return None;
         }
-        // SAFETY: addresses inside the filled part of the arena; the call only reads where the pages are
-        let pages: Vec<*mut libc::c_void> = (0..n).map(|i| unsafe { ptr.add(len / n * i) } as *mut libc::c_void).collect();
-        let mut status = vec![-1i32; n];
-        let r = unsafe { libc::syscall(libc::SYS_move_pages, 0, n, pages.as_ptr(), std::ptr::null::<i32>(), status.as_mut_ptr(), 0) };
-        if r != 0 {
-            return None;
-        }
+        // SAFETY: addresses inside the filled part of the arena
+        let pages: Vec<*mut u8> = (0..n).map(|i| unsafe { ptr.add(len / n * i) }).collect();
+        let status = crate::sys::nodes_of(&pages)?;
         asked += n;
         right += status.iter().filter(|&&s| s == node as i32).count();
     }
