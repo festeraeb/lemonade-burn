@@ -34,6 +34,8 @@ fn routed() {
         let mut runs: Vec<(usize, bool)> = vec![(0, false)];
         if ty == GgmlType::NVFP4 {
             runs.extend([32usize, 16, 8, 4].iter().flat_map(|&l| [(l, false), (l, true)]));
+            // the form that builds on f32 subnormals is only for a runtime that keeps them (`fp4::nv_multi`)
+            runs.retain(|r| !r.1 || gpu.is_cuda());
         }
         for (lanes, sub) in runs {
             let out = gpu.upload_f32(&vec![0f32; nk * rows]);
