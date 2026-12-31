@@ -18,6 +18,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
+/// Bytes of RAM this process holds page-locked for its cards (the kernel's own `VmPin` stays 0 for the driver's locks). Counted where
+/// the lock is made, read by the server's memory report.
+pub static PAGE_LOCKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A knob the engine knows: its env var name, the code default (text, as the code reads it), whether a profile may set it.
 pub struct KnobDef {
     pub name: &'static str,

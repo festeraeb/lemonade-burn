@@ -522,6 +522,7 @@
    ],
    "source": "docs/QWEN4.md round 28, llama.cpp 20261222-glimmer, c1",
    "note": "44 layers and the drafter on the T10, 8 on the P100; checks: 17*23 right; the find-a-word checks were cut at 60 and 500 tokens while it was still thinking"
-  }
- ]
+  },
+    {"model": "Qwen4-35B-A3B", "quant": "IQ2_M", "ctx": 32768, "date": "2026-12-31", "engine": "lemonade-burn", "recipe": "agents-on-one-card", "cards": ["rx6700xt"], "card_bytes": [11845722112], "ram_bytes": 26700000000, "lanes": [{"read": [[1411, 204]], "write": {"text": 28.8}}, {"read": [[1411, 225]], "write": {"text": 37.3}}], "settings": ["two servers on the same card and the same model file, LB_WGPU_DEVICE=bus:0000:b1:00.0", "LB_Q4_RES=0 LB_Q4_PROFILE=packing/qwen4-35b-a3b.lbq4prf LB_VK_SUBGROUP=32", "--gpu --gpu-budget-mb 2200 --ctx 32768 --threads 20"], "source": "docs/SELF_MEASURE.md, c4", "note": "both at work at the same time; one alone while the other is idle writes 44; the second one took 0.6 GB more RAM"}
+  ]
 }

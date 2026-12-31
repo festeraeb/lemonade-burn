@@ -307,6 +307,15 @@ pub fn load(path: &Path, mmproj: Option<&Path>, ctx: usize, gpu: bool, budget_mb
             std::env::set_var("LB_Q4_SPARE_MB", mb.to_string());
         }
     }
+    // without pictures: what this way of running really needed the last time, instead of the rule for every card
+    if gpu && part.is_none() && std::env::var_os("LB_Q4_SPARE_MB").is_none() {
+        let nb = std::env::var("LB_Q4_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(256usize);
+        let usual = (1_000_000_000 + nb as u64 * 150_000) / 1_000_000;
+        if let Some(mb) = crate::learned::spare_mb(usual, nb) {
+            eprintln!("qwen4: {mb} MB of each card stay free for the work, learned from earlier runs (the rule says {usual}; LB_Q4_SPARE_MB sets it)");
+            std::env::set_var("LB_Q4_SPARE_MB", mb.to_string());
+        }
+    }
     let train_ctx = g.meta_u64("qwen4exp.context_length").unwrap_or(32768) as usize;
     let cap = if ctx == 0 { train_ctx.min(32768) } else { ctx.min(train_ctx) };
     let codec = Arc::new(text_codec(g)?);

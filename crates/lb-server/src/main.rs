@@ -40,6 +40,7 @@ use tokio::sync::mpsc;
 
 pub const RUNTIME_NAME: &str = "lemonade-burn";
 
+mod learned;
 #[cfg(feature = "qwen")]
 mod qwen;
 #[cfg(feature = "embed")]
@@ -491,6 +492,7 @@ fn worker<D: Decoder>(mut model: D, codec: Arc<TextCodec>, rx: std_mpsc::Receive
     capture_ok.store(model.attach_capture(hub.clone()), Ordering::Release);
     // saved reads on disk: only for a decoder that can write its state, and only when LB_SAVED_READS_DIR names a folder
     let store = if prompt_cache_on() { saved::Store::from_env(model.state_identity()) } else { None };
+    learned::loaded();
     warm_up(&model);
     // the warm-up's routes are not a request's: without this they were written into the first request's scrape files
     // (measured on c1: a 22-token prompt's prefill file held 1672 rows, 836 of them the warm-up's)
@@ -522,10 +524,13 @@ fn worker<D: Decoder>(mut model: D, codec: Arc<TextCodec>, rx: std_mpsc::Receive
             Ok(s) => {
                 session = s;
                 set_fault(None);
+                let t = job.told.lock().unwrap_or_else(|e| e.into_inner());
+                learned::request(job.prompt.len().saturating_sub(t.n_cached_tokens), t.ms_prompt, t.n_answer_tokens, t.ms_answer);
             }
             Err(e) => {
                 // before the client hears of it, so that `/health` never says ok in between
                 set_fault(Some("a request failed; checking whether the model still answers".into()));
+                learned::failed(&panic_text(&*e));
                 let _ = job.tx.send(Gen::Error(format!("generation panicked: {}", panic_text(&*e))));
                 let now = still_works(&model, job.prompt.len());
                 model.discard_request();
@@ -1701,6 +1706,7 @@ fn main() -> Result<()> {
     if is_gguf && embed::is_embedding_gguf(&args.model) {
         return embed::serve(&args.model, args.model_id.clone(), &args.host, args.port);
     }
+    learned::begin(&args.model, args.ctx, &format!("--gpu={} --gpu-budget-mb={} --whole-layers={}{}", args.gpu, args.gpu_budget_mb, args.whole_layers, if args.mmproj.is_some() { " --mmproj" } else { "" }));
     let (jtx, jrx) = std_mpsc::channel::<Job>();
     let default_max_tokens = Arc::new(AtomicUsize::new(args.default_max_tokens));
     // value captures: off unless LB_CAPTURE_DIR is set; the model thread hands the hub to the decoder
@@ -2102,6 +2108,7 @@ fn main() -> Result<()> {
     let app = Router::new()
         .route("/health", get(health))
         .route("/v1/placement", get(placement_stats))
+        .route("/v1/memory", get(|| async { Json(learned::report()) }))
         .route("/v1/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat).layer::<_, Infallible>(axum::middleware::from_fn(keep_asked)).layer(chat_body))
