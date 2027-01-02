@@ -20,20 +20,28 @@ type Rows = unsafe extern "C" fn(u32, bool, *const u8, usize, u64, *const u8, us
 type Units = unsafe extern "C" fn(u32, u32, bool, *const u8, usize, *const u8, usize, u64, *const u8, usize, *const f32, usize, *const f32, usize, u64, *mut f32, usize) -> u32;
 type Pack = unsafe extern "C" fn(u32, *const u8, usize, u64, *const u8, usize, *mut u8, usize) -> u32;
 
+type More = unsafe extern "C" fn(*const u64, usize, *const u64, usize, *mut u8, usize) -> u32;
+
+/// Bytes of a library's tables: for the seven types of `wave16.rs`, and for all (`wv_more`).
 const TABLES: usize = 7232;
+const ALL_TABLES: usize = 10304;
 /// Rows that are computed together: a matrix, and every piece of it, has a multiple of this.
 pub const ROWS: usize = 16;
 /// Tokens one call takes at most.
 pub const TOKENS: usize = 8;
 
 #[repr(C, align(64))]
-struct Aligned([u8; TABLES]);
+struct Aligned([u8; ALL_TABLES]);
 
 struct Library {
     tables: Box<Aligned>,
     rows: Rows,
     units: Units,
     pack: Pack,
+    /// bytes of `tables` it takes; `ALL_TABLES`: it knows every type
+    len: usize,
+    /// 1 AVX, 2 AVX2 + FMA, 3 AVX-512
+    level: u32,
     _lib: libloading::Library,
 }
 
@@ -144,12 +152,19 @@ pub(crate) const fn unit(id: u32) -> usize {
 pub(crate) const fn step(id: u32) -> usize {
     block(id) * unit(id) / 256
 }
-/// The types of `wave16.rs` and of the library, and the bytes of their tiles.
+/// The types of `wave16.rs`.
 const fn of_sixteen(id: u32) -> bool {
     matches!(id, Q4K | Q5K | Q6K | IQ2S | IQ3XXS | IQ3S | IQ4XS)
 }
 pub(crate) const fn tile_of(id: u32) -> usize {
-    if matches!(id, Q5K | Q6K) { 4480 } else { 2432 }
+    match id {
+        Q5K | Q6K => 4480,
+        Q80 => 4608,
+        Q40 | IQ4NL | MXFP4 => 2560,
+        NVFP4 => 3072,
+        Q2K => 2688,
+        _ => 2432,
+    }
 }
 
 static OFF: AtomicBool = AtomicBool::new(false);
@@ -227,6 +242,17 @@ impl Wave {
         }
     }
 
+    /// The level of the row code of Q8_0 and MXFP4 (`kern.rs`), where there is one.
+    #[cfg(target_arch = "x86_64")]
+    fn kern(&self, id: u32) -> Option<crate::kern::Simd> {
+        use crate::kern::Simd;
+        match (&self.0, self.lanes(id)) {
+            (_, Some(Level::Avx512)) | (How::Library(Library { level: 3, .. }), _) => Some(Simd::Avx512),
+            (_, Some(Level::Avx2)) | (How::Library(Library { level: 2, .. }), _) => Some(Simd::Avx2),
+            _ => None,
+        }
+    }
+
     /// The level of `lanes.rs` that computes a type here.
     #[cfg(target_arch = "x86_64")]
     fn lanes(&self, id: u32) -> Option<Level> {
@@ -260,24 +286,32 @@ impl Wave {
 
     /// The same loop from a shared library.
     pub fn open(path: &str) -> Result<Self, String> {
-        // asked here and not in the library, whose own code already needs AVX2
-        if !can() {
-            return Err("this processor has no AVX-512 (F, BW, DQ, VL)".into());
-        }
         // SAFETY: the signatures are those of the package's generated header
         unsafe {
             let lib = libloading::Library::new(path).map_err(|e| e.to_string())?;
+            // what it was compiled for; a library that does not say needs AVX-512
+            let level = lib.get::<unsafe extern "C" fn() -> u32>(b"wv_level\0").map_or(3, |f| f());
+            let here = match level {
+                1 => Wave::named("avx").is_some(),
+                2 => Wave::named("avx2").is_some(),
+                _ => can(),
+            };
+            if !here {
+                return Err(format!("made for {}, which this processor does not have", ["", "AVX + F16C", "AVX2 + FMA", "AVX-512 (F, BW, DQ, VL)"][level.clamp(1, 3) as usize]));
+            }
             let (t, rows, units, pack) = (
                 *lib.get::<Tables>(b"wv_tables\0").map_err(|e| e.to_string())?,
                 *lib.get::<Rows>(b"wv_rows\0").map_err(|e| e.to_string())?,
                 *lib.get::<Units>(b"wv_units\0").map_err(|e| e.to_string())?,
                 *lib.get::<Pack>(b"wv_pack\0").map_err(|e| e.to_string())?,
             );
-            let mut tables = Box::new(Aligned([0; TABLES]));
-            if t(IQ2S_GRID.as_ptr(), 1024, IQ3XXS_GRID.as_ptr(), 256, IQ3S_GRID.as_ptr(), 512, tables.0.as_mut_ptr(), TABLES) != 1 {
+            let mut tables = Box::new(Aligned([0; ALL_TABLES]));
+            let more = lib.get::<More>(b"wv_more\0").map(|f| *f).ok();
+            let len = if more.is_some() { ALL_TABLES } else { TABLES };
+            if t(IQ2S_GRID.as_ptr(), 1024, IQ3XXS_GRID.as_ptr(), 256, IQ3S_GRID.as_ptr(), 512, tables.0.as_mut_ptr(), len) != 1 || more.is_some_and(|f| f(crate::iq_grids::IQ2XS_GRID.as_ptr(), 512, crate::iq_grids::IQ2XXS_GRID.as_ptr(), 256, tables.0.as_mut_ptr(), len) != 1) {
                 return Err("the library refused the grids".into());
             }
-            Ok(Wave(How::Library(Library { tables, rows, units, pack, _lib: lib })))
+            Ok(Wave(How::Library(Library { tables, rows, units, pack, len, level, _lib: lib })))
         }
     }
 
@@ -297,7 +331,11 @@ impl Wave {
 
     /// Does it take matrices of this type and shape?
     pub fn takes(&self, ty: GgmlType, rows: usize, cols: usize) -> bool {
-        id(ty).is_some_and(|id| cols % unit(id) == 0 && (of_sixteen(id) || !matches!(self.0, How::Library(_)))) && rows % ROWS == 0 && rows > 0 && cols > 0
+        id(ty).is_some_and(|id| match &self.0 {
+            How::Library(l) => cols % 256 == 0 && (of_sixteen(id) || l.len == ALL_TABLES),
+            #[cfg(target_arch = "x86_64")]
+            _ => cols % unit(id) == 0,
+        }) && rows % ROWS == 0 && rows > 0 && cols > 0
     }
 
     /// Rows times `a.n` tokens: 16 rows of the first token, of the second, ..., then the next 16 rows.
@@ -307,10 +345,10 @@ impl Wave {
             && match &self.0 {
                 // these two have row code that nothing here beats while the bytes stay as they are
                 #[cfg(target_arch = "x86_64")]
-                _ if !packed && matches!(id, Q80 | MXFP4) && matches!(self.lanes(id), Some(Level::Avx2 | Level::Avx512)) => {
-                    use crate::kern::{rows_mul, Rows, Simd};
+                _ if !packed && matches!(id, Q80 | MXFP4) && self.kern(id).is_some() => {
+                    use crate::kern::{rows_mul, Rows};
                     let (n, rb) = (a.n as usize, bytes.len() / (y.len() / a.n as usize));
-                    let s = if self.lanes(id) == Some(Level::Avx2) { Simd::Avx2 } else { Simd::Avx512 };
+                    let s = self.kern(id).expect("asked just now");
                     for (b, y) in bytes.chunks_exact(ROWS * rb).zip(y.chunks_exact_mut(ROWS * n)) {
                         // SAFETY: the lengths were checked in `fits`: 16 rows, `n` tokens of `cols` values, 16 results each
                         unsafe { rows_mul(s, &Rows { ty, ptr: b.as_ptr(), rows: ROWS, cols, rb }, a.x.as_ptr(), cols, n, y.as_mut_ptr(), ROWS) };
@@ -341,7 +379,7 @@ impl Wave {
                     true
                 },
                 // SAFETY: slices; the library checks every length and answers 0 when one is wrong
-                How::Library(l) => unsafe { (l.rows)(id, packed, bytes.as_ptr(), bytes.len(), (cols / 256) as u64, l.tables.0.as_ptr(), TABLES, a.x.as_ptr(), a.x.len(), a.sums.as_ptr(), a.sums.len(), a.n, y.as_mut_ptr(), y.len()) == 1 },
+                How::Library(l) => unsafe { (l.rows)(id, packed, bytes.as_ptr(), bytes.len(), (cols / 256) as u64, l.tables.0.as_ptr(), l.len, a.x.as_ptr(), a.x.len(), a.sums.as_ptr(), a.sums.len(), a.n, y.as_mut_ptr(), y.len()) == 1 },
             };
         assert!(ok, "wave: {ty:?}, {} bytes, {cols} columns, {} tokens, {} results", bytes.len(), a.n, y.len());
     }
@@ -391,7 +429,7 @@ impl Wave {
     pub fn units(&self, (gate_ty, gate): (GgmlType, &[u8]), (up_ty, up): (GgmlType, &[u8]), packed: bool, cols: usize, a: &Acts<'_>, h: &mut [f32]) {
         if let How::Library(l) = &self.0 {
             // SAFETY: as in `rows`
-            let ok = unsafe { (l.units)(id(gate_ty).expect("type"), id(up_ty).expect("type"), packed, gate.as_ptr(), gate.len(), up.as_ptr(), up.len(), (cols / 256) as u64, l.tables.0.as_ptr(), TABLES, a.x.as_ptr(), a.x.len(), a.sums.as_ptr(), a.sums.len(), a.n, h.as_mut_ptr(), h.len()) };
+            let ok = unsafe { (l.units)(id(gate_ty).expect("type"), id(up_ty).expect("type"), packed, gate.as_ptr(), gate.len(), up.as_ptr(), up.len(), (cols / 256) as u64, l.tables.0.as_ptr(), l.len, a.x.as_ptr(), a.x.len(), a.sums.as_ptr(), a.sums.len(), a.n, h.as_mut_ptr(), h.len()) };
             assert_eq!(ok, 1, "wave: {gate_ty:?} {up_ty:?}, {} and {} bytes, {cols} columns, {} tokens, {} results", gate.len(), up.len(), a.n, h.len());
             return;
         }
@@ -441,7 +479,7 @@ impl Wave {
                     true
                 },
                 // SAFETY: as in `rows`
-                How::Library(l) => unsafe { (l.pack)(id, bytes.as_ptr(), bytes.len(), b as u64, l.tables.0.as_ptr(), TABLES, to.as_mut_ptr(), to.len()) == 1 },
+                How::Library(l) => unsafe { (l.pack)(id, bytes.as_ptr(), bytes.len(), b as u64, l.tables.0.as_ptr(), l.len, to.as_mut_ptr(), to.len()) == 1 },
             };
         assert!(ok, "wave: pack {ty:?}, {} bytes to {}", bytes.len(), to.len());
     }
@@ -463,8 +501,11 @@ mod tests {
         };
         use GgmlType::*;
         let all: [(GgmlType, &[usize]); 16] = [(IQ2S, &[0]), (IQ3XXS, &[0]), (IQ3S, &[0]), (IQ4XS, &[0]), (Q4K, &[0, 2]), (Q5K, &[0, 2]), (Q6K, &[208]), (Q2K, &[80, 82]), (Q3K, &[108]), (IQ2XS, &[0]), (IQ2XXS, &[0]), (Q4_0, &[0]), (Q8_0, &[0]), (IQ4NL, &[0]), (MXFP4, &[]), (NVFP4, &[])];
-        for name in Wave::NAMES {
-            let Some(w) = Wave::named(name) else {
+        // WAVE_LIB=/path/libwave.so: a library as well
+        let lib = std::env::var("WAVE_LIB").ok();
+        for name in Wave::NAMES.into_iter().chain(lib.as_deref()) {
+            let w = if Some(name) == lib.as_deref() { Some(Wave::open(name).expect("the library")) } else { Wave::named(name) };
+            let Some(w) = w else {
                 eprintln!("no {name} here: not tested");
                 continue;
             };
@@ -473,6 +514,10 @@ mod tests {
                 for cols in [768usize, 256, 1152, 64] {
                     if cols % unit != 0 {
                         assert!(!w.takes(ty, 16, cols));
+                        continue;
+                    }
+                    if !w.takes(ty, 16, cols) {
+                        assert!(matches!(w.0, How::Library(_)) && cols % 256 != 0);
                         continue;
                     }
                     let (rows, n) = (48usize, 3usize);

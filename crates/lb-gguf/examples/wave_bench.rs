@@ -15,7 +15,9 @@ fn main() {
     let (cols, rows) = (arg(1, 2048), arg(2, 512) / 16 * 16);
     let only = std::env::args().nth(3);
     let w = wave::get().expect("no sixteen-row loop here, or LB_WAVE names none");
-    let (k, s, l) = match w.name() {
+    // BASE=avx, avx2: the row kernels of that level, for a library
+    let base = std::env::var("BASE").map_or(w.name(), |b| if b == "avx" { "AVX" } else if b == "avx2" { "AVX2 + FMA" } else { "" });
+    let (k, s, l) = match base {
         "AVX" => (KLevel::Avx, Simd::None, SimdLevel::Scalar),
         "AVX2 + FMA" => (KLevel::Avx, Simd::Avx2, SimdLevel::Avx2),
         _ => (KLevel::Avx512, Simd::Avx512, SimdLevel::Avx512),

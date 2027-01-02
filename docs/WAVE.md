@@ -79,7 +79,7 @@ One thread, 512 rows of 2,048 columns, ns a row, row kernel / from the file's by
 | Q4_0 | 292 / 211 / 146 | 461 / 270 / 215 | 3,385 / 364 / 290 * |
 | Q8_0 | 188 / 194 / 205 | 260 / 265 / 246 | 3,544 / 507 / 391 * |
 | MXFP4 | 144 / 150 / 164 | 304 / 307 / 244 | 3,922 / 417 / 338 * |
-| NVFP4 | 525 / 456 / 176 | 558 / 341 / 268 | 2,116 / 426 / 343 * |
+| NVFP4 | 546 / 235 / 173 | 559 / 333 / 268 | 2,116 / 426 / 343 * |
 
 The AVX column is a newer processor told to use AVX only. On a real Ivy Bridge the numbers will differ. What was checked is that the tests pass on an
 emulated one (QEMU). In the types marked with * the row kernel is a plain loop (unpack, then multiply) at that level: a low bar. NVFP4's row kernel was 5 to 7 times slower until the same day,
@@ -93,8 +93,9 @@ Real experts, one thread, ms an expert, before / from the file's bytes (where th
 | Agent Venus 35B IQ3_XXS, layer 0 (IQ3_XXS, IQ4_XS), on the Gold 6226 | 5.59 / 0.36 | 5.59 / 0.75 | 5.60 / 0.92 |
 | Inkling 2 Mini Q3_K_XL, layer 0 (IQ2_XS, NVFP4), on the Gold 6226 | 47.8 / 1.44, 59.7 / 2.10 | 47.8 / 1.90, 47.5 / 1.97 | 47.7 / 2.50, 59.8 / 3.48 |
 
-Qwen 4 35B IQ2_M with no card, 20 threads on one socket of two Gold 6148, writing 12 tokens, one run each: 2.2 tokens a second without, 3.6 with
-AVX, 4.3 with AVX2, 4.6 with AVX-512. The same tokens each time.
+Qwen 4 35B IQ2_M with no card, 20 threads on one socket of two Gold 6148: 2.2 tokens a second written without the loop (12 tokens, two runs). With it,
+24 tokens, three runs each: AVX 3.9 to 4.7, AVX-512 4.3 to 4.7. The level makes no difference that these runs could show; with that many threads the
+memory is the limit. An earlier version of this page ranked the levels from one run each; that was not justified. The same tokens each time.
 
 ### Earlier runs (Xeon Gold 6226, AVX-512, 3 memory modules a socket, other work on the machine)
 
@@ -131,7 +132,7 @@ The engine on a Tesla P100 16 GB, same file, 6,000 MB of experts on the card, 16
 second with, 18.7 and 18.7 without. This one was measured with the loop compiled from C, before it was written in Rust; `wave_bench` shows the two
 at the same speed within the spread of the runs.
 
-Where it gives little: NVFP4 on AVX-512 (1.15 times), Q5_K and Q6_K with one token (1.2 to 1.5 times), and IQ2_S and IQ3_S without AVX-512 (1.2 to 1.7 times),
+Where it gives little: Q5_K and Q6_K with one token (1.2 to 1.5 times), and IQ2_S and IQ3_S without AVX-512 (1.2 to 1.7 times),
 and any type once memory is the limit.
 
 ## Check it on your machine
@@ -145,5 +146,16 @@ all experts of a layer with the row kernels (2e-6 to 2e-5 of the output's size h
 
 ## The same loop from a shared library
 
-`LB_WAVE=/path/libwave.so` takes the loop from a library with the same four functions (`wv_tables`, `wv_rows`, `wv_units`, `wv_pack`), for trying
-another compiler or language. It serves the seven types of `wave16.rs`.
+`LB_WAVE=/path/libwave.so` takes the loop from a library, for trying another compiler or language. It needs the functions `wv_tables`, `wv_rows`,
+`wv_units` and `wv_pack`; their signatures are at the top of `wave.rs`. Two more are optional:
+
+- `wv_level` answers 1 (AVX + F16C), 2 (AVX2 + FMA) or 3 (AVX-512). The library is refused on a processor that lacks it. Without this function 3 is assumed.
+- `wv_more` takes the grids of IQ2_XS and IQ2_XXS. A library that has it must know all sixteen types, in widths that are multiples of 256. Without it,
+  the library serves the seven types of `wave16.rs`.
+
+Q8_0 and MXFP4 from the file's bytes stay with the row kernels at level 2 and 3, as they do for the Rust loop.
+
+    WAVE_LIB=/path/libwave.so cargo test --release -p lb-gguf --lib wave
+    LB_WAVE=/path/libwave.so cargo run --release -p lb-gguf --example wave_bench
+
+`BASE=avx` or `BASE=avx2` before `wave_bench` compares the library with the row kernels of that level.

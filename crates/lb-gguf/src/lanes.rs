@@ -10,7 +10,7 @@
 //! per 32 values), the minimums, `d` and `dmin` of each row, and the values as words of 16 lanes.
 
 use crate::iq_grids::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS};
-use crate::types::{e8m0_half, ue4m3_half, IQ4_LEVELS, MXFP4_LEVELS};
+use crate::types::{e8m0_half, IQ4_LEVELS, MXFP4_LEVELS};
 use crate::wave::{block, step, IQ2S, IQ2XS, IQ2XXS, IQ3S, IQ3XXS, IQ4NL, IQ4XS, MXFP4, NVFP4, Q2K, Q3K, Q40, Q4K, Q5K, Q6K, Q80, ROWS};
 use std::arch::x86_64::*;
 use std::sync::LazyLock;
@@ -214,6 +214,8 @@ trait Lanes {
     unsafe fn sub(a: Self::I, b: Self::I) -> Self::I;
     /// shift right, or left where `n` is negative
     unsafe fn shr(v: Self::I, n: i32) -> Self::I;
+    /// the bits of `v / 1024` as `f32`
+    unsafe fn in_1024ths(v: Self::I) -> Self::I;
 }
 
 pub struct Avx;
@@ -318,6 +320,10 @@ impl Lanes for Avx {
     unsafe fn shr(v: __m128i, n: i32) -> __m128i {
         if n < 0 { _mm_sll_epi32(v, _mm_cvtsi32_si128(-n)) } else { _mm_srl_epi32(v, _mm_cvtsi32_si128(n)) }
     }
+    #[inline(always)]
+    unsafe fn in_1024ths(v: __m128i) -> __m128i {
+        _mm_castps_si128(_mm_mul_ps(_mm_cvtepi32_ps(v), _mm_set1_ps(1.0 / 1024.0)))
+    }
 }
 
 impl Lanes for Avx2 {
@@ -380,6 +386,10 @@ impl Lanes for Avx2 {
     #[inline(always)]
     unsafe fn shr(v: __m256i, n: i32) -> __m256i {
         if n < 0 { _mm256_sll_epi32(v, _mm_cvtsi32_si128(-n)) } else { _mm256_srl_epi32(v, _mm_cvtsi32_si128(n)) }
+    }
+    #[inline(always)]
+    unsafe fn in_1024ths(v: __m256i) -> __m256i {
+        _mm256_castps_si256(_mm256_mul_ps(_mm256_cvtepi32_ps(v), _mm256_set1_ps(1.0 / 1024.0)))
     }
 }
 
@@ -470,6 +480,10 @@ impl Lanes for Avx512 {
     unsafe fn shr(v: __m512i, n: i32) -> __m512i {
         if n < 0 { _mm512_sll_epi32(v, _mm_cvtsi32_si128(-n)) } else { _mm512_srl_epi32(v, _mm_cvtsi32_si128(n)) }
     }
+    #[inline(always)]
+    unsafe fn in_1024ths(v: __m512i) -> __m512i {
+        _mm512_castps_si512(_mm512_mul_ps(_mm512_cvtepi32_ps(v), _mm512_set1_ps(1.0 / 1024.0)))
+    }
 }
 
 /// `$b` for `$k` = 0 to 3, written out, so that what hangs on `$k` (shifts above all) is settled when the code is compiled.
@@ -502,7 +516,6 @@ struct Tables {
     /// IQ3_S: magnitude index ^ 7 where negative, ^ 8 where not, is a code whose value is 2 * code - 15
     flip: [u32; 256],
     e8m0: [f32; 256],
-    ue4m3: [f32; 256],
 }
 static TABLES: LazyLock<Box<Tables>> = LazyLock::new(|| {
     let codes = |grid: u64, n: usize, mags: &[i8]| (0..n).fold(0u32, |v, j| v | (mags.iter().position(|m| *m as u8 == (grid >> (8 * j)) as u8).expect("a magnitude of the grid") as u32) << (4 * j));
@@ -517,7 +530,6 @@ static TABLES: LazyLock<Box<Tables>> = LazyLock::new(|| {
         sign7: std::array::from_fn(|i| spread(KSIGNS_IQ2XS[i] as usize, 8, 0)),
         flip: std::array::from_fn(|i| spread(i, 7, 8)),
         e8m0: std::array::from_fn(|i| e8m0_half(i as u8)),
-        ue4m3: std::array::from_fn(|i| ue4m3_half(i as u8)),
     })
 });
 
@@ -545,18 +557,15 @@ unsafe fn unpack<L: Lanes, const TY: u32>(p: *const u8, rb: usize, n: usize, t: 
         IQ3XXS => (halves(p, rb, 0, 0.25, d), ()),
         IQ2S | IQ2XS | IQ2XXS => (halves(p, rb, 0, 0.125, d), ()),
         Q40 | IQ4NL | Q80 => ((0..n / 32).for_each(|g| halves(p, rb, g * step(TY), 1.0, t.add(64 * g))), ()),
-        _ => {
-            let (scales, each) = if TY == MXFP4 { (&tb.e8m0, 1) } else { (&tb.ue4m3, 4) };
-            for b in 0..n / (32 * if TY == MXFP4 { 1 } else { 2 }) {
+        MXFP4 => {
+            for b in 0..n / 32 {
                 for r in 0..ROWS {
-                    let (p, t) = (p.add(r * rb + b * step(TY)), (t as *mut f32).add(16 * each * b + r));
-                    for g in 0..each {
-                        t.add(16 * g).write(scales[*p.add(g) as usize]);
-                    }
+                    (t as *mut f32).add(16 * b + r).write(tb.e8m0[*p.add(r * rb + 17 * b) as usize]);
                 }
             }
             ((), ())
         }
+        _ => ((), ()), // NVFP4: below, in the lanes
     };
     for part in 0..ROWS / L::NI {
         let (p, v) = (p.add(part * L::NI * rb), v.add(part * L::NI * 4));
@@ -667,7 +676,17 @@ unsafe fn unpack<L: Lanes, const TY: u32>(p: *const u8, rb: usize, n: usize, t: 
             }
             NVFP4 => {
                 for b in 0..n / 64 {
-                    let (w, u) = (words(36 * b + 4), words(36 * b + 20));
+                    let (d, w, u) = (words(36 * b)[0], words(36 * b + 4), words(36 * b + 20));
+                    four!(g => {
+                        // e << 3 | m, `ue4m3_half`: the bits of (1 + m / 8) * 2^(e - 8), m / 1024 where e is 0, and 0 for 127
+                        let (x, zero) = (L::and(L::shr(d, 8 * g as i32), L::same(127)), L::same(0));
+                        let add = |v: L::I, k: u32| L::sub(v, L::same(k.wrapping_neg()));
+                        let whole = L::sub(zero, L::and(L::shr(add(L::and(x, L::same(120)), 120), 7), one));
+                        let none = L::sub(L::and(L::shr(add(x, 1), 7), one), one); // all ones unless x is 127
+                        let big = L::and(L::and(add(L::shr(x, -20), 119 << 23), whole), none);
+                        let small = L::in_1024ths(L::and(x, L::xor(L::same(7), L::and(whole, L::same(7)))));
+                        L::put(t.add(64 * (4 * b + g) + 4 * part * L::NI), L::or(big, small));
+                    });
                     four!(j => { put(8 * b + j, w[j]); put(8 * b + 4 + j, u[j]) });
                 }
             }
