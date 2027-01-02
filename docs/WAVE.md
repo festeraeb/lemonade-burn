@@ -62,27 +62,26 @@ was not timed against this.
 
 One thread, 512 rows of 2,048 columns, ns a row, row kernel / from the file's bytes / tiles (`wave_bench`, best of 15):
 
-| | AVX-512, Gold 6148 | AVX2, E3-1265L v3 | AVX, Gold 6226 held to AVX |
+| | AVX-512, Gold 6148 | AVX2, E3-1265L v3 | AVX, E5-2450 v2 |
 |---|---|---|---|
-| Q2_K | 6,562 / 189 / 157 * | 5,764 / 314 / 258 * | 7,644 / 363 / 302 * |
-| Q3_K | 6,582 / 199 / 148 * | 6,508 / 528 / 392 * | 7,719 / 397 / 283 * |
-| Q4_K | 267 / 161 / 118 | 731 / 257 / 208 | 597 / 324 / 250 |
-| Q5_K | 325 / 242 / 179 | 749 / 326 / 253 | 671 / 499 / 402 |
-| Q6_K | 411 / 275 / 186 | 851 / 360 / 252 | 771 / 483 / 333 |
-| IQ2_XXS | 13,103 / 437 / 172 * | 13,194 / 486 / 258 * | 15,484 / 633 / 400 * |
-| IQ2_XS | 13,025 / 418 / 172 * | 12,706 / 494 / 259 * | 15,329 / 627 / 404 * |
-| IQ2_S | 532 / 387 / 121 | 927 / 556 / 258 | 838 / 690 / 402 |
-| IQ3_XXS | 563 / 250 / 117 | 961 / 587 / 251 | 804 / 649 / 334 |
-| IQ3_S | 682 / 354 / 117 | 1,072 / 732 / 211 | 891 / 758 / 274 |
-| IQ4_XS | 4,393 / 163 / 122 * | 4,421 / 304 / 257 * | 5,105 / 433 / 355 * |
-| IQ4_NL | 5,844 / 230 / 169 * | 5,446 / 314 / 264 * | 5,989 / 409 / 340 * |
-| Q4_0 | 292 / 211 / 146 | 461 / 270 / 215 | 3,385 / 364 / 290 * |
-| Q8_0 | 188 / 194 / 205 | 260 / 265 / 246 | 3,544 / 507 / 391 * |
-| MXFP4 | 144 / 150 / 164 | 304 / 307 / 244 | 3,922 / 417 / 338 * |
-| NVFP4 | 546 / 235 / 173 | 559 / 333 / 268 | 2,116 / 426 / 343 * |
+| Q2_K | 6,562 / 189 / 157 * | 5,764 / 314 / 258 * | 5,131 / 378 / 335 * |
+| Q3_K | 6,582 / 199 / 148 * | 6,508 / 528 / 392 * | 5,727 / 417 / 311 * |
+| Q4_K | 267 / 161 / 118 | 731 / 257 / 208 | 540 / 362 / 290 |
+| Q5_K | 325 / 242 / 179 | 749 / 326 / 253 | 602 / 580 / 484 |
+| Q6_K | 411 / 275 / 186 | 851 / 360 / 252 | 677 / 518 / 359 |
+| IQ2_XXS | 13,103 / 437 / 172 * | 13,194 / 486 / 258 * | 12,229 / 596 / 379 * |
+| IQ2_XS | 13,025 / 418 / 172 * | 12,706 / 494 / 259 * | 11,753 / 634 / 394 * |
+| IQ2_S | 532 / 387 / 121 | 927 / 556 / 258 | 866 / 678 / 395 |
+| IQ3_XXS | 563 / 250 / 117 | 961 / 587 / 251 | 900 / 694 / 370 |
+| IQ3_S | 682 / 354 / 117 | 1,072 / 732 / 211 | 961 / 767 / 299 |
+| IQ4_XS | 4,393 / 163 / 122 * | 4,421 / 304 / 257 * | 3,827 / 482 / 414 * |
+| IQ4_NL | 5,844 / 230 / 169 * | 5,446 / 314 / 264 * | 5,185 / 456 / 381 * |
+| Q4_0 | 292 / 211 / 146 | 461 / 270 / 215 | 2,386 / 407 / 317 * |
+| Q8_0 | 188 / 194 / 205 | 260 / 265 / 246 | 2,526 / 625 / 474 * |
+| MXFP4 | 144 / 150 / 164 | 304 / 307 / 244 | 3,207 / 453 / 381 * |
+| NVFP4 | 546 / 235 / 173 | 559 / 333 / 268 | 2,117 / 544 / 423 * |
 
-The AVX column is a newer processor told to use AVX only. On a real Ivy Bridge the numbers will differ. What was checked is that the tests pass on an
-emulated one (QEMU). In the types marked with * the row kernel is a plain loop (unpack, then multiply) at that level: a low bar. NVFP4's row kernel was 5 to 7 times slower until the same day,
+In the types marked with * the row kernel is a plain loop (unpack, then multiply) at that level: a low bar. NVFP4's row kernel was 5 to 7 times slower until the same day,
 because of how it worked out its scales; the table has it repaired.
 
 Real experts, one thread, ms an expert, before / from the file's bytes (where there are two pairs, two runs):
@@ -96,6 +95,16 @@ Real experts, one thread, ms an expert, before / from the file's bytes (where th
 Qwen 4 35B IQ2_M with no card, 20 threads on one socket of two Gold 6148: 2.2 tokens a second written without the loop (12 tokens, two runs). With it,
 24 tokens, three runs each: AVX 3.9 to 4.7, AVX-512 4.3 to 4.7. The level makes no difference that these runs could show; with that many threads the
 memory is the limit. An earlier version of this page ranked the levels from one run each; that was not justified. The same tokens each time.
+
+An old single-socket server, E5-2450 v2 (Ivy Bridge, AVX alone, 8 cores, DDR3-1333), Agent Venus 35B IQ3_XXS (IQ3_XXS and IQ4_XS):
+
+| | without | with |
+|---|---|---|
+| no card, 8 threads, tokens written a second (one run each, 3 and 24 tokens) | 1.2 | 4.2 |
+| one expert of 1.52 MB on the processor, 12 and 8 threads | 0.57 ms | 0.16 ms |
+| most of the work on a Radeon Pro WX 5100 (8 GB), three answers of 160 tokens | 13.8 to 14.8 | 15.2 to 15.8 |
+
+The same tokens in every row. With a card the gain is small, because there the card is the limit.
 
 ### Earlier runs (Xeon Gold 6226, AVX-512, 3 memory modules a socket, other work on the machine)
 
