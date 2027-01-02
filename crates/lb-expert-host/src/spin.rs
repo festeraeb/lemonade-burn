@@ -408,7 +408,7 @@ pub fn wave_jobs(w: &lb_gguf::wave::Wave, pool: &SpinPool, packed: bool, jobs: &
     const UNITS: usize = 32;
     const DOWN: usize = 128;
     let (n_ff, n_embd, n_in) = (jobs[0].0 .0.rows, jobs[0].0 .2.rows, jobs[0].0 .0.cols);
-    let rb = |m: &QuantMat<'_>| if packed { m.cols / 256 * lb_gguf::wave::tile(m.ty) / ROWS } else { m.row_bytes() };
+    let rb = |m: &QuantMat<'_>| w.row_bytes(m.ty, m.cols, packed);
     // jobs of one expert, at most TOKENS of them
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for (j, ((g, ..), _)) in jobs.iter().enumerate() {

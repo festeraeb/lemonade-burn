@@ -309,8 +309,9 @@ mod tests {
     fn levels() -> Vec<Simd> {
         let mut v = vec![Simd::None];
         match kern::simd() {
-            Simd::Avx512 => v.extend([Simd::Avx2, Simd::Avx512]),
-            Simd::Avx2 => v.push(Simd::Avx2),
+            Simd::Avx512 => v.extend([Simd::Avx, Simd::Avx2, Simd::Avx512]),
+            Simd::Avx2 => v.extend([Simd::Avx, Simd::Avx2]),
+            Simd::Avx => v.push(Simd::Avx),
             Simd::None => {}
         }
         v

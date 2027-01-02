@@ -14,10 +14,12 @@ use std::arch::x86_64::*;
 pub enum Simd {
     Avx512,
     Avx2,
+    /// AVX without AVX2: the products of Q8_0 and MXFP4 go sixteen rows at a time (`lanes.rs`), the rest is as with `None`
+    Avx,
     None,
 }
 
-/// What this processor has; `LB_NC_SIMD` = `avx2` or `none` takes less (for tests and comparisons).
+/// What this processor has; `LB_NC_SIMD` = `avx2`, `avx` or `none` takes less (for tests and comparisons).
 pub fn simd() -> Simd {
     static S: std::sync::OnceLock<Simd> = std::sync::OnceLock::new();
     *S.get_or_init(|| {
@@ -25,11 +27,14 @@ pub fn simd() -> Simd {
         #[cfg(target_arch = "x86_64")]
         {
             let avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c");
-            if most != "none" && most != "avx2" && avx2 && is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl") && is_x86_feature_detected!("avx512dq") {
+            if most != "none" && most != "avx2" && most != "avx" && avx2 && is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl") && is_x86_feature_detected!("avx512dq") {
                 return Simd::Avx512;
             }
-            if most != "none" && avx2 {
+            if most != "none" && most != "avx" && avx2 {
                 return Simd::Avx2;
+            }
+            if most != "none" && is_x86_feature_detected!("avx") && is_x86_feature_detected!("f16c") {
+                return Simd::Avx;
             }
         }
         let _ = most;
@@ -114,12 +119,23 @@ pub unsafe fn rows_dot(s: Simd, m: &Rows, x: *const f32, out: *mut f32) {
                 let t = &*E8M0;
                 return (0..m.rows).for_each(|r| *out.add(r) = fp4_dot_256(m.row(r), nb, x, t));
             }
+            (Simd::Avx, GgmlType::Q8_0 | GgmlType::MXFP4) if m.cols % 32 == 0 => return rows_avx(m, &[x], &[out]),
             _ => {}
         }
     }
     let x = std::slice::from_raw_parts(x, m.cols);
     for r in 0..m.rows {
         *out.add(r) = m.view(r).dot(0, x);
+    }
+}
+
+/// `outs[t][r] = row r . xs[t]` with AVX alone: sixteen rows at a time, the rows left over one by one.
+#[cfg(target_arch = "x86_64")]
+unsafe fn rows_avx(m: &Rows, xs: &[*const f32], outs: &[*mut f32]) {
+    for r in crate::wave::Wave::AVX.rows_at(m, xs, outs)..m.rows {
+        for (x, out) in xs.iter().zip(outs) {
+            *out.add(r) = m.view(r).dot(0, std::slice::from_raw_parts(*x, m.cols));
+        }
     }
 }
 
@@ -171,6 +187,10 @@ pub unsafe fn rows_mul_at(s: Simd, m: &Rows, xs: &[*const f32], outs: &[*mut f32
     }
     if n == 1 {
         return rows_dot(s, m, xs[0], outs[0]);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if s == Simd::Avx && matches!(m.ty, GgmlType::Q8_0 | GgmlType::MXFP4) && m.cols % 32 == 0 {
+        return rows_avx(m, xs, outs);
     }
     let group = if s == Simd::Avx512 { 6 } else { 3 };
     // rows unpacked together, at 64-byte steps
@@ -284,7 +304,7 @@ unsafe fn micro(s: Simd, r: usize, t: usize, a: *const f32, sa: usize, x: &[*con
         match s {
             Simd::Avx512 => pick!(micro_512, 1 2 3 4 5 6),
             Simd::Avx2 => pick!(micro_256, 1 2 3),
-            Simd::None => {}
+            _ => {}
         }
     }
     let _ = s;
@@ -526,7 +546,7 @@ macro_rules! vectorised {
                     // SAFETY: `simd()` found the features
                     Simd::Avx512 => return unsafe { v512($($a),*) },
                     Simd::Avx2 => return unsafe { v256($($a),*) },
-                    Simd::None => {}
+                    _ => {}
                 }
             }
             let _ = s;
@@ -772,6 +792,10 @@ mod tests {
 
     fn levels() -> Vec<Simd> {
         let mut v = vec![Simd::None];
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx") && is_x86_feature_detected!("f16c") {
+            v.push(Simd::Avx);
+        }
         #[cfg(target_arch = "x86_64")]
         {
             if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c") {

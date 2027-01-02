@@ -219,6 +219,10 @@ unsafe fn rows(s: Simd, m: &Rows, xs: &[*const f32], a: &[&ActF32<'_>], outs: &[
     if matches!(m.ty, GgmlType::Q8_0 | GgmlType::MXFP4) {
         return kern::rows_mul_at(s, m, xs, outs);
     }
+    let done = lb_gguf::wave::get().map_or(0, |w| w.rows_at(m, xs, outs));
+    if done == m.rows {
+        return;
+    }
     thread_local!(static SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) });
     let len = m.ty.row_bytes(m.cols).expect("whole blocks");
     SCRATCH.with(|sc| {
@@ -226,7 +230,7 @@ unsafe fn rows(s: Simd, m: &Rows, xs: &[*const f32], a: &[&ActF32<'_>], outs: &[
         if sc.len() < m.cols {
             sc.resize(m.cols, 0.0);
         }
-        for r in 0..m.rows {
+        for r in done..m.rows {
             let row = std::slice::from_raw_parts(m.ptr.add(r * m.rb), len);
             for (a, out) in a.iter().zip(outs) {
                 *out.add(r) = dot_row(k_level(), m.ty, row, a, &mut sc);

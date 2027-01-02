@@ -21,7 +21,16 @@ fn main() {
             let b = set.tensor_bytes(&n).unwrap().to_vec();
             (t.ty, t.dims[1] as usize, t.dims[0] as usize, t.dims[2] as usize, b)
         };
-        let (g, u, d) = (part("gate"), part("up"), part("down"));
+        // some files keep gate and up in one matrix of twice the rows: the halves are taken as the two, for the arithmetic it is the same
+        let joint = set.tensor(&format!("blk.{il}.ffn_gate_up_exps.weight")).is_some();
+        let (g, u, d) = if joint {
+            let (ty, rows, cols, n, b) = part("gate_up");
+            let e = b.len() / n;
+            let half = |k: usize| (ty, rows / 2, cols, n, b.chunks_exact(e).flat_map(|b| &b[k * e / 2..(k + 1) * e / 2]).copied().collect::<Vec<u8>>());
+            (half(0), half(1), part("down"))
+        } else {
+            (part("gate"), part("up"), part("down"))
+        };
         let n_ex = g.3;
         let one = |m: &'static (lb_gguf::GgmlType, usize, usize, usize, Vec<u8>), e: usize| { let s = m.4.len() / m.3; QuantMat::new(m.0, m.1, m.2, &m.4[e * s..(e + 1) * s]) };
         let (g, u, d): (&'static _, &'static _, &'static _) = (Box::leak(Box::new(g)), Box::leak(Box::new(u)), Box::leak(Box::new(d)));
@@ -58,13 +67,13 @@ fn main() {
         // the same experts as tiles, every matrix at a multiple of 64
         let w = wave::get().unwrap();
         let tiles: Vec<[(usize, Vec<u8>); 3]> = (0..n_ex).map(|e| { let e = ex(e); [e.0, e.1, e.2].map(|m| {
-            let n = m.rows / 16 * m.cols / 256 * wave::tile(m.ty);
+            let n = m.rows * w.row_bytes(m.ty, m.cols, true);
             let mut v = vec![0u8; n + 64];
             let o = v.as_ptr().align_offset(64);
             w.pack(m.ty, m.bytes, m.cols, &mut v[o..o + n]);
             (o, v)
         }) }).collect();
-        let packed = |e: usize| -> Ex<'_> { let (m, t) = (ex(e), &tiles[e % n_ex]); let q = |m: QuantMat<'static>, t: &'_ (usize, Vec<u8>)| -> QuantMat<'_> { let n = m.rows / 16 * m.cols / 256 * wave::tile(m.ty); QuantMat { ty: m.ty, rows: m.rows, cols: m.cols, bytes: unsafe { std::slice::from_raw_parts(t.1[t.0..].as_ptr(), n) } } }; (q(m.0, &t[0]), q(m.1, &t[1]), q(m.2, &t[2])) };
+        let packed = |e: usize| -> Ex<'_> { let (m, t) = (ex(e), &tiles[e % n_ex]); let q = |m: QuantMat<'static>, t: &'_ (usize, Vec<u8>)| -> QuantMat<'_> { let n = m.rows * w.row_bytes(m.ty, m.cols, true); QuantMat { ty: m.ty, rows: m.rows, cols: m.cols, bytes: unsafe { std::slice::from_raw_parts(t.1[t.0..].as_ptr(), n) } } }; (q(m.0, &t[0]), q(m.1, &t[1]), q(m.2, &t[2])) };
         let warm = std::env::var("WARM").is_ok();
         for &t in &threads {
             let pool = SpinPool::new(t, Duration::from_millis(5));

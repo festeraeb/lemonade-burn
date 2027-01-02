@@ -627,6 +627,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ue4m3_bits_are_the_formula() {
+        for x in 0..=255u8 {
+            let (e, m) = ((x >> 3 & 15) as i32, (x & 7) as f32);
+            let want = if matches!(x & 0x7f, 0 | 0x7f) { 0.0 } else if e > 0 { (1.0 + m / 8.0) * 2f32.powi(e - 7) * 0.5 } else { m * 2f32.powi(-9) * 0.5 };
+            assert_eq!(ue4m3_half(x).to_bits(), want.to_bits(), "{x}");
+        }
+    }
+
+    #[test]
     fn id_round_trips_from_id() {
         for id in 0..64u32 {
             assert_eq!(GgmlType::from_id(id).id(), id, "id {id}");
@@ -880,8 +889,8 @@ pub fn ue4m3_half(x: u8) -> f32 {
     }
     let e = ((x >> 3) & 15) as i32;
     let m = (x & 7) as f32;
-    let v = if e > 0 { (1.0 + m / 8.0) * 2f32.powi(e - 7) } else { m * 2f32.powi(-9) };
-    v * 0.5
+    // (1 + m / 8) * 2^(e - 7) / 2, or m * 2^-9 / 2, written as bits: `powi` here cost more than the sixteen products
+    if e > 0 { f32::from_bits(((e as u32 + 119) << 23) | (m as u32) << 20) } else { m * (1.0 / 1024.0) }
 }
 
 /// NVFP4 block (36 bytes, 64 values): `d[4]` UE4M3 scales (one per 16 values) then `qs[32]`.
