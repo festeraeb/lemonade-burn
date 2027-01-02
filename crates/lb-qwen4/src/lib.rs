@@ -744,7 +744,28 @@ impl<'a> Model<'a> {
         let aq = lb_qwen35::act_quant_enabled();
         let hg = if aq { lb_qwen35::act_quant_roundtrip(lw.gate_exps.ty, h) } else { h.to_vec() };
         let hu = if aq { lb_qwen35::act_quant_roundtrip(lw.up_exps.ty, h) } else { h.to_vec() };
+        let wave = lb_gguf::wave::get().filter(|v| !aq && v.takes(lw.gate_exps.ty, ff, ne) && v.takes(lw.up_exps.ty, ff, ne) && v.takes(lw.down_exps.ty, ne, ff));
         let mut hidden = vec![0f32; nu * ff];
+        if let Some(v) = wave {
+            const N: usize = 2 * lb_gguf::wave::ROWS;
+            let a = lb_gguf::wave::Acts::new(h, 1);
+            let of = |rb: usize, e: usize, n: usize, c: usize, len: usize| (e * n + c * N) * rb..(e * n + c * N + len) * rb;
+            hidden.par_chunks_mut(ff).enumerate().for_each(|(k, chunk)| {
+                chunk.par_chunks_mut(N).enumerate().for_each(|(c, o)| {
+                    let (g, u) = (of(rb_gu, ids[k], ff, c, o.len()), of(rb_up, ids[k], ff, c, o.len()));
+                    v.units((lw.gate_exps.ty, &lw.gate_exps.bytes[g]), (lw.up_exps.ty, &lw.up_exps.bytes[u]), false, ne, &a, o);
+                });
+            });
+            let mut y = vec![0f32; nu * ne];
+            y.par_chunks_mut(ne).enumerate().for_each(|(k, chunk)| {
+                let a = lb_gguf::wave::Acts::new(&hidden[k * ff..(k + 1) * ff], 1);
+                chunk.par_chunks_mut(4 * N).enumerate().for_each(|(c, o)| {
+                    let d = of(rb_dn, ids[k], ne, 4 * c, o.len());
+                    v.rows(lw.down_exps.ty, false, &lw.down_exps.bytes[d], ff, &a, o);
+                });
+            });
+            return self.moe_end(il, lw, h, &ws, &y, taps);
+        }
         hidden.par_chunks_mut(16).enumerate().for_each_init(
             || vec![0f32; ne],
             |buf, (ci, chunk)| {
@@ -777,6 +798,12 @@ impl<'a> Model<'a> {
                 }
             },
         );
+        self.moe_end(il, lw, h, &ws, &y, taps)
+    }
+
+    /// The experts' outputs `y` by their weights, and the shared expert.
+    fn moe_end(&self, il: usize, lw: &Layer<'_>, h: &[f32], ws: &[f32], y: &[f32], taps: &mut Option<&mut Taps>) -> Vec<f32> {
+        let ne = self.cfg.n_embd;
         let mut out = vec![0f32; ne];
         for (k, &wt) in ws.iter().enumerate() {
             for (o, yi) in out.iter_mut().zip(&y[k * ne..(k + 1) * ne]) {

@@ -198,6 +198,27 @@ impl RowBank {
             }
         });
         let mut h: Vec<Vec<f32>> = jobs.iter().map(|_| vec![0f32; n_ff]).collect();
+        // sixteen rows at a time where the engine does the same (`swiglu_jobs`), so that both keep giving the same bits
+        let wave = lb_gguf::wave::get().filter(|w| [&self.gate, &s.up, &s.down].iter().all(|m| w.takes(m.ty, m.rows, m.cols)));
+        if let Some(w) = wave {
+            use lb_gguf::wave::Acts;
+            let hp: Vec<Out> = h.iter_mut().map(|v| Out(v.as_mut_ptr())).collect();
+            let wx: Vec<Acts<'_>> = inputs.iter().map(|x| Acts::new(x, 1)).collect();
+            round(false, &|j, rows, at| {
+                // SAFETY: the caller's rows; these hidden values are written by this task alone
+                let (g, u, o) = unsafe { (std::slice::from_raw_parts(at(0), rows.len() * rb(&self.gate)), std::slice::from_raw_parts(at(1), rows.len() * rb(&s.up)), std::slice::from_raw_parts_mut(hp[j].0.add(rows.start), rows.len())) };
+                w.units((self.gate.ty, g), (s.up.ty, u), false, n_in, &wx[input[j]], o);
+            });
+            let wh: Vec<Acts<'_>> = h.iter().map(|v| Acts::new(v, 1)).collect();
+            let mut y: Vec<Vec<f32>> = jobs.iter().map(|_| vec![0f32; n_out]).collect();
+            let yp: Vec<Out> = y.iter_mut().map(|v| Out(v.as_mut_ptr())).collect();
+            round(true, &|j, rows, at| {
+                // SAFETY: as above, rows of the output
+                let (d, o) = unsafe { (std::slice::from_raw_parts(at(2), rows.len() * rb(&s.down)), std::slice::from_raw_parts_mut(yp[j].0.add(rows.start), rows.len())) };
+                w.rows(s.down.ty, false, d, n_ff, &wh[j], o);
+            });
+            return Ok(y);
+        }
         let hp: Vec<Out> = h.iter_mut().map(|v| Out(v.as_mut_ptr())).collect();
         round(false, &|j, rows, at| {
             let mut g = [0f32; UNITS];

@@ -130,6 +130,9 @@ pub fn dot_nvfp4(row: &[u8], x: &[f32]) -> f32 {
 pub fn matvec_f32(w: QuantMat<'_>, x: &[f32], m: usize, out: &mut [f32]) {
     assert_eq!(x.len(), m * w.cols);
     assert_eq!(out.len(), m * w.rows);
+    if let Some(wave) = crate::wave::get().filter(|v| v.takes(w.ty, w.rows, w.cols)) {
+        return matvec_wave(wave, w, x, m, out);
+    }
     let rows = w.rows;
     let cols = w.cols;
     // Work unit: a chunk of rows; the per-row dequantized buffer is reused per token.
@@ -163,6 +166,39 @@ pub fn matvec_f32(w: QuantMat<'_>, x: &[f32], m: usize, out: &mut [f32]) {
         for t in 0..m {
             out[t * rows + r0..t * rows + r0 + n].copy_from_slice(&vals[t * n..(t + 1) * n]);
         }
+    }
+}
+
+/// [`matvec_f32`] sixteen rows at a time; the weights are unpacked once for up to [`crate::wave::TOKENS`] tokens.
+fn matvec_wave(wave: &crate::wave::Wave, w: QuantMat<'_>, x: &[f32], m: usize, out: &mut [f32]) {
+    use crate::wave::{Acts, ROWS, TOKENS};
+    struct To(*mut f32);
+    // SAFETY: every value is written by exactly one task
+    unsafe impl Sync for To {}
+    impl To {
+        fn at(&self, i: usize) -> *mut f32 {
+            // SAFETY: the caller stays inside `out`
+            unsafe { self.0.add(i) }
+        }
+    }
+    const CHUNK: usize = 32;
+    let (rows, rb) = (w.rows, w.row_bytes());
+    let to = To(out.as_mut_ptr());
+    for (g, x) in x.chunks(TOKENS * w.cols).enumerate() {
+        let n = x.len() / w.cols;
+        let a = Acts::new(x, n);
+        (0..rows.div_ceil(CHUNK)).into_par_iter().for_each(|c| {
+            let r = c * CHUNK..((c + 1) * CHUNK).min(rows);
+            let mut buf = [0f32; CHUNK * TOKENS];
+            let y = &mut buf[..n * r.len()];
+            wave.rows(w.ty, false, &w.bytes[r.start * rb..r.end * rb], w.cols, &a, y);
+            for (i, v) in y.chunks_exact(ROWS).enumerate() {
+                let at = (g * TOKENS + i % n) * rows + r.start + i / n * ROWS;
+                debug_assert!(at + ROWS <= m * rows);
+                // SAFETY: rows `at..at + 16` of one token, inside `m * rows` values
+                unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), to.at(at), ROWS) };
+            }
+        });
     }
 }
 

@@ -33,6 +33,9 @@ and with Nano Chonk also in the file.
 The server measures what it needs. The next start keeps that much of the card free and fills the rest with experts:
 [docs/SELF_MEASURE.md](docs/SELF_MEASURE.md). `GET /v1/memory` shows it.
 
+Experts that are not on the card are computed by the processor. With AVX-512 that takes about half the time it did, in plain Rust that other
+programs can use too: [docs/WAVE.md](docs/WAVE.md).
+
 These builds are for Linux. The Windows and Mac builds have the ternary model and the processor paths.
 
 ## Measured (nothing here is estimated; full tables in [docs/BENCHMARKS.md](docs/BENCHMARKS.md))

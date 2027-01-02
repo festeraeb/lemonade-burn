@@ -345,6 +345,11 @@ pub fn swiglu_jobs(pool: &SpinPool, jobs: &[((QuantMat<'_>, QuantMat<'_>, QuantM
     }
     let (n_ff, n_embd) = (jobs[0].0 .0.rows, jobs[0].0 .2.rows);
     assert!(out.len() >= n && jobs.iter().all(|((g, u, d), t)| g.rows == n_ff && u.rows == n_ff && d.rows == n_embd && d.cols == n_ff && g.cols == xs[*t].len()));
+    if let Some(w) = lb_gguf::wave::get() {
+        if jobs.iter().all(|((g, u, d), _)| [g, u, d].iter().all(|m| w.takes(m.ty, m.rows, m.cols))) {
+            return wave_jobs(w, pool, false, jobs, xs, out);
+        }
+    }
     const CH: usize = 32;
     thread_local!(static SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) });
     let need = jobs[0].0 .0.cols.max(n_ff);
@@ -392,6 +397,65 @@ pub fn swiglu_jobs(pool: &SpinPool, jobs: &[((QuantMat<'_>, QuantMat<'_>, QuantM
                 unsafe { *op[j].0.add(r) = v };
             }
         });
+    });
+}
+
+/// [`swiglu_jobs`] sixteen rows at a time. Tokens that want the same expert go through it together: its weights are unpacked once for them.
+/// `packed`: the experts' bytes are tiles ([`lb_gguf::wave::Wave::pack`]).
+pub fn wave_jobs(w: &lb_gguf::wave::Wave, pool: &SpinPool, packed: bool, jobs: &[((QuantMat<'_>, QuantMat<'_>, QuantMat<'_>), usize)], xs: &[&[f32]], out: &mut [Vec<f32>]) {
+    use lb_gguf::wave::{Acts, ROWS, TOKENS};
+    /// hidden units, and rows of `down`, a task takes
+    const UNITS: usize = 32;
+    const DOWN: usize = 128;
+    let (n_ff, n_embd, n_in) = (jobs[0].0 .0.rows, jobs[0].0 .2.rows, jobs[0].0 .0.cols);
+    let rb = |m: &QuantMat<'_>| if packed { m.cols / 256 * lb_gguf::wave::tile(m.ty) / ROWS } else { m.row_bytes() };
+    // jobs of one expert, at most TOKENS of them
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (j, ((g, ..), _)) in jobs.iter().enumerate() {
+        let same = |q: &Vec<usize>| q.len() < TOKENS && std::ptr::eq(jobs[q[0]].0 .0.bytes.as_ptr(), g.bytes.as_ptr());
+        match groups.iter_mut().rev().find(|q| same(q)) {
+            Some(q) => q.push(j),
+            None => groups.push(vec![j]),
+        }
+    }
+    let flat: Vec<Vec<f32>> = groups.iter().map(|q| if q.len() == 1 { Vec::new() } else { q.iter().flat_map(|&j| xs[jobs[j].1].iter().copied()).collect() }).collect();
+    let a: Vec<Acts<'_>> = groups.iter().zip(&flat).map(|(q, f)| Acts::new(if q.len() == 1 { xs[jobs[q[0]].1] } else { f }, q.len())).collect();
+    let mut h: Vec<Vec<f32>> = groups.iter().map(|q| vec![0f32; q.len() * n_ff]).collect();
+    let hp: Vec<Out> = h.iter_mut().map(|v| Out(v.as_mut_ptr())).collect();
+    for v in out.iter_mut().take(jobs.len()) {
+        v.resize(n_embd, 0.0);
+    }
+    let op: Vec<Out> = out.iter_mut().take(jobs.len()).map(|v| Out(v.as_mut_ptr())).collect();
+    // `n` tokens' results, 16 rows of each in turn -> `to(token)`, each on its own
+    let spread = |y: &[f32], n: usize, to: &dyn Fn(usize) -> *mut f32| {
+        for (i, v) in y.chunks_exact(ROWS).enumerate() {
+            // SAFETY: each (token, row) is written by exactly one task
+            unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), to(i % n).add(i / n * ROWS), ROWS) };
+        }
+    };
+    let per1 = n_ff.div_ceil(UNITS);
+    pool.run(groups.len() * per1, &|t| {
+        let (q, c) = (t / per1, t % per1);
+        let ((g, u, _), n) = (&jobs[groups[q][0]].0, groups[q].len());
+        let r = c * UNITS..((c + 1) * UNITS).min(n_ff);
+        let of = |m: &QuantMat<'_>| rb(m) * r.start..rb(m) * r.end;
+        let mut buf = [0f32; UNITS * TOKENS];
+        let y = &mut buf[..n * r.len()];
+        w.units((g.ty, &g.bytes[of(g)]), (u.ty, &u.bytes[of(u)]), packed, n_in, &a[q], y);
+        // SAFETY: inside the group's `n * n_ff` hidden values
+        spread(y, n, &|k| unsafe { hp[q].0.add(k * n_ff + r.start) });
+    });
+    let ha: Vec<Acts<'_>> = h.iter().zip(&groups).map(|(v, q)| Acts::new(v, q.len())).collect();
+    let per2 = n_embd.div_ceil(DOWN);
+    pool.run(groups.len() * per2, &|t| {
+        let (q, c) = (t / per2, t % per2);
+        let (d, n) = (&jobs[groups[q][0]].0 .2, groups[q].len());
+        let r = c * DOWN..((c + 1) * DOWN).min(n_embd);
+        let mut buf = [0f32; DOWN * TOKENS];
+        let y = &mut buf[..n * r.len()];
+        w.rows(d.ty, packed, &d.bytes[rb(d) * r.start..rb(d) * r.end], n_ff, &ha[q], y);
+        // SAFETY: inside the token's own `n_embd` values
+        spread(y, n, &|k| unsafe { op[groups[q][k]].0.add(r.start) });
     });
 }
 

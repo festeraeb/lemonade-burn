@@ -755,6 +755,9 @@ pub fn matvec(w: &QuantMat<'_>, x: &[f32], out: &mut [f32]) {
         });
         return;
     }
+    if lb_gguf::wave::get().is_some_and(|v| v.takes(w.ty, w.rows, w.cols)) {
+        return lb_gguf::matvec_f32(*w, x, 1, out);
+    }
     out.par_chunks_mut(16).enumerate().for_each_init(|| vec![0f32; cols], |buf, (ci, chunk)| {
         for (j, o) in chunk.iter_mut().enumerate() {
             w.ty.dequant_row(w.row(ci * 16 + j), buf);

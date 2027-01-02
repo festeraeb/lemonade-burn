@@ -25,6 +25,9 @@ pub mod iq_grids;
 pub mod reader;
 pub mod split;
 pub mod types;
+pub mod wave;
+#[cfg(target_arch = "x86_64")]
+mod wave16;
 
 pub use kernels::{matvec_f32, QuantMat};
 pub use reader::{Gguf, GgufError, MetaValue, TensorInfo};
